@@ -1,0 +1,26 @@
+schema = 1
+language = "rust"
+feature = "blanket_impls"
+note = "the blanket impl's implements edge is stored once at the anonymous impl symbol ({impl#N}, rustc's own def-path convention for an impl block); per-concrete-type instantiation (e.g. for Widget) is a derived fact, not a base fact"
+
+[[symbol]]
+path = "fixture_blanket_impls::Marker"
+kind = "trait"
+
+[[symbol]]
+path = "fixture_blanket_impls::Blanket"
+kind = "trait"
+
+[[symbol]]
+path = "fixture_blanket_impls::Widget"
+kind = "struct"
+
+[[relation]]
+kind = "implements"
+from = "fixture_blanket_impls::{impl#0}"
+to = "fixture_blanket_impls::Blanket"
+
+[[relation]]
+kind = "implements"
+from = "fixture_blanket_impls::Widget"
+to = "fixture_blanket_impls::Marker"

@@ -1,0 +1,18 @@
+schema = 1
+language = "cxx"
+feature = "member_calls"
+note = "a non-virtual member call on a concrete object resolves exactly via direct dispatch"
+
+[[symbol]]
+path = "app::Widget::value"
+kind = "method"
+has_definition = true
+
+[[call]]
+caller = "app::use_widget"
+dispatch = "direct"
+resolution = "exact"
+receiver_type = "app::Widget"
+targets = [
+    { symbol = "app::Widget::value", modality = "must" },
+]

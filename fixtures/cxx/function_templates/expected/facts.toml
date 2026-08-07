@@ -1,0 +1,22 @@
+schema = 1
+language = "cxx"
+feature = "function_templates"
+note = "identity<int> is an observed instantiation of the function template app::identity, and the call to it is exact"
+
+[[symbol]]
+path = "app::identity"
+kind = "function"
+has_definition = true
+
+[[relation]]
+kind = "instantiates"
+from = "app::identity<int>"
+to = "app::identity"
+
+[[call]]
+caller = "app::use_identity"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "app::identity<int>", modality = "must" },
+]

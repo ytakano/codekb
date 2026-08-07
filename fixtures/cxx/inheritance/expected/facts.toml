@@ -1,0 +1,28 @@
+schema = 1
+language = "cxx"
+feature = "inheritance"
+note = "plain single inheritance produces an inherits edge and an exact call to a method inherited (not redeclared) by Derived"
+
+[[symbol]]
+path = "app::Base"
+kind = "class"
+has_definition = true
+
+[[symbol]]
+path = "app::Derived"
+kind = "class"
+has_definition = true
+
+[[relation]]
+kind = "inherits"
+from = "app::Derived"
+to = "app::Base"
+
+[[call]]
+caller = "app::use_derived"
+dispatch = "direct"
+resolution = "exact"
+receiver_type = "app::Derived"
+targets = [
+    { symbol = "app::Base::greet", modality = "must" },
+]

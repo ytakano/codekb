@@ -1,0 +1,12 @@
+[
+  {
+    "directory": ".",
+    "file": "src/good.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/good.cpp"]
+  },
+  {
+    "directory": ".",
+    "file": "src/broken.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/broken.cpp"]
+  }
+]

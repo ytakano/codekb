@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/macros.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/macros.cpp"]
+  }
+]

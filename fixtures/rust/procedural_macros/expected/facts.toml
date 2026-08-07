@@ -1,0 +1,27 @@
+schema = 1
+language = "rust"
+feature = "procedural_macros"
+note = "the impl Answer for Thing block and its answer() method exist only after the fixture_derive proc-macro crate actually expands #[derive(Answer)]; these facts require proc-macro expansion to be permitted to run"
+
+[[symbol]]
+path = "fixture_procedural_macros::Answer"
+kind = "trait"
+
+[[symbol]]
+path = "fixture_procedural_macros::Thing"
+kind = "struct"
+
+[[symbol]]
+path = "fixture_procedural_macros::Thing::answer"
+kind = "method"
+has_definition = true
+
+[[relation]]
+kind = "implements"
+from = "fixture_procedural_macros::Thing"
+to = "fixture_procedural_macros::Answer"
+
+[[relation]]
+kind = "defines"
+from = "fixture_procedural_macros"
+to = "fixture_procedural_macros::Thing::answer"

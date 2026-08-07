@@ -1,0 +1,54 @@
+schema = 1
+language = "rust"
+feature = "associated_items"
+note = "a trait's associated type, const, and fn each get a symbol in both the trait declaration and the concrete impl; contains records type-to-member ownership, defines records where each impl-side item is defined"
+
+[[symbol]]
+path = "fixture_associated_items::Container"
+kind = "trait"
+
+[[symbol]]
+path = "fixture_associated_items::Container::Item"
+kind = "type_alias"
+
+[[symbol]]
+path = "fixture_associated_items::Container::CAPACITY"
+kind = "variable"
+
+[[symbol]]
+path = "fixture_associated_items::Container::get"
+kind = "method"
+
+[[symbol]]
+path = "fixture_associated_items::FixedBuffer"
+kind = "struct"
+
+[[symbol]]
+path = "fixture_associated_items::FixedBuffer::Item"
+kind = "type_alias"
+has_definition = true
+
+[[symbol]]
+path = "fixture_associated_items::FixedBuffer::CAPACITY"
+kind = "variable"
+has_definition = true
+
+[[symbol]]
+path = "fixture_associated_items::FixedBuffer::get"
+kind = "method"
+has_definition = true
+
+[[relation]]
+kind = "contains"
+from = "fixture_associated_items::FixedBuffer"
+to = "fixture_associated_items::FixedBuffer::get"
+
+[[relation]]
+kind = "contains"
+from = "fixture_associated_items::FixedBuffer"
+to = "fixture_associated_items::FixedBuffer::CAPACITY"
+
+[[relation]]
+kind = "defines"
+from = "fixture_associated_items"
+to = "fixture_associated_items::FixedBuffer::get"

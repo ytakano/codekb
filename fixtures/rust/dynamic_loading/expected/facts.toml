@@ -1,0 +1,13 @@
+schema = 1
+language = "rust"
+feature = "dynamic_loading"
+note = "dlsym's return value is transmuted to a function pointer and called; the real target lives behind a runtime symbol-name lookup that dlopen-style loading makes statically unknowable, so this call site is unresolved rather than guessed"
+
+[[symbol]]
+path = "fixture_dynamic_loading::call_dynamic_symbol"
+kind = "function"
+has_definition = true
+
+[[unresolved]]
+within = "fixture_dynamic_loading::call_dynamic_symbol"
+reason = "unsupported_dynamic_loading"

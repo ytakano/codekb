@@ -1,0 +1,13 @@
+schema = 1
+language = "cxx"
+feature = "missing_build_context"
+note = "compile_commands.json covers only src/covered.cpp; src/uncovered.cpp has no compile command in this build context, so it cannot be extracted at all"
+
+[[symbol]]
+path = "app::covered"
+kind = "function"
+has_definition = true
+
+[[unresolved]]
+within = "uncovered"
+reason = "missing_build_context"

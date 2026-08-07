@@ -1,0 +1,35 @@
+schema = 1
+language = "rust"
+feature = "generic_bounds"
+note = "the call inside a generic function to a bounded trait method has no single target independent of instantiation; this fixture records the observed-instantiation contract: caller is the generic function itself, declared_target is the trait method, and the must target is the impl selected at the one instantiation this fixture observes (Square). satisfies_bound is recorded at that same observed instantiation."
+
+[[symbol]]
+path = "fixture_generic_bounds::Shape"
+kind = "trait"
+
+[[symbol]]
+path = "fixture_generic_bounds::Shape::area"
+kind = "method"
+
+[[symbol]]
+path = "fixture_generic_bounds::Square"
+kind = "struct"
+
+[[symbol]]
+path = "fixture_generic_bounds::Square::area"
+kind = "method"
+has_definition = true
+
+[[relation]]
+kind = "satisfies_bound"
+from = "fixture_generic_bounds::Square"
+to = "fixture_generic_bounds::Shape"
+
+[[call]]
+caller = "fixture_generic_bounds::generic"
+dispatch = "rust_trait_static"
+resolution = "exact"
+declared_target = "fixture_generic_bounds::Shape::area"
+targets = [
+    { symbol = "fixture_generic_bounds::Square::area", modality = "must" },
+]

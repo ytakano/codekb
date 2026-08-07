@@ -1,0 +1,22 @@
+schema = 1
+language = "cxx"
+feature = "destructors"
+note = "w has no explicit destructor call in source; the compiler-attributed implicit end-of-scope destructor call is what makes this call site exact"
+
+[[symbol]]
+path = "app::Widget::~Widget"
+kind = "destructor"
+has_definition = true
+
+[[relation]]
+kind = "destroys"
+from = "app::use_widget"
+to = "app::Widget"
+
+[[call]]
+caller = "app::use_widget"
+dispatch = "destructor"
+resolution = "exact"
+targets = [
+    { symbol = "app::Widget::~Widget", modality = "must" },
+]

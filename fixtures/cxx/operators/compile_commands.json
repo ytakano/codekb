@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/operators.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/operators.cpp"]
+  }
+]

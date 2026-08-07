@@ -1,0 +1,9 @@
+[package]
+name = "fixture_macro_expansion_unavailable"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fixture_derive = { path = "../procedural_macros/derive" }
+
+[workspace]

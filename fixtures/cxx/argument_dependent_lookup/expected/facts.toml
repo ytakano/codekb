@@ -1,0 +1,22 @@
+schema = 1
+language = "cxx"
+feature = "argument_dependent_lookup"
+note = "process(w) is an unqualified call resolved via ADL into namespace app because w's type lives there"
+
+[[symbol]]
+path = "app::Widget"
+kind = "class"
+has_definition = true
+
+[[symbol]]
+path = "app::process"
+kind = "function"
+has_definition = true
+
+[[call]]
+caller = "client::call_site"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "app::process", modality = "must" },
+]

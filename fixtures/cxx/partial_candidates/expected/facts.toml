@@ -1,0 +1,33 @@
+schema = 1
+language = "cxx"
+feature = "partial_candidates"
+note = "src/broken.cpp fails to parse, and it could contribute Shape overriders; the candidate set observed from src/good.cpp is therefore only partial"
+
+[[symbol]]
+path = "app::Shape::area"
+kind = "method"
+
+[[symbol]]
+path = "app::Circle::area"
+kind = "method"
+has_definition = true
+
+[[relation]]
+kind = "overrides"
+from = "app::Circle::area"
+to = "app::Shape::area"
+
+[[call]]
+caller = "app::measure"
+dispatch = "cxx_virtual"
+resolution = "candidate_set"
+declared_target = "app::Shape::area"
+receiver_type = "app::Shape"
+completeness = "partial"
+targets = [
+    { symbol = "app::Circle::area", modality = "may" },
+]
+
+[[unresolved]]
+within = "<translation_unit>"
+reason = "parse_failure"

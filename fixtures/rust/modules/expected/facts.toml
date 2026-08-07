@@ -1,0 +1,48 @@
+schema = 1
+language = "rust"
+feature = "modules"
+note = "nested module tree with contains edges and a direct call resolved exactly across a module boundary"
+
+[[symbol]]
+path = "fixture_modules::outer"
+kind = "module"
+
+[[symbol]]
+path = "fixture_modules::outer::inner"
+kind = "module"
+
+[[symbol]]
+path = "fixture_modules::outer::inner::helper"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "fixture_modules::outer::caller"
+kind = "function"
+has_definition = true
+
+[[relation]]
+kind = "contains"
+from = "fixture_modules::outer"
+to = "fixture_modules::outer::inner"
+
+[[relation]]
+kind = "contains"
+from = "fixture_modules::outer::inner"
+to = "fixture_modules::outer::inner::helper"
+
+[[call]]
+caller = "fixture_modules::outer::caller"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "fixture_modules::outer::inner::helper", modality = "must" },
+]
+
+[[call]]
+caller = "fixture_modules::top_level_caller"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "fixture_modules::outer::caller", modality = "must" },
+]

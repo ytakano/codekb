@@ -166,7 +166,12 @@ pub enum ResolutionFailure {
 | `ExtractorFailure` | extractor crash/timeout/protocol error for this shard | coordinator |
 | `Other` | anything else; the string must name the concrete cause | any |
 
-Every category above must be exercised by at least one fixture.
+Every **source-derivable** category above must be exercised by at least one
+fixture: `MissingBuildContext`, `ParseFailure`, `TypeInferenceFailure`,
+`UnresolvedMacroExpansion`, `UnknownFunctionPointerTarget`, and
+`UnsupportedDynamicLoading`. The operational categories (`ExtractorFailure`,
+`Other`) and `IncompleteDependencySource` are exercised by extractor protocol
+tests and differential tests instead of source fixtures.
 
 ### 3.4 Edge modality
 
@@ -420,6 +425,10 @@ expected symbols, relations, resolutions, completeness values, and unresolved
 reasons. Expected files are **assertions about the feature under test**, not
 exhaustive fact dumps: they list the facts an extractor must produce for the
 fixture to pass, and extra facts are not failures. The file format is defined and
-parsed by the `codekb-fixtures` crate. Every `ResolutionFailure` variant and every
-`CandidateCompleteness` variant appears in at least one expected file. Fixture
-projects are standalone builds, excluded from the workspace.
+parsed by the `codekb-fixtures` crate. Every source-derivable `ResolutionFailure`
+variant (section 3.3) and every `CandidateCompleteness` variant appears in at
+least one expected file; supplementary fixtures beyond the plan matrices (e.g.
+`dynamic_loading`, `parse_failure`, `missing_build_context`) exist for the failure
+modes the feature matrices do not naturally cover. Fixture projects are standalone
+builds, excluded from the workspace; deliberately broken fixtures document their
+brokenness in their expected file's `note`.

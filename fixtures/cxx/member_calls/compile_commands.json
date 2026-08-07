@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/member_calls.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/member_calls.cpp"]
+  }
+]

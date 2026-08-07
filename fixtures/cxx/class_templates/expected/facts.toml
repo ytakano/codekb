@@ -1,0 +1,23 @@
+schema = 1
+language = "cxx"
+feature = "class_templates"
+note = "Box<int> is an observed instantiation of the class template app::Box, and the call to its get() is exact"
+
+[[symbol]]
+path = "app::Box"
+kind = "class"
+has_definition = true
+
+[[relation]]
+kind = "instantiates"
+from = "app::Box<int>"
+to = "app::Box"
+
+[[call]]
+caller = "app::use_box"
+dispatch = "direct"
+resolution = "exact"
+receiver_type = "app::Box<int>"
+targets = [
+    { symbol = "app::Box<int>::get", modality = "must" },
+]

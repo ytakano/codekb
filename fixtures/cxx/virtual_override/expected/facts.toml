@@ -1,0 +1,62 @@
+schema = 1
+language = "cxx"
+feature = "virtual_override"
+note = "a call through a Base& yields a candidate set complete within this single-TU build context; a call through a final class devirtualizes to an exact must call"
+
+[[symbol]]
+path = "app::Base::run"
+kind = "method"
+has_definition = true
+
+[[symbol]]
+path = "app::DerivedA::run"
+kind = "method"
+has_definition = true
+
+[[symbol]]
+path = "app::DerivedB::run"
+kind = "method"
+has_definition = true
+
+[[symbol]]
+path = "app::FinalDerived::run"
+kind = "method"
+has_definition = true
+
+[[relation]]
+kind = "overrides"
+from = "app::DerivedA::run"
+to = "app::Base::run"
+
+[[relation]]
+kind = "overrides"
+from = "app::DerivedB::run"
+to = "app::Base::run"
+
+[[relation]]
+kind = "overrides"
+from = "app::FinalDerived::run"
+to = "app::Base::run"
+
+[[call]]
+caller = "app::invoke"
+dispatch = "cxx_virtual"
+resolution = "candidate_set"
+declared_target = "app::Base::run"
+receiver_type = "app::Base"
+completeness = "complete_within_build_context"
+targets = [
+    { symbol = "app::Base::run", modality = "may" },
+    { symbol = "app::DerivedA::run", modality = "may" },
+    { symbol = "app::DerivedB::run", modality = "may" },
+    { symbol = "app::FinalDerived::run", modality = "may" },
+]
+
+[[call]]
+caller = "app::invoke_final"
+dispatch = "cxx_virtual"
+resolution = "exact"
+receiver_type = "app::FinalDerived"
+targets = [
+    { symbol = "app::FinalDerived::run", modality = "must" },
+]

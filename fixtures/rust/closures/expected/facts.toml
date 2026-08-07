@@ -1,0 +1,22 @@
+schema = 1
+language = "rust"
+feature = "closures"
+note = "the closure argument is locally defined and its single observed instantiation is known, so the call inside apply_twice resolves exactly to that closure ({closure#N} is rustc's own def-path convention for an anonymous closure, nested under the function that creates it)"
+
+[[symbol]]
+path = "fixture_closures::apply_twice"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "fixture_closures::run::{closure#0}"
+kind = "function"
+has_definition = true
+
+[[call]]
+caller = "fixture_closures::apply_twice"
+dispatch = "closure"
+resolution = "exact"
+targets = [
+    { symbol = "fixture_closures::run::{closure#0}", modality = "must" },
+]

@@ -1,0 +1,21 @@
+schema = 1
+language = "cxx"
+feature = "macros"
+note = "CALL_ADD is a function-like macro that expands to a call whose callee is known post-expansion, so resolution stays exact"
+
+[[symbol]]
+path = "CALL_ADD"
+kind = "macro"
+
+[[symbol]]
+path = "app::add"
+kind = "function"
+has_definition = true
+
+[[call]]
+caller = "app::use_macro"
+dispatch = "macro_generated"
+resolution = "exact"
+targets = [
+    { symbol = "app::add", modality = "must" },
+]

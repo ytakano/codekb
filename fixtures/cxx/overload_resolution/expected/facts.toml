@@ -1,0 +1,22 @@
+schema = 1
+language = "cxx"
+feature = "overload_resolution"
+note = "two overloads of app::f exist; the direct call f(1) resolves exactly to the int overload"
+
+[[symbol]]
+path = "app::f(int)"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "app::f(double)"
+kind = "function"
+has_definition = true
+
+[[call]]
+caller = "app::call_site"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "app::f(int)", modality = "must" },
+]

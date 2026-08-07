@@ -1,0 +1,8 @@
+schema = 1
+language = "rust"
+feature = "type_inference_failure"
+note = "this crate is deliberately broken and must fail cargo check: broken() assigns a &str literal to a u32 binding, which rust-analyzer/rustc cannot type-check, so the extractor must record TypeInferenceFailure rather than guess a type"
+
+[[unresolved]]
+within = "fixture_type_inference_failure::broken"
+reason = "type_inference_failure"

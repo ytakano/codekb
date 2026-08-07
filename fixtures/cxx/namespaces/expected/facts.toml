@@ -1,0 +1,45 @@
+schema = 1
+language = "cxx"
+feature = "namespaces"
+note = "nested namespaces contribute contains edges and a call resolves exactly across namespace boundaries"
+
+[[symbol]]
+path = "app"
+kind = "namespace"
+
+[[symbol]]
+path = "app::util"
+kind = "namespace"
+
+[[symbol]]
+path = "app::util::helper"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "app::run"
+kind = "function"
+has_definition = true
+
+[[relation]]
+kind = "contains"
+from = "app"
+to = "app::util"
+
+[[relation]]
+kind = "contains"
+from = "app::util"
+to = "app::util::helper"
+
+[[relation]]
+kind = "contains"
+from = "app"
+to = "app::run"
+
+[[call]]
+caller = "app::run"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "app::util::helper", modality = "must" },
+]

@@ -1,0 +1,21 @@
+schema = 1
+language = "rust"
+feature = "inherent_impls"
+note = "an inherent impl method called on a concrete receiver resolves exactly with rust_inherent_method dispatch"
+
+[[symbol]]
+path = "fixture_inherent_impls::Counter"
+kind = "struct"
+
+[[symbol]]
+path = "fixture_inherent_impls::Counter::increment"
+kind = "method"
+has_definition = true
+
+[[call]]
+caller = "fixture_inherent_impls::make_and_bump"
+dispatch = "rust_inherent_method"
+resolution = "exact"
+targets = [
+    { symbol = "fixture_inherent_impls::Counter::increment", modality = "must" },
+]

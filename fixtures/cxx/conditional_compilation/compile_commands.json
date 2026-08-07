@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/conditional_compilation.cpp",
+    "arguments": ["clang++", "-std=c++17", "-DFEATURE_ON", "-c", "src/conditional_compilation.cpp"]
+  }
+]

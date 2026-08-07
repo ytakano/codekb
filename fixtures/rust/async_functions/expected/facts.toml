@@ -1,0 +1,27 @@
+schema = 1
+language = "rust"
+feature = "async_functions"
+note = "process() calls fetch_value() (an exact direct call producing a Future) and then awaits it; the awaits relation records the .await point separately from the call itself"
+
+[[symbol]]
+path = "fixture_async_functions::fetch_value"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "fixture_async_functions::process"
+kind = "function"
+has_definition = true
+
+[[relation]]
+kind = "awaits"
+from = "fixture_async_functions::process"
+to = "fixture_async_functions::fetch_value"
+
+[[call]]
+caller = "fixture_async_functions::process"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "fixture_async_functions::fetch_value", modality = "must" },
+]

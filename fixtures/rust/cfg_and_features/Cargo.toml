@@ -1,0 +1,10 @@
+[package]
+name = "fixture_cfg_and_features"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+alt = []
+
+[workspace]

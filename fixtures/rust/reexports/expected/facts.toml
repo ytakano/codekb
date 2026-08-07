@@ -1,0 +1,22 @@
+schema = 1
+language = "rust"
+feature = "reexports"
+note = "pub use re-exports a nested item at the crate root; the reexports relation records the source-facing path, while the call through the re-export resolves to the defining path"
+
+[[symbol]]
+path = "fixture_reexports::inner::detail::helper"
+kind = "function"
+has_definition = true
+
+[[relation]]
+kind = "reexports"
+from = "fixture_reexports"
+to = "fixture_reexports::inner::detail::helper"
+
+[[call]]
+caller = "fixture_reexports::caller"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "fixture_reexports::inner::detail::helper", modality = "must" },
+]

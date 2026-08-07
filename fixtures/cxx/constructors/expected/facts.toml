@@ -1,0 +1,22 @@
+schema = 1
+language = "cxx"
+feature = "constructors"
+note = "Widget() constructs a Widget; the constructor call resolves exactly"
+
+[[symbol]]
+path = "app::Widget::Widget"
+kind = "constructor"
+has_definition = true
+
+[[relation]]
+kind = "constructs"
+from = "app::make_widget"
+to = "app::Widget"
+
+[[call]]
+caller = "app::make_widget"
+dispatch = "constructor"
+resolution = "exact"
+targets = [
+    { symbol = "app::Widget::Widget", modality = "must" },
+]

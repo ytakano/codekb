@@ -1,0 +1,41 @@
+schema = 1
+language = "rust"
+feature = "trait_impls"
+note = "a concrete trait impl records an overrides edge from the impl method to the trait method declaration, and an implements edge from the type to the trait"
+
+[[symbol]]
+path = "fixture_trait_impls::Greet"
+kind = "trait"
+
+[[symbol]]
+path = "fixture_trait_impls::Greet::greet"
+kind = "method"
+
+[[symbol]]
+path = "fixture_trait_impls::Person"
+kind = "struct"
+
+[[symbol]]
+path = "fixture_trait_impls::Person::greet"
+kind = "method"
+has_definition = true
+
+[[relation]]
+kind = "implements"
+from = "fixture_trait_impls::Person"
+to = "fixture_trait_impls::Greet"
+
+[[relation]]
+kind = "overrides"
+from = "fixture_trait_impls::Person::greet"
+to = "fixture_trait_impls::Greet::greet"
+
+[[call]]
+caller = "fixture_trait_impls::say_hello"
+dispatch = "rust_trait_static"
+resolution = "exact"
+declared_target = "fixture_trait_impls::Greet::greet"
+receiver_type = "fixture_trait_impls::Person"
+targets = [
+    { symbol = "fixture_trait_impls::Person::greet", modality = "must" },
+]

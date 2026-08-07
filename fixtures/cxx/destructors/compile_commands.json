@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/destructors.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/destructors.cpp"]
+  }
+]

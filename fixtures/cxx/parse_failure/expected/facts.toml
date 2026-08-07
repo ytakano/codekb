@@ -1,0 +1,8 @@
+schema = 1
+language = "cxx"
+feature = "parse_failure"
+note = "src/broken.cpp contains a deliberate syntax error (an unbalanced parameter list) so the translation unit fails to parse; no symbols, relations, or calls are asserted for this TU, only the parse failure itself"
+
+[[unresolved]]
+within = "<translation_unit>"
+reason = "parse_failure"

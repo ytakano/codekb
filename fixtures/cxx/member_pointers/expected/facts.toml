@@ -1,0 +1,33 @@
+schema = 1
+language = "cxx"
+feature = "member_pointers"
+note = "(w.*fn)() dispatches through a pointer-to-member value; the target set is a candidate set whose completeness is unknown because member-pointer value flow is not tracked"
+
+[[symbol]]
+path = "app::Widget::value"
+kind = "method"
+has_definition = true
+
+[[symbol]]
+path = "app::Widget::other"
+kind = "method"
+has_definition = true
+
+[[call]]
+caller = "app::call_member"
+dispatch = "cxx_member_pointer"
+resolution = "candidate_set"
+receiver_type = "app::Widget"
+completeness = "unknown"
+targets = [
+    { symbol = "app::Widget::value", modality = "may" },
+    { symbol = "app::Widget::other", modality = "may" },
+]
+
+[[call]]
+caller = "app::use_member_pointer"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "app::call_member", modality = "must" },
+]

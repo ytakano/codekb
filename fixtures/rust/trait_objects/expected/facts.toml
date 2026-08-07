@@ -1,0 +1,48 @@
+schema = 1
+language = "rust"
+feature = "trait_objects"
+note = "two dyn Trait call sites in one fixture crate, distinguished by trait visibility: the pub trait (lib target) can be extended by external crates so its candidate set is only repository_local; the private trait (bin target) cannot, so its candidate set is complete_within_repository"
+
+[[symbol]]
+path = "fixture_trait_objects::Matcher"
+kind = "trait"
+
+[[symbol]]
+path = "fixture_trait_objects::Prefix"
+kind = "struct"
+
+[[symbol]]
+path = "fixture_trait_objects::Prefix::matches"
+kind = "method"
+has_definition = true
+
+[[symbol]]
+path = "fixture_trait_objects::PrivateMatcher"
+kind = "trait"
+
+[[symbol]]
+path = "fixture_trait_objects::Suffix::matches"
+kind = "method"
+has_definition = true
+
+[[call]]
+caller = "fixture_trait_objects::run_pub_matcher"
+dispatch = "rust_trait_object"
+resolution = "candidate_set"
+declared_target = "fixture_trait_objects::Matcher::matches"
+receiver_type = "dyn fixture_trait_objects::Matcher"
+completeness = "repository_local"
+targets = [
+    { symbol = "fixture_trait_objects::Prefix::matches", modality = "may" },
+]
+
+[[call]]
+caller = "fixture_trait_objects::run_private_matcher"
+dispatch = "rust_trait_object"
+resolution = "candidate_set"
+declared_target = "fixture_trait_objects::PrivateMatcher::matches"
+receiver_type = "dyn fixture_trait_objects::PrivateMatcher"
+completeness = "complete_within_repository"
+targets = [
+    { symbol = "fixture_trait_objects::Suffix::matches", modality = "may" },
+]

@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/function_pointers.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/function_pointers.cpp"]
+  }
+]

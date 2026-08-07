@@ -1,0 +1,27 @@
+schema = 1
+language = "rust"
+feature = "static_trait_dispatch"
+note = "a trait method invoked on a statically known concrete receiver type resolves exactly at compile time; the impl selected for that concrete type is recorded as the sole must target"
+
+[[symbol]]
+path = "fixture_static_trait_dispatch::Speak"
+kind = "trait"
+
+[[symbol]]
+path = "fixture_static_trait_dispatch::Dog"
+kind = "struct"
+
+[[symbol]]
+path = "fixture_static_trait_dispatch::Dog::speak"
+kind = "method"
+has_definition = true
+
+[[call]]
+caller = "fixture_static_trait_dispatch::make_dog_speak"
+dispatch = "rust_trait_static"
+resolution = "exact"
+declared_target = "fixture_static_trait_dispatch::Speak::speak"
+receiver_type = "fixture_static_trait_dispatch::Dog"
+targets = [
+    { symbol = "fixture_static_trait_dispatch::Dog::speak", modality = "must" },
+]

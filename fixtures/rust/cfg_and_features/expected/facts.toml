@@ -1,0 +1,9 @@
+schema = 1
+language = "rust"
+feature = "cfg_and_features"
+note = "the default build context (feature \"alt\" disabled) only ever sees the not(alt) definition of mode(); the alt-enabled definition lives in a separate build context (active cfg values are part of Rust build-context identity, section 2.2) and is not asserted here"
+
+[[symbol]]
+path = "fixture_cfg_and_features::mode"
+kind = "function"
+has_definition = true

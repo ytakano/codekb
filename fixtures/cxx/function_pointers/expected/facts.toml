@@ -1,0 +1,26 @@
+schema = 1
+language = "cxx"
+feature = "function_pointers"
+note = "fn(value) inside call_through is a call through a non-constant function pointer parameter and cannot be resolved statically; the outer call to call_through itself is a normal exact direct call"
+
+[[symbol]]
+path = "app::add_one"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "app::call_through"
+kind = "function"
+has_definition = true
+
+[[call]]
+caller = "app::use_pointer"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "app::call_through", modality = "must" },
+]
+
+[[unresolved]]
+within = "app::call_through"
+reason = "unknown_function_pointer_target"

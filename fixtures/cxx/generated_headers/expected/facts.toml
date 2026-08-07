@@ -1,0 +1,22 @@
+schema = 1
+language = "cxx"
+feature = "generated_headers"
+note = "src/generated/config.hpp simulates a build-generated header that is already present in the tree at index time; main.cpp includes it and calls the function it declares"
+
+[[symbol]]
+path = "app::config_value"
+kind = "function"
+has_definition = true
+
+[[relation]]
+kind = "includes"
+from = "src/main.cpp"
+to = "src/generated/config.hpp"
+
+[[call]]
+caller = "app::use_config"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "app::config_value", modality = "must" },
+]

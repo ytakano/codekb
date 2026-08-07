@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/dynamic_loading.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/dynamic_loading.cpp"]
+  }
+]

@@ -1,0 +1,9 @@
+schema = 1
+language = "rust"
+feature = "unsafe_blocks"
+note = "read_through_raw_pointer contains an unsafe block dereferencing a raw pointer; unsafe blocks are flagged per the MVP scope (section 9.2) but this fixture asserts only the enclosing function symbol -- contains_unsafe_operation is a later-phase relation and is intentionally not used here"
+
+[[symbol]]
+path = "fixture_unsafe_blocks::read_through_raw_pointer"
+kind = "function"
+has_definition = true

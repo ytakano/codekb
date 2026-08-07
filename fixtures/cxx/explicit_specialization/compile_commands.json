@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/explicit_specialization.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/explicit_specialization.cpp"]
+  }
+]

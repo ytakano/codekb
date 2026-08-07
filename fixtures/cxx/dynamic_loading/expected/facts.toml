@@ -1,0 +1,13 @@
+schema = 1
+language = "cxx"
+feature = "dynamic_loading"
+note = "fn() calls through a pointer obtained from dlsym; the target lives in a library resolved only at runtime and is unknowable statically"
+
+[[symbol]]
+path = "app::use_dlopen"
+kind = "function"
+has_definition = true
+
+[[unresolved]]
+within = "app::use_dlopen"
+reason = "unsupported_dynamic_loading"

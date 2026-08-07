@@ -1,0 +1,21 @@
+schema = 1
+language = "rust"
+feature = "declarative_macros"
+note = "the call to helper() exists only after macro_rules! expansion; evidence for this call keeps both the macro-use spelling span in run() and the expansion span inside call_helper!'s body"
+
+[[symbol]]
+path = "fixture_declarative_macros::call_helper"
+kind = "macro"
+
+[[symbol]]
+path = "fixture_declarative_macros::helper"
+kind = "function"
+has_definition = true
+
+[[call]]
+caller = "fixture_declarative_macros::run"
+dispatch = "macro_generated"
+resolution = "exact"
+targets = [
+    { symbol = "fixture_declarative_macros::helper", modality = "must" },
+]

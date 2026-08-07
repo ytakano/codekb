@@ -1,0 +1,23 @@
+schema = 1
+language = "cxx"
+feature = "implicit_instantiation"
+note = "only front() is implicitly instantiated for Container<int> because it is the only member used; back() is never instantiated in this context and its absence is not asserted here"
+
+[[symbol]]
+path = "app::Container"
+kind = "class"
+has_definition = true
+
+[[relation]]
+kind = "instantiates"
+from = "app::Container<int>::front"
+to = "app::Container::front"
+
+[[call]]
+caller = "app::use_container"
+dispatch = "direct"
+resolution = "exact"
+receiver_type = "app::Container<int>"
+targets = [
+    { symbol = "app::Container<int>::front", modality = "must" },
+]

@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/class_templates.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/class_templates.cpp"]
+  }
+]

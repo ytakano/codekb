@@ -1,0 +1,10 @@
+[package]
+name = "fixture_procedural_macros"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fixture_derive = { path = "derive" }
+
+[workspace]
+members = ["derive"]

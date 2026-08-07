@@ -1,0 +1,27 @@
+schema = 1
+language = "cxx"
+feature = "explicit_specialization"
+note = "Describe<int> is an explicit full specialization of the primary template app::Describe; the call selects the specialization exactly"
+
+[[symbol]]
+path = "app::Describe"
+kind = "class"
+has_definition = true
+
+[[symbol]]
+path = "app::Describe<int>"
+kind = "class"
+has_definition = true
+
+[[relation]]
+kind = "specializes"
+from = "app::Describe<int>"
+to = "app::Describe"
+
+[[call]]
+caller = "app::use_describe"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "app::Describe<int>::value", modality = "must" },
+]

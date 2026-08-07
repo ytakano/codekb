@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/main.cpp",
+    "arguments": ["clang++", "-std=c++17", "-I.", "-c", "src/main.cpp"]
+  }
+]

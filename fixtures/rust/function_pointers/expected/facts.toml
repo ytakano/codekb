@@ -1,0 +1,13 @@
+schema = 1
+language = "rust"
+feature = "function_pointers"
+note = "the call through the fn(i32) -> i32 parameter is value-dependent; the extractor does not attempt points-to analysis, so the site is recorded unresolved even though a caller happens to pass a constant function"
+
+[[symbol]]
+path = "fixture_function_pointers::call_through_pointer"
+kind = "function"
+has_definition = true
+
+[[unresolved]]
+within = "fixture_function_pointers::call_through_pointer"
+reason = "unknown_function_pointer_target"

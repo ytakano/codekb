@@ -1,0 +1,26 @@
+schema = 1
+language = "rust"
+feature = "extern_abi"
+note = "call_c_abs calls the extern \"C\" declared c_abs across the FFI boundary; the target resolves exactly to the foreign stub, and crosses_ffi_boundary records the boundary crossing separately from the call edge. rust_add is the mirror case: a fn exported with extern \"C\" ABI for foreign callers"
+
+[[symbol]]
+path = "fixture_extern_abi::rust_add"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "fixture_extern_abi::c_abs"
+kind = "function"
+
+[[relation]]
+kind = "crosses_ffi_boundary"
+from = "fixture_extern_abi::call_c_abs"
+to = "fixture_extern_abi::c_abs"
+
+[[call]]
+caller = "fixture_extern_abi::call_c_abs"
+dispatch = "foreign_function"
+resolution = "exact"
+targets = [
+    { symbol = "fixture_extern_abi::c_abs", modality = "must" },
+]

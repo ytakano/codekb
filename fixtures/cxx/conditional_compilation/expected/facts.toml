@@ -1,0 +1,9 @@
+schema = 1
+language = "cxx"
+feature = "conditional_compilation"
+note = "this build context defines FEATURE_ON, so only the #ifdef branch of compute() is part of the preprocessed translation unit; the #else branch's definition does not exist in this build context and is not asserted"
+
+[[symbol]]
+path = "app::compute"
+kind = "function"
+has_definition = true

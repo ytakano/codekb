@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/argument_dependent_lookup.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/argument_dependent_lookup.cpp"]
+  }
+]

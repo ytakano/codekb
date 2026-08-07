@@ -1,0 +1,16 @@
+schema = 1
+language = "rust"
+feature = "macro_expansion_unavailable"
+note = "expectations apply to extraction WITHOUT permission to execute proc macros: the derived impl is invisible, so the derive site and the call relying on it degrade to unresolved_macro_expansion instead of being silently dropped"
+
+[[symbol]]
+path = "fixture_macro_expansion_unavailable::Thing"
+kind = "struct"
+
+[[unresolved]]
+within = "fixture_macro_expansion_unavailable::Thing"
+reason = "unresolved_macro_expansion"
+
+[[unresolved]]
+within = "fixture_macro_expansion_unavailable::use_answer"
+reason = "unresolved_macro_expansion"

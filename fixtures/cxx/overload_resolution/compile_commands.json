@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/overload_resolution.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/overload_resolution.cpp"]
+  }
+]

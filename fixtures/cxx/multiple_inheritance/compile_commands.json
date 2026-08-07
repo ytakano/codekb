@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/multiple_inheritance.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/multiple_inheritance.cpp"]
+  }
+]

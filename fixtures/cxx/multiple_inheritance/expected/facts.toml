@@ -1,0 +1,29 @@
+schema = 1
+language = "cxx"
+feature = "multiple_inheritance"
+note = "Duck inherits from two unrelated base classes and overrides a virtual method from each"
+
+[[symbol]]
+path = "app::Duck"
+kind = "class"
+has_definition = true
+
+[[relation]]
+kind = "inherits"
+from = "app::Duck"
+to = "app::Flyer"
+
+[[relation]]
+kind = "inherits"
+from = "app::Duck"
+to = "app::Swimmer"
+
+[[relation]]
+kind = "overrides"
+from = "app::Duck::fly"
+to = "app::Flyer::fly"
+
+[[relation]]
+kind = "overrides"
+from = "app::Duck::swim"
+to = "app::Swimmer::swim"
