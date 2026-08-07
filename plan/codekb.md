@@ -41,11 +41,12 @@ Project-specific naming conventions and architectural policies are outside the s
 Completed:
 
 * Repository baseline: plan, CLAUDE.md, project agents, hardening skills.
-* Cargo workspace scaffolding per section 6: all 20 Rust member crates exist as stubs, workspace-level hardening lints (zero-warning, no-panic, checked-arithmetic, no `as` casts) are enforced, release builds keep overflow checks, and build, test, clippy `-D warnings`, and rustfmt all pass.
+* Cargo workspace scaffolding per section 6: all 20 Rust member crates exist as stubs, workspace-level hardening lints are enforced, release builds keep overflow checks, and build, test, clippy `-D warnings`, and rustfmt all pass.
+* Phase 0 (partial): docs/semantic-model.md written — normative definitions of build-context identity, default context selection, Resolution/completeness/modality, symbol kinds, stable keys, every core relation's direction and contract, dispatch-kind resolution contracts, query completeness metadata, evidence and authority precedence, MVP supported/unsupported constructs, and fixture obligations.
 
 Next up (in order):
 
-1. Phase 0: docs/semantic-model.md and the fixture matrix under fixtures/.
+1. Phase 0 (remainder): fixture matrix under fixtures/ with expected semantic-fact files.
 2. Phase 1: codekb-schema types, codekb-core, codekb-store snapshot lifecycle.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.

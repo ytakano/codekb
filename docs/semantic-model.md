@@ -1,0 +1,422 @@
+# codekb Semantic Model
+
+This document is the normative definition of every semantic concept codekb stores,
+derives, or reports. Extractors, the normalizer, the validator, the inference rules,
+and the query surface must agree with this document; when code and this document
+disagree, one of them has a bug that must be fixed before the discrepancy ships.
+
+Companion documents: `plan/codekb.md` (roadmap and architecture),
+`fixtures/` (executable examples with expected facts).
+
+## 1. Foundational principles
+
+1. **Compiler authority.** A fact is stored with the strongest authority that actually
+   produced it. Syntax-derived guesses are never labeled compiler-resolved.
+2. **Build-context isolation.** Every base fact belongs to exactly one build context.
+   Facts from different contexts merge only through explicit cross-context queries.
+3. **Explicit uncertainty.** Resolution state, candidate completeness, and edge
+   modality are stored, never inferred by consumers. Unknown information stays
+   visible as records with reasons.
+4. **Evidence.** Every base fact carries evidence (span, context, extractor,
+   authority). Every derived result is traceable to base facts.
+5. **Monotone uncertainty.** A derived result is never stronger than its weakest
+   input.
+6. **Determinism.** Fixed repository state + build context + extractor version +
+   configuration produce byte-identical normalized facts.
+
+## 2. Build contexts
+
+A build context is the identity of one compiler invocation environment. Facts are
+comparable only within one build context.
+
+### 2.1 C++ build-context identity
+
+A C++ build context is one translation unit under one compile command. Identity
+fields (all participate in the context hash):
+
+| Field | Source |
+|---|---|
+| main source file | compile_commands.json entry |
+| compiler executable and version | resolved from the command |
+| working directory | compile_commands.json |
+| target triple | command flags or compiler default |
+| language standard | `-std=` or compiler default |
+| include search paths (ordered) | `-I`, `-isystem`, `-iquote`, sysroot |
+| preprocessor definitions (ordered) | `-D`, `-U` |
+| sysroot | `--sysroot` or default |
+| module settings | `-fmodules*` flags |
+| compile-command hash | hash of the normalized full command |
+
+Flag normalization (GCC-only flag translation/removal, driver-mode resolution,
+builtin include injection) happens **before** hashing, so the context identity is the
+normalized command that Clang actually runs.
+
+### 2.2 Rust build-context identity
+
+A Rust build context is one crate instance: one crate compiled with one
+configuration. Identity fields:
+
+| Field | Source |
+|---|---|
+| package id and target (lib/bin/test/example) | cargo metadata |
+| toolchain (rustc version, channel) | rustc -vV |
+| target triple | build configuration |
+| enabled features (sorted set) | resolved feature graph |
+| active cfg values | rustc --print cfg + crate-level cfg |
+| dependency graph fingerprint | Cargo.lock subset reachable from the crate |
+| proc-macro configuration | whether expansion ran, proc-macro crate versions |
+| build-script output fingerprint | hash of OUT_DIR-relevant env/output, when run |
+
+The same source file included in two crate instances (e.g. a `#[path]` include, or a
+crate built once as a dependency and once as a test target) produces separate facts
+in separate contexts.
+
+### 2.3 Default build-context selection
+
+When the user does not configure contexts explicitly:
+
+* **C++**: the single configuration in `compile_commands.json`. If the database mixes
+  configurations (same file compiled multiple ways), extraction indexes each entry as
+  its own context but `codekb init` requires the user to designate one default
+  context set for queries.
+* **Rust**: default features, host target triple, the checked-in `Cargo.lock`, and
+  the `lib` target of each workspace member (plus `bin` targets of the top-level
+  package).
+
+Every additional feature set, target triple, or C++ configuration is an explicit
+opt-in and produces its own contexts. Queries default to the default context set.
+
+## 3. Resolution, completeness, and modality
+
+### 3.1 Resolution
+
+Every reference or call site is in exactly one state:
+
+```rust
+pub enum Resolution {
+    Exact,
+    CandidateSet(CandidateCompleteness),
+    Unresolved(ResolutionFailure),
+}
+```
+
+* **Exact** — the extractor resolved a single target in the selected build context.
+  Contract: the target is what the compiler itself would bind. Overload resolution,
+  template argument deduction, method probing, and trait selection are already done.
+* **CandidateSet** — several targets are semantically possible (dynamic dispatch,
+  incomplete devirtualization). The payload classifies how complete the set is.
+* **Unresolved** — no supported target set could be produced. The payload records
+  why. An unresolved site produces **no** target edges; it appears in unresolved
+  frontiers instead.
+
+### 3.2 Candidate completeness
+
+```rust
+pub enum CandidateCompleteness {
+    CompleteWithinBuildContext,
+    CompleteWithinRepository,
+    RepositoryLocal,
+    Partial,
+    Unknown,
+}
+```
+
+* `CompleteWithinBuildContext` — every target visible to this compilation is listed;
+  nothing outside the context can be a target (e.g. final classes, sealed
+  hierarchies within one TU).
+* `CompleteWithinRepository` — every target that exists anywhere in the indexed
+  repository is listed; external code could still add targets only if the program
+  loads it dynamically.
+* `RepositoryLocal` — the set lists repository-local targets but the hierarchy is
+  open (public non-final base class, public trait): external crates or libraries can
+  add implementations the index cannot see.
+* `Partial` — extraction failed for at least one context that could contribute
+  targets; the set is known to possibly miss repository-local targets.
+* `Unknown` — no completeness statement can be made.
+
+The validator rejects a candidate set claiming more completeness than its coverage
+metadata supports (e.g. `CompleteWithinRepository` while a contributing context
+failed).
+
+### 3.3 Resolution failure reasons
+
+```rust
+pub enum ResolutionFailure {
+    MissingBuildContext,
+    ParseFailure,
+    TypeInferenceFailure,
+    UnresolvedMacroExpansion,
+    UnknownFunctionPointerTarget,
+    UnsupportedDynamicLoading,
+    IncompleteDependencySource,
+    ExtractorFailure,
+    Other(String),
+}
+```
+
+| Reason | Meaning | Typical producer |
+|---|---|---|
+| `MissingBuildContext` | no compile command / crate instance covers the site, or required build-script output is unavailable | build discovery |
+| `ParseFailure` | the TU or crate failed to parse; facts for the failed region are absent | extractor |
+| `TypeInferenceFailure` | receiver/expression type could not be computed | rust-analyzer, Clang in error recovery |
+| `UnresolvedMacroExpansion` | macro or proc-macro expansion unavailable (including "not permitted to run") | both extractors |
+| `UnknownFunctionPointerTarget` | value-dependent indirect call; points-to analysis is out of scope | both extractors |
+| `UnsupportedDynamicLoading` | dlopen/`libloading`-style loading; targets unknowable statically | both extractors |
+| `IncompleteDependencySource` | the target lives in a dependency whose source is not indexed | normalizer |
+| `ExtractorFailure` | extractor crash/timeout/protocol error for this shard | coordinator |
+| `Other` | anything else; the string must name the concrete cause | any |
+
+Every category above must be exercised by at least one fixture.
+
+### 3.4 Edge modality
+
+```rust
+pub enum EdgeModality { Must, May }
+```
+
+`Must` — the relation holds on every execution that reaches the site, per compiler
+semantics. `May` — the relation possibly holds. Modality is orthogonal to
+resolution: an `Exact` call target is `Must`; each member of a candidate set is
+`May`. A derived path containing any `May` edge is a `May` path.
+
+## 4. Symbols
+
+### 4.1 Symbol kinds
+
+| Kind | C++ | Rust |
+|---|---|---|
+| `Namespace` / `Module` | namespace | `mod` |
+| `Struct`, `Class`, `Union`, `Enum` | class/struct/union/enum | struct/union/enum |
+| `EnumVariant` | enumerator | enum variant |
+| `TypeAlias` | typedef/using | `type` |
+| `Trait` | — | trait |
+| `Concept` | concept | — |
+| `Function` | free function | free function |
+| `Method` | member function | inherent/trait method |
+| `Constructor`, `Destructor` | ctor/dtor | — |
+| `Operator` | operator overload | operator trait impl method |
+| `Field` | data member | field |
+| `Variable` | global/static/local | static/const/local |
+| `Macro` | object/function macro | declarative/proc macro |
+| `TemplateParameter` / `GenericParameter` | template param | generic param |
+| `Impl` | — | `impl` block (anonymous symbol) |
+| `Crate` / `Package` | — / target | crate |
+| `File` | header/source | source file |
+
+Extractors may emit finer-grained language-specific kinds only through the
+extension tables (plan section 7.7); the core kind above is mandatory.
+
+### 4.2 Snapshot-local identity
+
+Dense IDs (`SymbolId`, `FileId`, …) are interned per snapshot and never leave the
+process except paired with their `SnapshotId`. External interfaces use
+`(snapshot id, dense id)` or stable keys.
+
+### 4.3 Stable symbol keys (cross-snapshot identity)
+
+```rust
+pub struct StableSymbolKey {
+    pub schema_version: u32,
+    pub language: Language,
+    pub package_or_crate: String,
+    pub semantic_path: String,
+    pub kind: SymbolKind,
+    pub signature_fingerprint: u128,
+}
+```
+
+* `semantic_path` is the canonical qualified path (C++: fully qualified name after
+  canonicalization of the declaration context, with template arguments in canonical
+  spelling; Rust: crate-rooted path using the *defining* module, not re-export
+  paths).
+* `signature_fingerprint` hashes the canonical signature (parameter types, return
+  type, const/ref qualifiers, ABI) so overloads get distinct keys.
+* The stable key deliberately excludes the build context: the same symbol seen from
+  two contexts shares one key. Context-dependent facts stay separate because facts,
+  not keys, carry the context.
+
+Cross-snapshot matching quality:
+
+```rust
+pub enum SymbolMatchQuality {
+    ExactStableKey,      // identical stable key
+    SemanticFingerprint, // same path+kind, signature changed
+    SourceAnchor,        // matched by file + span overlap
+    Heuristic,           // name-similarity or move detection
+    Unmatched,
+}
+```
+
+Every cross-snapshot answer (diffs, `impact --diff`) reports the match quality of
+each matched symbol.
+
+## 5. Relations
+
+Notation: `relation(From -> To)` — the fact is stored with `From` as subject. Every
+relation lists: direction, modality range, and its semantic contract. "CR" =
+compiler-resolved authority required for `Must`.
+
+### 5.1 Structural relations
+
+| Relation | Direction | Contract |
+|---|---|---|
+| `contains` | container → member | lexical/semantic ownership: namespace→type, module→item, type→member, file→top-level item. Acyclic. |
+| `declares` | declaring file/scope → symbol | a declaration (not necessarily definition) of the symbol appears here. |
+| `defines` | defining file/scope → symbol | the definition appears here. A symbol has ≤1 definition per build context (C++ ODR; Rust single definition). Multiple *facts* may exist across contexts. |
+| `references` | referencing symbol/file → referenced symbol | any resolved use not covered by a more specific relation. CR. |
+| `imports` | importer → imported symbol/module | C++ `using` declarations/directives, Rust `use`. |
+| `includes` | includer file → included file | C++ preprocessor include, after header resolution in this context. |
+| `reexports` | re-exporting module → symbol | Rust `pub use`. Stores both the semantic target and the new source-facing path. |
+| `depends_on` | package/target → package/target | build-graph dependency (Cargo dependency, link dependency). |
+
+### 5.2 Type relations
+
+| Relation | Direction | Contract |
+|---|---|---|
+| `has_type` | expression/symbol → type | the compiler-computed type in this context, after inference. |
+| `inherits` | derived → base | C++ base-class edge (direct only; transitivity is derived). Records virtual/access when known. |
+| `implements` | impl/type → trait | Rust `impl Trait for Type` (direct). Blanket impls store the impl symbol; instantiation per concrete type is derived, not base. |
+| `overrides` | overriding method → overridden method | C++ virtual override against the *canonical* base declaration; Rust trait-impl method → trait method declaration. |
+| `specializes` | specialization → primary template | C++ explicit/partial specialization. |
+| `instantiates` | instantiation → template/generic | C++ implicit instantiation, Rust monomorphized use *when the extractor observes it*; absence of `instantiates` is not proof of non-use. |
+| `satisfies_bound` | type → trait/concept bound | recorded where the compiler proved the bound at a use site. |
+
+### 5.3 Execution relations
+
+| Relation | Direction | Contract |
+|---|---|---|
+| `call_site` | caller symbol → call-site record | one record per syntactic call expression, with dispatch kind, resolution, declared target, receiver type. |
+| `call_target` | call-site → target symbol | one edge per possible target. `Must` iff resolution is `Exact`. |
+| `constructs` | constructing symbol → type | object construction (C++ ctor call incl. implicit; Rust struct literal / `T::new` is a normal call, this relation covers literal construction). |
+| `destroys` | symbol → type | C++ destructor invocation points the compiler can attribute (end of scope, delete). Best-effort; absence is not proof. |
+| `awaits` | awaiting fn → awaited expression type/symbol | Rust `.await`. |
+| `spawns` | spawner → spawned callable | recognized thread/task spawn through the standard APIs listed in the extension tables. `May`. |
+
+### 5.4 Boundary relations
+
+| Relation | Direction | Contract |
+|---|---|---|
+| `exports_symbol` | crate/TU → symbol | symbol visible outside the compilation unit (Rust `pub` reachable from crate root; C++ external linkage). |
+| `imports_symbol` | crate/TU → external symbol stub | use of a symbol whose definition is outside the indexed repository. |
+| `crosses_ffi_boundary` | caller → callee stub/symbol | call through `extern` ABI in either direction. Cross-language association is by exact ABI symbol name; mismatches stay unassociated with a diagnostic. |
+
+### 5.5 Test relations
+
+| Relation | Direction | Contract |
+|---|---|---|
+| `declares_test` | file/module → test symbol | `#[test]`/`#[tokio::test]`-style attributes; C++ tests recognized via the framework list in extension tables (gtest `TEST*` macros). |
+| `references_test_target` | test symbol → tested symbol | derived from resolved references inside the test body. `May` (a reference does not prove intent). |
+
+### 5.6 Relation absence vs. incomplete analysis
+
+A consumer can always distinguish "the relation does not hold" from "we could not
+analyze": every query answer carries coverage metadata (section 7) and the
+unresolved frontier for the traversed region. The absence of an edge is meaningful
+**only** when the coverage metadata shows the contributing contexts were indexed
+and the frontier is empty for the relevant sites.
+
+## 6. Dispatch kinds and their resolution contracts
+
+| DispatchKind | Expected resolution | Notes |
+|---|---|---|
+| `Direct` | Exact | free functions, static member functions, non-virtual methods, C++ overloads after resolution |
+| `CxxVirtual` | Exact (devirtualized) or CandidateSet | declared target = static method; candidates = overrides in scope |
+| `CxxMemberPointer` | CandidateSet or Unresolved | |
+| `FunctionPointer` | Unresolved(`UnknownFunctionPointerTarget`) unless locally constant-propagated to Exact | |
+| `RustInherentMethod` | Exact | |
+| `RustTraitStatic` | Exact | statically dispatched trait call, resolved to the selected impl |
+| `RustTraitObject` | CandidateSet | candidates = impls of the trait visible in the repository; completeness per section 3.2 |
+| `Closure` | Exact when the closure is locally known, else CandidateSet/Unresolved | |
+| `Constructor` / `Destructor` | Exact | includes C++ implicit calls |
+| `Operator` | Exact | after overload resolution / operator-trait selection |
+| `MacroGenerated` | any | the call exists only post-expansion; provenance keeps both spans |
+| `ForeignFunction` | Exact to a stub | target may be an external-symbol stub |
+| `Unknown` | Unresolved | extractor could not classify |
+
+## 7. Query completeness metadata
+
+Every query response includes:
+
+```json
+{
+  "snapshot_id": 42,
+  "snapshot_hash": "…",
+  "semantic_coverage": {
+    "requested_contexts": 2,
+    "indexed_contexts": 2,
+    "failed_contexts": 0
+  },
+  "results": [],
+  "unresolved_frontier": [],
+  "truncated": false,
+  "diagnostics": []
+}
+```
+
+* `semantic_coverage` counts build contexts the query *needed* vs. those actually
+  indexed and those that failed extraction.
+* `unresolved_frontier` lists the unresolved sites the traversal touched, each with
+  file, line, and `ResolutionFailure` reason.
+* `truncated` is true when any bound (result count, depth, paths, time, bytes) cut
+  the answer.
+* A response with full coverage, empty frontier, and `truncated: false` is a
+  complete answer; anything else is explicitly partial.
+
+## 8. Evidence
+
+Every base fact stores: source span, build context, extractor identity + version,
+semantic authority, resolution state, and macro-expansion provenance when the fact
+exists only post-expansion (spelling span + expansion span).
+
+```rust
+pub enum SemanticAuthority {
+    CompilerResolved, // Clang AST, rust-analyzer HIR
+    SemanticIndexer,  // SCIP import
+    Derived,          // Ascent / graph engine output
+    Observed,         // runtime traces (post-MVP)
+    SyntaxFallback,   // syntax-only guess; never merged into higher-authority relations
+}
+```
+
+Precedence for duplicate facts about the same subject in the same context:
+`CompilerResolved > SemanticIndexer > SyntaxFallback`. `Derived` and `Observed`
+never replace base facts. Losing facts are dropped deterministically, and the
+surviving fact's evidence records that corroborating lower-authority facts existed.
+
+## 9. Supported and unsupported constructs (MVP)
+
+### 9.1 C++
+
+Supported: namespaces, classes, inheritance (incl. multiple), virtual dispatch,
+overload resolution, ADL, function/class templates with explicit specialization and
+observed implicit instantiations, member/function pointers (as uncertainty),
+constructors/destructors/operators, object/function macros with provenance,
+conditional compilation *per build context*, generated headers present at index
+time.
+
+Unsupported (recorded as unresolved/absent, never guessed): value-dependent
+function-pointer targets, dynamic loading, cross-DSO virtual completeness,
+template metaprogramming results not instantiated in any indexed context, modules
+(C++20 `import`) in MVP.
+
+### 9.2 Rust
+
+Supported: modules, visibility, re-exports, inherent impls, trait impls (incl.
+blanket impls as impl-level facts), generic bounds, associated items, static trait
+dispatch, trait objects (candidate sets), closures, function pointers (as
+uncertainty), declarative macros, proc macros *when expansion is permitted*, async
+fns, cfg/features per context, extern ABI boundaries, unsafe blocks (flagged).
+
+Unsupported in MVP: monomorphization enumeration across unindexed feature
+combinations, proc-macro expansion without permission to execute (degrades to
+`UnresolvedMacroExpansion`), specialization (unstable), `dlopen`-style plugin
+resolution.
+
+## 10. Fixture obligations
+
+Every feature listed in plan Phase 0's fixture matrices has a fixture project under
+`fixtures/{cxx,rust}/<feature>/` with an `expected/facts.yaml` capturing the
+expected symbols, relations, resolutions, completeness values, and unresolved
+reasons. Every `ResolutionFailure` variant and every `CandidateCompleteness` variant
+appears in at least one expected file. Fixture projects are standalone builds,
+excluded from the workspace.
