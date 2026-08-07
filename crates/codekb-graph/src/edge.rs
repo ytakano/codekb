@@ -1,0 +1,107 @@
+//! Call-graph edges, unresolved-frontier records, and the shared edge-filter
+//! predicate used by both [`crate::find_paths`] and [`crate::reachable_within`].
+
+use std::collections::BTreeSet;
+
+use codekb_schema::{
+    BuildContextId, CallSiteId, CandidateCompleteness, EdgeModality, EvidenceId, ResolutionFailure,
+    SourceSpan,
+};
+
+use crate::completeness::CandidateCompletenessExt;
+
+/// One `call_target` edge, translated to norm ids (plan/codekb.md Phase 7;
+/// docs/semantic-model.md section 5.3).
+///
+/// `caller`/`target` are [`crate::CallGraph`] node ids -- dense norm ids, not
+/// session [`codekb_schema::SymbolId`]s. `completeness` mirrors the
+/// [`codekb_schema::Resolution::CandidateSet`] completeness carried by the
+/// owning call site; it is `None` exactly when `modality` is
+/// [`EdgeModality::Must`] (the call site resolved `Exact`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallEdge {
+    /// Caller node (norm id).
+    pub caller: u32,
+    /// Target node (norm id).
+    pub target: u32,
+    /// Whether this edge holds on every execution reaching the call site
+    /// (`Must`) or only possibly holds (`May`).
+    pub modality: EdgeModality,
+    /// Completeness of the candidate set this edge belongs to, when
+    /// `modality` is `May`; `None` for `Must` edges.
+    pub completeness: Option<CandidateCompleteness>,
+    /// The call site this edge originates from.
+    pub call_site: CallSiteId,
+    /// Evidence for this specific target.
+    pub evidence: EvidenceId,
+    /// Build context the call site was extracted in.
+    pub build_context: BuildContextId,
+}
+
+/// One call site whose resolution is [`codekb_schema::Resolution::Unresolved`]
+/// (docs/semantic-model.md section 3.5): it contributes no edge to the call
+/// graph, but is kept so queries can report it on the unresolved frontier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedSite {
+    /// The unresolved call site.
+    pub call_site: CallSiteId,
+    /// Why the extractor could not produce a target set.
+    pub reason: ResolutionFailure,
+    /// Build context the call site was extracted in.
+    pub build_context: BuildContextId,
+    /// Source location of the call expression.
+    pub span: SourceSpan,
+}
+
+/// Edge-acceptance filters shared by [`crate::find_paths`] and
+/// [`crate::reachable_within`].
+///
+/// A default-constructed `EdgeFilters` (all fields default) permits every
+/// `Must` edge in every build context, and excludes every `May` edge
+/// (`include_candidates: false`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EdgeFilters {
+    /// Build contexts an edge must belong to; `None` means all build
+    /// contexts are permitted.
+    pub build_contexts: Option<BTreeSet<BuildContextId>>,
+    /// Whether `May` (candidate-set) edges are permitted at all.
+    pub include_candidates: bool,
+    /// Minimum [`CandidateCompleteness`] a `May` edge's candidate set must
+    /// meet (docs/semantic-model.md section 3.2, ranked by
+    /// [`CandidateCompletenessExt`]). Ignored for `Must` edges, which always
+    /// pass. `None` means no completeness floor is enforced.
+    pub require_candidate_completeness: Option<CandidateCompleteness>,
+}
+
+impl EdgeFilters {
+    /// Returns `true` if `edge` is permitted by these filters.
+    ///
+    /// A `Must` edge (exact resolution) always passes the modality and
+    /// completeness checks -- `include_candidates` and
+    /// `require_candidate_completeness` only ever exclude `May` edges. Every
+    /// edge, `Must` or `May`, is still subject to the build-context filter.
+    #[must_use]
+    pub fn permits(&self, edge: &CallEdge) -> bool {
+        if let Some(contexts) = &self.build_contexts
+            && !contexts.contains(&edge.build_context)
+        {
+            return false;
+        }
+        if edge.modality == EdgeModality::May {
+            if !self.include_candidates {
+                return false;
+            }
+            if let Some(required) = self.require_candidate_completeness {
+                // A `May` edge should always carry a completeness (it is set
+                // alongside `EdgeModality::May` in `load_call_graph`); a
+                // missing one is treated as the weakest possible
+                // classification rather than silently passing the filter.
+                let completeness = edge.completeness.unwrap_or(CandidateCompleteness::Unknown);
+                if !completeness.meets(required) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}

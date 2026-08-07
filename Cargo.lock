@@ -327,6 +327,12 @@ dependencies = [
 [[package]]
 name = "codekb-graph"
 version = "0.1.0"
+dependencies = [
+ "codekb-normalize",
+ "codekb-schema",
+ "codekb-store",
+ "thiserror 2.0.19",
+]
 
 [[package]]
 name = "codekb-logic"

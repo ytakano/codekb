@@ -28,8 +28,9 @@
 //! * the Phase 5 normalization identity overlay
 //!   ([`Store::write_normalization`], [`Store::norm_symbols`],
 //!   [`Store::norm_id_of`], [`Store::session_symbols_of`],
-//!   [`Store::norm_files`]; see the `norm` module docs) -- the SQL side of
-//!   `codekb-normalize`'s `normalize_snapshot`.
+//!   [`Store::all_norm_symbol_map`], [`Store::norm_files`]; see the `norm`
+//!   module docs) -- the SQL side of `codekb-normalize`'s
+//!   `normalize_snapshot`.
 
 mod contexts;
 mod error;

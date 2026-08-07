@@ -190,6 +190,43 @@ impl Store {
         Ok(out)
     }
 
+    /// Every session-symbol-to-norm-id mapping recorded in `snapshot`, as
+    /// `(symbol_id, norm_id)` pairs ordered by `symbol_id`.
+    ///
+    /// Unlike [`Store::norm_id_of`] (one session symbol at a time) or
+    /// [`Store::session_symbols_of`] (one norm id's members at a time), this
+    /// reads the whole map in a single query. A caller that must translate
+    /// every symbol referenced by a large fact set -- for example
+    /// `codekb-graph` mapping every call-site caller and call-target target
+    /// to its norm id while loading a call graph -- would otherwise issue
+    /// one query per symbol.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored ID does not fit its storage
+    /// width.
+    pub fn all_norm_symbol_map(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<(SymbolId, u32)>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT symbol_id, norm_id FROM norm_symbol_map \
+             WHERE snapshot_id = ?1 ORDER BY symbol_id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (symbol_id, norm_id) = row?;
+            out.push((sql_to_symbol_id(symbol_id)?, i64_to_u32(norm_id)?));
+        }
+        Ok(out)
+    }
+
     /// Every extractor-local-file-to-snapshot-file reconciliation recorded
     /// in `snapshot`, as `(fact_file_id, file_id)` pairs ordered by
     /// `fact_file_id`.

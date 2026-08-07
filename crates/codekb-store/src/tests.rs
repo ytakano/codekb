@@ -1201,6 +1201,68 @@ fn norm_tables_round_trip_through_store_read_back_apis() {
 }
 
 #[test]
+fn all_norm_symbol_map_reads_the_whole_map_in_one_call() {
+    let (store, _path) = open_store("norm-all-symbol-map");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    let batch = full_fact_batch(build_context);
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    // Empty before any normalization has run.
+    assert_eq!(
+        store
+            .all_norm_symbol_map(snapshot)
+            .expect("all_norm_symbol_map before write"),
+        Vec::new()
+    );
+
+    let canonical = batch.symbols.first().expect("full_fact_batch has symbols");
+    let other = batch.symbols.get(1).expect("full_fact_batch has 2 symbols");
+    let norm_row = NormSymbol {
+        id: 0,
+        stable_key: canonical.stable_key.clone(),
+        display_name: canonical.display_name.clone(),
+        qualified_name: canonical.qualified_name.clone(),
+        kind: canonical.kind,
+        canonical_symbol_id: canonical.id,
+        authority: SemanticAuthority::CompilerResolved,
+        representative_count: 2,
+        corroborated_by_lower_authority: false,
+    };
+    // Map the pair out of (symbol_id, norm_id) order so the reader's own
+    // `ORDER BY symbol_id` is what makes the assertion below deterministic,
+    // not incidental insertion order.
+    let (first_pair, second_pair) = if other.id < canonical.id {
+        ((other.id, 0), (canonical.id, 0))
+    } else {
+        ((canonical.id, 0), (other.id, 0))
+    };
+    store
+        .write_normalization(
+            snapshot,
+            std::slice::from_ref(&norm_row),
+            &[(canonical.id, 0), (other.id, 0)],
+            &[],
+        )
+        .expect("write normalization");
+
+    assert_eq!(
+        store
+            .all_norm_symbol_map(snapshot)
+            .expect("all_norm_symbol_map"),
+        vec![first_pair, second_pair]
+    );
+}
+
+#[test]
 fn symbols_with_authority_joins_evidence_semantic_authority() {
     let (store, _path) = open_store("norm-symbols-with-authority");
     let snapshot = store.create_snapshot(1, "t").expect("create snapshot");

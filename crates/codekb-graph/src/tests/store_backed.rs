@@ -1,0 +1,227 @@
+//! One end-to-end test through a real `codekb-store` snapshot: ingest a
+//! small `FactBatch` (mirroring the pattern used by
+//! `codekb-validate/src/tests.rs` and `codekb-normalize/src/tests.rs`),
+//! normalize it with `codekb-normalize`, load the resulting
+//! [`crate::CallGraph`], and run a two-hop path query end to end, including
+//! an unresolved site landing in the frontier.
+
+use std::path::PathBuf;
+
+use codekb_normalize::normalize_snapshot;
+use codekb_schema::{
+    BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, DispatchKind, EdgeModality, Evidence,
+    EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language, Resolution, ResolutionFailure,
+    SemanticAuthority, SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId,
+    SymbolKind, Visibility,
+};
+use codekb_store::Store;
+
+use crate::{PathQuery, find_paths, load_call_graph};
+
+fn temp_store(tag: &str) -> (Store, PathBuf) {
+    let path = std::env::temp_dir().join(format!(
+        "codekb-graph-test-{tag}-{}.sqlite3",
+        std::process::id()
+    ));
+    if std::fs::remove_file(&path).is_err() {
+        // first run: nothing to clean up
+    }
+    let store = Store::open(&path).expect("open store");
+    (store, path)
+}
+
+fn span(file: FileId, line: u32) -> SourceSpan {
+    SourceSpan {
+        file,
+        start_line: line,
+        start_col: 1,
+        end_line: line,
+        end_col: 2,
+    }
+}
+
+fn key(path: &str, fingerprint: u128) -> StableSymbolKey {
+    StableSymbolKey {
+        schema_version: 1,
+        language: Language::Cxx,
+        package_or_crate: "app".to_owned(),
+        semantic_path: path.to_owned(),
+        kind: SymbolKind::Function,
+        signature_fingerprint: fingerprint,
+    }
+}
+
+fn evidence(id: u64, build_context: BuildContextId, file: FileId) -> Evidence {
+    Evidence {
+        id: EvidenceId(id),
+        source_span: Some(span(file, 1)),
+        expansion_span: None,
+        origin: FactOrigin::Clang,
+        extractor_version: "1.0.0".to_owned(),
+        build_context,
+        semantic_authority: SemanticAuthority::CompilerResolved,
+    }
+}
+
+fn symbol(
+    id: u32,
+    stable_key: &StableSymbolKey,
+    build_context: BuildContextId,
+    evidence_id: u64,
+) -> SymbolFact {
+    SymbolFact {
+        id: SymbolId(id),
+        stable_key: stable_key.clone(),
+        language: stable_key.language,
+        kind: stable_key.kind,
+        display_name: stable_key.semantic_path.clone(),
+        qualified_name: stable_key.semantic_path.clone(),
+        definition: None,
+        build_context,
+        visibility: Visibility::Public,
+        evidence: EvidenceId(evidence_id),
+    }
+}
+
+/// Builds and loads a two-hop call graph (`main -> helper1 -> helper2`, both
+/// `Exact`) through a real store, with an unresolved call site
+/// (`UnknownFunctionPointerTarget`) also attributed to `helper1`, and runs a
+/// `main -> helper2` path query against it end to end.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "test code: one end-to-end fixture covering ingest, normalize, load, and query"
+)]
+fn end_to_end_snapshot_to_call_graph_to_path_query() {
+    let (store, _path) = temp_store("end-to-end");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc0 = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+
+    let main_key = key("app::main", 0x1);
+    let helper1_key = key("app::helper1", 0x2);
+    let helper2_key = key("app::helper2", 0x3);
+    let file0 = FileId(0);
+
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/app.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            symbol(0, &main_key, bc0, 0),
+            symbol(1, &helper1_key, bc0, 1),
+            symbol(2, &helper2_key, bc0, 2),
+        ],
+        relations: Vec::new(),
+        call_sites: vec![
+            CallSiteFact {
+                id: CallSiteId(0),
+                caller: SymbolId(0),
+                span: span(file0, 10),
+                dispatch: DispatchKind::Direct,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::Exact,
+                build_context: bc0,
+                evidence: EvidenceId(10),
+            },
+            CallSiteFact {
+                id: CallSiteId(1),
+                caller: SymbolId(1),
+                span: span(file0, 11),
+                dispatch: DispatchKind::Direct,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::Exact,
+                build_context: bc0,
+                evidence: EvidenceId(11),
+            },
+            CallSiteFact {
+                id: CallSiteId(2),
+                caller: SymbolId(1),
+                span: span(file0, 12),
+                dispatch: DispatchKind::FunctionPointer,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::Unresolved(ResolutionFailure::UnknownFunctionPointerTarget),
+                build_context: bc0,
+                evidence: EvidenceId(12),
+            },
+        ],
+        call_targets: vec![
+            CallTargetFact {
+                call_site: CallSiteId(0),
+                target: SymbolId(1),
+                modality: EdgeModality::Must,
+                evidence: EvidenceId(13),
+            },
+            CallTargetFact {
+                call_site: CallSiteId(1),
+                target: SymbolId(2),
+                modality: EdgeModality::Must,
+                evidence: EvidenceId(14),
+            },
+        ],
+        evidence: (0..=14).map(|id| evidence(id, bc0, file0)).collect(),
+    };
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    normalize_snapshot(&store, snapshot).expect("normalize snapshot");
+
+    let norm_main = store
+        .norm_id_of(snapshot, SymbolId(0))
+        .expect("norm_id_of main")
+        .expect("main is mapped");
+    let norm_helper1 = store
+        .norm_id_of(snapshot, SymbolId(1))
+        .expect("norm_id_of helper1")
+        .expect("helper1 is mapped");
+    let norm_helper2 = store
+        .norm_id_of(snapshot, SymbolId(2))
+        .expect("norm_id_of helper2")
+        .expect("helper2 is mapped");
+
+    let graph = load_call_graph(&store, snapshot).expect("load call graph");
+
+    let query = PathQuery {
+        from: norm_main,
+        to: norm_helper2,
+        build_contexts: None,
+        include_candidates: true,
+        require_candidate_completeness: None,
+        max_depth: 2,
+        max_paths: 10,
+        deadline: None,
+    };
+    let result = find_paths(&graph, &query);
+
+    assert!(!result.truncated);
+    assert_eq!(result.paths.len(), 1, "{:?}", result.paths);
+    let path = &result.paths[0];
+    assert_eq!(path.modality, EdgeModality::Must);
+    assert_eq!(
+        path.edges.iter().map(|e| e.target).collect::<Vec<_>>(),
+        vec![norm_helper1, norm_helper2]
+    );
+
+    // `helper1` sits on the found path and carries the unresolved
+    // function-pointer call site, so it must appear on the frontier exactly
+    // once.
+    assert_eq!(result.unresolved_frontier.len(), 1);
+    let frontier_site = &result.unresolved_frontier[0];
+    assert_eq!(frontier_site.call_site, CallSiteId(2));
+    assert_eq!(
+        frontier_site.reason,
+        ResolutionFailure::UnknownFunctionPointerTarget
+    );
+    assert_eq!(frontier_site.build_context, bc0);
+}

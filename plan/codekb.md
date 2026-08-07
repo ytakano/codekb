@@ -73,10 +73,12 @@ Completed:
 
 * Phase 6 (core) complete: codekb-validate checks nine referential and semantic invariants over a snapshot (evidence existence, relation/call endpoint existence, exact = one must target, candidate sets are may with targets, unresolved carries no targets, span files declared — fact_files ∪ discovery files since SCIP resolves against the latter by design — fact contexts interned, norm map complete and bidirectional) and computes the Phase 6 metric subset (resolution counts, unresolved rate, span coverage, context coverage, norm coverage, per-language symbols). The update pipeline's Validating stage now enforces it: any violation demotes the snapshot, so an invalid snapshot can never activate. codekb validate exposes the same report with exit 1 on violations. A full-rebuild determinism test builds two identical repos through the real driver and asserts byte-equal fact and norm read-back — no nondeterminism found. Remaining Phase 6 items (differential tests, labeled real-repository samples, precision/recall thresholds) are codekb-bench scope, deferred until after the query layer.
 
+* Phase 7 complete: codekb-graph loads the call graph over norm identities (edges carry modality, candidate completeness, call site, evidence, and build context; unresolved sites sit in a caller-keyed side table). find_paths runs an iterative simple-path DFS with depth/path caps and a deadline, folds path modality from edge modalities, filters by contexts / candidate inclusion / minimum completeness (ordered Unknown < Partial < RepositoryLocal < CompleteWithinRepository < CompleteWithinBuildContext), and returns the deduplicated unresolved frontier over every visited node. reachable_within (bidirectional BFS), callers_of/callees_of, iterative Tarjan SCC (10k-node chain stack-safety tested), and topological_order (cycles returned as SCC payloads) round out the engine. 33 tests plus a store-backed end-to-end query. Bidirectional path search is deferred to Phase 15 profiling per the plan's optimization ordering.
+
 Next up (in order):
 
-1. Phase 7: codekb-graph — forward/reverse call indexes over norm identities, exact-only and exact-plus-candidate graphs, bounded path search (bidirectional BFS, depth/path caps, cancellation), witness reconstruction, unresolved-frontier collection.
-2. Phase 8: codekb-logic Ascent rule pack (transitive hierarchy/dependency, impact with must/may separation).
+1. Phase 8: codekb-logic Ascent rule pack — transitive hierarchy/trait implementation, transitive module/target dependency, change impact with definitely/possibly separation, seeded (not all-pairs) evaluation.
+2. Phase 9: explanation engine (witness paths, rule metadata, machine-readable derivations).
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 
