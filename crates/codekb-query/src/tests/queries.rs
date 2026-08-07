@@ -1,0 +1,262 @@
+//! Store-backed tests for every `codekb-query` operation except
+//! `change_impact`/`explain_impact` (covered in `tests/impact.rs`) and the
+//! full-`Response` JSON snapshot (covered in `tests/snapshot_json.rs`).
+
+use codekb_schema::{CandidateCompleteness, EdgeModality, SymbolKind, Visibility};
+
+use crate::limits::QueryLimits;
+use crate::service::QueryService;
+use crate::tests::fixture::build_fixture;
+
+fn limits() -> QueryLimits {
+    QueryLimits::default()
+}
+
+#[test]
+fn search_symbols_matches_by_qualified_name_substring() {
+    let fx = build_fixture("search-match");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .search_symbols("Base", &limits())
+        .expect("search_symbols");
+    assert!(!response.truncated);
+    let names: Vec<_> = response
+        .results
+        .iter()
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert!(names.contains(&"app::Base"));
+    assert!(names.contains(&"app::Base::method"));
+    assert!(!names.contains(&"app::Derived"));
+
+    let base = response
+        .results
+        .iter()
+        .find(|s| s.qualified_name == "app::Base")
+        .expect("app::Base in results");
+    assert_eq!(base.norm_id, fx.base);
+}
+
+#[test]
+fn search_symbols_no_match_is_empty_and_not_truncated() {
+    let fx = build_fixture("search-no-match");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .search_symbols("Zzz_no_such_symbol", &limits())
+        .expect("search_symbols");
+    assert!(response.results.is_empty());
+    assert!(!response.truncated);
+}
+
+#[test]
+fn search_symbols_caps_and_reports_truncated() {
+    let fx = build_fixture("search-cap");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let mut small_limits = limits();
+    small_limits.max_results = 1;
+    // "app::" matches every symbol in the fixture.
+    let response = service
+        .search_symbols("app::", &small_limits)
+        .expect("search_symbols");
+    assert_eq!(response.results.len(), 1);
+    assert!(response.truncated);
+}
+
+#[test]
+fn get_symbol_reports_cross_context_sessions() {
+    let fx = build_fixture("get-symbol");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service.get_symbol(fx.shared_util).expect("get_symbol");
+    assert_eq!(response.results.symbol.qualified_name, "app::shared_util");
+    assert_eq!(response.results.symbol.kind, SymbolKind::Function);
+
+    let sessions = &response.results.sessions;
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    assert_eq!(sessions[0].build_context, fx.bc0.0);
+    assert_eq!(sessions[0].visibility, Visibility::Public);
+    let def0 = sessions[0].definition.as_ref().expect("bc0 definition");
+    assert_eq!(def0.file, "src/app.cpp");
+    assert_eq!(def0.line, 8);
+
+    assert_eq!(sessions[1].build_context, fx.bc1.0);
+    assert_eq!(sessions[1].visibility, Visibility::Crate);
+    let def1 = sessions[1].definition.as_ref().expect("bc1 definition");
+    assert_eq!(def1.file, "src/app_b.cpp");
+    assert_eq!(def1.line, 1);
+}
+
+#[test]
+fn get_symbol_unknown_norm_id_is_an_error() {
+    let fx = build_fixture("get-symbol-unknown");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    assert!(service.get_symbol(u32::MAX).is_err());
+}
+
+#[test]
+fn find_references_groups_and_dedups_by_subject() {
+    let fx = build_fixture("references");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .find_references(fx.shared_util, &limits())
+        .expect("find_references");
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].norm_id, fx.caller);
+}
+
+#[test]
+fn find_implementations_returns_implementing_types() {
+    let fx = build_fixture("implementations");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .find_implementations(fx.iface, &limits())
+        .expect("find_implementations");
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].norm_id, fx.derived);
+}
+
+#[test]
+fn find_overrides_reports_both_directions() {
+    let fx = build_fixture("overrides");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+
+    let base_side = service
+        .find_overrides(fx.base_method, &limits())
+        .expect("find_overrides base");
+    assert_eq!(base_side.results.overriders.len(), 1);
+    assert_eq!(base_side.results.overriders[0].norm_id, fx.derived_method);
+    assert!(base_side.results.overridden.is_empty());
+
+    let derived_side = service
+        .find_overrides(fx.derived_method, &limits())
+        .expect("find_overrides derived");
+    assert!(derived_side.results.overriders.is_empty());
+    assert_eq!(derived_side.results.overridden.len(), 1);
+    assert_eq!(derived_side.results.overridden[0].norm_id, fx.base_method);
+}
+
+#[test]
+fn find_callers_without_candidates_excludes_may_edges() {
+    let fx = build_fixture("callers-exact-only");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .find_callers(fx.base_method, false, &limits())
+        .expect("find_callers");
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].from.norm_id, fx.private_helper);
+    assert_eq!(response.results[0].modality, EdgeModality::Must);
+}
+
+#[test]
+fn find_callers_with_candidates_includes_may_edges_and_dispatch() {
+    let fx = build_fixture("callers-with-candidates");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .find_callers(fx.base_method, true, &limits())
+        .expect("find_callers");
+    // `Derived::method` calls it once (candidate), and `PrivateHelper`
+    // calls it twice (once exact, once candidate, at two distinct call
+    // sites) -- three edges total.
+    assert_eq!(response.results.len(), 3, "{:?}", response.results);
+    assert!(
+        response.results.iter().any(
+            |edge| edge.from.norm_id == fx.derived_method && edge.modality == EdgeModality::May
+        )
+    );
+    assert!(
+        response
+            .results
+            .iter()
+            .any(|edge| edge.from.norm_id == fx.private_helper
+                && edge.modality == EdgeModality::Must)
+    );
+    assert!(
+        response.results.iter().any(
+            |edge| edge.from.norm_id == fx.private_helper && edge.modality == EdgeModality::May
+        )
+    );
+    // Neither `Base::method` nor its callers here has an unresolved call
+    // site attached; the frontier is legitimately empty.
+    assert!(response.unresolved_frontier.is_empty());
+}
+
+#[test]
+fn find_callees_frontier_reports_unresolved_site_on_caller() {
+    let fx = build_fixture("callees-frontier");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .find_callees(fx.caller, true, &limits())
+        .expect("find_callees");
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].to.norm_id, fx.derived_method);
+    assert_eq!(response.results[0].modality, EdgeModality::Must);
+
+    assert_eq!(response.unresolved_frontier.len(), 1);
+    let site = &response.unresolved_frontier[0];
+    assert_eq!(site.file, "src/app.cpp");
+    assert_eq!(site.line, 22);
+    assert_eq!(site.reason, "unknown_function_pointer_target");
+    assert_eq!(site.caller, "app::Caller");
+}
+
+#[test]
+fn find_paths_folds_modality_across_a_two_hop_candidate_edge() {
+    let fx = build_fixture("paths-fold");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .find_paths(fx.caller, fx.base_method, true, None, &limits())
+        .expect("find_paths");
+
+    assert_eq!(response.results.len(), 1, "{:?}", response.results);
+    let path = &response.results[0];
+    assert_eq!(path.modality, EdgeModality::May);
+    assert_eq!(path.edges.len(), 2);
+    assert_eq!(path.edges[0].to.norm_id, fx.derived_method);
+    assert_eq!(path.edges[1].to.norm_id, fx.base_method);
+    assert_eq!(
+        path.edges[1].dispatch,
+        codekb_schema::DispatchKind::CxxVirtual
+    );
+    assert_eq!(
+        path.edges[1].completeness,
+        Some(CandidateCompleteness::Partial)
+    );
+
+    // `Caller` sits on the found path and carries the unresolved
+    // function-pointer call site.
+    assert_eq!(response.unresolved_frontier.len(), 1);
+    assert_eq!(response.unresolved_frontier[0].caller, "app::Caller");
+}
+
+#[test]
+fn find_paths_truncates_at_max_paths() {
+    let fx = build_fixture("paths-truncate");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+
+    let full = service
+        .find_paths(fx.private_helper, fx.base_method, true, None, &limits())
+        .expect("find_paths full");
+    assert_eq!(full.results.len(), 2, "{:?}", full.results);
+    assert!(!full.truncated);
+
+    let mut capped = limits();
+    capped.max_paths = 1;
+    let response = service
+        .find_paths(fx.private_helper, fx.base_method, true, None, &capped)
+        .expect("find_paths capped");
+    assert_eq!(response.results.len(), 1);
+    assert!(response.truncated);
+    // The lower call-site id (the exact call) sorts first.
+    assert_eq!(response.results[0].modality, EdgeModality::Must);
+}
+
+#[test]
+fn coverage_reports_requested_indexed_and_failed_contexts() {
+    let fx = build_fixture("coverage");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .search_symbols("app::Caller", &limits())
+        .expect("search_symbols");
+    assert_eq!(response.semantic_coverage.requested_contexts, 2);
+    assert_eq!(response.semantic_coverage.indexed_contexts, 1);
+    assert_eq!(response.semantic_coverage.failed_contexts, 1);
+}

@@ -1,0 +1,437 @@
+//! [`QueryService`]: construction and the shared rendering/index helpers
+//! every query in this crate is built from.
+//!
+//! Everything eagerly loaded at [`QueryService::open`] is a plain table
+//! scan of one snapshot -- the same kind of full-snapshot read
+//! `codekb-logic`'s [`codekb_logic::load_inputs`] already performs for
+//! relations and symbols -- so it stays cheap relative to a repository's
+//! actual semantic fact volume. The two structures that scale with the
+//! *derived* call graph and Ascent evaluation ([`codekb_graph::CallGraph`]
+//! and [`codekb_logic::LogicInputs`]) are built lazily instead, at most once
+//! per `QueryService`, the first time a query actually needs them.
+
+use std::collections::{BTreeSet, HashMap};
+
+use codekb_graph::{CallEdge, CallGraph, load_call_graph};
+use codekb_logic::{LogicInputs, load_inputs};
+use codekb_schema::{
+    CallSiteFact, CallSiteId, FileId, RelationKind, Resolution, SnapshotId, SourceSpan, SymbolFact,
+    SymbolId,
+};
+use codekb_store::{ExtractorRunStatus, NormSymbol, Store};
+use once_cell::sync::OnceCell;
+
+use crate::calls::CallRef;
+use crate::error::QueryError;
+use crate::response::{Coverage, FrontierSite, Response};
+use crate::symbol::{SourceLocation, SymbolRef, resolution_failure_text};
+
+/// The typed semantic query service (plan/codekb.md Phase 10).
+///
+/// Borrows the [`Store`] and answers every query against one fixed
+/// snapshot. Construction ([`QueryService::open`]) eagerly reads the
+/// snapshot's norm symbols, session symbols, call sites, fact files, and
+/// the subset of relations this crate's queries need; the call graph and
+/// Ascent logic inputs are built lazily on first use (see the module docs).
+pub struct QueryService<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) snapshot: SnapshotId,
+    pub(crate) coverage: Coverage,
+    pub(crate) norm_symbols: Vec<NormSymbol>,
+    norm_by_id: HashMap<u32, usize>,
+    pub(crate) symbol_to_norm: HashMap<SymbolId, u32>,
+    pub(crate) norm_to_sessions: HashMap<u32, Vec<SymbolId>>,
+    pub(crate) symbols_by_id: HashMap<SymbolId, SymbolFact>,
+    pub(crate) call_sites_by_id: HashMap<CallSiteId, CallSiteFact>,
+    unresolved_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
+    fact_files: HashMap<FileId, String>,
+    pub(crate) references_by_object: HashMap<u32, BTreeSet<u32>>,
+    pub(crate) implements_by_object: HashMap<u32, BTreeSet<u32>>,
+    pub(crate) overriders_by_object: HashMap<u32, BTreeSet<u32>>,
+    pub(crate) overridden_by_subject: HashMap<u32, BTreeSet<u32>>,
+    graph: OnceCell<CallGraph>,
+    logic_inputs: OnceCell<LogicInputs>,
+}
+
+impl<'a> QueryService<'a> {
+    /// Opens a query service over `snapshot` in `store`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::Store`] on any store failure, and
+    /// [`QueryError::UnmappedSymbol`] if a relation or call site references
+    /// a session symbol with no norm-id mapping -- `codekb-validate`
+    /// guarantees a validated snapshot has none, so this indicates
+    /// normalization has not (yet, or successfully) run for `snapshot`.
+    pub fn open(store: &'a Store, snapshot: SnapshotId) -> Result<Self, QueryError> {
+        let norm_symbols = store.norm_symbols(snapshot)?;
+        let mut norm_by_id = HashMap::with_capacity(norm_symbols.len());
+        for (index, norm) in norm_symbols.iter().enumerate() {
+            norm_by_id.insert(norm.id, index);
+        }
+
+        let symbol_norm_pairs = store.all_norm_symbol_map(snapshot)?;
+        let mut symbol_to_norm = HashMap::with_capacity(symbol_norm_pairs.len());
+        let mut norm_to_sessions: HashMap<u32, Vec<SymbolId>> = HashMap::new();
+        for (symbol, norm_id) in symbol_norm_pairs {
+            symbol_to_norm.insert(symbol, norm_id);
+            // `all_norm_symbol_map` orders by `symbol_id`, so each group is
+            // already built in ascending order.
+            norm_to_sessions.entry(norm_id).or_default().push(symbol);
+        }
+        let norm_of = |symbol: SymbolId| -> Result<u32, QueryError> {
+            symbol_to_norm
+                .get(&symbol)
+                .copied()
+                .ok_or(QueryError::UnmappedSymbol { symbol })
+        };
+
+        let symbols_by_id: HashMap<SymbolId, SymbolFact> = store
+            .all_symbols(snapshot)?
+            .into_iter()
+            .map(|symbol| (symbol.id, symbol))
+            .collect();
+
+        let mut call_sites_by_id: HashMap<CallSiteId, CallSiteFact> = HashMap::new();
+        let mut unresolved_by_caller_norm: HashMap<u32, Vec<CallSiteId>> = HashMap::new();
+        for site in store.all_call_sites(snapshot)? {
+            if matches!(site.resolution, Resolution::Unresolved(_)) {
+                let caller_norm = norm_of(site.caller)?;
+                unresolved_by_caller_norm
+                    .entry(caller_norm)
+                    .or_default()
+                    .push(site.id);
+            }
+            call_sites_by_id.insert(site.id, site);
+        }
+
+        let fact_files: HashMap<FileId, String> = store
+            .fact_files(snapshot)?
+            .into_iter()
+            .map(|file| (file.id, file.relative_path))
+            .collect();
+
+        let mut references_by_object: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+        let mut implements_by_object: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+        let mut overriders_by_object: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+        let mut overridden_by_subject: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+        for relation in store.all_relations(snapshot)? {
+            match relation.kind {
+                RelationKind::References => {
+                    let subject = norm_of(relation.subject)?;
+                    let object = norm_of(relation.object)?;
+                    references_by_object
+                        .entry(object)
+                        .or_default()
+                        .insert(subject);
+                }
+                RelationKind::Implements => {
+                    let subject = norm_of(relation.subject)?;
+                    let object = norm_of(relation.object)?;
+                    implements_by_object
+                        .entry(object)
+                        .or_default()
+                        .insert(subject);
+                }
+                RelationKind::Overrides => {
+                    let subject = norm_of(relation.subject)?;
+                    let object = norm_of(relation.object)?;
+                    overriders_by_object
+                        .entry(object)
+                        .or_default()
+                        .insert(subject);
+                    overridden_by_subject
+                        .entry(subject)
+                        .or_default()
+                        .insert(object);
+                }
+                _ => {}
+            }
+        }
+
+        let coverage = compute_coverage(store, snapshot)?;
+
+        Ok(Self {
+            store,
+            snapshot,
+            coverage,
+            norm_symbols,
+            norm_by_id,
+            symbol_to_norm,
+            norm_to_sessions,
+            symbols_by_id,
+            call_sites_by_id,
+            unresolved_by_caller_norm,
+            fact_files,
+            references_by_object,
+            implements_by_object,
+            overriders_by_object,
+            overridden_by_subject,
+            graph: OnceCell::new(),
+            logic_inputs: OnceCell::new(),
+        })
+    }
+
+    /// Looks up a [`NormSymbol`] by its norm id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::UnknownNormId`] if `norm_id` does not exist in
+    /// this snapshot.
+    pub(crate) fn norm(&self, norm_id: u32) -> Result<&NormSymbol, QueryError> {
+        let index = self
+            .norm_by_id
+            .get(&norm_id)
+            .copied()
+            .ok_or(QueryError::UnknownNormId(norm_id))?;
+        self.norm_symbols
+            .get(index)
+            .ok_or(QueryError::UnknownNormId(norm_id))
+    }
+
+    /// Returns [`QueryError::UnknownNormId`] if `norm_id` does not exist in
+    /// this snapshot.
+    pub(crate) fn ensure_norm_id(&self, norm_id: u32) -> Result<(), QueryError> {
+        self.norm(norm_id).map(|_| ())
+    }
+
+    /// Renders `file` as its repository-relative path, or the
+    /// `"file#N"` fallback (OBJECTIVE D) when `file` has no entry in this
+    /// snapshot's fact file table.
+    pub(crate) fn file_path(&self, file: FileId) -> String {
+        self.fact_files
+            .get(&file)
+            .cloned()
+            .unwrap_or_else(|| format!("file#{}", file.0))
+    }
+
+    pub(crate) fn source_location(&self, span: SourceSpan) -> SourceLocation {
+        SourceLocation {
+            file: self.file_path(span.file),
+            line: span.start_line,
+        }
+    }
+
+    /// Renders `norm_id`'s canonical representative as a [`SymbolRef`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::UnknownNormId`] if `norm_id` does not exist,
+    /// and [`QueryError::MissingCanonicalSymbol`] if its canonical session
+    /// symbol has no matching row (snapshot corruption or incomplete
+    /// ingestion; never a normal runtime condition).
+    pub(crate) fn symbol_ref(&self, norm_id: u32) -> Result<SymbolRef, QueryError> {
+        let norm = self.norm(norm_id)?;
+        let canonical = self.symbols_by_id.get(&norm.canonical_symbol_id).ok_or(
+            QueryError::MissingCanonicalSymbol {
+                norm_id,
+                symbol: norm.canonical_symbol_id,
+            },
+        )?;
+        Ok(SymbolRef {
+            norm_id,
+            qualified_name: norm.qualified_name.clone(),
+            kind: norm.kind,
+            language: norm.stable_key.language,
+            definition: canonical.definition.map(|span| self.source_location(span)),
+        })
+    }
+
+    /// Renders one call-graph edge as a [`CallRef`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::Internal`] if `edge.call_site` has no entry in
+    /// this snapshot's call-site index -- every edge
+    /// [`codekb_graph::load_call_graph`] produces comes from a call target
+    /// whose owning call site was ingested in the same batch, so this
+    /// indicates a bug in this crate rather than a normal runtime
+    /// condition.
+    pub(crate) fn call_ref(&self, edge: &CallEdge) -> Result<CallRef, QueryError> {
+        let call_site = self
+            .call_sites_by_id
+            .get(&edge.call_site)
+            .ok_or_else(|| QueryError::missing_call_site(edge.call_site))?;
+        Ok(CallRef {
+            from: self.symbol_ref(edge.caller)?,
+            to: self.symbol_ref(edge.target)?,
+            modality: edge.modality,
+            dispatch: call_site.dispatch,
+            completeness: edge.completeness,
+            call_site: self.source_location(call_site.span),
+            build_context: edge.build_context.0,
+        })
+    }
+
+    /// Renders one [`codekb_graph::Path`] as a [`crate::calls::Path`].
+    pub(crate) fn render_path(
+        &self,
+        path: &codekb_graph::Path,
+    ) -> Result<crate::calls::Path, QueryError> {
+        let edges = path
+            .edges
+            .iter()
+            .map(|edge| self.call_ref(edge))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(crate::calls::Path {
+            edges,
+            modality: path.modality,
+        })
+    }
+
+    /// The snapshot's call graph, built on first use and cached for the
+    /// lifetime of this service.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::Graph`] if loading fails.
+    pub(crate) fn graph(&self) -> Result<&CallGraph, QueryError> {
+        self.graph
+            .get_or_try_init(|| load_call_graph(self.store, self.snapshot))
+            .map_err(QueryError::from)
+    }
+
+    /// The snapshot's Ascent logic inputs, built on first use and cached
+    /// for the lifetime of this service.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::Logic`] if loading fails.
+    pub(crate) fn logic_inputs(&self) -> Result<&LogicInputs, QueryError> {
+        self.logic_inputs
+            .get_or_try_init(|| load_inputs(self.store, self.snapshot))
+            .map_err(QueryError::from)
+    }
+
+    /// Wraps `results` in this service's [`Response`] envelope.
+    pub(crate) fn wrap<T>(
+        &self,
+        results: T,
+        unresolved_frontier: Vec<FrontierSite>,
+        truncated: bool,
+        diagnostics: Vec<String>,
+    ) -> Response<T> {
+        Response {
+            snapshot_id: self.snapshot.0,
+            semantic_coverage: self.coverage,
+            results,
+            unresolved_frontier,
+            truncated,
+            diagnostics,
+        }
+    }
+
+    /// Truncates `items` to `limits.max_results`, reporting whether
+    /// anything was cut.
+    pub(crate) fn cap<T>(items: Vec<T>, limits: &crate::limits::QueryLimits) -> (Vec<T>, bool) {
+        let truncated = items.len() > limits.max_results;
+        let mut items = items;
+        items.truncate(limits.max_results);
+        (items, truncated)
+    }
+
+    /// Renders a set of call-site ids known to be unresolved into
+    /// [`FrontierSite`]s, sorted by call site id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::Internal`] if a call site id has no entry in
+    /// this snapshot's call-site index, or is not actually unresolved
+    /// (both would indicate a bug in this crate's callers, which only ever
+    /// pass call sites drawn from `codekb-graph`'s unresolved frontier or
+    /// this service's own unresolved index).
+    pub(crate) fn render_frontier(
+        &self,
+        ids: impl Iterator<Item = CallSiteId>,
+    ) -> Result<Vec<FrontierSite>, QueryError> {
+        let mut sites = Vec::new();
+        for id in ids {
+            let fact = self
+                .call_sites_by_id
+                .get(&id)
+                .ok_or_else(|| QueryError::missing_call_site(id))?;
+            let reason = match &fact.resolution {
+                Resolution::Unresolved(reason) => resolution_failure_text(reason),
+                Resolution::Exact | Resolution::CandidateSet(_) => {
+                    return Err(QueryError::Internal(format!(
+                        "call site {id:?} in the unresolved frontier is not unresolved"
+                    )));
+                }
+            };
+            let caller_norm = self.symbol_to_norm.get(&fact.caller).copied().ok_or(
+                QueryError::UnmappedSymbol {
+                    symbol: fact.caller,
+                },
+            )?;
+            let caller = self.symbol_ref(caller_norm)?.qualified_name;
+            sites.push(FrontierSite {
+                file: self.file_path(fact.span.file),
+                line: fact.span.start_line,
+                reason,
+                caller,
+            });
+        }
+        Ok(sites)
+    }
+
+    /// The unresolved frontier for a caller/callee neighborhood query
+    /// (OBJECTIVE D): unresolved call sites attached to any of `nodes`
+    /// (the queried node plus every returned neighbor).
+    ///
+    /// # Errors
+    ///
+    /// See [`QueryService::render_frontier`].
+    pub(crate) fn frontier_for_nodes(
+        &self,
+        nodes: impl Iterator<Item = u32>,
+    ) -> Result<Vec<FrontierSite>, QueryError> {
+        let mut ids: BTreeSet<CallSiteId> = BTreeSet::new();
+        for node in nodes {
+            if let Some(sites) = self.unresolved_by_caller_norm.get(&node) {
+                ids.extend(sites.iter().copied());
+            }
+        }
+        self.render_frontier(ids.into_iter())
+    }
+
+    /// The unresolved frontier for a [`codekb_graph::find_paths`] result.
+    ///
+    /// # Errors
+    ///
+    /// See [`QueryService::render_frontier`].
+    pub(crate) fn frontier_from_graph_sites(
+        &self,
+        sites: &[codekb_graph::UnresolvedSite],
+    ) -> Result<Vec<FrontierSite>, QueryError> {
+        let ids: BTreeSet<CallSiteId> = sites.iter().map(|site| site.call_site).collect();
+        self.render_frontier(ids.into_iter())
+    }
+}
+
+/// Computes [`Coverage`] for `snapshot` the same way `codekb status
+/// --semantic` does: a build context counts as indexed when at least one
+/// extractor run against it succeeded, and as failed when it has runs and
+/// none succeeded.
+fn compute_coverage(store: &Store, snapshot: SnapshotId) -> Result<Coverage, QueryError> {
+    let contexts = store.build_contexts(snapshot)?;
+    let mut indexed = BTreeSet::new();
+    let mut failed = BTreeSet::new();
+    for run in store.extractor_runs(snapshot)? {
+        if let Some(context) = run.build_context {
+            match run.status {
+                ExtractorRunStatus::Succeeded => {
+                    indexed.insert(context);
+                }
+                ExtractorRunStatus::Failed | ExtractorRunStatus::TimedOut => {
+                    failed.insert(context);
+                }
+            }
+        }
+    }
+    let failed_only = failed.difference(&indexed).count();
+    Ok(Coverage {
+        requested_contexts: contexts.len(),
+        indexed_contexts: indexed.len(),
+        failed_contexts: failed_only,
+    })
+}

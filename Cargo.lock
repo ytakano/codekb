@@ -422,6 +422,17 @@ dependencies = [
 [[package]]
 name = "codekb-query"
 version = "0.1.0"
+dependencies = [
+ "codekb-graph",
+ "codekb-logic",
+ "codekb-normalize",
+ "codekb-schema",
+ "codekb-store",
+ "once_cell",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+]
 
 [[package]]
 name = "codekb-ra-worker"

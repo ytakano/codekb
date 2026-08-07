@@ -77,10 +77,12 @@ Completed:
 
 * Phase 8 complete: codekb-logic runs the Ascent rule pack (ascent 0.8, serial — parallel features off per the scaling policy) over norm-id inputs deduplicated across contexts: transitive_inheritance and transitive_trait_implementation with inheritance lifting, transitive_contains, seeded reaches_from forward reachability (no all-pairs computation), and the plan's change-impact program with definitely/possibly separation plus override-mediated possible edges; the API subtracts definite pairs from possibly and intersects with public API and test sets. witness_chain reconstructs a deterministic predecessor chain per derived pair whose folded modality provably matches the pair's classification (Phase 9 input). Every program is cross-checked against plain-Rust reference implementations on 20 seeded random graphs plus cycle/empty/monotonicity/determinism tests and a store-backed end-to-end impact test. Ascent-generated code carries a module-scoped lint relaxation per the generated-code tier.
 
+* Phase 9 + Phase 10 (service layer) complete: codekb-query exposes the typed query service — search_symbols, get_symbol (with per-context sessions), find_references, find_callers/find_callees (with dispatch, modality, completeness, spans), find_implementations/find_overrides, find_paths (deadline from limits), change_impact — every response wrapped in the shared envelope (snapshot id, coverage from extractor runs, unresolved frontier resolved to file:line + reason, truncated flag, diagnostics) with the plan's default limits (100 results / 10 paths / depth 12 / 5s). explain_impact is the Phase 9 engine: witness chains render as derivation steps carrying source file:line, dispatch reason for may transitions, candidate completeness, and build context; underivable pairs return an explicit NotDerivable error and step counts are bounded. Graph and logic inputs load lazily; all lists are sorted and deterministic. 25 tests including a serialized-response shape snapshot.
+
 Next up (in order):
 
-1. Phase 9: explanation engine — machine-readable derivations combining witness_chain, graph path witnesses, evidence lookup, and candidate-completeness/build-context explanations.
-2. Phase 10: codekb-query typed query service + CLI query subcommands + MCP server.
+1. Phase 10 (surfaces): CLI query subcommands (search-symbols, symbol, references, callers/callees, implementations, paths, impact, explain) on the query service, then the MCP server (official Rust SDK, read-only tools).
+2. Phase 11: incremental updates; Phase 12: context bundle planner.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 
