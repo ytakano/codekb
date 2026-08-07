@@ -15,12 +15,16 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
+    clippy::panic,
     reason = "test code"
 )]
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Once;
+
+use codekb_extract_cxx::DRIVER_ENV_VAR;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -59,6 +63,75 @@ fn disable_rust(dir: &Path) {
         "[config]\nversion = 1\n\n[rust]\nenabled = false\n",
     )
     .unwrap();
+}
+
+// --- `codekb query` fixtures: a real C++ snapshot built with the real
+// `codekb-clang-driver`, shared by every `codekb query` assertion in
+// `query_subcommands_answer_against_a_real_snapshot` below. `BUILD_DRIVER_ONCE`
+// and `driver_binary` are duplicated (rather than factored out) from
+// `tests/determinism.rs`'s identical helpers -- see that file's doc comment
+// for why this workspace prefers the duplication.
+
+static BUILD_DRIVER_ONCE: Once = Once::new();
+
+fn build_driver() {
+    let repo_root = codekb_fixtures::repo_root();
+    let script = repo_root.join("tools").join("build-clang-driver.sh");
+    let status = Command::new("bash")
+        .arg(&script)
+        .status()
+        .unwrap_or_else(|err| panic!("failed to spawn {}: {err}", script.display()));
+    assert!(
+        status.success(),
+        "{} exited with {status}",
+        script.display()
+    );
+}
+
+/// Resolves the real `codekb-clang-driver` binary, building it first (via
+/// [`build_driver`]) if neither `$CODEKB_CLANG_DRIVER` nor an already-built
+/// binary at the default location is available.
+fn driver_binary() -> PathBuf {
+    let repo_root = codekb_fixtures::repo_root();
+    let env_is_set = std::env::var(DRIVER_ENV_VAR).is_ok();
+    if !env_is_set && codekb_extract_cxx::locate_driver(Some(&repo_root)).is_none() {
+        BUILD_DRIVER_ONCE.call_once(build_driver);
+    }
+    codekb_extract_cxx::locate_driver(Some(&repo_root)).unwrap_or_else(|| {
+        panic!(
+            "codekb-clang-driver not found after running tools/build-clang-driver.sh, \
+             and {DRIVER_ENV_VAR} is unset"
+        )
+    })
+}
+
+/// Recursively copies every file under `src` into `dst` (which must already
+/// exist), preserving the directory structure. Used to vendor a fixture
+/// project into a throwaway repository without disturbing the checked-in
+/// `fixtures/` tree.
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let file_type = entry.file_type().unwrap();
+        let dst_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            fs::create_dir_all(&dst_path).unwrap();
+            copy_dir_recursive(&entry.path(), &dst_path);
+        } else {
+            fs::copy(entry.path(), &dst_path).unwrap();
+        }
+    }
+}
+
+/// Like [`codekb`], but with `$CODEKB_CLANG_DRIVER` pointed at `driver` --
+/// needed only by tests that actually run C++ extraction.
+fn codekb_with_driver(args: &[&str], dir: &Path, driver: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_codekb"))
+        .args(args)
+        .current_dir(dir)
+        .env(DRIVER_ENV_VAR, driver)
+        .output()
+        .expect("spawn codekb")
 }
 
 #[test]
@@ -275,5 +348,205 @@ fn doctor_in_initialized_repo_with_rust_disabled_succeeds() {
             .is_some_and(|line| line.contains(" ok, ")
                 && line.contains(" warn, ")
                 && line.contains("0 fail"))
+    );
+}
+
+/// One shared `codekb init` + `codekb update` (using the real
+/// `codekb-clang-driver` over a copied `fixtures/cxx/virtual_override`)
+/// backs every `codekb query` assertion below, so the driver only runs
+/// once for this whole test (see this module's `BUILD_DRIVER_ONCE` doc
+/// comment and `tests/determinism.rs`'s identical pattern).
+///
+/// `virtual_override` gives `app::invoke` a `may` (candidate-set) call to
+/// `app::Base::run` through virtual dispatch, and `app::invoke_final` an
+/// exact `must` call to `app::FinalDerived::run` -- exactly the mix of
+/// resolution states `codekb query` needs to exercise.
+#[allow(
+    clippy::too_many_lines,
+    reason = "test code: one full codekb-query walkthrough sharing a single driver run"
+)]
+#[test]
+fn query_subcommands_answer_against_a_real_snapshot() {
+    let driver = driver_binary();
+    let dir = temp_dir("query");
+    let fixture_dir = codekb_fixtures::repo_root().join("fixtures/cxx/virtual_override");
+    copy_dir_recursive(&fixture_dir, &dir);
+
+    let init_output = codekb_with_driver(&["init", "--dir", dir.to_str().unwrap()], &dir, &driver);
+    assert!(
+        init_output.status.success(),
+        "init failed: {}",
+        stderr_of(&init_output)
+    );
+
+    fs::write(
+        dir.join(".codekb").join("config.toml"),
+        "[config]\nversion = 1\n\n\
+         [cxx]\ncompile_commands = \"compile_commands.json\"\n\n\
+         [rust]\nenabled = false\n",
+    )
+    .unwrap();
+
+    let update_output =
+        codekb_with_driver(&["update", "--dir", dir.to_str().unwrap()], &dir, &driver);
+    assert!(
+        update_output.status.success(),
+        "update failed: {}",
+        stderr_of(&update_output)
+    );
+
+    // `search-symbols run` matches every `run` method, exits 0, and always
+    // states coverage.
+    let search_output = codekb_with_driver(
+        &[
+            "query",
+            "search-symbols",
+            "run",
+            "--dir",
+            dir.to_str().unwrap(),
+        ],
+        &dir,
+        &driver,
+    );
+    assert!(
+        search_output.status.success(),
+        "search-symbols failed: {}",
+        stderr_of(&search_output)
+    );
+    let search_text = stdout_of(&search_output);
+    assert!(search_text.contains("coverage:"), "{search_text}");
+    assert!(search_text.contains("app::Base::run"), "{search_text}");
+
+    // `callers app::Base::run --include-candidates` resolves the symbol
+    // through the name-or-id convenience (the pattern names exactly one
+    // symbol) and shows the `may` edge from `app::invoke`'s virtual call.
+    let callers_output = codekb_with_driver(
+        &[
+            "query",
+            "callers",
+            "app::Base::run",
+            "--include-candidates",
+            "--dir",
+            dir.to_str().unwrap(),
+        ],
+        &dir,
+        &driver,
+    );
+    assert!(
+        callers_output.status.success(),
+        "callers failed: {}",
+        stderr_of(&callers_output)
+    );
+    let callers_text = stdout_of(&callers_output);
+    assert!(callers_text.contains("modality=may"), "{callers_text}");
+    assert!(callers_text.contains("app::invoke"), "{callers_text}");
+
+    // A pattern matching nothing still exits 0 with an explicit empty
+    // result and coverage line -- incompleteness is explicit, but "no
+    // results" is not an error.
+    let empty_output = codekb_with_driver(
+        &[
+            "query",
+            "search-symbols",
+            "nonexistent-xyz",
+            "--dir",
+            dir.to_str().unwrap(),
+        ],
+        &dir,
+        &driver,
+    );
+    assert!(empty_output.status.success());
+    let empty_text = stdout_of(&empty_output);
+    assert!(empty_text.contains("coverage:"), "{empty_text}");
+    assert!(empty_text.contains("(no results)"), "{empty_text}");
+
+    // `--json` prints the full `Response<T>` envelope with every documented
+    // top-level key.
+    let json_output = codekb_with_driver(
+        &[
+            "query",
+            "search-symbols",
+            "run",
+            "--json",
+            "--dir",
+            dir.to_str().unwrap(),
+        ],
+        &dir,
+        &driver,
+    );
+    assert!(json_output.status.success());
+    let json_text = stdout_of(&json_output);
+    let envelope: serde_json::Value = serde_json::from_str(&json_text)
+        .unwrap_or_else(|err| panic!("invalid JSON: {err}\n{json_text}"));
+    for key in [
+        "snapshot_id",
+        "semantic_coverage",
+        "results",
+        "unresolved_frontier",
+        "truncated",
+    ] {
+        assert!(
+            envelope.get(key).is_some(),
+            "missing top-level key {key:?} in {json_text}"
+        );
+    }
+
+    // `impact --changed <norm-id>` prints a `definitely` section. The
+    // reflexive `(root, root)` pair alone guarantees it is non-trivial for
+    // any valid norm id, so `app::DerivedA::run`'s norm id (looked up via
+    // `--json`) suffices.
+    let derived_id = envelope["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["qualified_name"] == "app::DerivedA::run")
+        .unwrap_or_else(|| panic!("app::DerivedA::run missing from {json_text}"))["norm_id"]
+        .as_u64()
+        .unwrap();
+
+    let impact_output = codekb_with_driver(
+        &[
+            "query",
+            "impact",
+            "--changed",
+            &derived_id.to_string(),
+            "--dir",
+            dir.to_str().unwrap(),
+        ],
+        &dir,
+        &driver,
+    );
+    assert!(
+        impact_output.status.success(),
+        "impact failed: {}",
+        stderr_of(&impact_output)
+    );
+    let impact_text = stdout_of(&impact_output);
+    assert!(impact_text.contains("definitely"), "{impact_text}");
+
+    // A repository with no active snapshot refuses every `codekb query`
+    // subcommand with a specific, non-panicking error rather than an
+    // internal failure.
+    let no_snapshot_dir = temp_dir("query-no-snapshot");
+    let init_only = codekb(
+        &["init", "--dir", no_snapshot_dir.to_str().unwrap()],
+        &no_snapshot_dir,
+    );
+    assert!(init_only.status.success());
+    let no_snapshot_output = codekb(
+        &[
+            "query",
+            "search-symbols",
+            "anything",
+            "--dir",
+            no_snapshot_dir.to_str().unwrap(),
+        ],
+        &no_snapshot_dir,
+    );
+    assert!(!no_snapshot_output.status.success());
+    assert!(
+        stderr_of(&no_snapshot_output).contains("no active snapshot; run codekb update"),
+        "{}",
+        stderr_of(&no_snapshot_output)
     );
 }

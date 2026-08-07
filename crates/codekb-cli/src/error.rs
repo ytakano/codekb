@@ -137,4 +137,55 @@ pub enum CliError {
     /// project's hardening rules.
     #[error("an internal counter overflowed while summarizing the update")]
     CountOverflow,
+
+    /// A `codekb query` operation failed inside `codekb-query`'s service:
+    /// an unknown norm id, an unmapped symbol (an unvalidated snapshot), a
+    /// `NotDerivable` pair from `codekb query explain`, or a lower-level
+    /// store/graph/logic failure it wraps.
+    #[error(transparent)]
+    Query(#[from] codekb_query::QueryError),
+
+    /// `codekb query` was run against a repository with no active
+    /// snapshot (`plan/codekb.md` Phase 10: every query operates on the
+    /// active snapshot).
+    #[error("no active snapshot; run codekb update")]
+    NoActiveSnapshot,
+
+    /// A `codekb query` name-based symbol argument (the name-or-id
+    /// convenience: a non-numeric argument is resolved through
+    /// `search_symbols`) matched no symbol.
+    #[error("no symbol matches '{pattern}'")]
+    SymbolNotFound {
+        /// The search pattern that matched nothing.
+        pattern: String,
+    },
+
+    /// A `codekb query` name-based symbol argument matched more than one
+    /// symbol, so the name-or-id convenience refuses to guess.
+    #[error("'{pattern}' matches multiple symbols: {matches:?}")]
+    AmbiguousSymbol {
+        /// The search pattern that matched more than one symbol.
+        pattern: String,
+        /// Every match, rendered as `"<qualified_name> (norm <id>)"`.
+        matches: Vec<String>,
+    },
+
+    /// `codekb query paths --min-completeness` was given a value that is
+    /// not one of the five documented `snake_case`
+    /// [`codekb_schema::CandidateCompleteness`] names.
+    #[error(
+        "invalid --min-completeness value '{0}'; expected one of: \
+         complete_within_build_context, complete_within_repository, \
+         repository_local, partial, unknown"
+    )]
+    InvalidCandidateCompleteness(String),
+
+    /// A `codekb query --json` response envelope could not be serialized
+    /// to JSON.
+    ///
+    /// A separate variant from [`CliError::RustContextPayload`] since both
+    /// wrap `serde_json::Error` and `#[from]` cannot be implemented twice
+    /// for the same source type.
+    #[error("failed to render the query response as JSON: {0}")]
+    QueryJsonRender(serde_json::Error),
 }

@@ -68,6 +68,12 @@ enum Command {
         #[arg(long)]
         semantic: bool,
     },
+    /// Query semantic facts computed for the repository's active snapshot
+    /// (`plan/codekb.md` Phase 10: "CLI and MCP Query Interface").
+    Query {
+        #[command(subcommand)]
+        query: commands::query::QueryCommand,
+    },
 }
 
 fn main() -> ExitCode {
@@ -103,6 +109,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Query { query } => finish(commands::query::run(query)),
     }
 }
 

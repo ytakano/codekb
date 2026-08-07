@@ -79,9 +79,11 @@ Completed:
 
 * Phase 9 + Phase 10 (service layer) complete: codekb-query exposes the typed query service — search_symbols, get_symbol (with per-context sessions), find_references, find_callers/find_callees (with dispatch, modality, completeness, spans), find_implementations/find_overrides, find_paths (deadline from limits), change_impact — every response wrapped in the shared envelope (snapshot id, coverage from extractor runs, unresolved frontier resolved to file:line + reason, truncated flag, diagnostics) with the plan's default limits (100 results / 10 paths / depth 12 / 5s). explain_impact is the Phase 9 engine: witness chains render as derivation steps carrying source file:line, dispatch reason for may transitions, candidate completeness, and build context; underivable pairs return an explicit NotDerivable error and step counts are bounded. Graph and logic inputs load lazily; all lists are sorted and deterministic. 25 tests including a serialized-response shape snapshot.
 
+* Phase 10 (CLI surface) complete: the codekb query family (search-symbols, symbol, references, callers/callees with --include-candidates, implementations, overrides, paths with completeness/depth/path bounds, impact, explain) runs on the shared QueryService against the active snapshot. Human output always prints the coverage line, truncation notices, and the unresolved frontier — incompleteness is never silent; --json emits the full response envelope. Symbol arguments accept a norm id or an unambiguous name (ambiguity errors list the candidates). Raw SQL and Ascent stay unexposed.
+
 Next up (in order):
 
-1. Phase 10 (surfaces): CLI query subcommands (search-symbols, symbol, references, callers/callees, implementations, paths, impact, explain) on the query service, then the MCP server (official Rust SDK, read-only tools).
+1. Phase 10 (remainder): the MCP server — codekb-mcp on the official Rust SDK exposing the read-only tool set over stdio, wired as codekb serve --mcp.
 2. Phase 11: incremental updates; Phase 12: context bundle planner.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.

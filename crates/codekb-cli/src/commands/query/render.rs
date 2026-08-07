@@ -1,0 +1,324 @@
+//! Human-readable rendering for `codekb query` responses (`plan/codekb.md`
+//! Phase 10 acceptance criterion: "timeouts, truncation, and incomplete
+//! coverage are explicit").
+//!
+//! [`emit`] is the one place every subcommand in [`super`] goes through to
+//! print its answer, so the coverage line, truncation notice, and
+//! unresolved frontier are never accidentally left out of the
+//! human-readable rendering path. `--json` bypasses all of this and prints
+//! the [`Response`] envelope verbatim, since the envelope already carries
+//! the same information as typed fields.
+//!
+//! The `*_text` helpers duplicate `codekb-query`'s own (crate-private)
+//! `snake_case` renderers for the same reason its module doc explains: a
+//! public-facing text rendering should not depend on an internal `Serialize`
+//! impl staying exactly as it is today.
+
+use codekb_query::{
+    CallRef, Derivation, ImpactPair, ImpactResponse, Overrides, Path, Response, SourceLocation,
+    SymbolDetails, SymbolRef,
+};
+use codekb_schema::{
+    CandidateCompleteness, DispatchKind, EdgeModality, Language, SymbolKind, Visibility,
+};
+use serde::Serialize;
+
+use crate::error::CliError;
+
+/// Prints `response`: as pretty JSON when `json`, otherwise a
+/// human-readable rendering built from `print_results` plus this module's
+/// shared coverage/truncation/frontier reporting.
+///
+/// # Errors
+///
+/// Returns [`CliError::QueryJsonRender`] if `json` is set and `response`
+/// cannot be serialized (never expected in practice: every `Response<T>`
+/// this crate builds is composed entirely of `Serialize`-derived types).
+pub(super) fn emit<T, F>(
+    response: &Response<T>,
+    json: bool,
+    print_results: F,
+) -> Result<(), CliError>
+where
+    T: Serialize,
+    F: FnOnce(&T),
+{
+    if json {
+        let text = serde_json::to_string_pretty(response).map_err(CliError::QueryJsonRender)?;
+        println!("{text}");
+    } else {
+        print_header(response);
+        print_results(&response.results);
+        print_frontier(response);
+    }
+    Ok(())
+}
+
+/// Prints the coverage line every human-readable response starts with, plus
+/// a truncation notice and any diagnostics.
+fn print_header<T>(response: &Response<T>) {
+    let coverage = response.semantic_coverage;
+    println!(
+        "coverage: requested={} indexed={} failed={}",
+        coverage.requested_contexts, coverage.indexed_contexts, coverage.failed_contexts
+    );
+    if response.truncated {
+        println!("truncated: results were cut off by a query limit");
+    }
+    for diagnostic in &response.diagnostics {
+        println!("note: {diagnostic}");
+    }
+}
+
+/// Prints one line per unresolved call site the query touched, so
+/// incompleteness is never silent.
+fn print_frontier<T>(response: &Response<T>) {
+    for site in &response.unresolved_frontier {
+        println!(
+            "unresolved: {}:{} caller={} reason={}",
+            site.file, site.line, site.caller, site.reason
+        );
+    }
+}
+
+/// `norm_id, kind, qualified name, definition file:line when present` --
+/// shared by `search-symbols`, `references`, and `implementations`.
+pub(super) fn print_symbol_table(symbols: &[SymbolRef]) {
+    if symbols.is_empty() {
+        println!("(no results)");
+        return;
+    }
+    for symbol in symbols {
+        println!(
+            "{}\t{}\t{}\t{}",
+            symbol.norm_id,
+            symbol_kind_text(symbol.kind),
+            symbol.qualified_name,
+            format_location(symbol.definition.as_ref())
+        );
+    }
+}
+
+/// `codekb query symbol`: the symbol reference, its stable key, and every
+/// per-build-context session.
+pub(super) fn print_symbol_details(details: &SymbolDetails) {
+    let symbol = &details.symbol;
+    println!("norm_id: {}", symbol.norm_id);
+    println!("qualified_name: {}", symbol.qualified_name);
+    println!("kind: {}", symbol_kind_text(symbol.kind));
+    println!("language: {}", language_text(symbol.language));
+    println!(
+        "definition: {}",
+        format_location(symbol.definition.as_ref())
+    );
+
+    let key = &details.stable_key;
+    println!("stable_key:");
+    println!("  schema_version: {}", key.schema_version);
+    println!("  language: {}", language_text(key.language));
+    println!("  package_or_crate: {}", key.package_or_crate);
+    println!("  semantic_path: {}", key.semantic_path);
+    println!("  kind: {}", symbol_kind_text(key.kind));
+    println!(
+        "  signature_fingerprint: {:032x}",
+        key.signature_fingerprint
+    );
+
+    println!("sessions ({}):", details.sessions.len());
+    for session in &details.sessions {
+        println!(
+            "  build_context={} visibility={} definition={}",
+            session.build_context,
+            visibility_text(session.visibility),
+            format_location(session.definition.as_ref())
+        );
+    }
+}
+
+/// `from -> to, dispatch, modality, completeness when present, file:line` --
+/// shared by `callers`, `callees`, and each path's edges.
+pub(super) fn print_call_refs(edges: &[CallRef]) {
+    if edges.is_empty() {
+        println!("(no results)");
+        return;
+    }
+    for edge in edges {
+        println!(
+            "{} -> {}  dispatch={} modality={} completeness={} at {}",
+            edge.from.qualified_name,
+            edge.to.qualified_name,
+            dispatch_kind_text(edge.dispatch),
+            edge_modality_text(edge.modality),
+            edge.completeness
+                .map_or_else(|| "-".to_owned(), candidate_completeness_text),
+            format_location(Some(&edge.call_site))
+        );
+    }
+}
+
+/// `codekb query overrides`: both directions, labeled.
+pub(super) fn print_overrides(overrides: &Overrides) {
+    println!("overriders (symbols that override this symbol):");
+    print_symbol_table(&overrides.overriders);
+    println!("overridden (symbols this symbol overrides):");
+    print_symbol_table(&overrides.overridden);
+}
+
+/// `codekb query paths`: every path, numbered, each with its folded
+/// modality and edge list.
+pub(super) fn print_paths(paths: &[Path]) {
+    if paths.is_empty() {
+        println!("(no paths)");
+        return;
+    }
+    for (index, path) in paths.iter().enumerate() {
+        // Display-only counter: `saturating_add` documents that a stuck
+        // count at `usize::MAX` (never reachable in practice, bounded by
+        // `--max-paths`) degrades to a repeated label rather than
+        // overflowing.
+        println!(
+            "path {} (modality={}):",
+            index.saturating_add(1),
+            edge_modality_text(path.modality)
+        );
+        print_call_refs(&path.edges);
+    }
+}
+
+/// `codekb query impact`: definitely / possibly / affected public API /
+/// affected tests, each capped list labeled with its size.
+pub(super) fn print_impact(impact: &ImpactResponse) {
+    print_impact_section("definitely", &impact.definitely);
+    print_impact_section("possibly", &impact.possibly);
+    print_impact_section("affected public api", &impact.affected_public_api);
+    print_impact_section("affected tests", &impact.affected_tests);
+}
+
+fn print_impact_section(label: &str, pairs: &[ImpactPair]) {
+    println!("{label} ({}):", pairs.len());
+    for pair in pairs {
+        println!(
+            "  {} -> {} [{}]",
+            pair.root.qualified_name,
+            pair.affected.qualified_name,
+            edge_modality_text(pair.modality)
+        );
+    }
+}
+
+/// `codekb query explain`: one derivation step per line (relation, from ->
+/// to, source, reason, completeness, context).
+pub(super) fn print_derivation(derivation: &Derivation) {
+    println!(
+        "{}: {} => {} [{}]",
+        derivation.relation,
+        derivation.root.qualified_name,
+        derivation.result.qualified_name,
+        derivation.modality
+    );
+    if derivation.steps.is_empty() {
+        println!("(no steps; trivial reflexive pair)");
+    }
+    for step in &derivation.steps {
+        println!(
+            "  {}: {} -> {} source={} reason={} completeness={} context={}",
+            step.relation,
+            step.from.qualified_name,
+            step.to.qualified_name,
+            step.source.as_deref().unwrap_or("-"),
+            step.reason.as_deref().unwrap_or("-"),
+            step.candidate_completeness.as_deref().unwrap_or("-"),
+            step.build_context
+                .map_or_else(|| "-".to_owned(), |context| context.to_string())
+        );
+    }
+}
+
+fn format_location(location: Option<&SourceLocation>) -> String {
+    location.map_or_else(
+        || "-".to_owned(),
+        |loc| format!("{}:{}", loc.file, loc.line),
+    )
+}
+
+fn symbol_kind_text(kind: SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::Namespace => "namespace",
+        SymbolKind::Module => "module",
+        SymbolKind::Struct => "struct",
+        SymbolKind::Class => "class",
+        SymbolKind::Union => "union",
+        SymbolKind::Enum => "enum",
+        SymbolKind::EnumVariant => "enum_variant",
+        SymbolKind::TypeAlias => "type_alias",
+        SymbolKind::Trait => "trait",
+        SymbolKind::Concept => "concept",
+        SymbolKind::Function => "function",
+        SymbolKind::Method => "method",
+        SymbolKind::Constructor => "constructor",
+        SymbolKind::Destructor => "destructor",
+        SymbolKind::Operator => "operator",
+        SymbolKind::Field => "field",
+        SymbolKind::Variable => "variable",
+        SymbolKind::Macro => "macro",
+        SymbolKind::TemplateParameter => "template_parameter",
+        SymbolKind::GenericParameter => "generic_parameter",
+        SymbolKind::Impl => "impl",
+        SymbolKind::Crate => "crate",
+        SymbolKind::Package => "package",
+        SymbolKind::File => "file",
+    }
+}
+
+fn language_text(language: Language) -> &'static str {
+    match language {
+        Language::Cxx => "cxx",
+        Language::Rust => "rust",
+    }
+}
+
+fn visibility_text(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Public => "public",
+        Visibility::Crate => "crate",
+        Visibility::Restricted => "restricted",
+        Visibility::Private => "private",
+    }
+}
+
+fn edge_modality_text(modality: EdgeModality) -> &'static str {
+    match modality {
+        EdgeModality::Must => "must",
+        EdgeModality::May => "may",
+    }
+}
+
+fn dispatch_kind_text(kind: DispatchKind) -> &'static str {
+    match kind {
+        DispatchKind::Direct => "direct",
+        DispatchKind::CxxVirtual => "cxx_virtual",
+        DispatchKind::CxxMemberPointer => "cxx_member_pointer",
+        DispatchKind::FunctionPointer => "function_pointer",
+        DispatchKind::RustInherentMethod => "rust_inherent_method",
+        DispatchKind::RustTraitStatic => "rust_trait_static",
+        DispatchKind::RustTraitObject => "rust_trait_object",
+        DispatchKind::Closure => "closure",
+        DispatchKind::Constructor => "constructor",
+        DispatchKind::Destructor => "destructor",
+        DispatchKind::Operator => "operator",
+        DispatchKind::MacroGenerated => "macro_generated",
+        DispatchKind::ForeignFunction => "foreign_function",
+        DispatchKind::Unknown => "unknown",
+    }
+}
+
+fn candidate_completeness_text(completeness: CandidateCompleteness) -> String {
+    match completeness {
+        CandidateCompleteness::CompleteWithinBuildContext => "complete_within_build_context",
+        CandidateCompleteness::CompleteWithinRepository => "complete_within_repository",
+        CandidateCompleteness::RepositoryLocal => "repository_local",
+        CandidateCompleteness::Partial => "partial",
+        CandidateCompleteness::Unknown => "unknown",
+    }
+    .to_owned()
+}
