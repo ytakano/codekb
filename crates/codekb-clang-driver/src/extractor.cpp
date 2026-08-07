@@ -36,7 +36,8 @@
 // `SymbolFact::definition` already records whether this TU saw a
 // definition, and no fixture asserts either relation.
 // `RelationKind::Contains`, `Inherits`, `References`, `Includes`,
-// `Overrides`, `Specializes`, `Instantiates`, `Constructs`, and `Destroys`
+// `Overrides`, `Specializes`, `Instantiates`, `Constructs`, `Destroys`, and
+// Phase 13a's effect relations `Throws`, `Allocates`, `AccessesGlobalState`
 // are emitted instead (see facts.hpp's `RelationKind`).
 //
 // Dispatch semantics (docs/semantic-model.md sections 3, 5.2, 6):
@@ -587,6 +588,55 @@ public:
     return true;
   }
 
+  // `throws` (docs/semantic-model.md Phase 13a): extraction method is the
+  // syntactic presence of a `throw` expression, so a rethrow (`throw;`,
+  // `getSubExpr() == nullptr`) counts as a throw site here; propagation of
+  // an exception through a callee is not traced (that is Phase 13b's
+  // transitively-derived relation, not this base fact). `object` is the
+  // thrown expression's class-type symbol when one can be named, else a
+  // self-edge onto the throwing function itself, documented as "unknown
+  // thrown type" (a primitive/enum/pointer throw, or a rethrow with no
+  // operand to inspect).
+  bool VisitCXXThrowExpr(clang::CXXThrowExpr *throw_expr) {
+    const std::optional<uint32_t> caller = current_caller();
+    if (!caller) {
+      return true;
+    }
+    const SpanPair spans = make_span_pair(throw_expr->getSourceRange());
+    const uint64_t evidence = builder_.add_evidence(spans.source_span, spans.expansion_span);
+    uint32_t object = *caller; // unknown thrown type: self-edge fallback.
+    if (const clang::Expr *thrown = throw_expr->getSubExpr()) {
+      if (const clang::CXXRecordDecl *record = thrown->getType()->getAsCXXRecordDecl()) {
+        if (const std::optional<uint32_t> record_symbol = ensure_symbol(record)) {
+          object = *record_symbol;
+        }
+      }
+    }
+    builder_.add_relation(RelationKind::Throws, *caller, object, evidence);
+    return true;
+  }
+
+  // `allocates` (docs/semantic-model.md Phase 13a): extraction method is the
+  // syntactic presence of a `new` expression. `object` is the allocated
+  // type's symbol when it is a class type, else a self-edge onto the
+  // allocating function (e.g. `new int(42)`: no record type to name).
+  bool VisitCXXNewExpr(clang::CXXNewExpr *new_expr) {
+    const std::optional<uint32_t> caller = current_caller();
+    if (!caller) {
+      return true;
+    }
+    const SpanPair spans = make_span_pair(new_expr->getSourceRange());
+    const uint64_t evidence = builder_.add_evidence(spans.source_span, spans.expansion_span);
+    uint32_t object = *caller; // no record type to name: self-edge fallback.
+    if (const clang::CXXRecordDecl *record = new_expr->getAllocatedType()->getAsCXXRecordDecl()) {
+      if (const std::optional<uint32_t> record_symbol = ensure_symbol(record)) {
+        object = *record_symbol;
+      }
+    }
+    builder_.add_relation(RelationKind::Allocates, *caller, object, evidence);
+    return true;
+  }
+
   // Best-effort compiler-attributed implicit end-of-scope destructor calls
   // (docs/semantic-model.md section 5.3's `destroys`: "best-effort; absence
   // is not proof"): an automatic local variable of class type with a
@@ -622,6 +672,7 @@ public:
   // to a `FunctionDecl`).
   bool VisitDeclRefExpr(clang::DeclRefExpr *expr) {
     handle_reference(expr->getDecl(), expr->getLocation());
+    handle_global_state_access(expr->getDecl(), expr->getLocation());
     return true;
   }
 
@@ -684,6 +735,40 @@ private:
     const SpanPair spans = make_span_pair(clang::SourceRange(loc, loc));
     const uint64_t evidence = builder_.add_evidence(spans.source_span, spans.expansion_span);
     builder_.add_relation(RelationKind::References, *caller, *target, evidence);
+  }
+
+  // `accesses_global_state` (docs/semantic-model.md Phase 13a): a reference
+  // to a variable with static storage duration declared at namespace scope
+  // (`DeclContext::isFileContext()` -- the global namespace or any named
+  // namespace), excluding `const`/`constexpr` globals (immutable,
+  // compile-time data, not mutable shared state). Function-local statics
+  // and class-scope static data members already have `hasGlobalStorage()`
+  // (they are `Variable` symbols per `classify_kind`), but their
+  // `DeclContext` is the function/record, not a file context, so they are
+  // excluded here even though `handle_reference` still records the more
+  // general `references` edge for them.
+  void handle_global_state_access(clang::ValueDecl *referenced, clang::SourceLocation loc) {
+    const std::optional<uint32_t> caller = current_caller();
+    if (!caller) {
+      return;
+    }
+    const auto *var = llvm::dyn_cast_or_null<clang::VarDecl>(referenced);
+    if (var == nullptr || var->getStorageDuration() != clang::SD_Static) {
+      return;
+    }
+    if (!var->getDeclContext()->isFileContext()) {
+      return; // function-local static or class-scope static data member.
+    }
+    if (var->getType().isConstQualified()) {
+      return; // const/constexpr global: immutable, not shared mutable state.
+    }
+    const std::optional<uint32_t> target = ensure_symbol(var);
+    if (!target) {
+      return;
+    }
+    const SpanPair spans = make_span_pair(clang::SourceRange(loc, loc));
+    const uint64_t evidence = builder_.add_evidence(spans.source_span, spans.expansion_span);
+    builder_.add_relation(RelationKind::AccessesGlobalState, *caller, *target, evidence);
   }
 
   // `range`'s spelling-location span (always), plus its expansion-location

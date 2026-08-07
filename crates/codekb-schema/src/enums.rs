@@ -49,6 +49,36 @@ pub enum SymbolKind {
 }
 
 /// The kind of a non-call relation edge (docs/semantic-model.md section 5).
+///
+/// ## Effect relation emission status (plan Phase 13a)
+///
+/// Phase 13's `data`/`effects`/`boundaries` base facts add a set of relation
+/// kinds ahead of full extractor support, so storage/query/inference code can
+/// be written against the whole vocabulary before every kind has a producer.
+/// As of Phase 13a:
+///
+/// * Emitted by the C++ driver (`codekb-clang-driver`): `Constructs`,
+///   `Destroys` (pre-existing), plus `Throws` (`CXXThrowExpr`; a rethrow
+///   `throw;` counts, propagation through a callee does not -- that is Phase
+///   13b's transitive derivation), `Allocates` (`CXXNewExpr`), and
+///   `AccessesGlobalState` (a reference to a non-`const`/`constexpr`
+///   namespace-scope global; function-local statics and class-scope static
+///   data members are excluded).
+/// * Emitted by the Rust worker (`codekb-ra-worker`): `Awaits`,
+///   `CrossesFfiBoundary` (pre-existing), plus `ContainsUnsafeOperation` (an
+///   `unsafe fn` or an `unsafe` block, syntactic -- it does not classify
+///   which operation inside is unsafe), `Spawns` (`std::thread::spawn`/
+///   `core::thread::spawn` only; other runtime spawners such as tokio are
+///   project policy, out of this core rule pack), `Panics` (`panic!`/
+///   `unreachable!`/`todo!`/`unimplemented!` by macro-path match, or a method
+///   call resolved to `Option`/`Result::{unwrap,expect}`; index-out-of-bounds
+///   and arithmetic-overflow panics are not detected), and
+///   `AccessesGlobalState` (a reference to a `hir::Static`, mutable or not --
+///   distinguishing interior mutability cheaply is not attempted).
+/// * **RESERVED** -- no extractor emits these yet: `Reads`, `Writes`,
+///   `Borrows`, `Moves`, `Blocks`, `Locks`, `PerformsIo`,
+///   `CallsExternalSymbol`. Their absence from a snapshot must not be read as
+///   proof the corresponding effect does not occur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelationKind {
@@ -71,11 +101,32 @@ pub enum RelationKind {
     CallTarget,
     Constructs,
     Destroys,
+    /// RESERVED: no extractor emits this yet.
+    Reads,
+    /// RESERVED: no extractor emits this yet.
+    Writes,
+    /// RESERVED: no extractor emits this yet.
+    Borrows,
+    /// RESERVED: no extractor emits this yet.
+    Moves,
     Awaits,
     Spawns,
+    Allocates,
+    /// RESERVED: no extractor emits this yet.
+    Blocks,
+    /// RESERVED: no extractor emits this yet.
+    Locks,
+    Throws,
+    Panics,
+    /// RESERVED: no extractor emits this yet.
+    PerformsIo,
+    ContainsUnsafeOperation,
     ExportsSymbol,
     ImportsSymbol,
     CrossesFfiBoundary,
+    /// RESERVED: no extractor emits this yet.
+    CallsExternalSymbol,
+    AccessesGlobalState,
     DeclaresTest,
     ReferencesTestTarget,
 }
@@ -363,11 +414,24 @@ mod tests {
             RelationKind::CallTarget,
             RelationKind::Constructs,
             RelationKind::Destroys,
+            RelationKind::Reads,
+            RelationKind::Writes,
+            RelationKind::Borrows,
+            RelationKind::Moves,
             RelationKind::Awaits,
             RelationKind::Spawns,
+            RelationKind::Allocates,
+            RelationKind::Blocks,
+            RelationKind::Locks,
+            RelationKind::Throws,
+            RelationKind::Panics,
+            RelationKind::PerformsIo,
+            RelationKind::ContainsUnsafeOperation,
             RelationKind::ExportsSymbol,
             RelationKind::ImportsSymbol,
             RelationKind::CrossesFfiBoundary,
+            RelationKind::CallsExternalSymbol,
+            RelationKind::AccessesGlobalState,
             RelationKind::DeclaresTest,
             RelationKind::ReferencesTestTarget,
         ] {
@@ -611,11 +675,24 @@ mod tests {
             "call_target",
             "constructs",
             "destroys",
+            "reads",
+            "writes",
+            "borrows",
+            "moves",
             "awaits",
             "spawns",
+            "allocates",
+            "blocks",
+            "locks",
+            "throws",
+            "panics",
+            "performs_io",
+            "contains_unsafe_operation",
             "exports_symbol",
             "imports_symbol",
             "crosses_ffi_boundary",
+            "calls_external_symbol",
+            "accesses_global_state",
             "declares_test",
             "references_test_target",
         ];

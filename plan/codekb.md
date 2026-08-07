@@ -89,9 +89,11 @@ Completed:
 
 * Phase 15 (partial): randomized no-panic robustness suites cover the wire protocol, SCIP index parsing, config TOML, and compilation-database JSON (seeded LCG mutations/truncations, no fuzz-infra dependency); spawned extractors get RLIMIT_AS/RLIMIT_CPU via async-signal-safe pre_exec hooks (4 GiB/600s driver, 8 GiB/600s worker defaults, Unix-only, sandboxing beyond rlimits documented as future work); codekb-bench merges all 23 C++ fixtures into one repository and reports update/query timings against the plan's p95 targets (all PASS: search 8ms, callers 9ms, paths 10ms, impact 13ms vs 200ms/500ms/2s/3s targets) plus golden accuracy (23/23), with a JSON report. The merged-repo bench immediately caught a real driver bug — duplicate references edges within one TU rejected by the relations primary key at ingestion — fixed by deduplicating relation emission in FactBuilder.
 
+* Phase 13 (base facts) complete for the emitted subset: RelationKind gained the Phase 13 effect vocabulary; the C++ driver emits throws (thrown type or documented self-edge fallback), allocates (new expressions), and accesses_global_state (mutable namespace-scope globals), and the Rust worker emits contains_unsafe_operation (self-edge), spawns (std::thread::spawn with closure targets), panics (panic-family macros and Option/Result unwrap/expect), and accesses_global_state (statics); reads/writes/borrows/moves/blocks/locks/performs_io/calls_external_symbol are schema-reserved and documented as unemitted. docs/semantic-model.md section 5.7 records direction, contract, extraction method, and limits for each emitted kind. The Rust worker also gained relation dedup mirroring the driver's.
+
 Next up (in order):
 
-1. Phase 13: effect facts (reads/writes/awaits/spawns/unsafe/FFI effect relations + transitive derived effects) — extractor and schema extensions.
+1. Phase 13 (derived): transitive effect reachability (definite/possible), unsafe_reachable, public_api_effect in codekb-logic, surfaced through query/CLI/MCP with witnesses.
 2. Phase 14: visualization; Phase 15 remainder: differential tests, profiling-driven optimizations, packaging.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.

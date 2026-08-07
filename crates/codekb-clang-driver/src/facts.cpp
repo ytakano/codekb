@@ -84,6 +84,12 @@ std::string_view relation_kind_name(RelationKind kind) {
     return "constructs";
   case RelationKind::Destroys:
     return "destroys";
+  case RelationKind::Throws:
+    return "throws";
+  case RelationKind::Allocates:
+    return "allocates";
+  case RelationKind::AccessesGlobalState:
+    return "accesses_global_state";
   }
   return "contains";
 }

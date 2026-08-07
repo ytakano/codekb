@@ -4,7 +4,7 @@
 //! `contains` are out of scope for this task; see the module doc comment
 //! on [`extract`] for the exact fact set produced.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result, anyhow};
 use ra_ap_hir::{
@@ -113,6 +113,8 @@ pub fn extract(
         closure_counters: HashMap::new(),
         closure_symbols: HashMap::new(),
         crate_symbol: SymbolId(0),
+        relations_seen: HashSet::new(),
+        external_stub_symbols: HashMap::new(),
     };
 
     // `Type`-related HIR operations (`Type::display`, `Type::as_adt`, used
@@ -255,6 +257,21 @@ pub(crate) struct Emitter<'a> {
     /// used as the subject of `reexports`/`defines` relations that
     /// attribute a fact to the crate root rather than to a nested module.
     pub(crate) crate_symbol: SymbolId,
+    /// Every `(subject, kind, object)` triple already pushed through
+    /// [`Emitter::push_relation`], so an edge reached more than once in one
+    /// session (e.g. two `unsafe` blocks in the same function each wanting
+    /// the same `contains_unsafe_operation` self-edge) is recorded once.
+    /// Mirrors `codekb-clang-driver`'s own relation dedup
+    /// (`FactBuilder::emitted_relations_`, "first evidence wins") and the
+    /// store's primary key on `(snapshot_id, subject_id, kind, object_id,
+    /// build_context_id)`, which would otherwise reject a duplicate insert
+    /// as an error.
+    relations_seen: HashSet<(SymbolId, RelationKind, SymbolId)>,
+    /// Stub symbols already interned for an out-of-crate function reached
+    /// only as an effect-relation target (`spawns`'s non-closure fallback,
+    /// `panics`'s `Option`/`Result::{unwrap,expect}`), keyed by
+    /// fully-qualified path -- see [`Emitter::push_external_function_stub`].
+    external_stub_symbols: HashMap<String, SymbolId>,
 }
 
 impl Emitter<'_> {
@@ -357,6 +374,9 @@ impl Emitter<'_> {
         object: SymbolId,
         evidence_span: Option<SourceSpan>,
     ) -> Result<()> {
+        if !self.relations_seen.insert((subject, kind, object)) {
+            return Ok(());
+        }
         let evidence = self.push_evidence(evidence_span)?;
         self.relations.push(RelationFact {
             subject,
@@ -571,6 +591,52 @@ impl Emitter<'_> {
             visibility: SchemaVisibility::Private,
             evidence,
         });
+        Ok(id)
+    }
+
+    /// Interns a stub `Function`-kind symbol for an external (out-of-crate)
+    /// function this worker never walks a definition for, reached only as
+    /// the target of an effect relation (`spawns`'s non-closure fallback,
+    /// `panics`'s `Option`/`Result::{unwrap,expect}`). `package_or_crate`
+    /// and `qualified_path` are the external function's *own* crate/path --
+    /// never [`Emitter::crate_name`] -- so the stub's stable identity does
+    /// not borrow this session's own crate identity for a symbol it never
+    /// defined. Idempotent per `qualified_path` within one session.
+    pub(crate) fn push_external_function_stub(
+        &mut self,
+        package_or_crate: String,
+        qualified_path: String,
+    ) -> Result<SymbolId> {
+        if let Some(&id) = self.external_stub_symbols.get(&qualified_path) {
+            return Ok(id);
+        }
+        let display_name = match qualified_path.rsplit("::").next() {
+            Some(name) => name.to_owned(),
+            None => qualified_path.clone(),
+        };
+        let id = self.alloc_symbol()?;
+        let signature_fingerprint = fingerprint(&qualified_path, "")?;
+        let evidence = self.push_evidence(None)?;
+        self.symbols.push(SymbolFact {
+            id,
+            stable_key: StableSymbolKey {
+                schema_version: SCHEMA_VERSION,
+                language: Language::Rust,
+                package_or_crate,
+                semantic_path: qualified_path.clone(),
+                kind: SymbolKind::Function,
+                signature_fingerprint,
+            },
+            language: Language::Rust,
+            kind: SymbolKind::Function,
+            display_name,
+            qualified_name: qualified_path.clone(),
+            definition: None,
+            build_context: self.build_context,
+            visibility: SchemaVisibility::Public,
+            evidence,
+        });
+        self.external_stub_symbols.insert(qualified_path, id);
         Ok(id)
     }
 }

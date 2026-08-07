@@ -68,7 +68,11 @@ std::string_view visibility_name(Visibility visibility);
 
 // Mirrors the subset of `codekb_schema::enums::RelationKind` this driver
 // emits (`declares`/`defines` are deliberately not emitted; see
-// extractor.cpp's module doc comment).
+// extractor.cpp's module doc comment). `Throws`/`Allocates`/
+// `AccessesGlobalState` are Phase 13a's effect-relation additions; the rest
+// of that phase's vocabulary (`reads`, `writes`, `spawns`, `panics`, ...) is
+// schema-reserved and not emitted by this driver (codekb_schema's
+// `RelationKind` doc comment has the full emitted/reserved accounting).
 enum class RelationKind {
   Contains,
   Inherits,
@@ -79,6 +83,9 @@ enum class RelationKind {
   Instantiates,
   Constructs,
   Destroys,
+  Throws,
+  Allocates,
+  AccessesGlobalState,
 };
 
 std::string_view relation_kind_name(RelationKind kind);

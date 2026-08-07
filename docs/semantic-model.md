@@ -320,6 +320,28 @@ unresolved frontier for the traversed region. The absence of an edge is meaningf
 **only** when the coverage metadata shows the contributing contexts were indexed
 and the frontier is empty for the relevant sites.
 
+### 5.7 Effect relations (Phase 13 subset)
+
+Plan section 8's Phase 13 defines a larger `data`/`effects`/`boundaries` base-fact
+vocabulary; Phase 13a implements extraction for the relations below only, each
+with its extraction method and semantic limits recorded per the phase's
+acceptance criteria. The remaining Phase 13 kinds are schema-reserved (see the
+note after the table) -- their absence from a snapshot is not evidence the
+corresponding effect does not occur.
+
+| Relation | Direction | Contract | Extraction method | Limits |
+|---|---|---|---|---|
+| `throws` | throwing function → thrown type (or self) | C++ only (`codekb-clang-driver`). The function's body contains the throw site; no control-flow reachability analysis. | Presence of a `CXXThrowExpr` in the function body. | A rethrow (`throw;`) still counts, via the self-edge fallback (no operand to name a type from). Exception propagation through a callee is not traced -- that is Phase 13b's transitively-derived relation, not this base fact. |
+| `allocates` | allocating function → allocated type (or self) | C++ only. | Presence of a `CXXNewExpr` in the function body. | When the allocated type is not a class type (e.g. `new int(42)`), the self-edge fallback applies; whether the allocation is ever freed is not tracked. |
+| `contains_unsafe_operation` | function → itself (self-edge) | Rust only (`codekb-ra-worker`). | An `unsafe fn` declaration, or an `unsafe { ... }` block anywhere in the function's body. | Purely syntactic: it does not classify *which* operation inside the unsafe scope is actually unsafe, nor whether that operation is sound. |
+| `spawns` | spawning function → spawned closure, or the `spawn` callee stub | Rust only. `May` (the spawned closure is not proven to run to completion, or at all). | A call resolved to `std::thread::spawn`/`core::thread::spawn` specifically, by canonical (re-export-following) path, not call-site text. | Only `std::thread::spawn` is recognized; other runtime spawners (tokio, rayon, ...) are project-specific policy, deliberately kept out of this core rule pack. When the spawned argument is not a closure literal written directly at the call site, the edge targets the `spawn` function's own stub symbol instead of a concrete callable. |
+| `panics` | panicking function → itself, or the panicking method's stub symbol | Rust only. `May`. | A macro call whose literal name is `panic!`/`unreachable!`/`todo!`/`unimplemented!` ("macro path match", not full macro resolution), or a method call resolved to `Option`/`Result::{unwrap,expect}`. | Index-out-of-bounds and arithmetic-overflow panics have no macro/method call at their site at all and are not detected this way. A user `macro_rules!` that shadows one of the four macro names would also match, since the match is by name, not resolution. |
+| `accesses_global_state` | accessing function → global/static symbol | Both extractors. | C++: a `DeclRefExpr` to a variable with static storage duration declared at namespace scope. Rust: a path expression resolved to a `hir::Static`. | C++ excludes `const`/`constexpr` globals (immutable) and function-local statics/class-scope static data members (not namespace scope). Rust does not distinguish a mutable or interior-mutable static from a plain one -- every `static` counts, read or write alike. |
+
+**Reserved** (defined in `codekb_schema::RelationKind`, no extractor emits them
+yet): `reads`, `writes`, `borrows`, `moves`, `blocks`, `locks`, `performs_io`,
+`calls_external_symbol`.
+
 ## 6. Dispatch kinds and their resolution contracts
 
 | DispatchKind | Expected resolution | Notes |

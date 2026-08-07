@@ -128,6 +128,17 @@ pub(crate) fn walk_crate_bodies(emitter: &mut Emitter<'_>) -> Result<()> {
             continue;
         };
 
+        if fn_node.unsafe_token().is_some() {
+            let span =
+                span_for_file_range(walker.emitter, *vfs_file_id, fn_node.syntax().text_range())?;
+            walker.emitter.push_relation(
+                caller_symbol,
+                RelationKind::ContainsUnsafeOperation,
+                caller_symbol,
+                span,
+            )?;
+        }
+
         let before = walker.emitter.call_site_count();
         walk_node(
             &mut walker,
@@ -374,8 +385,14 @@ fn walk_node(
 ) -> Result<()> {
     if let Some(await_expr) = ast::AwaitExpr::cast(node.clone()) {
         if let Some(inner) = await_expr.expr() {
-            let target =
-                dispatch_call_like(w, vfs_file_id, enclosing_function, caller_symbol, &inner)?;
+            let target = dispatch_call_like(
+                w,
+                vfs_file_id,
+                enclosing_function,
+                caller_symbol,
+                caller_path,
+                &inner,
+            )?;
             if let Some(target_symbol) = target {
                 w.emitter.push_relation(
                     caller_symbol,
@@ -419,10 +436,38 @@ fn walk_node(
         return Ok(());
     }
 
+    // `contains_unsafe_operation` (docs/semantic-model.md Phase 13a): a
+    // self-edge, syntactic in extraction method -- it flags the presence of
+    // an `unsafe` block without classifying which operation inside it is
+    // actually unsafe. The `unsafe fn` case is handled once per function in
+    // `walk_crate_bodies`, before this recursive walk starts.
+    if let Some(block) = ast::BlockExpr::cast(node.clone())
+        && block.unsafe_token().is_some()
+    {
+        let span = span_for_file_range(w.emitter, vfs_file_id, node.text_range())?;
+        w.emitter.push_relation(
+            caller_symbol,
+            RelationKind::ContainsUnsafeOperation,
+            caller_symbol,
+            span,
+        )?;
+    }
+
+    if let Some(path_expr) = ast::PathExpr::cast(node.clone()) {
+        handle_static_access(w, vfs_file_id, caller_symbol, &path_expr)?;
+    }
+
     if let Some(expr) = ast::Expr::cast(node.clone())
         && matches!(expr, ast::Expr::CallExpr(_) | ast::Expr::MethodCallExpr(_))
     {
-        dispatch_call_like(w, vfs_file_id, enclosing_function, caller_symbol, &expr)?;
+        dispatch_call_like(
+            w,
+            vfs_file_id,
+            enclosing_function,
+            caller_symbol,
+            caller_path,
+            &expr,
+        )?;
     }
 
     for child in node.children() {
@@ -449,17 +494,60 @@ fn dispatch_call_like(
     vfs_file_id: VfsFileId,
     enclosing_function: hir::Function,
     caller_symbol: SymbolId,
+    caller_path: &str,
     expr: &ast::Expr,
 ) -> Result<Option<SymbolId>> {
     match expr {
         ast::Expr::MethodCallExpr(call) => {
             handle_method_call(w, vfs_file_id, enclosing_function, caller_symbol, call)
         }
-        ast::Expr::CallExpr(call) => {
-            handle_call_expr(w, vfs_file_id, enclosing_function, caller_symbol, call)
-        }
+        ast::Expr::CallExpr(call) => handle_call_expr(
+            w,
+            vfs_file_id,
+            enclosing_function,
+            caller_symbol,
+            caller_path,
+            call,
+        ),
         _ => Ok(None),
     }
+}
+
+// ---------------------------------------------------------------------
+// Static access: `accesses_global_state`
+// ---------------------------------------------------------------------
+
+/// Resolves `path_expr` and, if it names a `static` item this worker has a
+/// symbol for, emits an `accesses_global_state` self -> target edge from
+/// `caller_symbol` to the static's own symbol (docs/semantic-model.md Phase
+/// 13a). Every static counts, read or write, mutable or not: a `static`
+/// binding is shared global state regardless of mutability, and cheaply
+/// distinguishing interior-mutable statics from plain ones is not attempted
+/// here.
+fn handle_static_access(
+    w: &mut Walker<'_, '_>,
+    vfs_file_id: VfsFileId,
+    caller_symbol: SymbolId,
+    path_expr: &ast::PathExpr,
+) -> Result<()> {
+    let Some(path) = path_expr.path() else {
+        return Ok(());
+    };
+    let Some(PathResolution::Def(hir::ModuleDef::Static(statik))) = w.sema.resolve_path(&path)
+    else {
+        return Ok(());
+    };
+    let Some(&(target_symbol, _)) = w.emitter.statics_by_def.get(&statik) else {
+        return Ok(());
+    };
+    let span = span_for_file_range(w.emitter, vfs_file_id, path_expr.syntax().text_range())?;
+    w.emitter.push_relation(
+        caller_symbol,
+        RelationKind::AccessesGlobalState,
+        target_symbol,
+        span,
+    )?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------
@@ -481,6 +569,15 @@ fn handle_method_call(
     else {
         return Ok(None);
     };
+
+    if let Some(stub_path) = option_or_result_unwrap_stub_path(w.emitter.db, resolved) {
+        let stub_symbol = w
+            .emitter
+            .push_external_function_stub("core".to_owned(), stub_path)?;
+        w.emitter
+            .push_relation(caller_symbol, RelationKind::Panics, stub_symbol, Some(span))?;
+    }
+
     let receiver_ty = call
         .receiver()
         .and_then(|receiver| w.sema.type_of_expr(&receiver))
@@ -560,6 +657,34 @@ fn trait_method_symbol(
 ) -> Option<SymbolId> {
     let f = trait_.function(emitter.db, name.clone())?;
     emitter.functions_by_def.get(&f).map(|(id, _)| *id)
+}
+
+/// Returns the fully-qualified stub path (`"core::option::Option::unwrap"`,
+/// `"core::result::Result::expect"`, ...) when `resolved` is exactly
+/// `Option`/`Result`'s own inherent `unwrap`/`expect` method, else `None`
+/// (docs/semantic-model.md Phase 13a `panics`: index-out-of-bounds and
+/// arithmetic-overflow panics have no method call at their site at all and
+/// are not detected this way).
+fn option_or_result_unwrap_stub_path(db: &RootDatabase, resolved: hir::Function) -> Option<String> {
+    let method_name = resolved.name(db);
+    let method_name = method_name.as_str();
+    if !matches!(method_name, "unwrap" | "expect") {
+        return None;
+    }
+    let AssocItemContainer::Impl(imp) = resolved.as_assoc_item(db)?.container(db) else {
+        return None;
+    };
+    let hir::Adt::Enum(en) = imp.self_ty(db).as_adt()? else {
+        return None;
+    };
+    if en.module(db).krate(db).display_name(db)?.to_string() != "core" {
+        return None;
+    }
+    match en.name(db).as_str() {
+        "Option" => Some(format!("core::option::Option::{method_name}")),
+        "Result" => Some(format!("core::result::Result::{method_name}")),
+        _ => None,
+    }
 }
 
 /// Interns `ty` as a receiver type, preferring the crate-rooted semantic
@@ -813,6 +938,7 @@ fn handle_call_expr(
     vfs_file_id: VfsFileId,
     enclosing_function: hir::Function,
     caller_symbol: SymbolId,
+    caller_path: &str,
     call: &ast::CallExpr,
 ) -> Result<Option<SymbolId>> {
     let Some(callee) = call.expr() else {
@@ -831,6 +957,19 @@ fn handle_call_expr(
 
     match w.sema.resolve_path(&path) {
         Some(PathResolution::Def(hir::ModuleDef::Function(f))) => {
+            if let Some((spawn_crate, spawn_path)) =
+                std_thread_spawn_path(w.emitter.db, w.emitter.krate, f)
+            {
+                return handle_thread_spawn_call(
+                    w,
+                    caller_symbol,
+                    caller_path,
+                    span,
+                    spawn_crate,
+                    spawn_path,
+                    call,
+                );
+            }
             handle_resolved_function_call(w, span, caller_symbol, &path, f)
         }
         Some(PathResolution::Local(local)) => {
@@ -838,6 +977,95 @@ fn handle_call_expr(
         }
         _ => Ok(None),
     }
+}
+
+// ---------------------------------------------------------------------
+// `std::thread::spawn`: `spawns`
+// ---------------------------------------------------------------------
+
+/// Returns `("std", "std::thread::spawn")` (or the `core` alias) when `f`
+/// resolves to exactly that function, else `None`. Detection is by `f`'s
+/// canonical *public* import path -- not the raw module `f` happens to be
+/// physically defined in (standard-library internals routinely define a
+/// public function in a private submodule and re-export it, e.g. `spawn` is
+/// actually defined in `std::thread::functions` and re-exported as
+/// `pub use functions::spawn;` from `std::thread`), and not call-site text,
+/// so it recognizes the target regardless of how the call names it
+/// (`std::thread::spawn(...)`, `thread::spawn(...)` after `use
+/// std::thread;`, or a direct `use std::thread::spawn;` import).
+/// [`hir::Module::find_path`] (the same query IDE "auto-import" features
+/// use) resolves that public path, following re-exports correctly.
+fn std_thread_spawn_path(
+    db: &RootDatabase,
+    krate: hir::Crate,
+    f: hir::Function,
+) -> Option<(String, String)> {
+    if f.name(db).as_str() != "spawn" {
+        return None;
+    }
+    let item = hir::ItemInNs::Values(hir::ModuleDef::Function(f));
+    let cfg = hir::FindPathConfig {
+        prefer_no_std: false,
+        prefer_prelude: false,
+        prefer_absolute: false,
+        allow_unstable: false,
+    };
+    let path = krate.root_module(db).find_path(db, item, cfg)?;
+    let mut names = path.segments().iter().map(hir::Name::as_str);
+    match (names.next(), names.next(), names.next(), names.next()) {
+        (Some(crate_name @ ("std" | "core")), Some("thread"), Some("spawn"), None) => Some((
+            crate_name.to_owned(),
+            format!("{crate_name}::thread::spawn"),
+        )),
+        _ => None,
+    }
+}
+
+/// Emits the `direct` call-site fact for a `std::thread::spawn`/
+/// `core::thread::spawn` call (`spawn_stub_symbol`, a stub created on first use
+/// since this worker never walks `std`'s own definitions -- see
+/// [`crate::emit::Emitter::push_external_function_stub`]) plus the `spawns`
+/// effect relation: `object` is the spawned closure's own symbol when the
+/// sole argument is a closure literal defined right there in the call (the
+/// same bounded local-initializer-chain walk as
+/// [`resolve_to_closure_literal`]), else the `spawn` callee stub itself.
+/// Runtime spawners other than `std::thread::spawn` (tokio, rayon, ...) are
+/// project policy, out of this core rule's scope (docs/semantic-model.md
+/// `spawns`: "recognized thread/task spawn through the standard APIs").
+fn handle_thread_spawn_call(
+    w: &mut Walker<'_, '_>,
+    caller_symbol: SymbolId,
+    caller_path: &str,
+    span: SourceSpan,
+    spawn_crate: String,
+    spawn_path: String,
+    call: &ast::CallExpr,
+) -> Result<Option<SymbolId>> {
+    let spawn_stub_symbol = w
+        .emitter
+        .push_external_function_stub(spawn_crate, spawn_path)?;
+    w.emitter.emit_call(
+        caller_symbol,
+        span,
+        None,
+        DispatchKind::Direct,
+        None,
+        None,
+        Resolution::Exact,
+        vec![(spawn_stub_symbol, EdgeModality::Must)],
+    )?;
+
+    let closure_literal = call
+        .arg_list()
+        .and_then(|args| args.args().next())
+        .and_then(|arg| resolve_to_closure_literal(w, arg));
+    let object = match closure_literal {
+        Some(closure_expr) => get_or_create_closure_symbol(w, caller_path, &closure_expr)?.0,
+        None => spawn_stub_symbol,
+    };
+    w.emitter
+        .push_relation(caller_symbol, RelationKind::Spawns, object, Some(span))?;
+    Ok(Some(spawn_stub_symbol))
 }
 
 fn handle_resolved_function_call(
@@ -1214,6 +1442,25 @@ fn local_initializer(w: &Walker<'_, '_>, local: hir::Local<'_>) -> Option<ast::E
 // Macro-generated calls
 // ---------------------------------------------------------------------
 
+/// Whether `macro_call` names one of the four built-in panicking macros --
+/// `panic!`, `unreachable!`, `todo!`, `unimplemented!` -- by the literal
+/// name written at the call site ("macro path match": this does not resolve
+/// the macro semantically, so a user-defined `macro_rules!` that shadows one
+/// of these names would also match, an accepted false-positive edge case).
+fn is_panic_macro(macro_call: &ast::MacroCall) -> bool {
+    let Some(name) = macro_call
+        .path()
+        .and_then(|path| path.segment())
+        .and_then(|segment| segment.name_ref())
+    else {
+        return false;
+    };
+    matches!(
+        name.text(),
+        "panic" | "unreachable" | "todo" | "unimplemented"
+    )
+}
+
 /// Expands `macro_call` and emits one `macro_generated` call fact for each
 /// direct function call found inside the expansion (the only shape
 /// `fixtures/rust/declarative_macros` exercises: a bare path call to a
@@ -1221,7 +1468,8 @@ fn local_initializer(w: &Walker<'_, '_>, local: hir::Local<'_>) -> Option<ast::E
 /// own text range in the real file) and the expansion span (where the
 /// resolved call is *spelled* -- inside the macro's own definition body
 /// for tokens that were not substituted, via `Semantics::original_range_opt`'s
-/// token-provenance mapping).
+/// token-provenance mapping). Also emits `panics` (see [`is_panic_macro`])
+/// independently of whether the macro's own expansion succeeds.
 fn handle_macro_call(
     w: &mut Walker<'_, '_>,
     vfs_file_id: VfsFileId,
@@ -1233,6 +1481,16 @@ fn handle_macro_call(
     else {
         return Ok(());
     };
+
+    if is_panic_macro(macro_call) {
+        w.emitter.push_relation(
+            caller_symbol,
+            RelationKind::Panics,
+            caller_symbol,
+            Some(source_span),
+        )?;
+    }
+
     let Some(expanded) = w.sema.expand_macro_call(macro_call) else {
         return Ok(());
     };
