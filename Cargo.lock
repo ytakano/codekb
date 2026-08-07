@@ -294,6 +294,8 @@ version = "0.1.0"
 dependencies = [
  "codekb-schema",
  "rusqlite",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

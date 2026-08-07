@@ -14,7 +14,9 @@ use crate::store::{
     snapshot_state_conn, sql_to_build_context_id, sql_to_file_id,
 };
 
-fn ensure_mutable(conn: &Connection, snapshot: SnapshotId) -> Result<(), StoreError> {
+/// `pub(crate)` so [`crate::facts`]'s [`Store::ingest_batch`] can reuse the
+/// same mutability guard fact ingestion is subject to.
+pub(crate) fn ensure_mutable(conn: &Connection, snapshot: SnapshotId) -> Result<(), StoreError> {
     let state = snapshot_state_conn(conn, snapshot)?;
     if MUTABLE_STATES.contains(&state) {
         Ok(())
@@ -26,14 +28,17 @@ fn ensure_mutable(conn: &Connection, snapshot: SnapshotId) -> Result<(), StoreEr
 /// Map a [`Language`] to the `TEXT` spelling stored in the `language`
 /// column, matching the `snake_case` name `Language`'s `serde`
 /// implementation produces.
-fn language_to_text(language: Language) -> &'static str {
+///
+/// `pub(crate)` so `facts.rs` can reuse it for the `symbols` table's
+/// `language` and `stable_language` columns instead of duplicating the match.
+pub(crate) fn language_to_text(language: Language) -> &'static str {
     match language {
         Language::Cxx => "cxx",
         Language::Rust => "rust",
     }
 }
 
-fn language_from_text(text: &str) -> Result<Language, StoreError> {
+pub(crate) fn language_from_text(text: &str) -> Result<Language, StoreError> {
     match text {
         "cxx" => Ok(Language::Cxx),
         "rust" => Ok(Language::Rust),

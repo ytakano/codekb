@@ -16,7 +16,12 @@ use crate::error::StoreError;
 ///
 /// Fact tables are intentionally not part of this migration: they land with
 /// the extractors that populate them (plan/codekb.md Phase 1 scope note).
-const MIGRATION_1: &str = r"
+///
+/// `pub(crate)` (rather than private) solely so `tests.rs` can apply this SQL
+/// directly against a raw connection to simulate a database left at schema
+/// version 1 by an older binary, and exercise the 1 -> 2 upgrade path through
+/// [`Store::open`](crate::Store::open).
+pub(crate) const MIGRATION_1: &str = r"
 CREATE TABLE snapshots (
     id INTEGER PRIMARY KEY,
     state TEXT NOT NULL,
@@ -60,8 +65,114 @@ CREATE TABLE extractor_runs (
 CREATE INDEX idx_snapshots_state ON snapshots(state);
 ";
 
+/// Migration 2 (plan/codekb.md Phase 2): the semantic fact tables — evidence,
+/// symbols, relations, call sites, and call targets — scoped to a snapshot,
+/// plus the indexes the read-side lookups in `facts.rs` rely on.
+///
+/// `relations` has no dense `id` column: a relation edge is uniquely
+/// identified by its `(subject, kind, object, build_context)` tuple, so that
+/// tuple is the primary key directly. Every other fact table carries the
+/// dense ID the extractor/importer assigned (`codekb-store` does not
+/// re-allocate fact IDs; see `facts.rs`).
+///
+/// `call_sites.resolution_state` is constrained to the three
+/// `Resolution` variant tags so a malformed value is rejected by SQLite
+/// itself at write time, not just by the read-side reconstruction in
+/// `facts.rs`.
+const MIGRATION_2: &str = r"
+CREATE TABLE evidence (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    source_file_id INTEGER,
+    source_start_line INTEGER,
+    source_start_col INTEGER,
+    source_end_line INTEGER,
+    source_end_col INTEGER,
+    expansion_file_id INTEGER,
+    expansion_start_line INTEGER,
+    expansion_start_col INTEGER,
+    expansion_end_line INTEGER,
+    expansion_end_col INTEGER,
+    origin TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    build_context_id INTEGER NOT NULL,
+    semantic_authority TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, id)
+);
+
+CREATE TABLE symbols (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    stable_schema_version INTEGER NOT NULL,
+    stable_language TEXT NOT NULL,
+    stable_package TEXT NOT NULL,
+    stable_semantic_path TEXT NOT NULL,
+    stable_kind TEXT NOT NULL,
+    stable_fingerprint TEXT NOT NULL,
+    language TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    def_file_id INTEGER,
+    def_start_line INTEGER,
+    def_start_col INTEGER,
+    def_end_line INTEGER,
+    def_end_col INTEGER,
+    build_context_id INTEGER NOT NULL,
+    visibility TEXT NOT NULL,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, id)
+);
+
+CREATE TABLE relations (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    subject_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    object_id INTEGER NOT NULL,
+    build_context_id INTEGER NOT NULL,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, subject_id, kind, object_id, build_context_id)
+);
+
+CREATE TABLE call_sites (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    caller_id INTEGER NOT NULL,
+    span_file_id INTEGER NOT NULL,
+    span_start_line INTEGER NOT NULL,
+    span_start_col INTEGER NOT NULL,
+    span_end_line INTEGER NOT NULL,
+    span_end_col INTEGER NOT NULL,
+    dispatch TEXT NOT NULL,
+    declared_target_id INTEGER,
+    receiver_type_id INTEGER,
+    resolution_state TEXT NOT NULL CHECK (resolution_state IN ('exact', 'candidate_set', 'unresolved')),
+    completeness TEXT,
+    failure TEXT,
+    build_context_id INTEGER NOT NULL,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, id)
+);
+
+CREATE TABLE call_targets (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    call_site_id INTEGER NOT NULL,
+    target_id INTEGER NOT NULL,
+    modality TEXT NOT NULL,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, call_site_id, target_id)
+);
+
+CREATE INDEX idx_symbols_qualified_name ON symbols(snapshot_id, qualified_name);
+CREATE INDEX idx_symbols_stable_semantic_path ON symbols(snapshot_id, stable_semantic_path);
+CREATE INDEX idx_relations_object_kind ON relations(snapshot_id, object_id, kind);
+CREATE INDEX idx_relations_subject_kind ON relations(snapshot_id, subject_id, kind);
+CREATE INDEX idx_call_sites_caller ON call_sites(snapshot_id, caller_id);
+CREATE INDEX idx_call_targets_target ON call_targets(snapshot_id, target_id);
+";
+
 /// SQL executed by each migration step, in order.
-const MIGRATIONS: &[&str] = &[MIGRATION_1];
+const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2];
 
 /// Run every migration needed to bring `conn` up to the current schema
 /// version.

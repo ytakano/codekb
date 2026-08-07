@@ -104,6 +104,23 @@ pub enum StoreError {
     #[error("a dense id overflowed its storage width")]
     IdOverflow,
 
+    /// A fact in an [`crate::Store::ingest_batch`] batch collided with an
+    /// existing primary key (or other uniqueness constraint) in `table`.
+    ///
+    /// The whole batch's transaction is rolled back before this error is
+    /// returned, so nothing from a batch that produced this error is ever
+    /// committed.
+    #[error(
+        "fact batch conflicts with an existing row in table {table:?} of \
+         snapshot {snapshot:?}; the batch was rolled back"
+    )]
+    DuplicateFact {
+        /// Name of the fact table the conflicting row belongs to.
+        table: &'static str,
+        /// Snapshot the batch was being ingested into.
+        snapshot: SnapshotId,
+    },
+
     /// The database contains a value that violates an invariant this crate
     /// relies on (for example, an unrecognized state string).
     #[error("store data corruption: {0}")]

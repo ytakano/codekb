@@ -13,15 +13,17 @@
 //! * build-context, file, and extractor-run bookkeeping scoped to a
 //!   snapshot ([`Store::intern_build_context`], [`Store::record_file`],
 //!   [`Store::record_extractor_run`]);
-//! * snapshot garbage collection ([`Store::collect_garbage`]).
-//!
-//! Fact tables are intentionally out of scope for this crate until the
-//! extractors that populate them land (`plan/codekb.md` Phase 1 scope
-//! note); this crate covers the snapshot lifecycle, build contexts, files,
-//! and extractor-run metadata only.
+//! * snapshot garbage collection ([`Store::collect_garbage`]);
+//! * semantic fact storage — evidence, symbols, relations, call sites, and
+//!   call targets — ingested transactionally per batch
+//!   ([`Store::ingest_batch`]) and read back through
+//!   [`Store::fact_counts`], [`Store::symbol_by_qualified_name`],
+//!   [`Store::call_sites_by_caller`], [`Store::call_targets_of`], and
+//!   [`Store::relations_of`] (`plan/codekb.md` Phase 2).
 
 mod contexts;
 mod error;
+mod facts;
 mod migrations;
 mod store;
 
@@ -30,4 +32,5 @@ mod tests;
 
 pub use contexts::{ExtractorRun, ExtractorRunStatus};
 pub use error::StoreError;
+pub use facts::{FactCounts, IngestStats};
 pub use store::{SnapshotMeta, Store};

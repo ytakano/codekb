@@ -9,9 +9,21 @@
 use std::fs;
 use std::path::PathBuf;
 
-use codekb_schema::{BuildContextId, FileId, Language, SnapshotId, SnapshotState};
+use codekb_schema::{
+    BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
+    EdgeModality, Evidence, EvidenceId, FactBatch, FactOrigin, FileId, Language, RelationFact,
+    RelationKind, Resolution, ResolutionFailure, SemanticAuthority, SnapshotId, SnapshotState,
+    SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeId, Visibility,
+};
 
-use crate::{ExtractorRunStatus, Store, StoreError};
+use crate::{ExtractorRunStatus, FactCounts, IngestStats, Store, StoreError};
+
+/// The schema version [`Store::open`] migrates a fresh database to, kept as
+/// an independent oracle here (rather than derived from the migration list)
+/// so a test asserting against it actually checks the implementation against
+/// the number of migrations shipped, instead of against itself. Bump this
+/// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
+const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -483,7 +495,7 @@ fn reopen_preserves_state_and_runs_no_migration() {
     let version: i64 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 1);
+    assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
 }
 
 #[test]
@@ -503,7 +515,7 @@ fn newer_schema_version_is_rejected_without_downgrading() {
     match err {
         StoreError::NewerSchema { found, supported } => {
             assert_eq!(found, 999);
-            assert_eq!(supported, 1);
+            assert_eq!(supported, CURRENT_SCHEMA_VERSION);
         }
         other => panic!("expected NewerSchema, got {other:?}"),
     }
@@ -539,4 +551,419 @@ fn snapshot_state_of_unknown_id_errors() {
         .snapshot_state(unknown)
         .expect_err("unknown snapshot id must error");
     assert!(matches!(err, StoreError::SnapshotNotFound(id) if id == unknown));
+}
+
+// --- Phase 2: semantic fact storage (migration 2) ---
+
+fn sample_span(file: u32, line: u32) -> SourceSpan {
+    SourceSpan {
+        file: FileId(file),
+        start_line: line,
+        start_col: 1,
+        end_line: line,
+        end_col: 10,
+    }
+}
+
+fn sample_key(semantic_path: &str, fingerprint: u128) -> StableSymbolKey {
+    StableSymbolKey {
+        schema_version: 1,
+        language: Language::Cxx,
+        package_or_crate: "app".to_owned(),
+        semantic_path: semantic_path.to_owned(),
+        kind: SymbolKind::Function,
+        signature_fingerprint: fingerprint,
+    }
+}
+
+fn sample_evidence(id: u64, build_context: BuildContextId) -> Evidence {
+    Evidence {
+        id: EvidenceId(id),
+        source_span: Some(sample_span(0, 10)),
+        expansion_span: None,
+        origin: FactOrigin::Clang,
+        extractor_version: "1.0.0".to_owned(),
+        build_context,
+        semantic_authority: SemanticAuthority::CompilerResolved,
+    }
+}
+
+fn sample_symbol(
+    id: u32,
+    semantic_path: &str,
+    fingerprint: u128,
+    build_context: BuildContextId,
+    evidence: u64,
+) -> SymbolFact {
+    SymbolFact {
+        id: SymbolId(id),
+        stable_key: sample_key(semantic_path, fingerprint),
+        language: Language::Cxx,
+        kind: SymbolKind::Function,
+        display_name: semantic_path.to_owned(),
+        qualified_name: semantic_path.to_owned(),
+        definition: Some(sample_span(0, 10)),
+        build_context,
+        visibility: Visibility::Public,
+        evidence: EvidenceId(evidence),
+    }
+}
+
+/// Builds the fact batch the task spec asks the happy-path ingest test to
+/// exercise: 2 evidence, 2 symbols, 2 relations, one exact call site with one
+/// `Must` target, one `candidate_set` call site (completeness
+/// `repository_local`) with two `May` targets, and one unresolved call site
+/// carrying `ResolutionFailure::Other("weird")`.
+fn full_fact_batch(build_context: BuildContextId) -> FactBatch {
+    let symbol_foo = sample_symbol(1, "app::foo", 0x1111, build_context, 1);
+    let symbol_bar = sample_symbol(2, "app::bar", 0x2222, build_context, 2);
+
+    let relation_contains = RelationFact {
+        subject: SymbolId(1),
+        kind: RelationKind::Contains,
+        object: SymbolId(2),
+        build_context,
+        evidence: EvidenceId(1),
+    };
+    let relation_references = RelationFact {
+        subject: SymbolId(2),
+        kind: RelationKind::References,
+        object: SymbolId(1),
+        build_context,
+        evidence: EvidenceId(2),
+    };
+
+    let call_site_exact = CallSiteFact {
+        id: CallSiteId(1),
+        caller: SymbolId(1),
+        span: sample_span(0, 30),
+        dispatch: DispatchKind::Direct,
+        declared_target: Some(SymbolId(2)),
+        receiver_type: None,
+        resolution: Resolution::Exact,
+        build_context,
+        evidence: EvidenceId(1),
+    };
+    let call_target_exact = CallTargetFact {
+        call_site: CallSiteId(1),
+        target: SymbolId(2),
+        modality: EdgeModality::Must,
+        evidence: EvidenceId(1),
+    };
+
+    let call_site_candidate = CallSiteFact {
+        id: CallSiteId(2),
+        caller: SymbolId(2),
+        span: sample_span(0, 40),
+        dispatch: DispatchKind::RustTraitObject,
+        declared_target: None,
+        receiver_type: Some(TypeId(7)),
+        resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+        build_context,
+        evidence: EvidenceId(2),
+    };
+    let call_target_candidate_1 = CallTargetFact {
+        call_site: CallSiteId(2),
+        target: SymbolId(1),
+        modality: EdgeModality::May,
+        evidence: EvidenceId(2),
+    };
+    let call_target_candidate_2 = CallTargetFact {
+        call_site: CallSiteId(2),
+        target: SymbolId(2),
+        modality: EdgeModality::May,
+        evidence: EvidenceId(2),
+    };
+
+    let call_site_unresolved = CallSiteFact {
+        id: CallSiteId(3),
+        caller: SymbolId(1),
+        span: sample_span(0, 50),
+        dispatch: DispatchKind::Unknown,
+        declared_target: None,
+        receiver_type: None,
+        resolution: Resolution::Unresolved(ResolutionFailure::Other("weird".to_owned())),
+        build_context,
+        evidence: EvidenceId(1),
+    };
+
+    FactBatch {
+        symbols: vec![symbol_foo, symbol_bar],
+        relations: vec![relation_contains, relation_references],
+        call_sites: vec![call_site_exact, call_site_candidate, call_site_unresolved],
+        call_targets: vec![
+            call_target_exact,
+            call_target_candidate_1,
+            call_target_candidate_2,
+        ],
+        evidence: vec![
+            sample_evidence(1, build_context),
+            sample_evidence(2, build_context),
+        ],
+    }
+}
+
+#[test]
+fn ingest_batch_round_trips_the_full_fact_set() {
+    let (store, _path) = open_store("ingest-round-trip");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    let batch = full_fact_batch(build_context);
+
+    let stats = store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    assert_eq!(
+        stats,
+        IngestStats {
+            symbols: 2,
+            relations: 2,
+            call_sites: 3,
+            call_targets: 3,
+            evidence: 2,
+        }
+    );
+
+    let counts = store.fact_counts(snapshot).expect("fact counts");
+    assert_eq!(
+        counts,
+        FactCounts {
+            symbols: 2,
+            relations: 2,
+            call_sites: 3,
+            call_targets: 3,
+            evidence: 2,
+        }
+    );
+
+    assert_eq!(
+        store
+            .symbol_by_qualified_name(snapshot, "app::foo")
+            .expect("lookup foo"),
+        vec![batch.symbols[0].clone()]
+    );
+    assert_eq!(
+        store
+            .symbol_by_qualified_name(snapshot, "app::bar")
+            .expect("lookup bar"),
+        vec![batch.symbols[1].clone()]
+    );
+    assert_eq!(
+        store
+            .symbol_by_qualified_name(snapshot, "app::missing")
+            .expect("lookup missing"),
+        Vec::new()
+    );
+
+    assert_eq!(
+        store
+            .relations_of(snapshot, SymbolId(1))
+            .expect("relations of foo"),
+        vec![batch.relations[0]]
+    );
+    assert_eq!(
+        store
+            .relations_of(snapshot, SymbolId(2))
+            .expect("relations of bar"),
+        vec![batch.relations[1]]
+    );
+
+    assert_eq!(
+        store
+            .call_sites_by_caller(snapshot, SymbolId(1))
+            .expect("call sites of foo"),
+        vec![batch.call_sites[0].clone(), batch.call_sites[2].clone()]
+    );
+    assert_eq!(
+        store
+            .call_sites_by_caller(snapshot, SymbolId(2))
+            .expect("call sites of bar"),
+        vec![batch.call_sites[1].clone()]
+    );
+
+    assert_eq!(
+        store
+            .call_targets_of(snapshot, CallSiteId(1))
+            .expect("targets of exact call site"),
+        vec![batch.call_targets[0]]
+    );
+    assert_eq!(
+        store
+            .call_targets_of(snapshot, CallSiteId(2))
+            .expect("targets of candidate call site"),
+        vec![batch.call_targets[1], batch.call_targets[2]]
+    );
+    assert_eq!(
+        store
+            .call_targets_of(snapshot, CallSiteId(3))
+            .expect("targets of unresolved call site"),
+        Vec::new()
+    );
+}
+
+#[test]
+fn duplicate_symbol_id_in_batch_rolls_back_the_whole_batch() {
+    let (store, _path) = open_store("ingest-duplicate");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+
+    let symbol_a = sample_symbol(1, "app::a", 0x1, build_context, 1);
+    let symbol_dup = SymbolFact {
+        qualified_name: "app::a_dup".to_owned(),
+        ..symbol_a.clone()
+    };
+
+    let batch = FactBatch {
+        symbols: vec![symbol_a, symbol_dup],
+        relations: vec![],
+        call_sites: vec![],
+        call_targets: vec![],
+        evidence: vec![sample_evidence(1, build_context)],
+    };
+
+    let err = store
+        .ingest_batch(snapshot, &batch)
+        .expect_err("duplicate symbol id must fail");
+    assert!(matches!(
+        err,
+        StoreError::DuplicateFact {
+            table: "symbols",
+            snapshot: s,
+        } if s == snapshot
+    ));
+
+    assert_eq!(
+        store.fact_counts(snapshot).expect("fact counts"),
+        FactCounts::default()
+    );
+}
+
+#[test]
+fn ingest_batch_on_ready_snapshot_is_rejected() {
+    let (store, _path) = open_store("ingest-frozen");
+    let snapshot = make_ready(&store);
+
+    let empty = FactBatch {
+        symbols: vec![],
+        relations: vec![],
+        call_sites: vec![],
+        call_targets: vec![],
+        evidence: vec![],
+    };
+    let err = store
+        .ingest_batch(snapshot, &empty)
+        .expect_err("ingest on a Ready snapshot must fail");
+    assert!(matches!(
+        err,
+        StoreError::FrozenSnapshot {
+            snapshot: s,
+            state: SnapshotState::Ready,
+        } if s == snapshot
+    ));
+}
+
+#[test]
+fn corrupted_candidate_set_resolution_is_reported_as_corruption() {
+    let (store, _path) = open_store("resolution-corruption");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+
+    let symbol = sample_symbol(1, "app::a", 0x1, build_context, 1);
+    let call_site = CallSiteFact {
+        id: CallSiteId(1),
+        caller: SymbolId(1),
+        span: sample_span(0, 10),
+        dispatch: DispatchKind::Direct,
+        declared_target: None,
+        receiver_type: None,
+        resolution: Resolution::Exact,
+        build_context,
+        evidence: EvidenceId(1),
+    };
+    let batch = FactBatch {
+        symbols: vec![symbol],
+        relations: vec![],
+        call_sites: vec![call_site],
+        call_targets: vec![],
+        evidence: vec![sample_evidence(1, build_context)],
+    };
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+    // Reach past the public API to corrupt the row directly: `candidate_set`
+    // with a `NULL` completeness is not a representable `Resolution`, so the
+    // read side must report it as corruption rather than panicking or
+    // silently picking an arbitrary completeness.
+    {
+        let guard = store.lock().expect("lock connection");
+        guard
+            .execute(
+                "UPDATE call_sites SET resolution_state = 'candidate_set', completeness = NULL \
+                 WHERE snapshot_id = ?1 AND id = ?2",
+                rusqlite::params![
+                    i64::try_from(snapshot.0).expect("snapshot id fits i64"),
+                    1_i64
+                ],
+            )
+            .expect("corrupt row");
+    }
+
+    let err = store
+        .call_sites_by_caller(snapshot, SymbolId(1))
+        .expect_err("corrupted resolution must be reported");
+    assert!(matches!(err, StoreError::Corruption(_)));
+}
+
+#[test]
+fn database_created_at_version_1_upgrades_cleanly_to_version_2() {
+    let path = temp_db_path("upgrade-1-to-2");
+    {
+        let raw = rusqlite::Connection::open(&path).expect("open raw connection");
+        raw.execute_batch(crate::migrations::MIGRATION_1)
+            .expect("apply migration 1");
+        raw.pragma_update(None, "user_version", 1_i64)
+            .expect("set user_version to 1");
+    }
+
+    let store = Store::open(&path).expect("open must upgrade 1 -> 2 cleanly");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    assert_eq!(
+        store.fact_counts(snapshot).expect("fact counts"),
+        FactCounts::default()
+    );
+    drop(store);
+
+    let raw = rusqlite::Connection::open(&path).expect("reopen raw connection");
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+}
+
+#[test]
+fn collect_garbage_cascades_fact_tables_and_fact_counts_reports_not_found() {
+    let (store, _path) = open_store("gc-facts");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    let batch = full_fact_batch(build_context);
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+    let before = store.fact_counts(snapshot).expect("fact counts before gc");
+    assert!(before.symbols > 0);
+
+    store
+        .force_state_for_test(snapshot, SnapshotState::GarbageCollectable)
+        .expect("force gc state");
+    let deleted = store.collect_garbage().expect("collect garbage");
+    assert_eq!(deleted, vec![snapshot]);
+
+    let err = store
+        .fact_counts(snapshot)
+        .expect_err("fact_counts on a collected snapshot must fail");
+    assert!(matches!(err, StoreError::SnapshotNotFound(id) if id == snapshot));
 }

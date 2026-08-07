@@ -8,6 +8,8 @@ description = "SQLite snapshot store, migrations, and full-text search."
 [dependencies]
 codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
 rusqlite = { version = "0.40.1", features = ["bundled"] }
+serde = "1.0.229"
+serde_json = "1.0.151"
 thiserror = "2.0.19"
 
 [lints]
