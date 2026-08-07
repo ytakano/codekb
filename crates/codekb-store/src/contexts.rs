@@ -316,6 +316,36 @@ impl Store {
         Ok(out)
     }
 
+    /// Look up the JSON payload interned for `build_context` within
+    /// `snapshot` (the same string [`Store::intern_build_context`] was
+    /// given, opaque to this crate).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::BuildContextNotFound`] if no such build
+    /// context exists in `snapshot`, or [`StoreError::Sqlite`] on any other
+    /// database failure.
+    pub fn build_context_payload(
+        &self,
+        snapshot: SnapshotId,
+        build_context: BuildContextId,
+    ) -> Result<String, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let bc_sql = build_context_id_to_sql(build_context);
+        let payload: Option<String> = guard
+            .query_row(
+                "SELECT payload FROM build_contexts WHERE snapshot_id = ?1 AND id = ?2",
+                params![snapshot_sql, bc_sql],
+                |row| row.get(0),
+            )
+            .optional()?;
+        payload.ok_or(StoreError::BuildContextNotFound {
+            snapshot,
+            build_context,
+        })
+    }
+
     /// List every file recorded in `snapshot`'s discovery-time `files`
     /// table (populated by [`Store::record_file`]), as `(id, path)` pairs
     /// ordered by ID.

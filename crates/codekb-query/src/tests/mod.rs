@@ -17,4 +17,5 @@
 mod fixture;
 mod impact;
 mod queries;
+mod resolve;
 mod snapshot_json;

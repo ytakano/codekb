@@ -11,8 +11,8 @@
 //!   [`Store::active_snapshot`], [`Store::list_snapshots`],
 //!   [`Store::snapshot_meta`]);
 //! * build-context, file, and extractor-run bookkeeping scoped to a
-//!   snapshot ([`Store::intern_build_context`], [`Store::record_file`],
-//!   [`Store::record_extractor_run`]);
+//!   snapshot ([`Store::intern_build_context`], [`Store::build_context_payload`],
+//!   [`Store::record_file`], [`Store::record_extractor_run`]);
 //! * snapshot garbage collection ([`Store::collect_garbage`]);
 //! * semantic fact storage — evidence, symbols, relations, call sites, and
 //!   call targets — ingested transactionally per batch

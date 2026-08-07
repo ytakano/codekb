@@ -2,20 +2,20 @@
 //! repository's active snapshot (`plan/codekb.md` Phase 10 "CLI").
 //!
 //! Every subcommand opens the same [`codekb_query::QueryService`] the MCP
-//! server will use (Phase 10 acceptance criterion: "CLI and MCP use the
-//! same query service"), and renders its typed [`codekb_query::Response`]
-//! either as pretty JSON (`--json`) or as a human-readable summary that
-//! always states the response's build-context coverage, whether it was
-//! truncated, and every unresolved call site the query touched -- so
-//! incomplete information is never silent (Phase 10 acceptance criterion:
-//! "timeouts, truncation, and incomplete coverage are explicit"). Neither
-//! rendering exposes raw SQL or a raw Ascent program: every method returns
-//! one of `codekb-query`'s typed result shapes.
+//! server (`codekb-mcp`) also uses (Phase 10 acceptance criterion: "CLI and
+//! MCP use the same query service"), and renders its typed
+//! [`codekb_query::Response`] either as pretty JSON (`--json`) or as a
+//! human-readable summary that always states the response's build-context
+//! coverage, whether it was truncated, and every unresolved call site the
+//! query touched -- so incomplete information is never silent (Phase 10
+//! acceptance criterion: "timeouts, truncation, and incomplete coverage are
+//! explicit"). Neither rendering exposes raw SQL or a raw Ascent program:
+//! every method returns one of `codekb-query`'s typed result shapes.
 //!
 //! Symbol arguments (`<norm-id>`) accept either a numeric norm id or a
 //! search pattern: a non-numeric argument is resolved through
-//! [`codekb_query::QueryService::search_symbols`], succeeding only when it
-//! matches exactly one symbol (see [`resolve::resolve_symbol_arg`]).
+//! [`codekb_query::QueryService::resolve_symbol`] (shared with the MCP
+//! server), succeeding only when it matches exactly one symbol.
 
 mod render;
 mod resolve;
@@ -261,21 +261,15 @@ fn limits_from(args: &QueryArgs) -> QueryLimits {
     limits
 }
 
-/// Resolves `arg` against `service` (see [`resolve::resolve_symbol_arg`]),
-/// bounding the fallback search by `limits`.
+/// Resolves `arg` against `service` (see
+/// [`codekb_query::QueryService::resolve_symbol`], shared with the MCP
+/// server), bounding the fallback search by `limits`.
 fn resolve_arg(
     service: &QueryService<'_>,
     limits: &QueryLimits,
     arg: &str,
 ) -> Result<u32, CliError> {
-    resolve::resolve_symbol_arg(arg, |pattern| {
-        let response = service.search_symbols(pattern, limits)?;
-        Ok(response
-            .results
-            .into_iter()
-            .map(|symbol| (symbol.norm_id, symbol.qualified_name))
-            .collect())
-    })
+    Ok(service.resolve_symbol(arg, limits)?)
 }
 
 fn run_search_symbols(pattern: &str, args: &QueryArgs) -> Result<(), CliError> {

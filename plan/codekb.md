@@ -81,10 +81,13 @@ Completed:
 
 * Phase 10 (CLI surface) complete: the codekb query family (search-symbols, symbol, references, callers/callees with --include-candidates, implementations, overrides, paths with completeness/depth/path bounds, impact, explain) runs on the shared QueryService against the active snapshot. Human output always prints the coverage line, truncation notices, and the unresolved frontier — incompleteness is never silent; --json emits the full response envelope. Symbol arguments accept a norm id or an unambiguous name (ambiguity errors list the candidates). Raw SQL and Ascent stay unexposed.
 
+* Phase 10 complete: codekb-mcp (rmcp 3.1, stdio transport, newline-delimited JSON-RPC) serves the 14 read-only tools of the MVP list except get_context_bundle (Phase 12): knowledge_base_status, semantic_coverage, repository_overview, list_build_contexts, search_symbols, get_symbol, find_references, find_callers/find_callees, find_implementations/find_overrides, find_paths, change_impact, explain_relation. Tools are plain testable functions behind thin SDK glue; each call re-opens the query service against the current active snapshot; caller-supplied limits clamp down to the plan defaults and the timeout is fixed; the server binds one RepoRoot and accepts no filesystem paths. codekb serve --mcp wires it (bare serve errors). The name-or-id resolver moved into codekb-query so CLI and MCP share it; the store gained a build_context_payload accessor. Integration test speaks real JSON-RPC to the spawned binary.
+
 Next up (in order):
 
-1. Phase 10 (remainder): the MCP server — codekb-mcp on the official Rust SDK exposing the read-only tool set over stdio, wired as codekb serve --mcp.
-2. Phase 11: incremental updates; Phase 12: context bundle planner.
+1. Phase 12: context bundle planner (get_context_bundle tool + CLI) — ranked, token-bounded snippet selection with inclusion reasons and omitted-candidate reporting.
+2. Phase 11: incremental semantic updates (shard invalidation, reuse, full-equivalence tests).
+3. Phase 13-15: effect facts, visualization, scaling/hardening/release.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

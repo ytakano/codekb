@@ -3,6 +3,7 @@
 pub mod doctor;
 pub mod init;
 pub mod query;
+pub mod serve;
 pub mod status;
 pub mod update;
 pub mod validate;

@@ -1,0 +1,219 @@
+//! Input parameter types for every MCP tool in [`crate::tools`].
+//!
+//! Every type here derives `schemars::JsonSchema` (the input schema `rmcp`
+//! publishes through `tools/list`), `serde::Deserialize` (what `rmcp`
+//! decodes a `tools/call` request's `arguments` into), and `serde::Serialize`
+//! (used only by this crate's own round-trip tests, not by the wire
+//! protocol). Doc comments on every field become the schema's
+//! per-property `description`.
+//!
+//! Every `limit`/`max_depth`/`max_paths` field is `Option`: `None` means
+//! "use the query service's documented default", not "unbounded" -- see
+//! [`crate::limits::clamp`], which additionally clamps any caller-supplied
+//! value down to that same default as a maximum (`plan/codekb.md` Phase 10:
+//! "MCP callers cannot exceed the bounded defaults").
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Parameters for `search_symbols`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SearchSymbolsParams {
+    /// Substring to search for in a symbol's qualified name or semantic
+    /// path (case-sensitive).
+    pub pattern: String,
+    /// Maximum number of results. Capped at the query service's documented
+    /// default (100) even if a larger value is given.
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `get_symbol`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GetSymbolParams {
+    /// A numeric norm id (as a string or number), or a search pattern
+    /// naming exactly one symbol.
+    pub symbol: String,
+}
+
+/// Parameters for `find_references`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindReferencesParams {
+    /// A numeric norm id, or a search pattern naming exactly one symbol.
+    pub symbol: String,
+    /// Maximum number of results. Capped at the query service's documented
+    /// default (100) even if a larger value is given.
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `find_callers` and `find_callees`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindCallsParams {
+    /// A numeric norm id, or a search pattern naming exactly one symbol.
+    pub symbol: String,
+    /// Include `May` (candidate-set) edges, not just `Must` (exact) ones.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub include_candidates: bool,
+    /// Maximum number of results. Capped at the query service's documented
+    /// default (100) even if a larger value is given.
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `find_implementations` and `find_overrides`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindRelationParams {
+    /// A numeric norm id, or a search pattern naming exactly one symbol.
+    pub symbol: String,
+}
+
+/// Parameters for `find_paths`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindPathsParams {
+    /// Source symbol: a numeric norm id, or a search pattern naming exactly
+    /// one symbol.
+    pub from: String,
+    /// Destination symbol: a numeric norm id, or a search pattern naming
+    /// exactly one symbol.
+    pub to: String,
+    /// Allow the search to cross `May` (candidate-set) edges. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub include_candidates: bool,
+    /// Minimum candidate-set completeness a crossed `May` edge must have
+    /// (`snake_case`, e.g. `"repository_local"`).
+    pub min_completeness: Option<String>,
+    /// Maximum number of edges on any returned path. Capped at the query
+    /// service's documented default (12) even if a larger value is given.
+    pub max_depth: Option<u32>,
+    /// Maximum number of paths returned. Capped at the query service's
+    /// documented default (10) even if a larger value is given.
+    pub max_paths: Option<usize>,
+}
+
+/// Parameters for `change_impact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChangeImpactParams {
+    /// Changed symbols, each a numeric norm id or a search pattern naming
+    /// exactly one symbol.
+    pub changed: Vec<String>,
+    /// Maximum number of items in each of the response's four result
+    /// lists. Capped at the query service's documented default (100) even
+    /// if a larger value is given.
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `explain_relation`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExplainRelationParams {
+    /// Changed root symbol: a numeric norm id, or a search pattern naming
+    /// exactly one symbol.
+    pub root: String,
+    /// Affected symbol to explain: a numeric norm id, or a search pattern
+    /// naming exactly one symbol.
+    pub affected: String,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+mod tests {
+    //! Serde round-trip tests for every params struct (OBJECTIVE C: "tool
+    //! input deserialization (serde round-trip of each params struct)").
+
+    use super::{
+        ChangeImpactParams, ExplainRelationParams, FindCallsParams, FindPathsParams,
+        FindReferencesParams, FindRelationParams, GetSymbolParams, SearchSymbolsParams,
+    };
+
+    fn round_trip<T>(value: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_string(value).expect("serialize");
+        let back: T = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(&back, value);
+    }
+
+    #[test]
+    fn search_symbols_params_round_trips() {
+        round_trip(&SearchSymbolsParams {
+            pattern: "Matcher::align".to_owned(),
+            limit: Some(10),
+        });
+        round_trip(&SearchSymbolsParams {
+            pattern: "x".to_owned(),
+            limit: None,
+        });
+    }
+
+    #[test]
+    fn search_symbols_params_deserializes_with_omitted_limit() {
+        let params: SearchSymbolsParams = serde_json::from_str(r#"{"pattern":"x"}"#).unwrap();
+        assert_eq!(params.limit, None);
+    }
+
+    #[test]
+    fn get_symbol_params_round_trips() {
+        round_trip(&GetSymbolParams {
+            symbol: "42".to_owned(),
+        });
+    }
+
+    #[test]
+    fn find_references_params_round_trips() {
+        round_trip(&FindReferencesParams {
+            symbol: "app::Base".to_owned(),
+            limit: None,
+        });
+    }
+
+    #[test]
+    fn find_calls_params_round_trips() {
+        round_trip(&FindCallsParams {
+            symbol: "app::Base".to_owned(),
+            include_candidates: true,
+            limit: Some(5),
+        });
+    }
+
+    #[test]
+    fn find_calls_params_defaults_include_candidates_to_false_when_omitted() {
+        let params: FindCallsParams =
+            serde_json::from_str(r#"{"symbol":"app::Base","limit":null}"#).unwrap();
+        assert!(!params.include_candidates);
+    }
+
+    #[test]
+    fn find_relation_params_round_trips() {
+        round_trip(&FindRelationParams {
+            symbol: "app::IFace".to_owned(),
+        });
+    }
+
+    #[test]
+    fn find_paths_params_round_trips() {
+        round_trip(&FindPathsParams {
+            from: "1".to_owned(),
+            to: "2".to_owned(),
+            include_candidates: true,
+            min_completeness: Some("repository_local".to_owned()),
+            max_depth: Some(6),
+            max_paths: Some(3),
+        });
+    }
+
+    #[test]
+    fn change_impact_params_round_trips() {
+        round_trip(&ChangeImpactParams {
+            changed: vec!["1".to_owned(), "app::Base".to_owned()],
+            limit: Some(50),
+        });
+    }
+
+    #[test]
+    fn explain_relation_params_round_trips() {
+        round_trip(&ExplainRelationParams {
+            root: "1".to_owned(),
+            affected: "2".to_owned(),
+        });
+    }
+}

@@ -16,6 +16,7 @@ codekb-build-rust = { version = "0.1.0", path = "../codekb-build-rust" }
 codekb-core = { version = "0.1.0", path = "../codekb-core" }
 codekb-extract-cxx = { version = "0.1.0", path = "../codekb-extract-cxx" }
 codekb-extract-rust = { version = "0.1.0", path = "../codekb-extract-rust" }
+codekb-mcp = { version = "0.1.0", path = "../codekb-mcp" }
 codekb-normalize = { version = "0.1.0", path = "../codekb-normalize" }
 codekb-query = { version = "0.1.0", path = "../codekb-query" }
 codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
@@ -27,6 +28,7 @@ serde = "1.0.229"
 serde_json = "1.0.151"
 sha2 = "0.10.9"
 thiserror = "2.0.19"
+tokio = { version = "1", features = ["rt", "time"] }
 
 [lints]
 workspace = true

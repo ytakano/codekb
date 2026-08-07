@@ -278,6 +278,35 @@ fn intern_build_context_dedups_by_identity_hash_and_ids_are_dense() {
 }
 
 #[test]
+fn build_context_payload_reads_back_the_interned_json() {
+    let (store, _path) = open_store("build-context-payload");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+
+    let bc = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{\"x\":1}")
+        .expect("intern");
+
+    let payload = store
+        .build_context_payload(snapshot, bc)
+        .expect("read payload back");
+    assert_eq!(payload, "{\"x\":1}");
+
+    let err = store
+        .build_context_payload(snapshot, BuildContextId(99))
+        .expect_err("unknown build context must error");
+    match err {
+        StoreError::BuildContextNotFound {
+            snapshot: err_snapshot,
+            build_context,
+        } => {
+            assert_eq!(err_snapshot, snapshot);
+            assert_eq!(build_context, BuildContextId(99));
+        }
+        other => panic!("expected BuildContextNotFound, got {other:?}"),
+    }
+}
+
+#[test]
 fn record_file_dedups_by_path_and_rejects_hash_conflicts() {
     let (store, _path) = open_store("file-dedup");
     let snapshot = store.create_snapshot(1, "t").expect("create snapshot");

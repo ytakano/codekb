@@ -188,4 +188,44 @@ pub enum CliError {
     /// for the same source type.
     #[error("failed to render the query response as JSON: {0}")]
     QueryJsonRender(serde_json::Error),
+
+    /// A `codekb_query::ResolveError` variant added after this file was
+    /// last updated (the type is `#[non_exhaustive]`) fell through to this
+    /// catch-all instead of one of the two named variants above.
+    #[error("{0}")]
+    SymbolResolution(String),
+
+    /// `codekb serve` was run without `--mcp` (the only supported serving
+    /// mode today).
+    #[error("only --mcp is supported")]
+    ServeModeRequired,
+
+    /// The current-thread Tokio runtime `codekb serve --mcp` drives
+    /// [`codekb_mcp::serve_stdio`] on could not be built.
+    #[error("failed to start the MCP server's async runtime: {0}")]
+    McpRuntime(std::io::Error),
+
+    /// The MCP server itself failed (the `initialize` handshake, or the
+    /// background task driving it).
+    #[error(transparent)]
+    Mcp(#[from] codekb_mcp::McpError),
+}
+
+/// Maps `codekb_query::QueryService::resolve_symbol`'s error into the two
+/// existing name-or-id [`CliError`] variants (a manual `impl` rather than
+/// `#[from]`: one source type mapping to more than one target variant is
+/// not something `#[from]` can express), preserving the CLI's original
+/// error messages now that the resolution logic itself lives in
+/// `codekb-query` (shared with the MCP server).
+impl From<codekb_query::ResolveError> for CliError {
+    fn from(err: codekb_query::ResolveError) -> Self {
+        match err {
+            codekb_query::ResolveError::Query(source) => Self::Query(source),
+            codekb_query::ResolveError::NotFound { pattern } => Self::SymbolNotFound { pattern },
+            codekb_query::ResolveError::Ambiguous { pattern, matches } => {
+                Self::AmbiguousSymbol { pattern, matches }
+            }
+            other => Self::SymbolResolution(other.to_string()),
+        }
+    }
 }

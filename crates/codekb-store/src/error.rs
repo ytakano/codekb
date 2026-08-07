@@ -1,6 +1,6 @@
 //! Errors produced by the `codekb-store` snapshot store.
 
-use codekb_schema::{SnapshotId, SnapshotState};
+use codekb_schema::{BuildContextId, SnapshotId, SnapshotState};
 use thiserror::Error;
 
 /// Errors produced while opening, migrating, or operating on a
@@ -100,6 +100,15 @@ pub enum StoreError {
         snapshot: SnapshotId,
         /// Identity hash that collided.
         identity_hash: String,
+    },
+
+    /// No build context with this ID exists in this snapshot.
+    #[error("build context {build_context:?} not found in snapshot {snapshot:?}")]
+    BuildContextNotFound {
+        /// Snapshot the lookup was scoped to.
+        snapshot: SnapshotId,
+        /// Build context ID that does not exist in it.
+        build_context: BuildContextId,
     },
 
     /// A file at this path was already recorded in this snapshot with a

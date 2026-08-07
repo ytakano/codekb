@@ -74,6 +74,18 @@ enum Command {
         #[command(subcommand)]
         query: commands::query::QueryCommand,
     },
+    /// Serve semantic queries to coding agents (`plan/codekb.md` Phase 10:
+    /// "the MCP server").
+    Serve {
+        /// Repository root to serve. Defaults to the current directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Serve the read-only MCP tool set over stdio. Currently the only
+        /// supported serving mode; required explicitly so a bare
+        /// `codekb serve` is never mistaken for a no-op.
+        #[arg(long)]
+        mcp: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -110,6 +122,7 @@ fn main() -> ExitCode {
             }
         }
         Command::Query { query } => finish(commands::query::run(query)),
+        Command::Serve { dir, mcp } => finish(commands::serve::run(dir.as_deref(), mcp)),
     }
 }
 
