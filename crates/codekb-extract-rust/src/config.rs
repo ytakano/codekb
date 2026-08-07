@@ -1,6 +1,6 @@
 //! Locating and configuring the `codekb-ra-worker` binary.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The environment variable that, when set, names the `codekb-ra-worker`
@@ -85,11 +85,18 @@ impl RustTarget {
 ///    directory as every other workspace binary -- so whichever binary
 ///    embeds this lookup (ultimately `codekb-cli`) finds it right next to
 ///    itself in both a development build and a packaged install, without
-///    needing to know which profile produced either binary.
+///    needing to know which profile produced either binary;
+/// 3. `<repo_root>/target/debug/codekb-ra-worker`, then
+///    `<repo_root>/target/release/codekb-ra-worker`, each returned only if
+///    it actually exists there -- a fallback for a caller that knows the
+///    repository root but is not itself running from a
+///    `target/{debug,release}/` directory. Mirrors
+///    `codekb_extract_cxx::locate_driver`'s `repo_root` parameter, even
+///    though (unlike the clang driver's single CMake-built location)
+///    `codekb-ra-worker` can land in either Cargo profile directory.
 ///
-/// Returns `None` if the environment variable is unset and either the
-/// current executable's path cannot be determined or no file exists at the
-/// default sibling location.
+/// Returns `None` if the environment variable is unset and none of the
+/// above locations has a file (including when `repo_root` is `None`).
 ///
 /// Integration tests should not rely on this function: `cargo test` does
 /// not run the test binary from `target/{debug,release}/` in a way that
@@ -99,18 +106,31 @@ impl RustTarget {
 /// `tests/integration.rs` uses `env!("CARGO_BIN_EXE_codekb-ra-worker")` and
 /// passes the resulting path directly to [`crate::run_worker`] instead.
 #[must_use]
-pub fn locate_worker() -> Option<PathBuf> {
+pub fn locate_worker(repo_root: Option<&Path>) -> Option<PathBuf> {
     if let Ok(from_env) = std::env::var(WORKER_ENV_VAR) {
         return Some(PathBuf::from(from_env));
     }
+    if let Some(candidate) = sibling_of_current_exe() {
+        return Some(candidate);
+    }
+    let root = repo_root?;
+    for profile in ["debug", "release"] {
+        let candidate = root.join("target").join(profile).join("codekb-ra-worker");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// The sibling-of-current-exe check described in [`locate_worker`]'s doc
+/// comment (its priority-2 lookup), factored out so that function's control
+/// flow reads as a flat list of fallbacks.
+fn sibling_of_current_exe() -> Option<PathBuf> {
     let current_exe = std::env::current_exe().ok()?;
     let dir = current_exe.parent()?;
     let candidate = dir.join("codekb-ra-worker");
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
-    }
+    candidate.is_file().then_some(candidate)
 }
 
 #[cfg(test)]
@@ -159,11 +179,67 @@ mod tests {
         unsafe {
             std::env::set_var(WORKER_ENV_VAR, "/nonexistent/worker");
         }
-        let found = locate_worker();
+        let found = locate_worker(None);
         // SAFETY: see above.
         unsafe {
             std::env::remove_var(WORKER_ENV_VAR);
         }
         assert_eq!(found, Some(std::path::PathBuf::from("/nonexistent/worker")));
+    }
+
+    /// When the environment variable is unset and there is no
+    /// `codekb-ra-worker` next to the test binary itself (a plain `cargo
+    /// test` run does not produce one; see [`locate_worker`]'s doc comment),
+    /// a `repo_root` whose `target/{debug,release}/` has no worker binary
+    /// either must report `None`, not a false positive.
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test code: std::env::remove_var is unsafe in edition 2024; guarded by env_lock()"
+    )]
+    fn missing_env_and_unbuilt_repo_root_is_none() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: see `env_var_wins_and_is_trusted_verbatim`.
+        unsafe {
+            std::env::remove_var(WORKER_ENV_VAR);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "codekb-extract-rust-locate-worker-test-{}",
+            std::process::id()
+        ));
+        assert_eq!(locate_worker(Some(&dir)), None);
+    }
+
+    /// `repo_root`'s `target/debug/codekb-ra-worker` fallback is used only
+    /// when nothing was found via the environment variable or the
+    /// sibling-of-current-exe check; it must still be found when actually
+    /// present there.
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test code: std::env::remove_var is unsafe in edition 2024; guarded by env_lock()"
+    )]
+    fn repo_root_debug_fallback_is_found_when_present() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: see `env_var_wins_and_is_trusted_verbatim`.
+        unsafe {
+            std::env::remove_var(WORKER_ENV_VAR);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "codekb-extract-rust-locate-worker-repo-root-test-{}",
+            std::process::id()
+        ));
+        let debug_dir = dir.join("target").join("debug");
+        std::fs::create_dir_all(&debug_dir).unwrap();
+        let candidate = debug_dir.join("codekb-ra-worker");
+        std::fs::write(&candidate, b"").unwrap();
+
+        assert_eq!(locate_worker(Some(&dir)), Some(candidate));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

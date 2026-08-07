@@ -377,25 +377,155 @@ impl Store {
             "SELECT subject_id, kind, object_id, build_context_id, evidence_id FROM relations \
              WHERE snapshot_id = ?1 AND subject_id = ?2 ORDER BY kind, object_id, build_context_id",
         )?;
-        let rows = stmt.query_map(params![snapshot_sql, subject_sql], |row| {
+        let rows = stmt.query_map(params![snapshot_sql, subject_sql], read_relation_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(relation_from_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Every symbol stored in `snapshot`, ordered by ID, regardless of
+    /// qualified name.
+    ///
+    /// Unlike [`Store::symbol_by_qualified_name`], this is not scoped to one
+    /// name: it is meant for callers that reconstruct a whole snapshot's
+    /// facts (for example, a golden-fixture harness checking store
+    /// read-back), not for interactive symbol lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed
+    /// into a [`SymbolFact`].
+    pub fn all_symbols(&self, snapshot: SnapshotId) -> Result<Vec<SymbolFact>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT id, stable_schema_version, stable_language, stable_package, \
+             stable_semantic_path, stable_kind, stable_fingerprint, language, kind, \
+             display_name, qualified_name, def_file_id, def_start_line, def_start_col, \
+             def_end_line, def_end_col, build_context_id, visibility, evidence_id \
+             FROM symbols WHERE snapshot_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], read_symbol_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(symbol_from_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Every relation stored in `snapshot`, ordered by
+    /// `(subject, kind, object, build_context)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed
+    /// into a [`RelationFact`].
+    pub fn all_relations(&self, snapshot: SnapshotId) -> Result<Vec<RelationFact>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT subject_id, kind, object_id, build_context_id, evidence_id FROM relations \
+             WHERE snapshot_id = ?1 \
+             ORDER BY subject_id, kind, object_id, build_context_id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], read_relation_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(relation_from_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Every call site stored in `snapshot`, ordered by ID, regardless of
+    /// caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed
+    /// into a [`CallSiteFact`] (including an unrepresentable
+    /// `Resolution`/completeness/failure combination).
+    pub fn all_call_sites(&self, snapshot: SnapshotId) -> Result<Vec<CallSiteFact>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT id, caller_id, span_file_id, span_start_line, span_start_col, \
+             span_end_line, span_end_col, dispatch, declared_target_id, receiver_type_id, \
+             resolution_state, completeness, failure, build_context_id, evidence_id \
+             FROM call_sites WHERE snapshot_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], read_call_site_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(call_site_from_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Every call target stored in `snapshot`, ordered by
+    /// `(call_site, target)`, regardless of which call site it belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed
+    /// into a [`CallTargetFact`].
+    pub fn all_call_targets(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<CallTargetFact>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT call_site_id, target_id, modality, evidence_id FROM call_targets \
+             WHERE snapshot_id = ?1 ORDER BY call_site_id, target_id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (subject_id, kind, object_id, build_context_id, evidence_id) = row?;
-            out.push(RelationFact {
-                subject: sql_to_symbol_id(subject_id)?,
-                kind: enum_from_text(&kind)?,
-                object: sql_to_symbol_id(object_id)?,
-                build_context: sql_to_build_context_id(build_context_id)?,
+            let (call_site_id, target_id, modality, evidence_id) = row?;
+            out.push(CallTargetFact {
+                call_site: sql_to_call_site_id(call_site_id)?,
+                target: sql_to_symbol_id(target_id)?,
+                modality: enum_from_text(&modality)?,
                 evidence: sql_to_evidence_id(evidence_id)?,
             });
+        }
+        Ok(out)
+    }
+
+    /// Every evidence record stored in `snapshot`, ordered by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed
+    /// into an [`Evidence`] record.
+    pub fn all_evidence(&self, snapshot: SnapshotId) -> Result<Vec<Evidence>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT id, \
+             source_file_id, source_start_line, source_start_col, source_end_line, source_end_col, \
+             expansion_file_id, expansion_start_line, expansion_start_col, expansion_end_line, expansion_end_col, \
+             origin, extractor_version, build_context_id, semantic_authority \
+             FROM evidence WHERE snapshot_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], read_evidence_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(evidence_from_row(row?)?);
         }
         Ok(out)
     }
@@ -876,6 +1006,97 @@ fn call_site_from_row(row: CallSiteRow) -> Result<CallSiteFact, StoreError> {
         resolution,
         build_context: sql_to_build_context_id(row.build_context_id)?,
         evidence: sql_to_evidence_id(row.evidence_id)?,
+    })
+}
+
+/// Raw columns of one `relations` row, read before the fallible conversion
+/// into a [`RelationFact`] in [`relation_from_row`].
+type RelationRow = (i64, String, i64, i64, i64);
+
+fn read_relation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelationRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+fn relation_from_row(row: RelationRow) -> Result<RelationFact, StoreError> {
+    let (subject_id, kind, object_id, build_context_id, evidence_id) = row;
+    Ok(RelationFact {
+        subject: sql_to_symbol_id(subject_id)?,
+        kind: enum_from_text(&kind)?,
+        object: sql_to_symbol_id(object_id)?,
+        build_context: sql_to_build_context_id(build_context_id)?,
+        evidence: sql_to_evidence_id(evidence_id)?,
+    })
+}
+
+/// Raw columns of one `evidence` row, read before the fallible conversion
+/// into an [`Evidence`] record in [`evidence_from_row`].
+struct EvidenceRow {
+    id: i64,
+    source_file_id: Option<i64>,
+    source_start_line: Option<i64>,
+    source_start_col: Option<i64>,
+    source_end_line: Option<i64>,
+    source_end_col: Option<i64>,
+    expansion_file_id: Option<i64>,
+    expansion_start_line: Option<i64>,
+    expansion_start_col: Option<i64>,
+    expansion_end_line: Option<i64>,
+    expansion_end_col: Option<i64>,
+    origin: String,
+    extractor_version: String,
+    build_context_id: i64,
+    semantic_authority: String,
+}
+
+fn read_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvidenceRow> {
+    Ok(EvidenceRow {
+        id: row.get(0)?,
+        source_file_id: row.get(1)?,
+        source_start_line: row.get(2)?,
+        source_start_col: row.get(3)?,
+        source_end_line: row.get(4)?,
+        source_end_col: row.get(5)?,
+        expansion_file_id: row.get(6)?,
+        expansion_start_line: row.get(7)?,
+        expansion_start_col: row.get(8)?,
+        expansion_end_line: row.get(9)?,
+        expansion_end_col: row.get(10)?,
+        origin: row.get(11)?,
+        extractor_version: row.get(12)?,
+        build_context_id: row.get(13)?,
+        semantic_authority: row.get(14)?,
+    })
+}
+
+fn evidence_from_row(row: EvidenceRow) -> Result<Evidence, StoreError> {
+    let source_span = sql_to_span_opt(
+        row.source_file_id,
+        row.source_start_line,
+        row.source_start_col,
+        row.source_end_line,
+        row.source_end_col,
+    )?;
+    let expansion_span = sql_to_span_opt(
+        row.expansion_file_id,
+        row.expansion_start_line,
+        row.expansion_start_col,
+        row.expansion_end_line,
+        row.expansion_end_col,
+    )?;
+    Ok(Evidence {
+        id: sql_to_evidence_id(row.id)?,
+        source_span,
+        expansion_span,
+        origin: enum_from_text(&row.origin)?,
+        extractor_version: row.extractor_version,
+        build_context: sql_to_build_context_id(row.build_context_id)?,
+        semantic_authority: enum_from_text(&row.semantic_authority)?,
     })
 }
 

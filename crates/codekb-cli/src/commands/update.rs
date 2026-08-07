@@ -11,14 +11,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use codekb_build_rust::SystemRunner;
+use codekb_build_rust::{RustBuildContext, SystemRunner, TargetKind};
 use codekb_core::{Config, RepoRoot};
 use codekb_extract_cxx::DriverConfig;
+use codekb_extract_rust::{RaWorkerConfig, RustTarget};
 use codekb_schema::{
-    BuildContextId, DiagnosticSeverity, FileId, Language, SnapshotId, SnapshotState,
+    BuildContextId, DiagnosticSeverity, ExtractorDiagnostic, FileId, Language, SnapshotId,
+    SnapshotState,
 };
 use codekb_scip::{FileResolver, ScipImportAbort};
-use codekb_store::{ExtractorRunStatus, Store};
+use codekb_store::{ExtractorRunStatus, FactOffsets, Store};
 use sha2::{Digest, Sha256};
 
 /// Wall-clock budget given to one `codekb-clang-driver` invocation during
@@ -85,6 +87,21 @@ pub struct UpdateSummary {
     /// `[scip]`/build-context discovery itself produced). Extraction is
     /// optional until the driver is packaged with the `codekb` binary.
     pub cxx_extraction_skipped: bool,
+    /// Total number of Rust facts ingested from `codekb-ra-worker` output
+    /// (symbols, relations, and call sites summed across every batch of
+    /// every crate instance; `plan/codekb.md` Phase 4/6).
+    pub rust_facts: usize,
+    /// Number of Rust crate instances whose worker invocation completed a
+    /// protocol session but reported `summary.failed` (that crate instance
+    /// could not be fully extracted). Recorded as coverage, not an update
+    /// failure: see [`extract_rust`]'s doc comment.
+    pub rust_failed_shards: usize,
+    /// True when Rust build contexts were discovered but
+    /// `codekb-ra-worker` could not be located, so no Rust semantic
+    /// extraction ran at all (facts limited to whatever
+    /// `[scip]`/build-context discovery itself produced). Extraction is
+    /// optional until the worker is packaged with the `codekb` binary.
+    pub rust_extraction_skipped: bool,
 }
 
 /// Runs `codekb update --dir <dir>`.
@@ -100,8 +117,15 @@ pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
     let config = Config::load(&repo.config_path())?;
     let store = Store::open(&repo.db_path())?;
     let cxx_driver = locate_cxx_driver(&repo);
+    let ra_worker = locate_ra_worker(&repo, &config);
 
-    let summary = run_update(&repo, &config, &store, cxx_driver.as_ref())?;
+    let summary = run_update(
+        &repo,
+        &config,
+        &store,
+        cxx_driver.as_ref(),
+        ra_worker.as_ref(),
+    )?;
 
     println!("Snapshot {} activated", summary.snapshot.0);
     println!("  C++ build contexts interned: {}", summary.cxx_contexts);
@@ -130,6 +154,16 @@ pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
             );
         }
     }
+    if config.rust.enabled && !summary.rust_skipped_no_manifest {
+        println!("  Rust facts ingested: {}", summary.rust_facts);
+        println!("  Rust failed shards: {}", summary.rust_failed_shards);
+        if summary.rust_extraction_skipped {
+            println!(
+                "  Rust semantic extraction skipped: codekb-ra-worker not found \
+                 (extraction is optional until the worker is packaged)"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -146,6 +180,24 @@ fn locate_cxx_driver(repo: &RepoRoot) -> Option<DriverConfig> {
         binary,
         timeout: CXX_DRIVER_TIMEOUT,
     })
+}
+
+/// Resolves the [`RaWorkerConfig`] `run` passes to [`run_update`], honoring
+/// `$CODEKB_RA_WORKER` or the sibling-of-current-exe/repo-root fallbacks
+/// (via [`codekb_extract_rust::locate_worker`]), with
+/// `config.rust.run_build_scripts` threaded through. `codekb-ra-worker` is
+/// an ordinary workspace binary (unlike `codekb-clang-driver`), so it needs
+/// no timeout override: [`RaWorkerConfig::new`]'s own default already
+/// matches the 300s budget `plan/codekb.md` Phase 4/6 calls for ("larger
+/// than one Clang translation unit's" -- see that constant's doc comment).
+/// Returns `None` when no worker binary can be found, which [`run_update`]
+/// reports as [`UpdateSummary::rust_extraction_skipped`] rather than
+/// failing the update.
+fn locate_ra_worker(repo: &RepoRoot, config: &Config) -> Option<RaWorkerConfig> {
+    let binary = codekb_extract_rust::locate_worker(Some(repo.path()))?;
+    let mut worker_config = RaWorkerConfig::new(binary);
+    worker_config.run_build_scripts = config.rust.run_build_scripts;
+    Some(worker_config)
 }
 
 /// Drives the Phase 1 update transaction against an already-open `store`:
@@ -192,17 +244,20 @@ fn locate_cxx_driver(repo: &RepoRoot) -> Option<DriverConfig> {
 /// C++ driver-level error (it could not be spawned, its output violated the
 /// wire protocol, or it timed out) fails the update the same way; a shard
 /// that merely reports a parse/compile failure does not (see
-/// [`extract_cxx`]).
+/// [`extract_cxx`]). `ra_worker`, when `Some`, is used to run
+/// `codekb-ra-worker` once per discovered Rust build context, with the same
+/// error-vs-failed-shard distinction (see [`extract_rust`]).
 pub fn run_update(
     repo: &RepoRoot,
     config: &Config,
     store: &Store,
     cxx_driver: Option<&DriverConfig>,
+    ra_worker: Option<&RaWorkerConfig>,
 ) -> Result<UpdateSummary, CliError> {
     let snapshot =
         store.create_snapshot(codekb_schema::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"))?;
 
-    match extract_into_snapshot(repo, config, store, snapshot, cxx_driver) {
+    match extract_into_snapshot(repo, config, store, snapshot, cxx_driver, ra_worker) {
         Ok(mut summary) => {
             let removed = store.collect_garbage()?;
             summary.gc_removed = removed.len();
@@ -244,6 +299,7 @@ fn extract_into_snapshot(
     store: &Store,
     snapshot: SnapshotId,
     cxx_driver: Option<&DriverConfig>,
+    ra_worker: Option<&RaWorkerConfig>,
 ) -> Result<UpdateSummary, CliError> {
     store.advance_snapshot(snapshot, SnapshotState::Extracting)?;
 
@@ -261,7 +317,18 @@ fn extract_into_snapshot(
         cxx_facts: 0,
         cxx_failed_shards: 0,
         cxx_extraction_skipped: false,
+        rust_facts: 0,
+        rust_failed_shards: 0,
+        rust_extraction_skipped: false,
     };
+
+    // One running set of per-family id offsets, shared across every batch
+    // ingested into this snapshot regardless of which extractor produced
+    // it: each C++ translation unit and each Rust crate instance is its own
+    // extractor session with its own zero-based id counters (see
+    // `codekb_store::FactOffsets`'s module docs), so every `ingest_batch`
+    // call below goes through `offsets.shift` first.
+    let mut offsets = FactOffsets::default();
 
     if let Some(compile_commands) = &config.cxx.compile_commands {
         extract_cxx(
@@ -270,13 +337,22 @@ fn extract_into_snapshot(
             store,
             snapshot,
             cxx_driver,
+            &mut offsets,
             &mut summary,
         )?;
     }
     if config.rust.enabled {
-        extract_rust(repo, config, store, snapshot, &mut summary)?;
+        extract_rust(
+            repo,
+            config,
+            store,
+            snapshot,
+            ra_worker,
+            &mut offsets,
+            &mut summary,
+        )?;
     }
-    extract_scip(repo, config, store, snapshot, &mut summary)?;
+    extract_scip(repo, config, store, snapshot, &mut offsets, &mut summary)?;
 
     // Normalization and validation have no extractor output to act on yet
     // (plan/codekb.md Phase 1 leaves fact-level extraction to later phases);
@@ -312,6 +388,7 @@ fn extract_cxx(
     store: &Store,
     snapshot: SnapshotId,
     cxx_driver: Option<&DriverConfig>,
+    offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
 ) -> Result<(), CliError> {
     let resolved = resolve_repo_relative(repo, compile_commands, "cxx.compile_commands")?;
@@ -335,57 +412,79 @@ fn extract_cxx(
                 &resolved,
                 &context.main_file,
                 build_context,
-                store,
-                snapshot,
-                summary,
+                &mut IngestSink {
+                    store,
+                    snapshot,
+                    offsets,
+                    summary,
+                },
             )?;
         }
     }
     Ok(())
 }
 
+/// Bundles the per-snapshot state one extractor shard's ingestion updates:
+/// the store to ingest into, which snapshot, the running per-fact-family id
+/// offsets (see [`codekb_store::FactOffsets`]'s module docs), and the
+/// [`UpdateSummary`] counters to update. Exists only to keep
+/// [`extract_cxx_shard`]/[`extract_rust_shard`] under clippy's
+/// too-many-arguments limit; it carries no state of its own beyond what its
+/// caller already owns.
+struct IngestSink<'a> {
+    store: &'a Store,
+    snapshot: SnapshotId,
+    offsets: &'a mut FactOffsets,
+    summary: &'a mut UpdateSummary,
+}
+
 /// Runs `codekb-clang-driver` for `main_file` (part of the `build_context`
 /// interned from `compile_commands`), ingests every fact batch it streams
-/// back, and records the run's outcome. See [`extract_cxx`]'s doc comment
-/// for the driver-error-vs-failed-shard distinction.
+/// back (after shifting its ids past `sink.offsets`, so it cannot collide
+/// with a batch already ingested into `sink.snapshot`), and records the
+/// run's outcome. See [`extract_cxx`]'s doc comment for the
+/// driver-error-vs-failed-shard distinction.
 fn extract_cxx_shard(
     driver: &DriverConfig,
     compile_commands: &Path,
     main_file: &Path,
     build_context: BuildContextId,
-    store: &Store,
-    snapshot: SnapshotId,
-    summary: &mut UpdateSummary,
+    sink: &mut IngestSink<'_>,
 ) -> Result<(), CliError> {
-    let extraction =
+    let mut extraction =
         codekb_extract_cxx::run_driver(driver, compile_commands, main_file, build_context)?;
 
-    for batch in &extraction.batches {
-        let stats = store.ingest_batch(snapshot, batch)?;
+    for batch in &mut extraction.batches {
+        sink.offsets.shift(batch)?;
+        let stats = sink.store.ingest_batch(sink.snapshot, batch)?;
         let batch_facts = stats
             .symbols
             .checked_add(stats.relations)
             .and_then(|total| total.checked_add(stats.call_sites))
             .ok_or(CliError::CountOverflow)?;
-        summary.cxx_facts = summary
+        sink.summary.cxx_facts = sink
+            .summary
             .cxx_facts
             .checked_add(batch_facts)
             .ok_or(CliError::CountOverflow)?;
     }
 
     let status = if extraction.summary.failed {
-        increment(&mut summary.cxx_failed_shards)?;
+        increment(&mut sink.summary.cxx_failed_shards)?;
         ExtractorRunStatus::Failed
     } else {
         ExtractorRunStatus::Succeeded
     };
-    let diagnostics = extraction
-        .summary
-        .failed
-        .then(|| summarize_error_diagnostics(&extraction));
+    let diagnostics = extraction.summary.failed.then(|| {
+        summarize_error_diagnostics(
+            &extraction.diagnostics,
+            extraction.summary.failure_reason.as_deref(),
+            "translation unit failed with no diagnostic detail",
+        )
+    });
 
-    store.record_extractor_run(
-        snapshot,
+    sink.store.record_extractor_run(
+        sink.snapshot,
         Some(build_context),
         &extraction.header.extractor_name,
         &extraction.header.extractor_version,
@@ -396,14 +495,20 @@ fn extract_cxx_shard(
     Ok(())
 }
 
-/// A short, human-readable summary of why a driver shard failed: every
-/// error-severity diagnostic's message, joined; or, if the driver reported
-/// none (a failure with no accompanying diagnostic), its own
-/// `summary.failure_reason`, or a fixed fallback string if that is also
-/// absent. Recorded as [`codekb_store::ExtractorRun::diagnostics`].
-fn summarize_error_diagnostics(extraction: &codekb_extract_cxx::CxxExtraction) -> String {
-    let joined = extraction
-        .diagnostics
+/// A short, human-readable summary of why an extractor shard failed: every
+/// error-severity diagnostic's message, joined; or, if the extractor
+/// reported none (a failure with no accompanying diagnostic), `reason` (its
+/// own `summary.failure_reason`), or `fallback` if that is also absent.
+/// Recorded as [`codekb_store::ExtractorRun::diagnostics`]. Shared between
+/// [`extract_cxx_shard`] and [`extract_rust_shard`], since both extractors'
+/// protocol sessions report failures the same way
+/// ([`codekb_schema::ExtractorDiagnostic`]/[`codekb_schema::ExtractorSummary`]).
+fn summarize_error_diagnostics(
+    diagnostics: &[ExtractorDiagnostic],
+    reason: Option<&str>,
+    fallback: &str,
+) -> String {
+    let joined = diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
         .map(|diagnostic| diagnostic.message.as_str())
@@ -412,20 +517,32 @@ fn summarize_error_diagnostics(extraction: &codekb_extract_cxx::CxxExtraction) -
     if !joined.is_empty() {
         return joined;
     }
-    extraction
-        .summary
-        .failure_reason
-        .clone()
-        .unwrap_or_else(|| "translation unit failed with no diagnostic detail".to_owned())
+    reason.unwrap_or(fallback).to_owned()
 }
 
 /// Probes the Rust toolchain, discovers this workspace's default build
-/// contexts, interns each, and records its crate root's content hash.
+/// contexts, interns each, records its crate root's content hash, and --
+/// when `ra_worker` is `Some` -- runs `codekb-ra-worker` against it and
+/// ingests the resulting facts.
+///
+/// A worker-level error ([`codekb_extract_rust::ExtractRustError`]: the
+/// worker could not be spawned, its output violated the wire protocol, or
+/// it timed out) is propagated with `?`, which fails the whole update the
+/// same way any other extraction failure does. A worker session that
+/// completes but reports `summary.failed` (the crate instance itself could
+/// not be fully extracted) is *not* an error: it is recorded as a
+/// [`codekb_store::ExtractorRunStatus::Failed`] extractor run and counted
+/// in [`UpdateSummary::rust_failed_shards`], and extraction continues with
+/// the next context, so one bad crate instance does not take down an
+/// otherwise-successful update (mirrors [`extract_cxx`]'s treatment of a
+/// failed translation unit).
 fn extract_rust(
     repo: &RepoRoot,
     config: &Config,
     store: &Store,
     snapshot: SnapshotId,
+    ra_worker: Option<&RaWorkerConfig>,
+    offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
 ) -> Result<(), CliError> {
     let workspace_root =
@@ -441,14 +558,107 @@ fn extract_rust(
         config.rust.run_build_scripts,
     )?;
 
+    if ra_worker.is_none() {
+        summary.rust_extraction_skipped = true;
+    }
+
     for context in &contexts {
         let identity_hash = context.identity_hash();
         let payload = context.payload_json()?;
-        store.intern_build_context(snapshot, Language::Rust, &identity_hash, &payload)?;
+        let build_context =
+            store.intern_build_context(snapshot, Language::Rust, &identity_hash, &payload)?;
         increment(&mut summary.rust_contexts)?;
         record_main_file(repo, &context.crate_root, store, snapshot, summary)?;
+
+        if let Some(worker) = ra_worker {
+            extract_rust_shard(
+                worker,
+                &workspace_root,
+                build_context,
+                context,
+                &mut IngestSink {
+                    store,
+                    snapshot,
+                    offsets,
+                    summary,
+                },
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Runs `codekb-ra-worker` for `context` (interned as `build_context`),
+/// ingests every fact batch it streams back (after shifting its ids past
+/// `sink.offsets`, so it cannot collide with a batch already ingested into
+/// `sink.snapshot`), and records the run's outcome. See [`extract_rust`]'s
+/// doc comment for the worker-error-vs-failed-shard distinction.
+fn extract_rust_shard(
+    worker: &RaWorkerConfig,
+    workspace_root: &Path,
+    build_context: BuildContextId,
+    context: &RustBuildContext,
+    sink: &mut IngestSink<'_>,
+) -> Result<(), CliError> {
+    let target = rust_target_for(context);
+    let mut extraction = codekb_extract_rust::run_worker(
+        worker,
+        workspace_root,
+        build_context,
+        &context.package_name,
+        &target,
+    )?;
+
+    for batch in &mut extraction.batches {
+        sink.offsets.shift(batch)?;
+        let stats = sink.store.ingest_batch(sink.snapshot, batch)?;
+        let batch_facts = stats
+            .symbols
+            .checked_add(stats.relations)
+            .and_then(|total| total.checked_add(stats.call_sites))
+            .ok_or(CliError::CountOverflow)?;
+        sink.summary.rust_facts = sink
+            .summary
+            .rust_facts
+            .checked_add(batch_facts)
+            .ok_or(CliError::CountOverflow)?;
+    }
+
+    let status = if extraction.summary.failed {
+        increment(&mut sink.summary.rust_failed_shards)?;
+        ExtractorRunStatus::Failed
+    } else {
+        ExtractorRunStatus::Succeeded
+    };
+    let diagnostics = extraction.summary.failed.then(|| {
+        summarize_error_diagnostics(
+            &extraction.diagnostics,
+            extraction.summary.failure_reason.as_deref(),
+            "crate instance failed with no diagnostic detail",
+        )
+    });
+
+    sink.store.record_extractor_run(
+        sink.snapshot,
+        Some(build_context),
+        &extraction.header.extractor_name,
+        &extraction.header.extractor_version,
+        Some(extraction.header.protocol_version),
+        status,
+        diagnostics.as_deref(),
+    )?;
+    Ok(())
+}
+
+/// Maps a [`RustBuildContext`]'s target kind and name to the
+/// [`RustTarget`] `codekb-ra-worker`'s `--target` argument expects (see
+/// [`RustTarget::to_cli_arg`]).
+fn rust_target_for(context: &RustBuildContext) -> RustTarget {
+    match context.target_kind {
+        TargetKind::Lib => RustTarget::Lib,
+        TargetKind::Bin => RustTarget::Bin(context.target_name.clone()),
+        TargetKind::ProcMacro => RustTarget::ProcMacro,
+    }
 }
 
 /// Loads every configured SCIP index (`config.scip.indexes`), interns one
@@ -465,6 +675,7 @@ fn extract_scip(
     config: &Config,
     store: &Store,
     snapshot: SnapshotId,
+    offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
 ) -> Result<(), CliError> {
     for configured_path in &config.scip.indexes {
@@ -494,7 +705,7 @@ fn extract_scip(
                 store,
                 snapshot,
             };
-            let import = index.import(language, build_context, &mut resolver)?;
+            let mut import = index.import(language, build_context, &mut resolver)?;
 
             if !skipped_documents_recorded {
                 summary.scip_skipped_documents = summary
@@ -504,6 +715,7 @@ fn extract_scip(
                 skipped_documents_recorded = true;
             }
 
+            offsets.shift(&mut import.batch)?;
             let stats = store.ingest_batch(snapshot, &import.batch)?;
             summary.scip_symbols = summary
                 .scip_symbols
@@ -751,7 +963,7 @@ mod tests {
         let config = config_with_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None).unwrap();
 
         assert_eq!(summary.cxx_contexts, 1);
         assert_eq!(summary.rust_contexts, 0);
@@ -775,7 +987,7 @@ mod tests {
         assert!(config.rust.enabled);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None).unwrap();
 
         assert!(summary.rust_skipped_no_manifest);
         assert_eq!(summary.rust_contexts, 0);
@@ -788,14 +1000,14 @@ mod tests {
         let good_config = config_with_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &good_config, &store, None).unwrap();
+        let first = run_update(&repo, &good_config, &store, None, None).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
         bad_config.cxx.compile_commands = Some(PathBuf::from("does/not/exist.json"));
 
         let before = store.list_snapshots().unwrap();
-        let err = run_update(&repo, &bad_config, &store, None).unwrap_err();
+        let err = run_update(&repo, &bad_config, &store, None, None).unwrap_err();
         assert!(matches!(err, CliError::CxxDiscovery(_)));
 
         // Phase 1 acceptance criterion: a failed update leaves the active
@@ -817,7 +1029,7 @@ mod tests {
         config.cxx.compile_commands = Some(PathBuf::from("../outside.json"));
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let err = run_update(&repo, &config, &store, None).unwrap_err();
+        let err = run_update(&repo, &config, &store, None, None).unwrap_err();
         assert!(matches!(
             err,
             CliError::PathEscapesRepo {
@@ -865,7 +1077,7 @@ mod tests {
         let config = config_with_scip_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None).unwrap();
 
         // One File symbol (src/lib.rs, resolved) plus MyStruct.
         assert_eq!(summary.scip_symbols, 2);
@@ -889,14 +1101,14 @@ mod tests {
         let good_config = config_with_scip_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &good_config, &store, None).unwrap();
+        let first = run_update(&repo, &good_config, &store, None, None).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
         bad_config.scip.indexes = vec![PathBuf::from("does/not/exist.scip")];
 
         let before = store.list_snapshots().unwrap();
-        let err = run_update(&repo, &bad_config, &store, None).unwrap_err();
+        let err = run_update(&repo, &bad_config, &store, None, None).unwrap_err();
         assert!(matches!(err, CliError::Scip(_)));
 
         // A missing configured SCIP index is a hard error: it must not
@@ -1040,7 +1252,7 @@ mod tests {
         let config = config_with_member_calls_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver)).unwrap();
+        let summary = run_update(&repo, &config, &store, Some(&driver), None).unwrap();
 
         assert!(!summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_failed_shards, 0);
@@ -1071,7 +1283,7 @@ mod tests {
         let config = config_with_broken_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver)).unwrap();
+        let summary = run_update(&repo, &config, &store, Some(&driver), None).unwrap();
 
         assert!(!summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_failed_shards, 1);
@@ -1100,7 +1312,7 @@ mod tests {
         let config = config_with_member_calls_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None).unwrap();
 
         assert!(summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_facts, 0);
@@ -1111,6 +1323,196 @@ mod tests {
         assert!(
             runs.is_empty(),
             "no extractor run should be recorded when the driver is unavailable"
+        );
+    }
+
+    // --- Rust semantic extraction wiring (plan/codekb.md Phase 4/6) ---
+
+    /// Writes a small vendored Cargo lib project (no dependencies, so
+    /// `cargo metadata` never touches the network) under `repo`, and
+    /// returns a `Config` pointing `rust.workspace_root` at it with C++ and
+    /// SCIP disabled.
+    fn config_with_rust_fixture(repo: &RepoRoot) -> Config {
+        let crate_dir = repo.path().join("rustproj");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"rustproj\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src").join("lib.rs"),
+            "pub fn f() -> i32 { g() }\npub fn g() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection::default(),
+            rust: RustSection {
+                enabled: true,
+                workspace_root: PathBuf::from("rustproj"),
+                run_build_scripts: false,
+            },
+            scip: ScipSection::default(),
+        }
+    }
+
+    /// Invokes `cargo build -p codekb-ra-worker`, panicking if it fails.
+    /// Called through a shared `Once` so concurrently running tests share
+    /// one build rather than racing to build it multiple times. Mirrors
+    /// `build_cxx_driver_once` above; `codekb-ra-worker` is an ordinary
+    /// workspace binary (plain `cargo build`, not
+    /// `tools/build-clang-driver.sh`'s `CMake` invocation).
+    fn build_ra_worker_once(release: bool) {
+        static BUILD_ONCE: std::sync::Once = std::sync::Once::new();
+        BUILD_ONCE.call_once(|| {
+            let mut command = std::process::Command::new("cargo");
+            command.args(["build", "-p", "codekb-ra-worker"]);
+            if release {
+                command.arg("--release");
+            }
+            let status = command.status().unwrap_or_else(|err| {
+                panic!("failed to spawn cargo build -p codekb-ra-worker: {err}")
+            });
+            assert!(
+                status.success(),
+                "cargo build -p codekb-ra-worker exited with {status}"
+            );
+        });
+    }
+
+    /// Serializes tests that touch `CODEKB_RA_WORKER`: `std::env::var` is
+    /// process-global state, so parallel tests mutating it would race
+    /// (mirrors `codekb_extract_rust::config`'s own private `env_lock`,
+    /// which this crate cannot reach into).
+    fn ra_worker_env_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// The `codekb-ra-worker` binary a sibling `cargo build` places next to
+    /// this test binary's own `target/{debug,release}/` directory, building
+    /// it first (via [`build_ra_worker_once`]) if it is not already there.
+    fn built_ra_worker_binary() -> PathBuf {
+        let current_exe = std::env::current_exe().unwrap();
+        let profile_dir = current_exe
+            .parent() // target/{debug,release}/deps
+            .unwrap()
+            .parent() // target/{debug,release}
+            .unwrap()
+            .to_path_buf();
+        let release = profile_dir.file_name().and_then(|name| name.to_str()) == Some("release");
+        let candidate = profile_dir.join("codekb-ra-worker");
+        if !candidate.is_file() {
+            build_ra_worker_once(release);
+        }
+        assert!(
+            candidate.is_file(),
+            "codekb-ra-worker not found at {} after cargo build -p codekb-ra-worker",
+            candidate.display()
+        );
+        candidate
+    }
+
+    /// Resolves an [`RaWorkerConfig`] for the real `codekb-ra-worker`,
+    /// building it first if needed (see [`built_ra_worker_binary`]).
+    ///
+    /// `env!("CARGO_BIN_EXE_codekb-ra-worker")` is not usable here -- that
+    /// macro only resolves binaries within the *same* Cargo package as the
+    /// test, and `codekb-ra-worker` is a separate package (its own
+    /// `tests/integration.rs` uses that macro for itself). Instead this
+    /// computes the sibling-build path directly and confirms
+    /// `codekb_extract_rust::locate_worker` actually finds it there via
+    /// `$CODEKB_RA_WORKER`, mutating the environment only inside
+    /// [`ra_worker_env_lock`]'s guard and only for the duration of that one
+    /// lookup.
+    #[allow(
+        unsafe_code,
+        reason = "test code: std::env::set_var/remove_var are unsafe in edition 2024; \
+                  guarded by ra_worker_env_lock() against concurrent mutation from other tests"
+    )]
+    fn real_ra_worker_config() -> RaWorkerConfig {
+        let candidate = built_ra_worker_binary();
+        let binary = {
+            let _guard = ra_worker_env_lock()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // SAFETY: not FFI; guarded by `ra_worker_env_lock` against
+            // concurrent mutation from other tests in this process.
+            unsafe {
+                std::env::set_var(codekb_extract_rust::WORKER_ENV_VAR, &candidate);
+            }
+            let found = codekb_extract_rust::locate_worker(None);
+            // SAFETY: see above.
+            unsafe {
+                std::env::remove_var(codekb_extract_rust::WORKER_ENV_VAR);
+            }
+            found.unwrap_or_else(|| {
+                panic!(
+                    "locate_worker(None) should find {} via CODEKB_RA_WORKER",
+                    candidate.display()
+                )
+            })
+        };
+        RaWorkerConfig::new(binary)
+    }
+
+    #[test]
+    fn rust_extraction_happy_path_ingests_facts_and_records_a_succeeded_run() {
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-happy-path");
+        let config = config_with_rust_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, None, Some(&worker)).unwrap();
+
+        assert!(!summary.rust_extraction_skipped);
+        assert_eq!(summary.rust_failed_shards, 0);
+        assert!(
+            summary.rust_facts > 0,
+            "rustproj must contribute at least one fact"
+        );
+        assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
+
+        let counts = store.fact_counts(summary.snapshot).unwrap();
+        assert!(counts.symbols > 0);
+
+        let runs = store.extractor_runs(summary.snapshot).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].extractor_name, "codekb-ra-worker");
+        assert_eq!(runs[0].status, ExtractorRunStatus::Succeeded);
+        assert_eq!(
+            runs[0].protocol_version,
+            Some(codekb_schema::PROTOCOL_VERSION)
+        );
+        assert!(runs[0].diagnostics.is_none());
+    }
+
+    #[test]
+    fn rust_extraction_absent_worker_is_skipped_not_fatal() {
+        // No `RaWorkerConfig` is even constructed here: `run_update` takes
+        // `ra_worker: Option<&RaWorkerConfig>` directly, so the
+        // worker-absent path is exercised simply by passing `None` -- no
+        // process environment to fight with (mirrors
+        // `cxx_extraction_absent_driver_is_skipped_not_fatal` above).
+        let repo = temp_repo("rust-worker-absent");
+        let config = config_with_rust_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, None, None).unwrap();
+
+        assert!(summary.rust_extraction_skipped);
+        assert_eq!(summary.rust_facts, 0);
+        assert_eq!(summary.rust_failed_shards, 0);
+        assert_eq!(summary.rust_contexts, 1);
+        assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
+
+        let runs = store.extractor_runs(summary.snapshot).unwrap();
+        assert!(
+            runs.is_empty(),
+            "no extractor run should be recorded when the worker is unavailable"
         );
     }
 }

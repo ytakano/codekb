@@ -38,6 +38,15 @@ pub enum CliError {
     #[error(transparent)]
     RustDiscovery(#[from] codekb_build_rust::RustDiscoveryError),
 
+    /// Running `codekb-ra-worker` failed at the process/protocol level (it
+    /// could not be spawned, its output violated the wire protocol, or it
+    /// timed out). A worker session that completed but reported a crate
+    /// instance's own extraction failure is *not* this variant -- that is
+    /// recorded as a failed extractor run instead (see
+    /// `commands::update::extract_rust`).
+    #[error(transparent)]
+    ExtractRust(#[from] codekb_extract_rust::ExtractRustError),
+
     /// A [`codekb_build_rust::RustBuildContext`] could not be serialized to
     /// its JSON storage payload.
     #[error("failed to serialize a Rust build context: {0}")]

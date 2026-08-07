@@ -16,7 +16,7 @@ use codekb_schema::{
     SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeId, Visibility,
 };
 
-use crate::{ExtractorRunStatus, FactCounts, IngestStats, Store, StoreError};
+use crate::{ExtractorRunStatus, FactCounts, FactOffsets, IngestStats, Store, StoreError};
 
 /// The schema version [`Store::open`] migrates a fresh database to, kept as
 /// an independent oracle here (rather than derived from the migration list)
@@ -811,6 +811,109 @@ fn ingest_batch_round_trips_the_full_fact_set() {
             .call_targets_of(snapshot, CallSiteId(3))
             .expect("targets of unresolved call site"),
         Vec::new()
+    );
+}
+
+/// Regression test for the id-collision bug `FactOffsets` fixes: two
+/// extractor sessions (mirroring, for example, a Rust package's `lib` and
+/// `bin` targets, or two C++ translation units) that each start their own
+/// id counters at zero must both survive ingestion into the same snapshot,
+/// with every cross-reference (relation subject/object, call site
+/// `caller`/`declared_target`, call target `call_site`/`target`) still
+/// pointing at the right fact after shifting.
+#[test]
+fn ingesting_two_overlapping_batches_via_fact_offsets_preserves_both() {
+    let (store, _path) = open_store("fact-offsets-two-batches");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context_a = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context a");
+    let build_context_b = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-b", "{}")
+        .expect("intern build context b");
+
+    // Both sessions independently allocate the same raw ids, exactly like
+    // two real extractor invocations would -- this is the collision the
+    // test regresses against.
+    assert_eq!(
+        full_fact_batch(build_context_a).symbols[0].id,
+        full_fact_batch(build_context_b).symbols[0].id
+    );
+
+    let mut offsets = FactOffsets::default();
+    let mut first = full_fact_batch(build_context_a);
+    offsets.shift(&mut first).expect("shift first batch");
+    store
+        .ingest_batch(snapshot, &first)
+        .expect("ingest first batch");
+
+    let mut second = full_fact_batch(build_context_b);
+    offsets.shift(&mut second).expect("shift second batch");
+    store
+        .ingest_batch(snapshot, &second)
+        .expect("ingest second batch");
+
+    // Shifting must have actually separated the two sessions' ids.
+    assert_ne!(first.symbols[0].id, second.symbols[0].id);
+    assert_ne!(first.call_sites[0].id, second.call_sites[0].id);
+    assert_ne!(first.evidence[0].id, second.evidence[0].id);
+
+    let counts = store.fact_counts(snapshot).expect("fact counts");
+    assert_eq!(counts.symbols, 4);
+    assert_eq!(counts.relations, 4);
+    assert_eq!(counts.call_sites, 6);
+    assert_eq!(counts.call_targets, 6);
+    assert_eq!(counts.evidence, 4);
+
+    let symbols = store.all_symbols(snapshot).expect("all symbols");
+    assert_eq!(symbols.len(), 4);
+    let symbol_ids: std::collections::HashSet<_> = symbols.iter().map(|s| s.id).collect();
+
+    // Every relation's subject and object must resolve to a symbol that was
+    // actually ingested -- proof the rewrite is not merely unique but
+    // internally consistent.
+    let relations = store.all_relations(snapshot).expect("all relations");
+    assert_eq!(relations.len(), 4);
+    for relation in &relations {
+        assert!(symbol_ids.contains(&relation.subject));
+        assert!(symbol_ids.contains(&relation.object));
+    }
+
+    let call_sites = store.all_call_sites(snapshot).expect("all call sites");
+    assert_eq!(call_sites.len(), 6);
+    let call_site_ids: std::collections::HashSet<_> = call_sites.iter().map(|c| c.id).collect();
+    for call_site in &call_sites {
+        assert!(symbol_ids.contains(&call_site.caller));
+        if let Some(declared) = call_site.declared_target {
+            assert!(symbol_ids.contains(&declared));
+        }
+    }
+
+    let call_targets = store.all_call_targets(snapshot).expect("all call targets");
+    assert_eq!(call_targets.len(), 6);
+    for target in &call_targets {
+        assert!(call_site_ids.contains(&target.call_site));
+        assert!(symbol_ids.contains(&target.target));
+    }
+
+    assert_eq!(store.all_evidence(snapshot).expect("all evidence").len(), 4);
+
+    // Both sessions declared a symbol named "app::foo"; per-name lookup
+    // must see both, and the second session's own copy must resolve its
+    // own (now-shifted) call sites, not the first session's.
+    assert_eq!(
+        store
+            .symbol_by_qualified_name(snapshot, "app::foo")
+            .expect("lookup foo")
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .call_sites_by_caller(snapshot, second.symbols[0].id)
+            .expect("call sites of second batch's foo")
+            .len(),
+        2
     );
 }
 

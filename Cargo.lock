@@ -267,6 +267,7 @@ dependencies = [
  "codekb-build-rust",
  "codekb-core",
  "codekb-extract-cxx",
+ "codekb-extract-rust",
  "codekb-fixtures",
  "codekb-schema",
  "codekb-scip",

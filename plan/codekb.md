@@ -67,10 +67,12 @@ Completed:
 
 * Phase 4 (partial): the worker emits full resolution facts — inherent and trait-static method calls resolve exact with declared trait targets and receiver types, trait-object calls emit candidate sets whose completeness follows trait visibility (repository_local for pub traits in lib targets, complete_within_repository otherwise), path/UFCS/closure/function-pointer calls classify per the dispatch table with dlsym provenance degrading to unsupported_dynamic_loading, extern "C" calls carry crosses_ffi_boundary, macro-expanded calls use call-site spans with macro_generated dispatch, plus reexports, implements/overrides (anonymous {impl#N} symbols where fixtures demand), satisfies_bound at observed instantiations, awaits, and unresolved records for unavailable proc-macro expansion and type-inference failures. All 20 Rust fixtures pass the checker verbatim (integration tests, one per fixture); associated functions in traits/impls are uniformly kind "method".
 
+* Phase 4 complete: codekb update runs the ra-worker per Rust crate context (300s timeout, --run-build-scripts per config), ingests batches, and records extractor runs; failed shards stay non-fatal. Fixing this surfaced a latent multi-session ingest bug: every extractor session assigns zero-based fact IDs, so a second TU or crate in the same snapshot collided on primary keys — codekb-store now provides FactOffsets/offset_batch (rewriting every cross-reference: spans' file IDs, evidence, callers, declared targets, receiver types, call targets, relation endpoints) and the CLI shifts every batch through one running offset set shared across both languages. Store gained all_symbols/all_relations/all_call_sites/all_call_targets/all_evidence readers; an end-to-end golden test updates a trait_objects copy (lib+bin, the collision case) and re-validates the expected facts from store read-back. Per-fixture extractor conformance lives in codekb-ra-worker's 20 integration tests.
+
 Next up (in order):
 
-1. Phase 4/6 (remainder): wire Rust extraction into codekb update (worker per crate context, ingest, extractor runs) with a golden harness over the Rust fixture matrix mirroring the C++ one.
-2. Phase 5: normalization (authority precedence, cross-TU dedup, snapshot-local ID renumbering, file-table reconciliation).
+1. Phase 5: normalization — authority precedence (CompilerResolved supersedes SemanticIndexer), cross-TU header-fact convergence, stable-key-based symbol dedup across contexts, file-table reconciliation with the snapshot files table.
+2. Phase 6: quality gates — determinism tests, accuracy metrics over fixtures, release gate wiring in codekb validate.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

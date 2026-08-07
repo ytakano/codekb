@@ -165,7 +165,7 @@ mod tests {
         let repo = temp_repo("with-update");
         let config = Config::load(&repo.config_path()).unwrap();
         let store = Store::open(&repo.db_path()).unwrap();
-        let summary = super::super::update::run_update(&repo, &config, &store, None).unwrap();
+        let summary = super::super::update::run_update(&repo, &config, &store, None, None).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
 
         run(Some(repo.path()), true).unwrap();
