@@ -1,0 +1,11 @@
+[package]
+name = "codekb-extract-cxx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clang-driver lifecycle management and C++ fact ingestion."
+
+[dependencies]
+
+[lints]
+workspace = true

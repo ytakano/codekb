@@ -1,0 +1,11 @@
+[package]
+name = "codekb-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface for the codekb semantic knowledge base."
+
+[dependencies]
+
+[lints]
+workspace = true

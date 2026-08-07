@@ -1,0 +1,11 @@
+[package]
+name = "codekb-logic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ascent-derived semantic relations."
+
+[dependencies]
+
+[lints]
+workspace = true

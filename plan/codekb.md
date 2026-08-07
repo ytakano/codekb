@@ -36,6 +36,22 @@ Project-specific naming conventions and architectural policies are outside the s
 
 ⸻
 
+1a. Current Status
+
+Completed:
+
+* Repository baseline: plan, CLAUDE.md, project agents, hardening skills.
+* Cargo workspace scaffolding per section 6: all 20 Rust member crates exist as stubs, workspace-level hardening lints (zero-warning, no-panic, checked-arithmetic, no `as` casts) are enforced, release builds keep overflow checks, and build, test, clippy `-D warnings`, and rustfmt all pass.
+
+Next up (in order):
+
+1. Phase 0: docs/semantic-model.md and the fixture matrix under fixtures/.
+2. Phase 1: codekb-schema types, codekb-core, codekb-store snapshot lifecycle.
+
+Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
+
+⸻
+
 2. Primary Design Goal
 
 Compiler-derived semantic facts are the foundation of the product.
@@ -301,10 +317,10 @@ codekb-viz	Rust	Visualization API and embedded frontend
 codekb-fixtures	Mixed	Semantic fixtures and golden outputs
 codekb-bench	Rust	Accuracy and performance evaluation
 
-Example workspace definition:
+The workspace (implemented) uses resolver "3" for edition 2024, shares version and edition through [workspace.package], and enforces the rust-hardening lint set through [workspace.lints] with overflow checks enabled in release builds. Every member sets lints.workspace = true.
 
 [workspace]
-resolver = "2"
+resolver = "3"
 exclude = ["fixtures"]
 members = [
     "crates/codekb-cli",

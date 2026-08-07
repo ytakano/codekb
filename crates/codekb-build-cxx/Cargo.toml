@@ -1,0 +1,11 @@
+[package]
+name = "codekb-build-cxx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Compilation-database ingestion and C++ build-context discovery."
+
+[dependencies]
+
+[lints]
+workspace = true

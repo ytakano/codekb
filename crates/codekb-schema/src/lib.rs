@@ -1,0 +1,1 @@
+//! Versioned semantic fact schema.

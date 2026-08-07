@@ -1,0 +1,11 @@
+[package]
+name = "codekb-fixtures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Semantic fixture harness and golden outputs."
+
+[dependencies]
+
+[lints]
+workspace = true

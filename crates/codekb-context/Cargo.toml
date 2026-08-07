@@ -1,0 +1,11 @@
+[package]
+name = "codekb-context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Token-bounded context planning."
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "codekb-ra-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rust-analyzer HIR and semantic extraction worker."
+
+[dependencies]
+
+[lints]
+workspace = true

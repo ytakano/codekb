@@ -1,0 +1,11 @@
+[package]
+name = "codekb-normalize"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Common symbol identity and semantic fact normalization."
+
+[dependencies]
+
+[lints]
+workspace = true

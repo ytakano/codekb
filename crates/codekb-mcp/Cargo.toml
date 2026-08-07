@@ -1,0 +1,11 @@
+[package]
+name = "codekb-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MCP tools and resources."
+
+[dependencies]
+
+[lints]
+workspace = true

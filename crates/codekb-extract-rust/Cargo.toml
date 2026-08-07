@@ -1,0 +1,11 @@
+[package]
+name = "codekb-extract-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rust-analyzer worker lifecycle management."
+
+[dependencies]
+
+[lints]
+workspace = true

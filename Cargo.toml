@@ -1,6 +1,77 @@
-[package]
-name = "codekb"
+[workspace]
+resolver = "3"
+exclude = ["fixtures"]
+members = [
+    "crates/codekb-cli",
+    "crates/codekb-core",
+    "crates/codekb-schema",
+    "crates/codekb-store",
+    "crates/codekb-build-cxx",
+    "crates/codekb-build-rust",
+    "crates/codekb-scip",
+    "crates/codekb-extract-cxx",
+    "crates/codekb-extract-rust",
+    "crates/codekb-ra-worker",
+    "crates/codekb-normalize",
+    "crates/codekb-validate",
+    "crates/codekb-logic",
+    "crates/codekb-graph",
+    "crates/codekb-query",
+    "crates/codekb-context",
+    "crates/codekb-mcp",
+    "crates/codekb-viz",
+    "crates/codekb-fixtures",
+    "crates/codekb-bench",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 
-[dependencies]
+[workspace.lints.rust]
+# Gate 1 — every compiler warning is a hard error.
+warnings = "deny"
+# FFI needs unsafe, so "deny" (NOT "forbid": forbid can't be locally overridden,
+# so it would ban the unsafe FFI blocks you actually need). Each unsafe block
+# then carries a #[allow(unsafe_code)] with a // SAFETY: comment.
+unsafe_code = "deny"
+# Require an explicit `unsafe {}` block inside `unsafe fn` bodies.
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+# --- Gate 3: no hidden panics (all non-test code) ---
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+unwrap_in_result = "deny"
+
+# --- Gate 4: no silently-overflowing arithmetic ---
+arithmetic_side_effects = "deny"
+
+# --- Gate 5: propagate failures unless recovery fulfills the contract ---
+let_underscore_must_use = "deny"
+
+# --- Casts: ban `as`, force TryFrom/From so lossy/wrapping casts can't hide ---
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+cast_lossless = "warn"
+
+# --- Float foot-guns ---
+float_cmp = "deny"
+lossy_float_literal = "deny"
+
+# --- Raise the floor (priority -1 so specific denies above win) ---
+pedantic = { level = "warn", priority = -1 }
+
+# Gate 4 runtime backstop: overflow checks stay on in release so anything the
+# lints cannot see still traps instead of wrapping silently.
+[profile.release]
+overflow-checks = true

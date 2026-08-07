@@ -1,0 +1,1 @@
+//! Typed semantic queries.

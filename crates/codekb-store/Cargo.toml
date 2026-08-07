@@ -1,0 +1,11 @@
+[package]
+name = "codekb-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite snapshot store, migrations, and full-text search."
+
+[dependencies]
+
+[lints]
+workspace = true

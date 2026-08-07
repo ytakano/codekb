@@ -1,0 +1,11 @@
+[package]
+name = "codekb-validate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Semantic consistency and quality validation."
+
+[dependencies]
+
+[lints]
+workspace = true
