@@ -13,10 +13,15 @@
 //! facts through these types, so a breaking change here is a breaking change to
 //! the whole pipeline; bump [`SCHEMA_VERSION`] when the wire representation of a
 //! fact changes incompatibly.
+//!
+//! The protocol module builds the versioned, length-prefixed wire format
+//! extractors use to stream these facts to the core process
+//! ([`ExtractorMessage`], [`ExtractorSession`], [`ExtractorWriter`]).
 
 mod enums;
 mod facts;
 mod ids;
+mod protocol;
 
 pub use enums::{
     CandidateCompleteness, DispatchKind, EdgeModality, FactOrigin, Language, RelationKind,
@@ -28,6 +33,11 @@ pub use facts::{
     StableSymbolKey, SymbolFact,
 };
 pub use ids::{BuildContextId, CallSiteId, EvidenceId, FileId, SnapshotId, SymbolId, TypeId};
+pub use protocol::{
+    DiagnosticSeverity, ExtractorCapability, ExtractorDiagnostic, ExtractorMessage,
+    ExtractorOutputHeader, ExtractorSession, ExtractorSummary, ExtractorWriter, FactBatch,
+    MAX_FRAME_LEN, PROTOCOL_VERSION, ProtocolError, SessionEvent, read_frame, write_frame,
+};
 
 /// The current version of the semantic fact schema.
 ///
