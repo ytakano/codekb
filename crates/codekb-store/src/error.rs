@@ -73,6 +73,22 @@ pub enum StoreError {
         state: SnapshotState,
     },
 
+    /// `snapshot` was not `Normalizing`, so [`crate::Store::write_normalization`]
+    /// refuses to write its output.
+    ///
+    /// Deliberately stricter than [`StoreError::FrozenSnapshot`]:
+    /// `Creating`, `Extracting`, and `Validating` are also mutable states,
+    /// but normalization output belongs only to the `Normalizing` step of
+    /// the pipeline (plan/codekb.md Phase 5), so writing it from any other
+    /// state -- mutable or not -- is rejected.
+    #[error("snapshot {snapshot:?} is not in the Normalizing state (state: {state:?})")]
+    NotNormalizing {
+        /// Snapshot the caller tried to write normalization output to.
+        snapshot: SnapshotId,
+        /// State the snapshot was actually in.
+        state: SnapshotState,
+    },
+
     /// A build context with this `identity_hash` was already interned in
     /// this snapshot with a different payload.
     #[error(

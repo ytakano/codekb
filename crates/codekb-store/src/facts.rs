@@ -47,8 +47,8 @@
 
 use codekb_schema::{
     CallSiteFact, CallSiteId, CallTargetFact, Evidence, EvidenceId, FactBatch, FileId,
-    RelationFact, Resolution, ResolutionFailure, SnapshotId, SourceSpan, StableSymbolKey,
-    SymbolFact, SymbolId, TypeId,
+    RelationFact, Resolution, ResolutionFailure, SemanticAuthority, SnapshotId, SourceSpan,
+    StableSymbolKey, SymbolFact, SymbolId, TypeId,
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -529,6 +529,47 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// Every symbol stored in `snapshot`, paired with the
+    /// [`SemanticAuthority`] recorded on its evidence, ordered by symbol ID.
+    ///
+    /// A [`SymbolFact`] carries only an [`EvidenceId`]; Phase 5
+    /// normalization (`codekb-normalize`) needs each symbol's authority to
+    /// pick a stable-key group's canonical representative
+    /// (docs/semantic-model.md section 8), so this joins through to
+    /// `evidence.semantic_authority` here instead of making every caller of
+    /// [`Store::all_symbols`] do it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed.
+    pub fn symbols_with_authority(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<(SymbolFact, SemanticAuthority)>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT s.id, s.stable_schema_version, s.stable_language, s.stable_package, \
+             s.stable_semantic_path, s.stable_kind, s.stable_fingerprint, s.language, s.kind, \
+             s.display_name, s.qualified_name, s.def_file_id, s.def_start_line, s.def_start_col, \
+             s.def_end_line, s.def_end_col, s.build_context_id, s.visibility, s.evidence_id, \
+             e.semantic_authority \
+             FROM symbols s JOIN evidence e \
+               ON e.snapshot_id = s.snapshot_id AND e.id = s.evidence_id \
+             WHERE s.snapshot_id = ?1 ORDER BY s.id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            Ok((read_symbol_row(row)?, row.get::<_, String>(19)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (symbol_row, authority) = row?;
+            out.push((symbol_from_row(symbol_row)?, enum_from_text(&authority)?));
+        }
+        Ok(out)
+    }
 }
 
 fn count_rows(
@@ -548,7 +589,7 @@ fn count_rows(
 /// Runs `result` and maps a primary-key (or other uniqueness) constraint
 /// violation to [`StoreError::DuplicateFact`] naming `table`; any other
 /// `rusqlite` error is passed through unchanged.
-fn map_duplicate(
+pub(crate) fn map_duplicate(
     result: rusqlite::Result<usize>,
     table: &'static str,
     snapshot: SnapshotId,
@@ -1169,7 +1210,7 @@ fn sql_to_span_opt(
 /// Serializes a fact enum whose `serde` representation is always a bare
 /// `snake_case` string (see the module docs) to the `TEXT` stored in a fact
 /// table column.
-fn enum_to_text<T: Serialize>(value: &T) -> Result<String, StoreError> {
+pub(crate) fn enum_to_text<T: Serialize>(value: &T) -> Result<String, StoreError> {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(text)) => Ok(text),
         Ok(other) => Err(StoreError::Corruption(format!(
@@ -1185,20 +1226,20 @@ fn enum_to_text<T: Serialize>(value: &T) -> Result<String, StoreError> {
 /// [`StoreError::Corruption`] rather than a panic, so a hand-edited or
 /// otherwise corrupted database row is reported instead of crashing the
 /// read.
-fn enum_from_text<T: DeserializeOwned>(text: &str) -> Result<T, StoreError> {
+pub(crate) fn enum_from_text<T: DeserializeOwned>(text: &str) -> Result<T, StoreError> {
     serde_json::from_value(serde_json::Value::String(text.to_owned()))
         .map_err(|_| StoreError::Corruption(format!("unrecognized enum value {text:?}")))
 }
 
-fn file_id_to_sql(id: FileId) -> i64 {
+pub(crate) fn file_id_to_sql(id: FileId) -> i64 {
     i64::from(id.0)
 }
 
-fn symbol_id_to_sql(id: SymbolId) -> i64 {
+pub(crate) fn symbol_id_to_sql(id: SymbolId) -> i64 {
     i64::from(id.0)
 }
 
-fn sql_to_symbol_id(value: i64) -> Result<SymbolId, StoreError> {
+pub(crate) fn sql_to_symbol_id(value: i64) -> Result<SymbolId, StoreError> {
     i64_to_u32(value).map(SymbolId)
 }
 

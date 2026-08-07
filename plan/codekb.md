@@ -69,10 +69,12 @@ Completed:
 
 * Phase 4 complete: codekb update runs the ra-worker per Rust crate context (300s timeout, --run-build-scripts per config), ingests batches, and records extractor runs; failed shards stay non-fatal. Fixing this surfaced a latent multi-session ingest bug: every extractor session assigns zero-based fact IDs, so a second TU or crate in the same snapshot collided on primary keys — codekb-store now provides FactOffsets/offset_batch (rewriting every cross-reference: spans' file IDs, evidence, callers, declared targets, receiver types, call targets, relation endpoints) and the CLI shifts every batch through one running offset set shared across both languages. Store gained all_symbols/all_relations/all_call_sites/all_call_targets/all_evidence readers; an end-to-end golden test updates a trait_objects copy (lib+bin, the collision case) and re-validates the expected facts from store read-back. Per-fixture extractor conformance lives in codekb-ra-worker's 20 integration tests.
 
+* Phase 5 (core) complete: codekb-normalize builds the snapshot-wide identity overlay during update's Normalizing stage — symbols group by full stable key across build contexts, the canonical representative is chosen deterministically by authority (CompilerResolved > SemanticIndexer > Derived > Observed > SyntaxFallback), definition presence, then lowest ID, with a corroborated-by-lower-authority marker; dense norm IDs are assigned in sorted key order; fact_files reconcile against the discovery files table by exact path. Per-context facts are never rewritten (semantic-model 3.1: cross-context merging stays explicit at query time); physical dropping of superseded lower-authority duplicate relations is deferred until the query layer demonstrates the need. Store migration 5 adds norm_symbols/norm_symbol_map/norm_files with a Normalizing-state write guard and read-back APIs; update prints normalization stats and fails on normalization errors.
+
 Next up (in order):
 
-1. Phase 5: normalization — authority precedence (CompilerResolved supersedes SemanticIndexer), cross-TU header-fact convergence, stable-key-based symbol dedup across contexts, file-table reconciliation with the snapshot files table.
-2. Phase 6: quality gates — determinism tests, accuracy metrics over fixtures, release gate wiring in codekb validate.
+1. Phase 6: quality gates — codekb validate --semantic (evidence/build-context invariants, resolution consistency, unresolved reasons present), full-rebuild determinism test, accuracy metrics over the fixture matrices.
+2. Phase 7: codekb-graph — forward/reverse call indexes over norm identities, exact-only and exact-plus-candidate graphs, bounded path search with witnesses and unresolved-frontier collection.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

@@ -52,6 +52,11 @@ pub enum CliError {
     #[error("failed to serialize a Rust build context: {0}")]
     RustContextPayload(#[from] serde_json::Error),
 
+    /// Phase 5 normalization failed (reading session facts, or writing
+    /// normalization output, from `codekb-normalize::normalize_snapshot`).
+    #[error(transparent)]
+    Normalize(#[from] codekb_normalize::NormalizeError),
+
     /// Loading a configured SCIP index or importing its facts failed.
     #[error(transparent)]
     Scip(#[from] codekb_scip::ScipError),

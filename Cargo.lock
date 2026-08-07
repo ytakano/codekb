@@ -269,6 +269,7 @@ dependencies = [
  "codekb-extract-cxx",
  "codekb-extract-rust",
  "codekb-fixtures",
+ "codekb-normalize",
  "codekb-schema",
  "codekb-scip",
  "codekb-store",
@@ -337,6 +338,11 @@ version = "0.1.0"
 [[package]]
 name = "codekb-normalize"
 version = "0.1.0"
+dependencies = [
+ "codekb-schema",
+ "codekb-store",
+ "thiserror 2.0.19",
+]
 
 [[package]]
 name = "codekb-query"

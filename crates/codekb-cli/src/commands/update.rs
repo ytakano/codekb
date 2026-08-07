@@ -102,6 +102,27 @@ pub struct UpdateSummary {
     /// `[scip]`/build-context discovery itself produced). Extraction is
     /// optional until the worker is packaged with the `codekb` binary.
     pub rust_extraction_skipped: bool,
+    /// Number of session-local symbols Phase 5 normalization read from the
+    /// snapshot's fact tables, before grouping
+    /// (`codekb_normalize::NormalizeStats::session_symbols`;
+    /// `plan/codekb.md` Phase 5).
+    pub norm_session_symbols: usize,
+    /// Number of normalized (stable-key) symbol identities normalization
+    /// wrote.
+    pub norm_symbols: usize,
+    /// Number of normalized identities backed by more than one session
+    /// symbol -- the same stable key observed from more than one build
+    /// context or extractor.
+    pub norm_cross_context_groups: usize,
+    /// Number of normalized identities whose group contained a member with
+    /// strictly lower semantic authority than the chosen canonical
+    /// representative.
+    pub norm_corroborated: usize,
+    /// Number of extractor-local files matched to the snapshot's
+    /// discovery-time file table by exact relative-path equality.
+    pub norm_files_matched: usize,
+    /// Number of extractor-local files that could not be matched.
+    pub norm_files_unmatched: usize,
 }
 
 /// Runs `codekb update --dir <dir>`.
@@ -164,6 +185,15 @@ pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
             );
         }
     }
+    println!(
+        "  Normalized: {} session symbols -> {} identities, {} cross-context, \
+         files matched {}/{}",
+        summary.norm_session_symbols,
+        summary.norm_symbols,
+        summary.norm_cross_context_groups,
+        summary.norm_files_matched,
+        summary.norm_files_unmatched
+    );
     Ok(())
 }
 
@@ -320,6 +350,12 @@ fn extract_into_snapshot(
         rust_facts: 0,
         rust_failed_shards: 0,
         rust_extraction_skipped: false,
+        norm_session_symbols: 0,
+        norm_symbols: 0,
+        norm_cross_context_groups: 0,
+        norm_corroborated: 0,
+        norm_files_matched: 0,
+        norm_files_unmatched: 0,
     };
 
     // One running set of per-family id offsets, shared across every batch
@@ -354,10 +390,25 @@ fn extract_into_snapshot(
     }
     extract_scip(repo, config, store, snapshot, &mut offsets, &mut summary)?;
 
-    // Normalization and validation have no extractor output to act on yet
-    // (plan/codekb.md Phase 1 leaves fact-level extraction to later phases);
-    // advancing through both states records that the snapshot passed them.
+    // Phase 5 normalization: build the snapshot-wide symbol identity
+    // overlay (stable-key grouping, authority precedence, file-table
+    // reconciliation) over every fact ingested above. A normalization
+    // failure propagates with `?` and fails the update the same way any
+    // other extraction failure does -- the new snapshot is demoted, the
+    // previously active one is untouched (see this function's "Failure
+    // semantics" doc comment).
     store.advance_snapshot(snapshot, SnapshotState::Normalizing)?;
+    let norm_stats = codekb_normalize::normalize_snapshot(store, snapshot)?;
+    summary.norm_session_symbols = norm_stats.session_symbols;
+    summary.norm_symbols = norm_stats.norm_symbols;
+    summary.norm_cross_context_groups = norm_stats.cross_context_groups;
+    summary.norm_corroborated = norm_stats.corroborated;
+    summary.norm_files_matched = norm_stats.files_matched;
+    summary.norm_files_unmatched = norm_stats.files_unmatched;
+
+    // Validation has no extractor output of its own to act on yet
+    // (plan/codekb.md Phase 6 is not implemented); advancing through it
+    // records that the snapshot passed this step.
     store.advance_snapshot(snapshot, SnapshotState::Validating)?;
     store.advance_snapshot(snapshot, SnapshotState::Ready)?;
     store.activate_snapshot(snapshot)?;
@@ -1274,6 +1325,39 @@ mod tests {
             Some(codekb_schema::PROTOCOL_VERSION)
         );
         assert!(runs[0].diagnostics.is_none());
+
+        // Phase 5 normalization ran inside `update`: every session symbol
+        // this one-TU snapshot ingested must have been grouped (no
+        // duplicate stable keys within a single translation unit, so norm
+        // symbol count equals session symbol count) and mapped to a norm
+        // id, and the driver's own `fact_files` table must have been fully
+        // accounted for by file reconciliation.
+        assert_eq!(summary.norm_session_symbols, counts.symbols);
+        assert_eq!(summary.norm_symbols, counts.symbols);
+        assert_eq!(summary.norm_cross_context_groups, 0);
+        assert_eq!(summary.norm_corroborated, 0);
+        let fact_file_count = store.fact_files(summary.snapshot).unwrap().len();
+        assert_eq!(
+            summary
+                .norm_files_matched
+                .checked_add(summary.norm_files_unmatched)
+                .unwrap(),
+            fact_file_count
+        );
+
+        let norm_symbols = store.norm_symbols(summary.snapshot).unwrap();
+        assert_eq!(norm_symbols.len(), summary.norm_symbols);
+        for symbol in store.all_symbols(summary.snapshot).unwrap() {
+            let norm_id = store.norm_id_of(summary.snapshot, symbol.id).unwrap();
+            assert!(
+                norm_id.is_some(),
+                "every session symbol must be mapped to a norm id: {symbol:?}"
+            );
+            let members = store
+                .session_symbols_of(summary.snapshot, norm_id.unwrap())
+                .unwrap();
+            assert!(members.contains(&symbol.id));
+        }
     }
 
     #[test]

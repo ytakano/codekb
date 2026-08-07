@@ -16,14 +16,16 @@ use codekb_schema::{
     SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeId, Visibility,
 };
 
-use crate::{ExtractorRunStatus, FactCounts, FactOffsets, IngestStats, Store, StoreError};
+use crate::{
+    ExtractorRunStatus, FactCounts, FactOffsets, IngestStats, NormSymbol, Store, StoreError,
+};
 
 /// The schema version [`Store::open`] migrates a fresh database to, kept as
 /// an independent oracle here (rather than derived from the migration list)
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 4;
+const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -1088,4 +1090,157 @@ fn collect_garbage_cascades_fact_tables_and_fact_counts_reports_not_found() {
         .fact_counts(snapshot)
         .expect_err("fact_counts on a collected snapshot must fail");
     assert!(matches!(err, StoreError::SnapshotNotFound(id) if id == snapshot));
+}
+
+// --- Phase 5 normalization tables (plan/codekb.md Phase 5) ---
+//
+// The grouping/canonical-selection *logic* is `codekb-normalize`'s to test;
+// these tests only cover the store-level contract `codekb-normalize`
+// depends on: the write is rejected outside `Normalizing`, round-trips
+// through the read-back APIs, and the reader that joins symbols to their
+// evidence authority.
+
+#[test]
+fn write_normalization_requires_normalizing_state() {
+    let (store, _path) = open_store("norm-wrong-state");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+
+    let err = store
+        .write_normalization(snapshot, &[], &[], &[])
+        .expect_err("write_normalization must reject a non-Normalizing snapshot");
+    match err {
+        StoreError::NotNormalizing {
+            snapshot: id,
+            state,
+        } => {
+            assert_eq!(id, snapshot);
+            assert_eq!(state, SnapshotState::Extracting);
+        }
+        other => panic!("expected NotNormalizing, got {other:?}"),
+    }
+}
+
+#[test]
+fn norm_tables_round_trip_through_store_read_back_apis() {
+    let (store, _path) = open_store("norm-round-trip");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    let batch = full_fact_batch(build_context);
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    let matched_file = store
+        .record_file(snapshot, "src/app.cpp", "hash1")
+        .expect("record file");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    let canonical = batch.symbols.first().expect("full_fact_batch has symbols");
+    let other = batch.symbols.get(1).expect("full_fact_batch has 2 symbols");
+    let norm_row = NormSymbol {
+        id: 0,
+        stable_key: canonical.stable_key.clone(),
+        display_name: canonical.display_name.clone(),
+        qualified_name: canonical.qualified_name.clone(),
+        kind: canonical.kind,
+        canonical_symbol_id: canonical.id,
+        authority: SemanticAuthority::CompilerResolved,
+        representative_count: 2,
+        corroborated_by_lower_authority: false,
+    };
+    store
+        .write_normalization(
+            snapshot,
+            std::slice::from_ref(&norm_row),
+            &[(canonical.id, 0), (other.id, 0)],
+            &[(FileId(0), Some(matched_file)), (FileId(1), None)],
+        )
+        .expect("write normalization");
+
+    assert_eq!(
+        store.norm_symbols(snapshot).expect("norm_symbols"),
+        vec![norm_row.clone()]
+    );
+    assert_eq!(
+        store
+            .norm_id_of(snapshot, canonical.id)
+            .expect("norm_id_of"),
+        Some(0)
+    );
+    assert_eq!(
+        store
+            .norm_id_of(snapshot, SymbolId(999))
+            .expect("norm_id_of unmapped"),
+        None
+    );
+    assert_eq!(
+        store
+            .session_symbols_of(snapshot, 0)
+            .expect("session_symbols_of"),
+        vec![canonical.id, other.id]
+    );
+    assert_eq!(
+        store.norm_files(snapshot).expect("norm_files"),
+        vec![(FileId(0), Some(matched_file)), (FileId(1), None)]
+    );
+
+    // Re-running the write into the same snapshot conflicts with the
+    // existing primary key: `write_normalization` never silently overwrites
+    // a prior run's output.
+    let err = store
+        .write_normalization(snapshot, std::slice::from_ref(&norm_row), &[], &[])
+        .expect_err("a repeat write_normalization call must be rejected");
+    assert!(matches!(err, StoreError::DuplicateFact { .. }));
+}
+
+#[test]
+fn symbols_with_authority_joins_evidence_semantic_authority() {
+    let (store, _path) = open_store("norm-symbols-with-authority");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    let batch = full_fact_batch(build_context);
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+    let symbols = store
+        .symbols_with_authority(snapshot)
+        .expect("symbols_with_authority");
+    assert_eq!(symbols.len(), batch.symbols.len());
+    for (symbol, authority) in &symbols {
+        assert_eq!(*authority, SemanticAuthority::CompilerResolved);
+        assert!(
+            batch
+                .symbols
+                .iter()
+                .any(|expected| expected.id == symbol.id)
+        );
+    }
+}
+
+#[test]
+fn files_reader_lists_recorded_files() {
+    let (store, _path) = open_store("norm-files-reader");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let file_id = store
+        .record_file(snapshot, "src/lib.rs", "hash1")
+        .expect("record file");
+
+    assert_eq!(
+        store.files(snapshot).expect("files"),
+        vec![(file_id, "src/lib.rs".to_owned())]
+    );
 }

@@ -24,12 +24,18 @@
 //! * [`FactOffsets`]/[`offset_batch`], for callers that ingest more than one
 //!   extractor session's batches into the same snapshot and must keep their
 //!   independently-numbered ids from colliding (see the `offsets` module
-//!   docs).
+//!   docs);
+//! * the Phase 5 normalization identity overlay
+//!   ([`Store::write_normalization`], [`Store::norm_symbols`],
+//!   [`Store::norm_id_of`], [`Store::session_symbols_of`],
+//!   [`Store::norm_files`]; see the `norm` module docs) -- the SQL side of
+//!   `codekb-normalize`'s `normalize_snapshot`.
 
 mod contexts;
 mod error;
 mod facts;
 mod migrations;
+mod norm;
 mod offsets;
 mod store;
 
@@ -39,5 +45,6 @@ mod tests;
 pub use contexts::{ExtractorRun, ExtractorRunStatus};
 pub use error::StoreError;
 pub use facts::{FactCounts, IngestStats};
+pub use norm::NormSymbol;
 pub use offsets::{FactOffsets, offset_batch};
 pub use store::{SnapshotMeta, Store};

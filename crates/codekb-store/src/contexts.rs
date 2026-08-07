@@ -316,6 +316,35 @@ impl Store {
         Ok(out)
     }
 
+    /// List every file recorded in `snapshot`'s discovery-time `files`
+    /// table (populated by [`Store::record_file`]), as `(id, path)` pairs
+    /// ordered by ID.
+    ///
+    /// Distinct from [`crate::Store::fact_files`], which reads the
+    /// *extractor* session's own file table (`fact_files`) instead: Phase 5
+    /// normalization (`codekb-normalize`) reconciles the two by path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored file ID does not fit its
+    /// storage width.
+    pub fn files(&self, snapshot: SnapshotId) -> Result<Vec<(FileId, String)>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt =
+            guard.prepare("SELECT id, path FROM files WHERE snapshot_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, path) = row?;
+            out.push((sql_to_file_id(id)?, path));
+        }
+        Ok(out)
+    }
+
     /// List every extractor run recorded in `snapshot`, ordered by ID.
     ///
     /// # Errors

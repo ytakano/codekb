@@ -196,8 +196,70 @@ CREATE TABLE fact_types (
 );
 ";
 
+/// Migration 5 (plan/codekb.md Phase 5): the normalization identity overlay
+/// -- `norm_symbols` (one row per stable-key group, naming its canonical
+/// representative), `norm_symbol_map` (session symbol id -> norm id), and
+/// `norm_files` (extractor-local `fact_files` id -> reconciled snapshot
+/// `files` id, or `NULL` when unmatched). Populated by `codekb-normalize`'s
+/// `normalize_snapshot` via `Store::write_normalization`; read back through
+/// `Store::norm_symbols`/`norm_id_of`/`session_symbols_of`/`norm_files`.
+///
+/// These tables are an identity overlay only: normalization never deletes
+/// or rewrites a `symbols`/`relations`/`call_sites` row (see the
+/// `codekb-normalize` crate docs), so this migration adds tables without
+/// touching any from migration 2.
+///
+/// `norm_symbols`'s `UNIQUE (snapshot_id, stable_language, stable_package,
+/// stable_semantic_path, stable_kind, stable_fingerprint)` constraint
+/// mirrors `StableSymbolKey`'s field set exactly (`stable_schema_version` is
+/// intentionally excluded from the constraint, matching the plan: a schema
+/// migration bump is not expected to coexist with an unmigrated key in the
+/// same snapshot).
+const MIGRATION_5: &str = r"
+CREATE TABLE norm_symbols (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    stable_schema_version INTEGER NOT NULL,
+    stable_language TEXT NOT NULL,
+    stable_package TEXT NOT NULL,
+    stable_semantic_path TEXT NOT NULL,
+    stable_kind TEXT NOT NULL,
+    stable_fingerprint TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    canonical_symbol_id INTEGER NOT NULL,
+    authority TEXT NOT NULL,
+    representative_count INTEGER NOT NULL,
+    corroborated_by_lower_authority INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, id),
+    UNIQUE (snapshot_id, stable_language, stable_package, stable_semantic_path, stable_kind, stable_fingerprint)
+);
+CREATE TABLE norm_symbol_map (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    symbol_id INTEGER NOT NULL,
+    norm_id INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, symbol_id)
+);
+CREATE INDEX idx_norm_symbols_path ON norm_symbols(snapshot_id, stable_semantic_path);
+CREATE INDEX idx_norm_symbols_qualified ON norm_symbols(snapshot_id, qualified_name);
+CREATE INDEX idx_norm_symbol_map_norm ON norm_symbol_map(snapshot_id, norm_id);
+CREATE TABLE norm_files (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    fact_file_id INTEGER NOT NULL,
+    file_id INTEGER,
+    PRIMARY KEY (snapshot_id, fact_file_id)
+);
+";
+
 /// SQL executed by each migration step, in order.
-const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
+const MIGRATIONS: &[&str] = &[
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+];
 
 /// Run every migration needed to bring `conn` up to the current schema
 /// version.
