@@ -400,6 +400,7 @@ fn hand_assembled_foreign_encoded_session_decodes_fully() {
     assert_eq!(header, &sample_header());
 
     let expected_batch = FactBatch {
+        files: Vec::new(),
         symbols: vec![symbol],
         relations: vec![],
         call_sites: vec![],

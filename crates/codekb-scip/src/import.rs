@@ -642,6 +642,7 @@ fn import_documents(
     Ok(ScipImport {
         language,
         batch: FactBatch {
+            files: Vec::new(),
             symbols,
             relations,
             call_sites: Vec::new(),

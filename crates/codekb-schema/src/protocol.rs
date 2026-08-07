@@ -188,11 +188,27 @@ pub enum ExtractorMessage {
 /// contributed no new facts); [`FactBatch`] places no minimum on its fields.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FactBatch {
+    /// The extractor's file table: every [`crate::FileId`] used by a span in
+    /// this batch (or an earlier batch of the same session) must have been
+    /// declared here. IDs are extractor-assigned and session-local;
+    /// normalization reconciles them with the snapshot file table.
+    #[serde(default)]
+    pub files: Vec<FileFact>,
     pub symbols: Vec<SymbolFact>,
     pub relations: Vec<RelationFact>,
     pub call_sites: Vec<CallSiteFact>,
     pub call_targets: Vec<CallTargetFact>,
     pub evidence: Vec<Evidence>,
+}
+
+/// One entry of an extractor's session-local file table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileFact {
+    /// Extractor-assigned, session-local file ID referenced by spans.
+    pub id: crate::FileId,
+    /// Path relative to the repository root (or absolute when the file lies
+    /// outside it, e.g. a system header).
+    pub relative_path: String,
 }
 
 /// The severity of an [`ExtractorDiagnostic`].
@@ -644,6 +660,7 @@ mod tests {
 
     fn sample_fact_batch() -> FactBatch {
         FactBatch {
+            files: Vec::new(),
             symbols: vec![SymbolFact {
                 id: SymbolId(1),
                 stable_key: sample_key(),
@@ -694,6 +711,7 @@ mod tests {
 
     fn empty_fact_batch() -> FactBatch {
         FactBatch {
+            files: Vec::new(),
             symbols: vec![],
             relations: vec![],
             call_sites: vec![],

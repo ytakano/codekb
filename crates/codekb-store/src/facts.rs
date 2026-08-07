@@ -64,6 +64,8 @@ use crate::store::{
 /// Counts of rows written by one [`Store::ingest_batch`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IngestStats {
+    /// Number of file-table entries inserted.
+    pub files: usize,
     /// Number of symbols inserted.
     pub symbols: usize,
     /// Number of relations inserted.
@@ -80,6 +82,8 @@ pub struct IngestStats {
 /// [`Store::fact_counts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FactCounts {
+    /// Number of extractor file-table entries stored.
+    pub files: usize,
     /// Number of symbols stored.
     pub symbols: usize,
     /// Number of relations stored.
@@ -116,6 +120,9 @@ impl Store {
         ensure_mutable(&tx, snapshot)?;
         let snapshot_sql = snapshot_id_to_sql(snapshot)?;
 
+        for file in &batch.files {
+            insert_fact_file(&tx, snapshot_sql, snapshot, file)?;
+        }
         for evidence in &batch.evidence {
             insert_evidence(&tx, snapshot_sql, snapshot, evidence)?;
         }
@@ -134,6 +141,7 @@ impl Store {
 
         tx.commit()?;
         Ok(IngestStats {
+            files: batch.files.len(),
             symbols: batch.symbols.len(),
             relations: batch.relations.len(),
             call_sites: batch.call_sites.len(),
@@ -154,12 +162,44 @@ impl Store {
         snapshot_state_conn(&guard, snapshot)?;
         let snapshot_sql = snapshot_id_to_sql(snapshot)?;
         Ok(FactCounts {
+            files: count_rows(&guard, "fact_files", snapshot_sql)?,
             symbols: count_rows(&guard, "symbols", snapshot_sql)?,
             relations: count_rows(&guard, "relations", snapshot_sql)?,
             call_sites: count_rows(&guard, "call_sites", snapshot_sql)?,
             call_targets: count_rows(&guard, "call_targets", snapshot_sql)?,
             evidence: count_rows(&guard, "evidence", snapshot_sql)?,
         })
+    }
+
+    /// The extractor file table of `snapshot`, ordered by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::SnapshotNotFound`] if `snapshot` does not exist.
+    pub fn fact_files(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<codekb_schema::FileFact>, StoreError> {
+        let guard = self.lock()?;
+        snapshot_state_conn(&guard, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT id, relative_path FROM fact_files WHERE snapshot_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut files = Vec::new();
+        for row in rows {
+            let (id, relative_path) = row?;
+            files.push(codekb_schema::FileFact {
+                id: FileId(u32::try_from(id).map_err(|_| {
+                    StoreError::Corruption("fact_files.id out of range".to_owned())
+                })?),
+                relative_path,
+            });
+        }
+        Ok(files)
     }
 
     /// Look up every symbol in `snapshot` with qualified name `name`.
@@ -341,6 +381,23 @@ fn map_duplicate(
         }
         Err(other) => Err(StoreError::Sqlite(other)),
     }
+}
+
+fn insert_fact_file(
+    tx: &Connection,
+    snapshot_sql: i64,
+    snapshot: SnapshotId,
+    file: &codekb_schema::FileFact,
+) -> Result<(), StoreError> {
+    let id = file_id_to_sql(file.id);
+    map_duplicate(
+        tx.execute(
+            "INSERT INTO fact_files (snapshot_id, id, relative_path) VALUES (?1, ?2, ?3)",
+            params![snapshot_sql, id, file.relative_path],
+        ),
+        "fact_files",
+        snapshot,
+    )
 }
 
 fn insert_evidence(

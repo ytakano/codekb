@@ -23,7 +23,7 @@ use crate::{ExtractorRunStatus, FactCounts, IngestStats, Store, StoreError};
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 2;
+const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -688,6 +688,10 @@ fn full_fact_batch(build_context: BuildContextId) -> FactBatch {
     };
 
     FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: "src/app.cpp".to_owned(),
+        }],
         symbols: vec![symbol_foo, symbol_bar],
         relations: vec![relation_contains, relation_references],
         call_sites: vec![call_site_exact, call_site_candidate, call_site_unresolved],
@@ -716,6 +720,7 @@ fn ingest_batch_round_trips_the_full_fact_set() {
     assert_eq!(
         stats,
         IngestStats {
+            files: 1,
             symbols: 2,
             relations: 2,
             call_sites: 3,
@@ -728,6 +733,7 @@ fn ingest_batch_round_trips_the_full_fact_set() {
     assert_eq!(
         counts,
         FactCounts {
+            files: 1,
             symbols: 2,
             relations: 2,
             call_sites: 3,
@@ -816,6 +822,7 @@ fn duplicate_symbol_id_in_batch_rolls_back_the_whole_batch() {
     };
 
     let batch = FactBatch {
+        files: Vec::new(),
         symbols: vec![symbol_a, symbol_dup],
         relations: vec![],
         call_sites: vec![],
@@ -846,6 +853,7 @@ fn ingest_batch_on_ready_snapshot_is_rejected() {
     let snapshot = make_ready(&store);
 
     let empty = FactBatch {
+        files: Vec::new(),
         symbols: vec![],
         relations: vec![],
         call_sites: vec![],
@@ -885,6 +893,7 @@ fn corrupted_candidate_set_resolution_is_reported_as_corruption() {
         evidence: EvidenceId(1),
     };
     let batch = FactBatch {
+        files: Vec::new(),
         symbols: vec![symbol],
         relations: vec![],
         call_sites: vec![call_site],
@@ -918,7 +927,7 @@ fn corrupted_candidate_set_resolution_is_reported_as_corruption() {
 }
 
 #[test]
-fn database_created_at_version_1_upgrades_cleanly_to_version_2() {
+fn database_created_at_version_1_upgrades_cleanly_to_current() {
     let path = temp_db_path("upgrade-1-to-2");
     {
         let raw = rusqlite::Connection::open(&path).expect("open raw connection");
@@ -928,7 +937,7 @@ fn database_created_at_version_1_upgrades_cleanly_to_version_2() {
             .expect("set user_version to 1");
     }
 
-    let store = Store::open(&path).expect("open must upgrade 1 -> 2 cleanly");
+    let store = Store::open(&path).expect("open must upgrade from version 1 cleanly");
     let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
     assert_eq!(
         store.fact_counts(snapshot).expect("fact counts"),

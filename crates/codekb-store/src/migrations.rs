@@ -172,7 +172,20 @@ CREATE INDEX idx_call_targets_target ON call_targets(snapshot_id, target_id);
 ";
 
 /// SQL executed by each migration step, in order.
-const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2];
+/// Migration 3: the extractor session-local file table accompanying fact
+/// batches (`FactBatch::files`). IDs are extractor-assigned, distinct from
+/// the snapshot `files` table populated by build discovery; Phase 5
+/// normalization reconciles the two.
+const MIGRATION_3: &str = r"
+CREATE TABLE fact_files (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    relative_path TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, id)
+);
+";
+
+const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3];
 
 /// Run every migration needed to bring `conn` up to the current schema
 /// version.

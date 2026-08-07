@@ -36,7 +36,8 @@ pub use ids::{BuildContextId, CallSiteId, EvidenceId, FileId, SnapshotId, Symbol
 pub use protocol::{
     DiagnosticSeverity, ExtractorCapability, ExtractorDiagnostic, ExtractorMessage,
     ExtractorOutputHeader, ExtractorSession, ExtractorSummary, ExtractorWriter, FactBatch,
-    MAX_FRAME_LEN, PROTOCOL_VERSION, ProtocolError, SessionEvent, read_frame, write_frame,
+    FileFact, MAX_FRAME_LEN, PROTOCOL_VERSION, ProtocolError, SessionEvent, read_frame,
+    write_frame,
 };
 
 /// The current version of the semantic fact schema.
