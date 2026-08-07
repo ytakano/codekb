@@ -6,6 +6,11 @@ license.workspace = true
 description = "Clang-driver lifecycle management and C++ fact ingestion."
 
 [dependencies]
+codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
+thiserror = "2.0.19"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+codekb-fixtures = { version = "0.1.0", path = "../codekb-fixtures" }

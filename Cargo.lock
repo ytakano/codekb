@@ -237,6 +237,11 @@ dependencies = [
 [[package]]
 name = "codekb-extract-cxx"
 version = "0.1.0"
+dependencies = [
+ "codekb-fixtures",
+ "codekb-schema",
+ "thiserror 2.0.19",
+]
 
 [[package]]
 name = "codekb-extract-rust"

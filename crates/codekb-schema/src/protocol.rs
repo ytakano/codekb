@@ -31,6 +31,59 @@
 //! length prefix is rejected as [`ProtocolError::FrameTooLarge`] before any
 //! payload buffer is allocated, not after.
 //!
+//! # Wire encoding for foreign emitters
+//!
+//! `codekb-clang-driver` is a C++ executable with no `MessagePack` library
+//! available in its build environment, so it hand-rolls a minimal encoder
+//! (`src/msgpack.hpp`) rather than linking a `MessagePack` implementation.
+//! This section pins down, precisely, the subset of `MessagePack` that a
+//! foreign (non-`rmp_serde`) emitter must produce for [`read_frame`] /
+//! [`ExtractorSession`] to decode it — verified by
+//! `codekb-extract-cxx/tests/wire_conformance.rs`, which hand-assembles raw
+//! bytes in exactly this shape (bypassing `rmp_serde` entirely on the
+//! encode side) and decodes them through this module. **The C++ encoder's
+//! header comment must describe the same contract; if the two documents
+//! ever disagree, this one is authoritative** because it is verified
+//! against the actual `rmp_serde` decoder this module uses.
+//!
+//! * **Structs** (e.g. [`ExtractorOutputHeader`], [`FactBatch`],
+//!   [`crate::facts::SymbolFact`]) are `MessagePack` **maps** keyed by the
+//!   Rust field name as a string, in any order — `rmp_serde`'s derived
+//!   `Deserialize` reads a struct from either a map or an array, and the
+//!   map form does not require field order to match the struct
+//!   declaration. Prefer this form over the array form: it degrades
+//!   gracefully (via `#[serde(default)]` or, for `Option<T>` fields,
+//!   automatically) if a field is added on one side before the other.
+//! * **Externally tagged enums** (every enum in [`crate::enums`] and
+//!   [`ExtractorMessage`], all `#[serde(rename_all = "snake_case")]`) use
+//!   serde's default external tagging:
+//!   * A **unit variant** (no payload), such as `Language::Cxx`, is a bare
+//!     `MessagePack` **string** of the `snake_case` variant name: `"cxx"`.
+//!   * A variant **with a payload**, such as
+//!     `ExtractorMessage::Header(header)` or
+//!     `Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal)`,
+//!     is a single-entry **map** from the `snake_case` variant name to the
+//!     payload: `{"header": {...}}`, `{"candidate_set":
+//!     "repository_local"}`.
+//! * **`Option<T>`** is `MessagePack` `nil` for `None`, or the encoded `T`
+//!   directly for `Some` — never wrapped in a variant tag.
+//! * **`Vec<T>`** is a `MessagePack` array of encoded `T`.
+//! * **Transparent newtype IDs** ([`crate::ids::SymbolId`],
+//!   [`crate::ids::BuildContextId`], ...; every one is
+//!   `#[serde(transparent)]`) encode as their inner integer directly, not
+//!   as a single-field map or a one-element array.
+//! * **`u32`/`u64`** encode as the narrowest `MessagePack` unsigned-integer
+//!   format that fits (positive fixint, `uint8`, `uint16`, `uint32`, or
+//!   `uint64`); the decoder accepts any width, so a narrower encoding than
+//!   the field's Rust type is fine (and expected — `MessagePack` has no
+//!   native `u32` marker, only `uint8`/`16`/`32`/`64`).
+//! * **`String`** encodes as a `MessagePack` string (`fixstr`/`str8`/`str16`/
+//!   `str32`, selected by length); this also covers
+//!   [`crate::facts::StableSymbolKey::signature_fingerprint`], which is a
+//!   `u128` serialized through `#[serde(with = "hex128")]` as a
+//!   32-character lowercase hex string, since `MessagePack` has no native
+//!   128-bit integer type.
+//!
 //! # Scope: framing and sequencing only
 //!
 //! [`write_frame`]/[`read_frame`] and the [`ExtractorSession`]/
