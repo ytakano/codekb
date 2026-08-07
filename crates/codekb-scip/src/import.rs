@@ -643,6 +643,7 @@ fn import_documents(
         language,
         batch: FactBatch {
             files: Vec::new(),
+            types: Vec::new(),
             symbols,
             relations,
             call_sites: Vec::new(),

@@ -23,7 +23,7 @@ use crate::{ExtractorRunStatus, FactCounts, IngestStats, Store, StoreError};
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 3;
+const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -692,6 +692,11 @@ fn full_fact_batch(build_context: BuildContextId) -> FactBatch {
             id: FileId(0),
             relative_path: "src/app.cpp".to_owned(),
         }],
+        types: vec![codekb_schema::TypeFact {
+            id: TypeId(0),
+            name: "app::Base".to_owned(),
+            symbol: Some(SymbolId(1)),
+        }],
         symbols: vec![symbol_foo, symbol_bar],
         relations: vec![relation_contains, relation_references],
         call_sites: vec![call_site_exact, call_site_candidate, call_site_unresolved],
@@ -721,6 +726,7 @@ fn ingest_batch_round_trips_the_full_fact_set() {
         stats,
         IngestStats {
             files: 1,
+            types: 1,
             symbols: 2,
             relations: 2,
             call_sites: 3,
@@ -734,6 +740,7 @@ fn ingest_batch_round_trips_the_full_fact_set() {
         counts,
         FactCounts {
             files: 1,
+            types: 1,
             symbols: 2,
             relations: 2,
             call_sites: 3,
@@ -823,6 +830,7 @@ fn duplicate_symbol_id_in_batch_rolls_back_the_whole_batch() {
 
     let batch = FactBatch {
         files: Vec::new(),
+        types: Vec::new(),
         symbols: vec![symbol_a, symbol_dup],
         relations: vec![],
         call_sites: vec![],
@@ -854,6 +862,7 @@ fn ingest_batch_on_ready_snapshot_is_rejected() {
 
     let empty = FactBatch {
         files: Vec::new(),
+        types: Vec::new(),
         symbols: vec![],
         relations: vec![],
         call_sites: vec![],
@@ -894,6 +903,7 @@ fn corrupted_candidate_set_resolution_is_reported_as_corruption() {
     };
     let batch = FactBatch {
         files: Vec::new(),
+        types: Vec::new(),
         symbols: vec![symbol],
         relations: vec![],
         call_sites: vec![call_site],

@@ -36,7 +36,7 @@ pub use ids::{BuildContextId, CallSiteId, EvidenceId, FileId, SnapshotId, Symbol
 pub use protocol::{
     DiagnosticSeverity, ExtractorCapability, ExtractorDiagnostic, ExtractorMessage,
     ExtractorOutputHeader, ExtractorSession, ExtractorSummary, ExtractorWriter, FactBatch,
-    FileFact, MAX_FRAME_LEN, PROTOCOL_VERSION, ProtocolError, SessionEvent, read_frame,
+    FileFact, MAX_FRAME_LEN, PROTOCOL_VERSION, ProtocolError, SessionEvent, TypeFact, read_frame,
     write_frame,
 };
 

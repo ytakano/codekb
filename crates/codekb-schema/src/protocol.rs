@@ -194,11 +194,30 @@ pub struct FactBatch {
     /// normalization reconciles them with the snapshot file table.
     #[serde(default)]
     pub files: Vec<FileFact>,
+    /// The extractor's type table (see [`TypeFact`]).
+    #[serde(default)]
+    pub types: Vec<TypeFact>,
     pub symbols: Vec<SymbolFact>,
     pub relations: Vec<RelationFact>,
     pub call_sites: Vec<CallSiteFact>,
     pub call_targets: Vec<CallTargetFact>,
     pub evidence: Vec<Evidence>,
+}
+
+/// One entry of an extractor's session-local type table.
+///
+/// Types referenced by [`CallSiteFact::receiver_type`] (and later
+/// `has_type` facts) are declared here. `symbol` links the type to its
+/// declaring symbol when one exists in the same session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TypeFact {
+    /// Extractor-assigned, session-local type ID.
+    pub id: crate::TypeId,
+    /// Canonical display name of the type (e.g. `"app::Base"`).
+    pub name: String,
+    /// The declaring symbol, when the type is declared in this session.
+    #[serde(default)]
+    pub symbol: Option<crate::SymbolId>,
 }
 
 /// One entry of an extractor's session-local file table.
@@ -661,6 +680,7 @@ mod tests {
     fn sample_fact_batch() -> FactBatch {
         FactBatch {
             files: Vec::new(),
+            types: Vec::new(),
             symbols: vec![SymbolFact {
                 id: SymbolId(1),
                 stable_key: sample_key(),
@@ -712,6 +732,7 @@ mod tests {
     fn empty_fact_batch() -> FactBatch {
         FactBatch {
             files: Vec::new(),
+            types: Vec::new(),
             symbols: vec![],
             relations: vec![],
             call_sites: vec![],

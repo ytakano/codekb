@@ -401,6 +401,7 @@ fn hand_assembled_foreign_encoded_session_decodes_fully() {
 
     let expected_batch = FactBatch {
         files: Vec::new(),
+        types: Vec::new(),
         symbols: vec![symbol],
         relations: vec![],
         call_sites: vec![],

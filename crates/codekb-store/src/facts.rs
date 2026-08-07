@@ -66,6 +66,8 @@ use crate::store::{
 pub struct IngestStats {
     /// Number of file-table entries inserted.
     pub files: usize,
+    /// Number of type-table entries inserted.
+    pub types: usize,
     /// Number of symbols inserted.
     pub symbols: usize,
     /// Number of relations inserted.
@@ -84,6 +86,8 @@ pub struct IngestStats {
 pub struct FactCounts {
     /// Number of extractor file-table entries stored.
     pub files: usize,
+    /// Number of extractor type-table entries stored.
+    pub types: usize,
     /// Number of symbols stored.
     pub symbols: usize,
     /// Number of relations stored.
@@ -123,6 +127,9 @@ impl Store {
         for file in &batch.files {
             insert_fact_file(&tx, snapshot_sql, snapshot, file)?;
         }
+        for ty in &batch.types {
+            insert_fact_type(&tx, snapshot_sql, snapshot, ty)?;
+        }
         for evidence in &batch.evidence {
             insert_evidence(&tx, snapshot_sql, snapshot, evidence)?;
         }
@@ -142,6 +149,7 @@ impl Store {
         tx.commit()?;
         Ok(IngestStats {
             files: batch.files.len(),
+            types: batch.types.len(),
             symbols: batch.symbols.len(),
             relations: batch.relations.len(),
             call_sites: batch.call_sites.len(),
@@ -163,6 +171,7 @@ impl Store {
         let snapshot_sql = snapshot_id_to_sql(snapshot)?;
         Ok(FactCounts {
             files: count_rows(&guard, "fact_files", snapshot_sql)?,
+            types: count_rows(&guard, "fact_types", snapshot_sql)?,
             symbols: count_rows(&guard, "symbols", snapshot_sql)?,
             relations: count_rows(&guard, "relations", snapshot_sql)?,
             call_sites: count_rows(&guard, "call_sites", snapshot_sql)?,
@@ -200,6 +209,48 @@ impl Store {
             });
         }
         Ok(files)
+    }
+
+    /// The extractor type table of `snapshot`, ordered by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::SnapshotNotFound`] if `snapshot` does not exist.
+    pub fn fact_types(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<codekb_schema::TypeFact>, StoreError> {
+        let guard = self.lock()?;
+        snapshot_state_conn(&guard, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT id, name, symbol_id FROM fact_types WHERE snapshot_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?;
+        let mut types = Vec::new();
+        for row in rows {
+            let (id, name, symbol_sql) = row?;
+            let symbol = match symbol_sql {
+                None => None,
+                Some(raw) => Some(SymbolId(u32::try_from(raw).map_err(|_| {
+                    StoreError::Corruption("fact_types.symbol_id out of range".to_owned())
+                })?)),
+            };
+            types.push(codekb_schema::TypeFact {
+                id: TypeId(u32::try_from(id).map_err(|_| {
+                    StoreError::Corruption("fact_types.id out of range".to_owned())
+                })?),
+                name,
+                symbol,
+            });
+        }
+        Ok(types)
     }
 
     /// Look up every symbol in `snapshot` with qualified name `name`.
@@ -396,6 +447,24 @@ fn insert_fact_file(
             params![snapshot_sql, id, file.relative_path],
         ),
         "fact_files",
+        snapshot,
+    )
+}
+
+fn insert_fact_type(
+    tx: &Connection,
+    snapshot_sql: i64,
+    snapshot: SnapshotId,
+    ty: &codekb_schema::TypeFact,
+) -> Result<(), StoreError> {
+    let id = i64::from(ty.id.0);
+    let symbol_sql = ty.symbol.map(|s| i64::from(s.0));
+    map_duplicate(
+        tx.execute(
+            "INSERT INTO fact_types (snapshot_id, id, name, symbol_id) VALUES (?1, ?2, ?3, ?4)",
+            params![snapshot_sql, id, ty.name, symbol_sql],
+        ),
+        "fact_types",
         snapshot,
     )
 }
