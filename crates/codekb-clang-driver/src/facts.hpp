@@ -33,9 +33,10 @@ namespace codekb {
 
 // Mirrors the subset of `codekb_schema::enums::SymbolKind` this driver ever
 // emits. C++ has no use for the Rust-only kinds (`Trait`, `GenericParameter`,
-// `Impl`, `Crate`, `Package`, ...) or the kinds task 17 covers (`Macro`,
-// `TemplateParameter`), so this enum is intentionally a strict subset rather
-// than a full mirror.
+// `Impl`, `Crate`, `Package`, ...) or `TemplateParameter` (not modeled by
+// this driver), so this enum is intentionally a strict subset rather than a
+// full mirror. `Macro` is included: object/function macros are emitted with
+// provenance (docs/semantic-model.md section 6, `MacroGenerated`).
 enum class SymbolKind {
   Namespace,
   Class,
@@ -50,6 +51,7 @@ enum class SymbolKind {
   Operator,
   Field,
   Variable,
+  Macro,
   File,
 };
 
@@ -63,21 +65,95 @@ enum class Visibility { Public, Crate, Restricted, Private };
 std::string_view visibility_name(Visibility visibility);
 
 // Mirrors the subset of `codekb_schema::enums::RelationKind` this driver
-// emits this task (`declares`/`defines` are deliberately not emitted; see
+// emits (`declares`/`defines` are deliberately not emitted; see
 // extractor.cpp's module doc comment).
-enum class RelationKind { Contains, Inherits, References, Includes };
+enum class RelationKind {
+  Contains,
+  Inherits,
+  References,
+  Includes,
+  Overrides,
+  Specializes,
+  Instantiates,
+  Constructs,
+  Destroys,
+};
 
 std::string_view relation_kind_name(RelationKind kind);
 
 // Mirrors the subset of `codekb_schema::enums::DispatchKind` this driver
-// emits. Every call site this task produces resolves `Resolution::Exact`
-// with `EdgeModality::Must` (virtual and function-pointer calls are skipped
-// entirely, see extractor.cpp), so unlike the Rust `CallSiteFact` this type
-// has no `resolution` field: `protocol.cpp` writes the literal wire string
-// `"exact"` for every call site it encodes.
-enum class DispatchKind { Direct, Constructor, Operator };
+// emits.
+enum class DispatchKind {
+  Direct,
+  Constructor,
+  Destructor,
+  Operator,
+  CxxVirtual,
+  CxxMemberPointer,
+  FunctionPointer,
+  MacroGenerated,
+};
 
 std::string_view dispatch_kind_name(DispatchKind kind);
+
+// Mirrors `codekb_schema::enums::EdgeModality`.
+enum class EdgeModality { Must, May };
+
+std::string_view edge_modality_name(EdgeModality modality);
+
+// Mirrors the subset of `codekb_schema::enums::CandidateCompleteness` this
+// driver ever emits on its own: `CompleteWithinBuildContext` for a virtual
+// candidate set (the hierarchy visible to this one compilation) and
+// `Unknown` for a member-pointer candidate set (value flow is not tracked).
+// `CompleteWithinRepository`/`RepositoryLocal`/`Partial` are cross-context
+// judgments the normalizer/coordinator makes when merging build contexts,
+// never this single-TU driver (see `docs/semantic-model.md` section 3.2 and
+// the comment on `SemanticVisitor::handle_virtual_call` in extractor.cpp).
+enum class CandidateCompleteness { CompleteWithinBuildContext, Unknown };
+
+std::string_view candidate_completeness_name(CandidateCompleteness completeness);
+
+// Mirrors the subset of `codekb_schema::enums::ResolutionFailure` this
+// driver ever emits: an indirect call through a value this driver cannot
+// trace to a single declaration, or one traced to a `dlsym` lookup
+// specifically (a distinct, more specific reason per
+// docs/semantic-model.md section 3.3). `Other` and the remaining fixed
+// reasons are other extractors'/the coordinator's territory.
+enum class ResolutionFailure { UnknownFunctionPointerTarget, UnsupportedDynamicLoading };
+
+std::string_view resolution_failure_name(ResolutionFailure failure);
+
+// The three-way shape of `codekb_schema::enums::Resolution`, restricted to
+// the payload combinations this driver ever produces (see
+// `CandidateCompleteness`/`ResolutionFailure` above).
+enum class ResolutionKind { Exact, CandidateSet, Unresolved };
+
+// Mirrors `codekb_schema::enums::Resolution`. `completeness` is meaningful
+// only when `kind == CandidateSet`; `failure` only when
+// `kind == Unresolved` -- mirroring the Rust enum's payload-carrying
+// variants without a tagged union, since every field here is small and
+// trivially copyable.
+struct Resolution {
+  ResolutionKind kind = ResolutionKind::Exact;
+  CandidateCompleteness completeness = CandidateCompleteness::Unknown;
+  ResolutionFailure failure = ResolutionFailure::UnknownFunctionPointerTarget;
+
+  static Resolution exact() { return Resolution{}; }
+
+  static Resolution candidate_set(CandidateCompleteness value) {
+    Resolution result;
+    result.kind = ResolutionKind::CandidateSet;
+    result.completeness = value;
+    return result;
+  }
+
+  static Resolution unresolved(ResolutionFailure value) {
+    Resolution result;
+    result.kind = ResolutionKind::Unresolved;
+    result.failure = value;
+    return result;
+  }
+};
 
 // Mirrors `codekb_schema::facts::SourceSpan`. Lines/columns are 1-based; the
 // end position is exclusive.
@@ -125,36 +201,33 @@ struct RelationFact {
   uint64_t evidence = 0;
 };
 
-// Mirrors `codekb_schema::facts::CallSiteFact`, minus `resolution` (always
-// `Exact`; see `DispatchKind`'s doc comment) and `declared_target`/
-// `receiver_type` (always `None` this task: `declared_target` is for
-// dynamic-dispatch call sites, which this task skips entirely, and no type
-// table is built yet to populate `receiver_type`).
+// Mirrors `codekb_schema::facts::CallSiteFact`.
 struct CallSiteFact {
   uint32_t id = 0;
   uint32_t caller = 0;
   SourceSpan span;
   DispatchKind dispatch = DispatchKind::Direct;
+  std::optional<uint32_t> declared_target;
+  std::optional<uint32_t> receiver_type;
+  Resolution resolution = Resolution::exact();
   uint32_t build_context = 0;
   uint64_t evidence = 0;
 };
 
-// Mirrors `codekb_schema::facts::CallTargetFact`, minus `modality` (always
-// `Must`: every call site this driver emits resolves `Exact`, and
-// `Must` iff `Exact` per docs/semantic-model.md section 5.3).
+// Mirrors `codekb_schema::facts::CallTargetFact`.
 struct CallTargetFact {
   uint32_t call_site = 0;
   uint32_t target = 0;
+  EdgeModality modality = EdgeModality::Must;
   uint64_t evidence = 0;
 };
 
-// Mirrors `codekb_schema::facts::Evidence`, minus `expansion_span` (always
-// `None`: this driver does not yet track macro-expansion provenance),
-// `origin` (always `Clang`) and `semantic_authority` (always
-// `CompilerResolved`).
+// Mirrors `codekb_schema::facts::Evidence`, minus `origin` (always `Clang`)
+// and `semantic_authority` (always `CompilerResolved`).
 struct Evidence {
   uint64_t id = 0;
   std::optional<SourceSpan> source_span;
+  std::optional<SourceSpan> expansion_span;
   std::string extractor_version;
   uint32_t build_context = 0;
 };
@@ -165,9 +238,21 @@ struct FileFact {
   std::string relative_path;
 };
 
+// Mirrors `codekb_schema::protocol::TypeFact`. `symbol` links the type to
+// its declaring record's `SymbolId` when that record is itself an emitted
+// symbol (always true for the record types this driver interns, since
+// `FactBuilder::intern_type` is only ever called with a record decl that
+// `ensure_symbol` has already classified).
+struct TypeFact {
+  uint32_t id = 0;
+  std::string name;
+  std::optional<uint32_t> symbol;
+};
+
 // Mirrors `codekb_schema::protocol::FactBatch`.
 struct FactBatch {
   std::vector<FileFact> files;
+  std::vector<TypeFact> types;
   std::vector<SymbolFact> symbols;
   std::vector<RelationFact> relations;
   std::vector<CallSiteFact> call_sites;
@@ -175,27 +260,18 @@ struct FactBatch {
   std::vector<Evidence> evidence;
 
   // The count `Done.facts_sent` reports: every base fact this batch carries,
-  // deliberately excluding `files`, which is metadata about the batch (a
-  // file table for spans to reference) rather than a fact in its own right
-  // -- mirroring `codekb_schema::protocol`'s own sample batch, where a batch
-  // with 1 symbol + 1 relation + 1 call site + 1 call target + 1 evidence
-  // record (and an empty file table) reports `facts_sent: 5`.
+  // deliberately excluding `files` and `types`, which are metadata about
+  // the batch (session-local tables for spans/call sites to reference)
+  // rather than facts in their own right -- mirroring
+  // `codekb_schema::protocol`'s own sample batch, where a batch with 1
+  // symbol + 1 relation + 1 call site + 1 call target + 1 evidence record
+  // (and empty file/type tables) reports `facts_sent: 5`.
   size_t total_facts() const {
     return symbols.size() + relations.size() + call_sites.size() + call_targets.size() +
            evidence.size();
   }
 
   bool empty() const { return total_facts() == 0; }
-};
-
-// Counts of call sites this driver recognized but deliberately did not
-// extract, because doing so is out of this task's scope (task 17 covers
-// virtual dispatch and templates; function-pointer targets are a distinct,
-// later formalization). `main.cpp` reports these as `Diagnostic` notes so
-// the coverage loss is visible on every run rather than silently absent.
-struct ExtractionStats {
-  uint64_t skipped_virtual_calls = 0;
-  uint64_t skipped_function_pointer_calls = 0;
 };
 
 // Computes the 32-character lowercase hex MD5 digest of `data`, the exact
@@ -257,29 +333,68 @@ public:
   // through the canonical-decl map at all.
   uint32_t intern_file_symbol(uint32_t file_id, const std::string &relative_path);
 
+  // Interns `canonical_decl` (a record decl already canonicalized by the
+  // caller, matching `find_symbol`/`reserve_symbol_id`'s convention) into
+  // the batch's type table on first use, returning its wire `TypeId`.
+  // `name`/`symbol` are only consulted on first use; a later call with the
+  // same `canonical_decl` returns the cached id regardless of what `name`/
+  // `symbol` it is passed, since a given record decl always has one name
+  // and one (possibly absent) backing symbol within a session.
+  uint32_t intern_type(const clang::Decl *canonical_decl, std::string name,
+                       std::optional<uint32_t> symbol);
+
   // Appends a new `Evidence` record (`origin = clang`,
-  // `semantic_authority = compiler_resolved`, `expansion_span = None`) and
-  // returns its id.
-  uint64_t add_evidence(std::optional<SourceSpan> source_span);
+  // `semantic_authority = compiler_resolved`) and returns its id.
+  // `expansion_span` is populated only for a fact that exists solely inside
+  // a macro expansion, alongside the spelling-location-based `source_span`
+  // (docs/semantic-model.md section 8).
+  uint64_t add_evidence(std::optional<SourceSpan> source_span,
+                        std::optional<SourceSpan> expansion_span = std::nullopt);
 
   void add_relation(RelationKind kind, uint32_t subject, uint32_t object, uint64_t evidence);
 
-  // Appends a new `CallSiteFact` (`resolution = exact` implicitly; see
-  // `DispatchKind`'s doc comment) and returns its id.
+  // Appends a new `CallSiteFact` and returns its id.
   uint32_t add_call_site(uint32_t caller, SourceSpan span, DispatchKind dispatch,
+                          std::optional<uint32_t> declared_target,
+                          std::optional<uint32_t> receiver_type, Resolution resolution,
                           uint64_t evidence);
 
-  // Appends a new `CallTargetFact` (`modality = must` implicitly).
-  void add_call_target(uint32_t call_site, uint32_t target, uint64_t evidence);
+  // Appends a new `CallTargetFact`.
+  void add_call_target(uint32_t call_site, uint32_t target, EdgeModality modality,
+                        uint64_t evidence);
 
-  // Computes the wire `SourceSpan` for `range`: `start_*` from the spelling
-  // location of `range`'s begin, `end_*` from
-  // `Lexer::getLocForEndOfToken` applied to the spelling location of
-  // `range`'s end, so the end position is exclusive per the wire contract.
-  // Returns `std::nullopt` if any location involved is invalid.
+  // Appends a new `Macro`-kind `SymbolFact` for a preprocessor macro named
+  // `name` (macros have no C++ scoping, so `semantic_path` is the bare
+  // macro name) and returns its id. Unlike `reserve_symbol_id`/
+  // `push_symbol`, this does not go through the canonical-decl map -- a
+  // macro is not a `clang::Decl` -- so `extractor.cpp`'s `PPCallbacks`
+  // handler is responsible for not calling this twice for the same macro
+  // name within a session.
+  uint32_t intern_macro_symbol(const std::string &name,
+                               std::optional<SourceSpan> definition_span);
+
+  // Computes the wire `SourceSpan` for `range` using the *spelling*
+  // location of each endpoint: `start_*` from the spelling location of
+  // `range`'s begin, `end_*` from `Lexer::getLocForEndOfToken` applied to
+  // the spelling location of `range`'s end, so the end position is
+  // exclusive per the wire contract. For code outside any macro expansion,
+  // spelling and expansion locations coincide. Returns `std::nullopt` if
+  // any location involved is invalid.
   std::optional<SourceSpan> make_span(clang::SourceManager &source_manager,
                                        const clang::LangOptions &lang_opts,
                                        clang::SourceRange range);
+
+  // As `make_span`, but using the *expansion* location of each endpoint --
+  // where macro-expanded code actually runs, rather than where its tokens
+  // are spelled in a macro definition. `CallSiteFact::span` always uses
+  // this (docs/semantic-model.md section 6, `MacroGenerated`: "the call
+  // exists only post-expansion"); `Evidence::source_span` always uses
+  // `make_span` instead, with `Evidence::expansion_span` set alongside it
+  // from this method exactly when the fact's location is inside a macro
+  // expansion.
+  std::optional<SourceSpan> make_expansion_span(clang::SourceManager &source_manager,
+                                                const clang::LangOptions &lang_opts,
+                                                clang::SourceRange range);
 
   size_t total_facts() const { return batch_.total_facts(); }
   bool empty() const { return batch_.empty(); }
@@ -316,8 +431,21 @@ private:
   uint32_t next_symbol_id_ = 0;
   llvm::DenseMap<const clang::Decl *, uint32_t> symbol_ids_;
 
+  uint32_t next_type_id_ = 0;
+  llvm::DenseMap<const clang::Decl *, uint32_t> type_ids_;
+
   uint32_t next_call_site_id_ = 0;
   uint64_t next_evidence_id_ = 0;
+
+  // Computes the wire `SourceSpan` for `range`, resolving each endpoint via
+  // `resolve_loc` (either `SourceManager::getSpellingLoc` or
+  // `getExpansionLoc`, chosen by `make_span`/`make_expansion_span`). Shared
+  // implementation so the two only differ in that one choice.
+  std::optional<SourceSpan>
+  make_span_impl(clang::SourceManager &source_manager, const clang::LangOptions &lang_opts,
+                 clang::SourceRange range,
+                 clang::SourceLocation (clang::SourceManager::*resolve_loc)(clang::SourceLocation)
+                     const);
 
   FactBatch batch_;
 };

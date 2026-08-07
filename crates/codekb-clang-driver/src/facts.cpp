@@ -42,6 +42,8 @@ std::string_view symbol_kind_name(SymbolKind kind) {
     return "field";
   case SymbolKind::Variable:
     return "variable";
+  case SymbolKind::Macro:
+    return "macro";
   case SymbolKind::File:
     return "file";
   }
@@ -72,6 +74,16 @@ std::string_view relation_kind_name(RelationKind kind) {
     return "references";
   case RelationKind::Includes:
     return "includes";
+  case RelationKind::Overrides:
+    return "overrides";
+  case RelationKind::Specializes:
+    return "specializes";
+  case RelationKind::Instantiates:
+    return "instantiates";
+  case RelationKind::Constructs:
+    return "constructs";
+  case RelationKind::Destroys:
+    return "destroys";
   }
   return "contains";
 }
@@ -82,10 +94,50 @@ std::string_view dispatch_kind_name(DispatchKind kind) {
     return "direct";
   case DispatchKind::Constructor:
     return "constructor";
+  case DispatchKind::Destructor:
+    return "destructor";
   case DispatchKind::Operator:
     return "operator";
+  case DispatchKind::CxxVirtual:
+    return "cxx_virtual";
+  case DispatchKind::CxxMemberPointer:
+    return "cxx_member_pointer";
+  case DispatchKind::FunctionPointer:
+    return "function_pointer";
+  case DispatchKind::MacroGenerated:
+    return "macro_generated";
   }
   return "direct";
+}
+
+std::string_view edge_modality_name(EdgeModality modality) {
+  switch (modality) {
+  case EdgeModality::Must:
+    return "must";
+  case EdgeModality::May:
+    return "may";
+  }
+  return "must";
+}
+
+std::string_view candidate_completeness_name(CandidateCompleteness completeness) {
+  switch (completeness) {
+  case CandidateCompleteness::CompleteWithinBuildContext:
+    return "complete_within_build_context";
+  case CandidateCompleteness::Unknown:
+    return "unknown";
+  }
+  return "unknown";
+}
+
+std::string_view resolution_failure_name(ResolutionFailure failure) {
+  switch (failure) {
+  case ResolutionFailure::UnknownFunctionPointerTarget:
+    return "unknown_function_pointer_target";
+  case ResolutionFailure::UnsupportedDynamicLoading:
+    return "unsupported_dynamic_loading";
+  }
+  return "unknown_function_pointer_target";
 }
 
 std::string md5_hex(std::string_view data) {
@@ -198,6 +250,18 @@ std::optional<std::string> FactBuilder::file_relative_path(uint32_t file_id) con
   return batch_.files.at(index).relative_path;
 }
 
+uint32_t FactBuilder::intern_type(const clang::Decl *canonical_decl, std::string name,
+                                  std::optional<uint32_t> symbol) {
+  const auto it = type_ids_.find(canonical_decl);
+  if (it != type_ids_.end()) {
+    return it->second;
+  }
+  const uint32_t id = next_type_id_++;
+  type_ids_.try_emplace(canonical_decl, id);
+  batch_.types.push_back(TypeFact{id, std::move(name), symbol});
+  return id;
+}
+
 uint32_t FactBuilder::intern_file_symbol(uint32_t file_id, const std::string &relative_path) {
   const auto it = file_symbol_ids_.find(file_id);
   if (it != file_symbol_ids_.end()) {
@@ -229,9 +293,27 @@ uint32_t FactBuilder::intern_file_symbol(uint32_t file_id, const std::string &re
   return id;
 }
 
-uint64_t FactBuilder::add_evidence(std::optional<SourceSpan> source_span) {
+uint32_t FactBuilder::intern_macro_symbol(const std::string &name,
+                                          std::optional<SourceSpan> definition_span) {
+  const uint32_t id = next_symbol_id_++;
+
+  // Macros have no C++ scoping, so the semantic path is the bare name.
+  const std::string fingerprint = md5_hex("macro:" + name);
+  StableSymbolKey key{schema_version_, name, SymbolKind::Macro, fingerprint};
+
+  const uint64_t evidence_id = add_evidence(definition_span);
+  SymbolFact fact{id,          key,       SymbolKind::Macro,   name,
+                  name,        definition_span, build_context_, Visibility::Public,
+                  evidence_id};
+  push_symbol(std::move(fact));
+  return id;
+}
+
+uint64_t FactBuilder::add_evidence(std::optional<SourceSpan> source_span,
+                                    std::optional<SourceSpan> expansion_span) {
   const uint64_t id = next_evidence_id_++;
-  batch_.evidence.push_back(Evidence{id, source_span, extractor_version_, build_context_});
+  batch_.evidence.push_back(
+      Evidence{id, source_span, expansion_span, extractor_version_, build_context_});
   return id;
 }
 
@@ -241,24 +323,29 @@ void FactBuilder::add_relation(RelationKind kind, uint32_t subject, uint32_t obj
 }
 
 uint32_t FactBuilder::add_call_site(uint32_t caller, SourceSpan span, DispatchKind dispatch,
+                                     std::optional<uint32_t> declared_target,
+                                     std::optional<uint32_t> receiver_type, Resolution resolution,
                                      uint64_t evidence) {
   const uint32_t id = next_call_site_id_++;
-  batch_.call_sites.push_back(CallSiteFact{id, caller, span, dispatch, build_context_, evidence});
+  batch_.call_sites.push_back(CallSiteFact{id, caller, span, dispatch, declared_target,
+                                            receiver_type, resolution, build_context_, evidence});
   return id;
 }
 
-void FactBuilder::add_call_target(uint32_t call_site, uint32_t target, uint64_t evidence) {
-  batch_.call_targets.push_back(CallTargetFact{call_site, target, evidence});
+void FactBuilder::add_call_target(uint32_t call_site, uint32_t target, EdgeModality modality,
+                                   uint64_t evidence) {
+  batch_.call_targets.push_back(CallTargetFact{call_site, target, modality, evidence});
 }
 
-std::optional<SourceSpan> FactBuilder::make_span(clang::SourceManager &source_manager,
-                                                  const clang::LangOptions &lang_opts,
-                                                  clang::SourceRange range) {
+std::optional<SourceSpan> FactBuilder::make_span_impl(
+    clang::SourceManager &source_manager, const clang::LangOptions &lang_opts,
+    clang::SourceRange range,
+    clang::SourceLocation (clang::SourceManager::*resolve_loc)(clang::SourceLocation) const) {
   if (range.isInvalid()) {
     return std::nullopt;
   }
-  const clang::SourceLocation begin = source_manager.getSpellingLoc(range.getBegin());
-  const clang::SourceLocation end_start = source_manager.getSpellingLoc(range.getEnd());
+  const clang::SourceLocation begin = (source_manager.*resolve_loc)(range.getBegin());
+  const clang::SourceLocation end_start = (source_manager.*resolve_loc)(range.getEnd());
   if (begin.isInvalid() || end_start.isInvalid()) {
     return std::nullopt;
   }
@@ -281,6 +368,18 @@ std::optional<SourceSpan> FactBuilder::make_span(clang::SourceManager &source_ma
   span.end_line = source_manager.getSpellingLineNumber(end);
   span.end_col = source_manager.getSpellingColumnNumber(end);
   return span;
+}
+
+std::optional<SourceSpan> FactBuilder::make_span(clang::SourceManager &source_manager,
+                                                  const clang::LangOptions &lang_opts,
+                                                  clang::SourceRange range) {
+  return make_span_impl(source_manager, lang_opts, range, &clang::SourceManager::getSpellingLoc);
+}
+
+std::optional<SourceSpan> FactBuilder::make_expansion_span(clang::SourceManager &source_manager,
+                                                            const clang::LangOptions &lang_opts,
+                                                            clang::SourceRange range) {
+  return make_span_impl(source_manager, lang_opts, range, &clang::SourceManager::getExpansionLoc);
 }
 
 FactBatch FactBuilder::take_batch() {

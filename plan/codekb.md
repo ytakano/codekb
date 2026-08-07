@@ -59,9 +59,11 @@ Completed:
 
 * Phase 3 (partial): the clang driver emits compiler-resolved core facts — symbols with USR-derived MD5 fingerprints and definition spans (C++ struct and class both normalize to kind "class" per the fixture vocabulary), contains/inherits/references relations, includes edges via PPCallbacks with file-symbol interning (deferred FileID resolution avoids duplicate file entries), and exact direct/constructor/operator calls with must targets; system headers are skipped except as callee stubs; virtual and function-pointer call sites are counted and reported as diagnostics until the dispatch task lands. Integration tests assert the member_calls and overload_resolution fixture expectations structurally.
 
+* Phase 3 (partial): dispatch semantics land in the driver — overrides edges, virtual calls devirtualized via qualified-call detection and Clang's getDevirtualizedMethod or emitted as candidate sets from a whole-TU reverse-override index with completeness complete_within_build_context (cross-TU widening to repository_local and failed-TU degradation to partial are merge-time jobs, per partial_candidates), declared_target and interned receiver types (type table in the batch), function-pointer calls unresolved with a local-init resolution heuristic and dlsym → unsupported_dynamic_loading provenance, member-pointer candidate sets over same-signature methods, template symbols with specializes/instantiates edges (member-level included), macro-generated call sites carrying spelling+expansion evidence spans, and constructs/destroys including best-effort end-of-scope destruction. All 24 C++ fixtures extract without crashes; structural tests cover the six semantically hardest.
+
 Next up (in order):
 
-1. Phase 3 (remainder): virtual dispatch candidate sets with completeness, devirtualization, templates/specializations, macro provenance, function-pointer unresolved records; then wire extraction into codekb update with golden fixture tests (Phase 6 start).
+1. Phase 3/6: wire C++ extraction into codekb update (driver per TU, ingest batches, record extractor runs) and build the golden fixture harness comparing driver output against every fixture's expected/facts.toml.
 2. Phase 4: codekb-ra-worker Rust semantic extraction.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.

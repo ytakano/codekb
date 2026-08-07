@@ -22,8 +22,9 @@ use std::sync::Once;
 use codekb_extract_cxx::{DRIVER_ENV_VAR, DriverConfig, locate_driver, run_driver};
 use codekb_fixtures::{Fixture, FixtureLanguage};
 use codekb_schema::{
-    BuildContextId, DiagnosticSeverity, DispatchKind, EdgeModality, FactBatch, Language,
-    PROTOCOL_VERSION, Resolution, SCHEMA_VERSION, SymbolFact, SymbolId,
+    BuildContextId, CallSiteFact, CandidateCompleteness, DiagnosticSeverity, DispatchKind,
+    EdgeModality, FactBatch, Language, PROTOCOL_VERSION, RelationKind, Resolution,
+    ResolutionFailure, SCHEMA_VERSION, SymbolFact, SymbolId, SymbolKind, TypeFact, TypeId,
 };
 
 static BUILD_ONCE: Once = Once::new();
@@ -83,6 +84,44 @@ fn symbol_by_id(batch: &FactBatch, id: SymbolId) -> &SymbolFact {
         .iter()
         .find(|symbol| symbol.id == id)
         .unwrap_or_else(|| panic!("symbol {id:?} not found among the batch's own symbols"))
+}
+
+/// Resolves `type_id` through `batch`'s own type table (task 1's type
+/// table: `CallSiteFact::receiver_type` is a `TypeId`, not a `SymbolId`,
+/// distinct from the symbol table `symbol_by_id` resolves), panicking if
+/// `type_id` is not present.
+fn type_by_id(batch: &FactBatch, type_id: TypeId) -> &TypeFact {
+    batch
+        .types
+        .iter()
+        .find(|type_fact| type_fact.id == type_id)
+        .unwrap_or_else(|| panic!("type {type_id:?} not found among the batch's own types"))
+}
+
+/// Finds the single call site in `batch` whose caller resolves to
+/// `caller_path` and for which `matches` returns true, panicking if zero or
+/// more than one such call site exists. Several fixtures below have more
+/// than one call site sharing a caller (e.g. `dynamic_loading`'s
+/// `app::use_dlopen` also calls `dlopen`/`dlsym` directly), so `matches`
+/// disambiguates by dispatch/resolution rather than caller alone.
+fn find_call_site<'a>(
+    batch: &'a FactBatch,
+    caller_path: &str,
+    matches: impl Fn(&CallSiteFact) -> bool,
+) -> &'a CallSiteFact {
+    let candidates: Vec<&CallSiteFact> = batch
+        .call_sites
+        .iter()
+        .filter(|site| {
+            symbol_by_id(batch, site.caller).qualified_name == caller_path && matches(site)
+        })
+        .collect();
+    assert_eq!(
+        candidates.len(),
+        1,
+        "expected exactly one matching call site from `{caller_path}`, got {candidates:#?}"
+    );
+    candidates[0]
 }
 
 /// Runs the driver against fixture `name`'s main file, asserting the
@@ -294,5 +333,281 @@ fn parse_failure_fixture_reports_a_failed_summary_and_an_error_diagnostic() {
             .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error),
         "expected at least one error-severity diagnostic, got {:?}",
         extraction.diagnostics
+    );
+}
+
+/// Dispatch semantics (docs/semantic-model.md sections 3, 6): a virtual
+/// call through a non-final receiver becomes a `CandidateSet` complete
+/// within this build context, listing the declared method plus every
+/// override visible in the TU; a virtual call through a receiver whose
+/// static type is `final` devirtualizes to a single exact `must` target.
+/// `fixtures/cxx/virtual_override/expected/facts.toml` asserts both shapes
+/// from the same fixture.
+#[test]
+fn virtual_override_fixture_produces_candidate_set_and_devirtualized_exact_call() {
+    let (_fixture, batch) =
+        run_driver_expect_one_batch("virtual_override", "src/virtual_override.cpp");
+
+    let candidate_site = find_call_site(&batch, "app::invoke", |site| {
+        site.dispatch == DispatchKind::CxxVirtual && !site.resolution.is_exact()
+    });
+    assert_eq!(
+        candidate_site.resolution,
+        Resolution::CandidateSet(CandidateCompleteness::CompleteWithinBuildContext),
+        "a virtual call through a non-final receiver must be a candidate set complete \
+         within this build context"
+    );
+    let declared_target = candidate_site
+        .declared_target
+        .unwrap_or_else(|| panic!("expected a declared_target on {candidate_site:?}"));
+    assert_eq!(
+        symbol_by_id(&batch, declared_target).qualified_name,
+        "app::Base::run"
+    );
+    let receiver_type = candidate_site
+        .receiver_type
+        .unwrap_or_else(|| panic!("expected a receiver_type on {candidate_site:?}"));
+    assert_eq!(type_by_id(&batch, receiver_type).name, "app::Base");
+
+    let expected_may_targets = [
+        "app::Base::run",
+        "app::DerivedA::run",
+        "app::DerivedB::run",
+        "app::FinalDerived::run",
+    ];
+    for expected in expected_may_targets {
+        let has_target = batch.call_targets.iter().any(|target| {
+            target.call_site == candidate_site.id
+                && symbol_by_id(&batch, target.target).qualified_name == expected
+                && target.modality == EdgeModality::May
+        });
+        assert!(
+            has_target,
+            "expected a may-target `{expected}` on the app::invoke candidate set, targets: {:?}",
+            batch
+                .call_targets
+                .iter()
+                .filter(|target| target.call_site == candidate_site.id)
+                .map(|target| (
+                    symbol_by_id(&batch, target.target).qualified_name.as_str(),
+                    target.modality
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+    let candidate_target_count = batch
+        .call_targets
+        .iter()
+        .filter(|target| target.call_site == candidate_site.id)
+        .count();
+    assert_eq!(
+        candidate_target_count, 4,
+        "expected exactly the 4 may-targets above, no more"
+    );
+
+    let exact_site = find_call_site(&batch, "app::invoke_final", |site| {
+        site.dispatch == DispatchKind::CxxVirtual
+    });
+    assert_eq!(exact_site.resolution, Resolution::Exact);
+    let exact_receiver_type = exact_site
+        .receiver_type
+        .unwrap_or_else(|| panic!("expected a receiver_type on {exact_site:?}"));
+    assert_eq!(
+        type_by_id(&batch, exact_receiver_type).name,
+        "app::FinalDerived"
+    );
+    let exact_targets: Vec<_> = batch
+        .call_targets
+        .iter()
+        .filter(|target| target.call_site == exact_site.id)
+        .collect();
+    assert_eq!(
+        exact_targets.len(),
+        1,
+        "a devirtualized exact call must have exactly one target"
+    );
+    assert_eq!(exact_targets[0].modality, EdgeModality::Must);
+    assert_eq!(
+        symbol_by_id(&batch, exact_targets[0].target).qualified_name,
+        "app::FinalDerived::run"
+    );
+}
+
+/// Dispatch semantics: a call through a function-pointer *parameter* has no
+/// local initializer to resolve, so it stays `Unresolved` with reason
+/// `unknown_function_pointer_target` and carries no call targets
+/// (`fixtures/cxx/function_pointers`).
+#[test]
+fn function_pointers_fixture_reports_unresolved_function_pointer_target() {
+    let (_fixture, batch) =
+        run_driver_expect_one_batch("function_pointers", "src/function_pointers.cpp");
+
+    let site = find_call_site(&batch, "app::call_through", |site| {
+        site.dispatch == DispatchKind::FunctionPointer
+    });
+    assert_eq!(
+        site.resolution,
+        Resolution::Unresolved(ResolutionFailure::UnknownFunctionPointerTarget)
+    );
+    assert!(site.declared_target.is_none());
+    assert!(site.receiver_type.is_none());
+    assert!(
+        !batch
+            .call_targets
+            .iter()
+            .any(|target| target.call_site == site.id),
+        "an unresolved call site must carry no call targets"
+    );
+}
+
+/// Dispatch semantics: a function-pointer value sourced from `dlsym`
+/// (through a `reinterpret_cast`, per the local-init heuristic) is
+/// `Unresolved` with the more specific `unsupported_dynamic_loading`
+/// reason, not the generic `unknown_function_pointer_target`
+/// (`fixtures/cxx/dynamic_loading`).
+#[test]
+fn dynamic_loading_fixture_reports_unsupported_dynamic_loading() {
+    let (_fixture, batch) =
+        run_driver_expect_one_batch("dynamic_loading", "src/dynamic_loading.cpp");
+
+    let site = find_call_site(&batch, "app::use_dlopen", |site| {
+        site.resolution.is_unresolved()
+    });
+    assert_eq!(site.dispatch, DispatchKind::FunctionPointer);
+    assert_eq!(
+        site.resolution,
+        Resolution::Unresolved(ResolutionFailure::UnsupportedDynamicLoading)
+    );
+}
+
+/// Macro provenance (docs/semantic-model.md section 6, `MacroGenerated`): a
+/// call site whose syntax exists only inside a macro expansion reports
+/// `DispatchKind::MacroGenerated` regardless of what dispatch it would
+/// otherwise have had, while its underlying resolution is unaffected
+/// (`fixtures/cxx/macros`: the expansion resolves exactly, to `app::add`).
+#[test]
+fn macros_fixture_emits_macro_generated_exact_call() {
+    let (_fixture, batch) = run_driver_expect_one_batch("macros", "src/macros.cpp");
+
+    let site = find_call_site(&batch, "app::use_macro", |site| {
+        site.dispatch == DispatchKind::MacroGenerated
+    });
+    assert_eq!(site.resolution, Resolution::Exact);
+    let targets: Vec<_> = batch
+        .call_targets
+        .iter()
+        .filter(|target| target.call_site == site.id)
+        .collect();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].modality, EdgeModality::Must);
+    assert_eq!(
+        symbol_by_id(&batch, targets[0].target).qualified_name,
+        "app::add"
+    );
+
+    assert!(
+        batch
+            .symbols
+            .iter()
+            .any(|symbol| symbol.qualified_name == "CALL_ADD" && symbol.kind == SymbolKind::Macro),
+        "expected a Macro-kind symbol for CALL_ADD, got {:?}",
+        batch
+            .symbols
+            .iter()
+            .map(|symbol| (&symbol.qualified_name, symbol.kind))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Templates (docs/semantic-model.md section 5.2): an explicit full
+/// specialization `specializes` its primary template, and a call resolved
+/// against the specialization is exact
+/// (`fixtures/cxx/explicit_specialization`).
+#[test]
+fn explicit_specialization_fixture_emits_specializes_and_exact_call() {
+    let (_fixture, batch) =
+        run_driver_expect_one_batch("explicit_specialization", "src/explicit_specialization.cpp");
+
+    let has_specializes = batch.relations.iter().any(|relation| {
+        relation.kind == RelationKind::Specializes
+            && symbol_by_id(&batch, relation.subject).qualified_name == "app::Describe<int>"
+            && symbol_by_id(&batch, relation.object).qualified_name == "app::Describe"
+    });
+    assert!(
+        has_specializes,
+        "expected a specializes edge from app::Describe<int> to app::Describe, relations: {:?}",
+        batch
+            .relations
+            .iter()
+            .map(|relation| (
+                symbol_by_id(&batch, relation.subject)
+                    .qualified_name
+                    .as_str(),
+                relation.kind,
+                symbol_by_id(&batch, relation.object)
+                    .qualified_name
+                    .as_str(),
+            ))
+            .collect::<Vec<_>>()
+    );
+
+    let site = find_call_site(&batch, "app::use_describe", |site| {
+        site.resolution.is_exact()
+    });
+    assert_eq!(site.dispatch, DispatchKind::Direct);
+    let targets: Vec<_> = batch
+        .call_targets
+        .iter()
+        .filter(|target| target.call_site == site.id)
+        .collect();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].modality, EdgeModality::Must);
+    assert_eq!(
+        symbol_by_id(&batch, targets[0].target).qualified_name,
+        "app::Describe<int>::value"
+    );
+}
+
+/// Dispatch semantics: a call through a pointer-to-member-function becomes
+/// a `CandidateSet` whose completeness is `Unknown` (member-pointer value
+/// flow is not tracked), listing every same-signature method of the
+/// pointer's class (`fixtures/cxx/member_pointers`).
+#[test]
+fn member_pointers_fixture_produces_unknown_candidate_set() {
+    let (_fixture, batch) =
+        run_driver_expect_one_batch("member_pointers", "src/member_pointers.cpp");
+
+    let site = find_call_site(&batch, "app::call_member", |site| {
+        site.dispatch == DispatchKind::CxxMemberPointer
+    });
+    assert_eq!(
+        site.resolution,
+        Resolution::CandidateSet(CandidateCompleteness::Unknown)
+    );
+    let receiver_type = site
+        .receiver_type
+        .unwrap_or_else(|| panic!("expected a receiver_type on {site:?}"));
+    assert_eq!(type_by_id(&batch, receiver_type).name, "app::Widget");
+
+    let expected_may_targets = ["app::Widget::value", "app::Widget::other"];
+    for expected in expected_may_targets {
+        let has_target = batch.call_targets.iter().any(|target| {
+            target.call_site == site.id
+                && symbol_by_id(&batch, target.target).qualified_name == expected
+                && target.modality == EdgeModality::May
+        });
+        assert!(
+            has_target,
+            "expected a may-target `{expected}` on the member-pointer call site"
+        );
+    }
+    let target_count = batch
+        .call_targets
+        .iter()
+        .filter(|target| target.call_site == site.id)
+        .count();
+    assert_eq!(
+        target_count, 2,
+        "expected exactly the 2 may-targets above, no more"
     );
 }

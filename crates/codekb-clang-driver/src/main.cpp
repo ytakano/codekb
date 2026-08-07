@@ -301,17 +301,16 @@ int run(const Cli &cli) {
   codekb::FrameWriter writer(std::cout);
   ProtocolDiagnosticConsumer diagnostics(writer);
 
-  // Symbols, references, direct calls, and inheritance are extracted (see
-  // extractor.cpp); virtual dispatch, templates, and macros are not (task
-  // 17), and are surfaced instead as `Diagnostic` notes below when
-  // encountered.
-  writer.emit_header(cli.build_context,
-                      {"symbols", "references", "calls", "inheritance", "diagnostics"});
+  // Symbols, references, calls (direct, virtual, function-pointer,
+  // member-pointer), inheritance, overrides, templates, and macro
+  // provenance are all extracted (see extractor.cpp).
+  writer.emit_header(cli.build_context, {"symbols", "references", "calls", "types", "inheritance",
+                                          "overrides", "templates", "macro_provenance",
+                                          "diagnostics"});
 
   codekb::FactBuilder builder(cli.build_context, std::string(codekb::kExtractorVersion),
                                matched_directory);
-  codekb::ExtractionStats stats;
-  codekb::SemanticActionFactory factory(builder, stats);
+  codekb::SemanticActionFactory factory(builder);
 
   // `ClangTool` resolves the source paths given to its constructor to
   // absolute paths immediately, using the process's *current* working
@@ -335,25 +334,6 @@ int run(const Cli &cli) {
   std::optional<std::string> failure_reason;
   if (failed) {
     failure_reason = "translation unit failed to parse or compile";
-  }
-
-  // Skipped call sites are counted, not silently dropped, so the coverage
-  // loss from not implementing virtual dispatch / function-pointer targets
-  // yet (task 17) is visible on every run that hits one.
-  if (stats.skipped_virtual_calls > 0) {
-    writer.emit_diagnostic(
-        codekb::Severity::Note,
-        "skipped " + std::to_string(stats.skipped_virtual_calls) +
-            " virtual call site(s): virtual dispatch is not yet implemented",
-        std::nullopt, std::nullopt);
-  }
-  if (stats.skipped_function_pointer_calls > 0) {
-    writer.emit_diagnostic(
-        codekb::Severity::Note,
-        "skipped " + std::to_string(stats.skipped_function_pointer_calls) +
-            " call(s) with no statically resolvable callee (e.g. through a function "
-            "pointer): unresolved call records are not yet implemented",
-        std::nullopt, std::nullopt);
   }
 
   // One `Facts` frame carries the whole batch (chunking large translation

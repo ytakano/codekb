@@ -96,10 +96,36 @@ void write_relation_fact(MsgpackWriter &w, const RelationFact &fact) {
   w.write_uint(fact.evidence);
 }
 
-// `CallSiteFact` on the wire always carries `declared_target: nil`,
-// `receiver_type: nil`, and `resolution: "exact"`: this driver never emits
-// a call site it did not resolve exactly (see facts.hpp's `DispatchKind`
-// doc comment), and builds no type table to populate `receiver_type` yet.
+void write_optional_uint(MsgpackWriter &w, const std::optional<uint32_t> &value) {
+  if (value.has_value()) {
+    w.write_uint(*value);
+  } else {
+    w.write_nil();
+  }
+}
+
+// `Resolution` is an externally tagged enum on the wire (see this module's
+// "Wire encoding for foreign emitters" doc comment): a bare string for
+// `Exact`, or a single-entry map from the variant name to its payload for
+// `CandidateSet`/`Unresolved`.
+void write_resolution(MsgpackWriter &w, const Resolution &resolution) {
+  switch (resolution.kind) {
+  case ResolutionKind::Exact:
+    w.write_str("exact");
+    return;
+  case ResolutionKind::CandidateSet:
+    w.write_map_header(1);
+    w.write_str("candidate_set");
+    w.write_str(candidate_completeness_name(resolution.completeness));
+    return;
+  case ResolutionKind::Unresolved:
+    w.write_map_header(1);
+    w.write_str("unresolved");
+    w.write_str(resolution_failure_name(resolution.failure));
+    return;
+  }
+}
+
 void write_call_site_fact(MsgpackWriter &w, const CallSiteFact &fact) {
   w.write_map_header(9);
   w.write_str("id");
@@ -111,20 +137,17 @@ void write_call_site_fact(MsgpackWriter &w, const CallSiteFact &fact) {
   w.write_str("dispatch");
   w.write_str(dispatch_kind_name(fact.dispatch));
   w.write_str("declared_target");
-  w.write_nil();
+  write_optional_uint(w, fact.declared_target);
   w.write_str("receiver_type");
-  w.write_nil();
+  write_optional_uint(w, fact.receiver_type);
   w.write_str("resolution");
-  w.write_str("exact");
+  write_resolution(w, fact.resolution);
   w.write_str("build_context");
   w.write_uint(fact.build_context);
   w.write_str("evidence");
   w.write_uint(fact.evidence);
 }
 
-// `modality` is always `"must"`: every call site this driver emits
-// resolves `Resolution::Exact`, and `Must` iff `Exact`
-// (docs/semantic-model.md section 5.3).
 void write_call_target_fact(MsgpackWriter &w, const CallTargetFact &fact) {
   w.write_map_header(4);
   w.write_str("call_site");
@@ -132,13 +155,12 @@ void write_call_target_fact(MsgpackWriter &w, const CallTargetFact &fact) {
   w.write_str("target");
   w.write_uint(fact.target);
   w.write_str("modality");
-  w.write_str("must");
+  w.write_str(edge_modality_name(fact.modality));
   w.write_str("evidence");
   w.write_uint(fact.evidence);
 }
 
-// `expansion_span` is always `nil` (no macro-expansion provenance tracked
-// yet), `origin` is always `"clang"`, and `semantic_authority` is always
+// `origin` is always `"clang"` and `semantic_authority` is always
 // `"compiler_resolved"`: every fact this driver emits comes straight from
 // the Clang AST.
 void write_evidence(MsgpackWriter &w, const Evidence &evidence) {
@@ -148,7 +170,7 @@ void write_evidence(MsgpackWriter &w, const Evidence &evidence) {
   w.write_str("source_span");
   write_optional_span(w, evidence.source_span);
   w.write_str("expansion_span");
-  w.write_nil();
+  write_optional_span(w, evidence.expansion_span);
   w.write_str("origin");
   w.write_str("clang");
   w.write_str("extractor_version");
@@ -165,6 +187,16 @@ void write_file_fact(MsgpackWriter &w, const FileFact &file) {
   w.write_uint(file.id);
   w.write_str("relative_path");
   w.write_str(file.relative_path);
+}
+
+void write_type_fact(MsgpackWriter &w, const TypeFact &type) {
+  w.write_map_header(3);
+  w.write_str("id");
+  w.write_uint(type.id);
+  w.write_str("name");
+  w.write_str(type.name);
+  w.write_str("symbol");
+  write_optional_uint(w, type.symbol);
 }
 
 } // namespace
@@ -247,11 +279,16 @@ void FrameWriter::emit_diagnostic(Severity severity, const std::string &message,
 void FrameWriter::emit_facts(const FactBatch &batch) {
   std::vector<uint8_t> body;
   MsgpackWriter w(body);
-  w.write_map_header(6);
+  w.write_map_header(7);
   w.write_str("files");
   w.write_array_header(batch.files.size());
   for (const FileFact &file : batch.files) {
     write_file_fact(w, file);
+  }
+  w.write_str("types");
+  w.write_array_header(batch.types.size());
+  for (const TypeFact &type : batch.types) {
+    write_type_fact(w, type);
   }
   w.write_str("symbols");
   w.write_array_header(batch.symbols.size());

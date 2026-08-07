@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -10,6 +11,7 @@
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/Decl.h>
 #include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclTemplate.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/PrettyPrinter.h>
@@ -17,27 +19,41 @@
 #include <clang/AST/Type.h>
 #include <clang/Basic/LangOptions.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Basic/Specifiers.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Index/USRGeneration.h>
 #include <clang/Lex/PPCallbacks.h>
 #include <clang/Lex/Preprocessor.h>
+#include <clang/Lex/Token.h>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/raw_ostream.h>
 
-// This task (see plan/codekb.md's task list and docs/semantic-model.md
-// sections 4-6) deliberately does not emit `declares`/`defines` relations:
-// none of the fixtures this task targets (namespaces, member_calls,
-// overload_resolution, argument_dependent_lookup, inheritance) assert
-// either, and `SymbolFact::definition` already records whether this TU saw
-// a definition. `RelationKind::Contains`, `Inherits`, `References`, and
-// `Includes` are emitted instead (see facts.hpp's `RelationKind`).
+// This driver deliberately does not emit `declares`/`defines` relations:
+// `SymbolFact::definition` already records whether this TU saw a
+// definition, and no fixture asserts either relation.
+// `RelationKind::Contains`, `Inherits`, `References`, `Includes`,
+// `Overrides`, `Specializes`, `Instantiates`, `Constructs`, and `Destroys`
+// are emitted instead (see facts.hpp's `RelationKind`).
 //
-// Virtual dispatch and function-pointer calls are recognized but skipped
-// (counted in `ExtractionStats` and surfaced as `Diagnostic` notes by
-// `main.cpp`) -- both are explicitly out of scope for this task (virtual
-// dispatch, along with templates and macros, is task 17).
+// Dispatch semantics (docs/semantic-model.md sections 3, 5.2, 6):
+//   * virtual member calls devirtualize when possible (a qualified call, or
+//     Clang's own `CXXMethodDecl::getDevirtualizedMethod`), else become a
+//     `CandidateSet` over the overrides visible in this TU
+//     (`SemanticVisitor::handle_virtual_call`);
+//   * calls through a function pointer resolve via a simple local-init
+//     heuristic or else are `Unresolved` (`handle_function_pointer_call`),
+//     with a distinct reason for a pointer sourced from `dlsym`;
+//   * calls through a pointer-to-member become a `CandidateSet` of
+//     same-signature methods on the pointer's class, or `Unresolved` if
+//     none match (`handle_member_pointer_call`);
+//   * any fact whose location is inside a macro expansion carries both a
+//     spelling-based and an expansion-based span, and a macro-generated
+//     call site reports `DispatchKind::MacroGenerated` regardless of what
+//     dispatch it would otherwise have had.
 
 namespace codekb {
 
@@ -48,22 +64,34 @@ namespace {
 // inline-namespace components so `app::inline_v1::Widget` prints as
 // `app::Widget` -- the fixtures' expected paths never mention an inline
 // namespace's own name.
+//
+// `getNameForDiagnostic` (rather than `printQualifiedName` directly)
+// matters for template specializations: `ClassTemplateSpecializationDecl`
+// and `FunctionDecl` both override it to append the specialization's own
+// template arguments after the qualified name (e.g. producing
+// "app::Box<int>" for the specialization decl itself), which
+// `printQualifiedName` alone never does -- it only special-cases a
+// specialization *ancestor* while building a nested-name-specifier prefix
+// (e.g. correctly printing "app::Container<int>::front" for a member of an
+// instantiated class template), not the specialization decl itself. For
+// every other decl kind the two are identical, since the default
+// `NamedDecl::getNameForDiagnostic` just calls `printQualifiedName`.
 std::string qualified_name_of(const clang::NamedDecl *decl, const clang::LangOptions &lang_opts) {
   clang::PrintingPolicy policy(lang_opts);
   policy.SuppressInlineNamespace = true;
   std::string out;
   llvm::raw_string_ostream os(out);
-  decl->printQualifiedName(os, policy);
+  decl->getNameForDiagnostic(os, policy, /*Qualified=*/true);
   return out;
 }
 
-// Computes `StableSymbolKey::signature_fingerprint` (task 3): the MD5 of the
-// decl's Unified Symbol Resolution (USR) string, which already encodes
-// parameter types/const-ref qualifiers/etc., so two overloads sharing one
-// `semantic_path` still get distinct fingerprints. Falls back to hashing the
-// decl kind plus its qualified name for the rare decl `generateUSRForDecl`
-// declines to handle (e.g. an anonymous entity), so a fingerprint is always
-// produced rather than silently left empty.
+// Computes `StableSymbolKey::signature_fingerprint`: the MD5 of the decl's
+// Unified Symbol Resolution (USR) string, which already encodes parameter
+// types/const-ref qualifiers/etc., so two overloads sharing one
+// `semantic_path` still get distinct fingerprints. Falls back to hashing
+// the decl kind plus its qualified name for the rare decl
+// `generateUSRForDecl` declines to handle (e.g. an anonymous entity), so a
+// fingerprint is always produced rather than silently left empty.
 std::string usr_fingerprint(const clang::Decl *decl) {
   llvm::SmallString<128> usr;
   const bool ignore = clang::index::generateUSRForDecl(decl, usr);
@@ -78,11 +106,19 @@ std::string usr_fingerprint(const clang::Decl *decl) {
   return md5_hex(std::string_view(usr.data(), usr.size()));
 }
 
-// Implements task 3's definition-span rule: the definition's source range
-// when this TU sees one (`FunctionDecl`/`TagDecl`/`VarDecl` definitions),
-// else `std::nullopt` (e.g. namespaces, enumerators, fields, forward
-// declarations without a definition in this TU).
+// The definition source range for `decl`, or `std::nullopt` if this TU
+// never saw one. `ClassTemplateDecl`/`FunctionTemplateDecl` delegate to
+// their templated pattern decl's definition, since a class/function
+// template's own body *is* the pattern's body (task 17: without this, a
+// template's own symbol would always report `has_definition = false`,
+// since neither is itself a `FunctionDecl`/`TagDecl`/`VarDecl`).
 std::optional<clang::SourceRange> definition_range_of(const clang::Decl *decl) {
+  if (const auto *class_template = llvm::dyn_cast<clang::ClassTemplateDecl>(decl)) {
+    return definition_range_of(class_template->getTemplatedDecl());
+  }
+  if (const auto *function_template = llvm::dyn_cast<clang::FunctionTemplateDecl>(decl)) {
+    return definition_range_of(function_template->getTemplatedDecl());
+  }
   if (const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl)) {
     if (const clang::FunctionDecl *def = function->getDefinition()) {
       return def->getSourceRange();
@@ -104,11 +140,11 @@ std::optional<clang::SourceRange> definition_range_of(const clang::Decl *decl) {
   return std::nullopt;
 }
 
-// Implements task 3's visibility mapping: `public`/`protected`/`private`
-// access map to `Public`/`Restricted`/`Private` for class members;
-// namespace-scope symbols (`AS_none`) are `Public` unless nested (at any
-// depth) inside an anonymous namespace, in which case they are `Crate` --
-// `Crate` is repurposed here to model C++ internal linkage, since the core
+// Implements the visibility mapping: `public`/`protected`/`private` access
+// map to `Public`/`Restricted`/`Private` for class members; namespace-scope
+// symbols (`AS_none`) are `Public` unless nested (at any depth) inside an
+// anonymous namespace, in which case they are `Crate` -- `Crate` is
+// repurposed here to model C++ internal linkage, since the core
 // `Visibility` vocabulary has no C++-specific "internal linkage" variant.
 Visibility visibility_of(const clang::NamedDecl *decl) {
   switch (decl->getAccess()) {
@@ -133,12 +169,77 @@ Visibility visibility_of(const clang::NamedDecl *decl) {
   return Visibility::Public;
 }
 
-// Implements task 3's kind mapping. Returns `std::nullopt` for anything not
-// modeled this task: implicit (compiler-synthesized) decls, anything inside
-// a template (task 17's territory), ordinary local variables and
-// parameters, lambda closure types, and decl kinds this driver does not
-// emit symbols for at all (using-decls, access specifiers, ...).
+// The `SymbolKind` for a function-like decl: constructor/destructor/
+// operator/method/free-function, in that priority order. Shared between
+// `classify_kind`'s own `FunctionDecl` case and its `FunctionTemplateDecl`
+// case (which applies this to the template's templated pattern, since a
+// `FunctionTemplateDecl` has no function-ness of its own to inspect).
+SymbolKind function_kind_of(const clang::FunctionDecl *function) {
+  if (llvm::isa<clang::CXXConstructorDecl>(function)) {
+    return SymbolKind::Constructor;
+  }
+  if (llvm::isa<clang::CXXDestructorDecl>(function)) {
+    return SymbolKind::Destructor;
+  }
+  if (function->isOverloadedOperator()) {
+    return SymbolKind::Operator;
+  }
+  if (llvm::isa<clang::CXXMethodDecl>(function)) {
+    return SymbolKind::Method;
+  }
+  return SymbolKind::Function;
+}
+
+// Whether `function` is a plain (non-template) member function *pattern*
+// written directly inside a class template's body -- e.g. `Container<T>::
+// front`, as opposed to `Container<int>::front`, whose `DeclContext` is a
+// concrete, non-dependent specialization and already passes
+// `classify_kind`'s general path below untouched. Such a pattern is
+// otherwise excluded by the general `isTemplated()` bailout (its
+// `DeclContext` is dependent), but this driver still needs a symbol for it
+// to serve as the `to` of a member-level `instantiates` edge
+// (docs/semantic-model.md section 5.2), even though it is never reached
+// through ordinary call/reference resolution.
+bool is_class_template_member_function_pattern(const clang::FunctionDecl *function) {
+  if (function->getDescribedFunctionTemplate() != nullptr) {
+    return false; // a member function *template*: not modeled this task.
+  }
+  const auto *record = llvm::dyn_cast_or_null<clang::CXXRecordDecl>(function->getDeclContext());
+  return record != nullptr && record->getDescribedClassTemplate() != nullptr;
+}
+
+// Implements the kind mapping. Returns `std::nullopt` for anything not
+// modeled by this driver: implicit (compiler-synthesized) decls, anything
+// inside a template this driver does not special-case below, ordinary
+// local variables and parameters, lambda closure types, and decl kinds
+// this driver does not emit symbols for at all (using-decls, access
+// specifiers, ...).
 std::optional<SymbolKind> classify_kind(const clang::NamedDecl *decl) {
+  // A class/function template's own declaration: `Decl::isTemplated()` is
+  // true for these (they *are* templates), so they must be classified
+  // before the general `isImplicit()`/`isTemplated()` bailout below, which
+  // would otherwise exclude them along with genuinely uninstantiated
+  // template patterns.
+  if (const auto *class_template = llvm::dyn_cast<clang::ClassTemplateDecl>(decl)) {
+    switch (class_template->getTemplatedDecl()->getTagKind()) {
+    case clang::TagTypeKind::Union:
+      return SymbolKind::Union;
+    case clang::TagTypeKind::Struct:
+    case clang::TagTypeKind::Class:
+      return SymbolKind::Class;
+    default:
+      return std::nullopt;
+    }
+  }
+  if (const auto *function_template = llvm::dyn_cast<clang::FunctionTemplateDecl>(decl)) {
+    return function_kind_of(function_template->getTemplatedDecl());
+  }
+  if (const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl)) {
+    if (is_class_template_member_function_pattern(function)) {
+      return function_kind_of(function);
+    }
+  }
+
   if (decl->isImplicit() || decl->isTemplated()) {
     return std::nullopt;
   }
@@ -173,27 +274,15 @@ std::optional<SymbolKind> classify_kind(const clang::NamedDecl *decl) {
     return SymbolKind::TypeAlias;
   }
   if (const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl)) {
-    if (llvm::isa<clang::CXXConstructorDecl>(function)) {
-      return SymbolKind::Constructor;
-    }
-    if (llvm::isa<clang::CXXDestructorDecl>(function)) {
-      return SymbolKind::Destructor;
-    }
-    if (function->isOverloadedOperator()) {
-      return SymbolKind::Operator;
-    }
-    if (llvm::isa<clang::CXXMethodDecl>(function)) {
-      return SymbolKind::Method;
-    }
-    return SymbolKind::Function;
+    return function_kind_of(function);
   }
   if (llvm::isa<clang::FieldDecl>(decl)) {
     return SymbolKind::Field;
   }
   if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl)) {
-    // SKIP ordinary locals and parameters (task 3): only symbols with
-    // global storage (globals, namespace/file statics, static data
-    // members, function-local statics) are modeled as `Variable`.
+    // SKIP ordinary locals and parameters: only symbols with global storage
+    // (globals, namespace/file statics, static data members, function-local
+    // statics) are modeled as `Variable`.
     if (llvm::isa<clang::ParmVarDecl>(var) || !var->hasGlobalStorage()) {
       return std::nullopt;
     }
@@ -210,11 +299,13 @@ bool is_container_kind(const clang::DeclContext *context) {
          llvm::isa<clang::EnumDecl>(context);
 }
 
-// Recognizes the one devirtualizing syntax task 5 calls out: a qualified
-// member call (`Base::method()`), whose callee sub-expression is a
-// `MemberExpr` with a nested-name-specifier qualifier. `final` methods and
-// classes also devirtualize in principle, but are not implemented this
-// task, matching the "SKIP virtual dispatch entirely" scope.
+// Recognizes a devirtualizing syntax `CXXMethodDecl::getDevirtualizedMethod`
+// itself does not cover: a qualified member call (`Base::run()`), whose
+// callee sub-expression is a `MemberExpr` with a nested-name-specifier
+// qualifier. By C++ language rule a qualified call always suppresses
+// virtual dispatch, independent of `final`/prvalue-receiver reasoning, so
+// this is checked as a separate, prior condition in
+// `SemanticVisitor::handle_virtual_call`.
 bool is_devirtualized(const clang::CallExpr *call) {
   const auto *member_call = llvm::dyn_cast<clang::CXXMemberCallExpr>(call);
   if (member_call == nullptr) {
@@ -225,22 +316,69 @@ bool is_devirtualized(const clang::CallExpr *call) {
   return member_expr != nullptr && member_expr->hasQualifier();
 }
 
+// A method's *direct* overriders, keyed by the *overridden* method
+// (canonical decls both ways). Built once per translation unit by
+// `OverrideIndexBuilder` ahead of `SemanticVisitor`'s own traversal, so
+// `SemanticVisitor::collect_virtual_candidates` can walk from a virtual
+// call's statically named method to every method that (transitively)
+// overrides it, regardless of whether the overriding class's declaration
+// happens to appear before or after the call site in source order.
+using ReverseOverrideIndex =
+    llvm::DenseMap<const clang::CXXMethodDecl *, std::vector<const clang::CXXMethodDecl *>>;
+
+// A small, separate pre-pass over the whole translation unit that indexes
+// every `overrides` edge Clang itself resolved
+// (`CXXMethodDecl::overridden_methods()`). Run once per translation unit,
+// ahead of `SemanticVisitor`'s own traversal (see
+// `SemanticASTConsumer::HandleTranslationUnit`), since a virtual call
+// site's candidate set may need to see an override declared later in the
+// same file than the call.
+class OverrideIndexBuilder : public clang::RecursiveASTVisitor<OverrideIndexBuilder> {
+public:
+  explicit OverrideIndexBuilder(clang::SourceManager &source_manager)
+      : source_manager_(source_manager) {}
+
+  bool shouldVisitTemplateInstantiations() const { return false; }
+  bool shouldVisitImplicitCode() const { return false; }
+
+  bool VisitCXXMethodDecl(clang::CXXMethodDecl *method) {
+    if (method->isImplicit() || source_manager_.isInSystemHeader(method->getLocation())) {
+      return true;
+    }
+    const auto *canonical_method = llvm::cast<clang::CXXMethodDecl>(method->getCanonicalDecl());
+    for (const clang::CXXMethodDecl *overridden : method->overridden_methods()) {
+      const auto *canonical_overridden =
+          llvm::cast<clang::CXXMethodDecl>(overridden->getCanonicalDecl());
+      index_[canonical_overridden].push_back(canonical_method);
+    }
+    return true;
+  }
+
+  const ReverseOverrideIndex &index() const { return index_; }
+
+private:
+  clang::SourceManager &source_manager_;
+  ReverseOverrideIndex index_;
+};
+
 // Walks one translation unit's AST, populating `FactBuilder` with symbols,
-// `contains`/`inherits`/`references` relations, and call sites/targets for
-// resolved direct calls (task 2-5). `#include` handling lives in
-// `InclusionRecorder` below (a `PPCallbacks`, since includes are a
-// preprocessor concept the AST does not represent).
+// relations, and call sites/targets. `#include`/macro-definition handling
+// lives in `PreprocessorRecorder` below (a `PPCallbacks`, since both are
+// preprocessor concepts the AST does not represent).
 class SemanticVisitor : public clang::RecursiveASTVisitor<SemanticVisitor> {
 public:
-  SemanticVisitor(FactBuilder &builder, ExtractionStats &stats, clang::ASTContext &context)
-      : builder_(builder), stats_(stats), source_manager_(context.getSourceManager()),
-        lang_opts_(context.getLangOpts()) {}
+  SemanticVisitor(FactBuilder &builder, clang::ASTContext &context,
+                   const ReverseOverrideIndex &reverse_overrides)
+      : builder_(builder), context_(context), source_manager_(context.getSourceManager()),
+        lang_opts_(context.getLangOpts()), reverse_overrides_(reverse_overrides) {}
 
   // Template instantiations and compiler-synthesized code are out of scope
-  // this task (task 17 covers templates); the default traversal already
-  // skips both, but this is kept explicit since the whole pipeline's
-  // correctness depends on it (an instantiated template's decls would
-  // otherwise shadow the pattern's canonical decl in confusing ways).
+  // for general traversal (instantiations are instead reached deliberately,
+  // by resolving a call/reference target -- see `ensure_symbol`'s doc
+  // comment); the default traversal already skips both, but this is kept
+  // explicit since the whole pipeline's correctness depends on it (an
+  // instantiated template's decls would otherwise shadow the pattern's
+  // canonical decl in confusing ways).
   bool shouldVisitTemplateInstantiations() const { return false; }
   bool shouldVisitImplicitCode() const { return false; }
 
@@ -269,18 +407,18 @@ public:
 
   // Fires for every `NamedDecl` in the AST (namespaces, records, enums,
   // enumerators, aliases, functions/methods/ctors/dtors/operators, fields,
-  // variables): `RecursiveASTVisitor`'s generated `WalkUpFrom*` chain calls
-  // every ancestor class's `Visit*` method, so this single override is
-  // task 3's whole symbol-classification entry point.
+  // variables, templates): `RecursiveASTVisitor`'s generated `WalkUpFrom*`
+  // chain calls every ancestor class's `Visit*` method, so this single
+  // override is the whole symbol-classification entry point.
   bool VisitNamedDecl(clang::NamedDecl *decl) {
     ensure_symbol(decl);
     return true;
   }
 
-  // `inherits` edges (task 4) are only visible on the specific
-  // `CXXRecordDecl` node that is the class's definition, so this is a
-  // separate, narrower override rather than folded into `ensure_symbol`
-  // (which runs once per canonical decl, not once per redeclaration).
+  // `inherits` edges are only visible on the specific `CXXRecordDecl` node
+  // that is the class's definition, so this is a separate, narrower
+  // override rather than folded into `ensure_symbol` (which runs once per
+  // canonical decl, not once per redeclaration).
   bool VisitCXXRecordDecl(clang::CXXRecordDecl *record) {
     if (!record->isCompleteDefinition() || record->isImplicit() || record->isTemplated()) {
       return true;
@@ -294,7 +432,7 @@ public:
     }
     for (const clang::CXXBaseSpecifier &base : record->bases()) {
       if (base.getType()->isDependentType()) {
-        continue; // dependent bases are task 17's territory.
+        continue; // dependent bases are a class template pattern's own bases.
       }
       const clang::CXXRecordDecl *base_decl = base.getType()->getAsCXXRecordDecl();
       if (base_decl == nullptr) {
@@ -307,9 +445,8 @@ public:
       if (!base_id) {
         continue;
       }
-      const std::optional<SourceSpan> span =
-          builder_.make_span(source_manager_, lang_opts_, base.getSourceRange());
-      const uint64_t evidence = builder_.add_evidence(span);
+      const SpanPair spans = make_span_pair(base.getSourceRange());
+      const uint64_t evidence = builder_.add_evidence(spans.source_span, spans.expansion_span);
       builder_.add_relation(RelationKind::Inherits, *derived_id, *base_id, evidence);
     }
     return true;
@@ -317,32 +454,31 @@ public:
 
   // `CallExpr` also covers `CXXMemberCallExpr` and `CXXOperatorCallExpr`
   // (both derive from it), so this one override handles free calls, member
-  // calls, and operator calls alike (task 5). `CXXConstructExpr` does not
-  // derive from `CallExpr` and is handled separately below.
+  // calls, and operator calls alike. `CXXConstructExpr` does not derive
+  // from `CallExpr` and is handled separately below.
   bool VisitCallExpr(clang::CallExpr *call) {
     const std::optional<uint32_t> caller = current_caller();
     if (!caller) {
       return true;
     }
-    clang::FunctionDecl *callee = call->getDirectCallee();
-    if (callee == nullptr) {
-      // Not statically resolvable to one declaration: a call through a
-      // function pointer/pointer-to-member, or a value-dependent callee.
-      // Formalizing these as unresolved records is a later task; for now
-      // this driver only counts them (see `ExtractionStats`).
-      ++stats_.skipped_function_pointer_calls;
+
+    if (clang::FunctionDecl *callee = call->getDirectCallee()) {
+      handle_resolved_call(*caller, call, callee);
       return true;
     }
-    if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(callee)) {
-      if (method->isVirtual() && !is_devirtualized(call)) {
-        ++stats_.skipped_virtual_calls;
-        return true;
-      }
+
+    // Not statically resolvable to one declaration: either a call through
+    // a pointer-to-member (`(w.*fn)()`/`(w->*fn)()`) or a call through a
+    // plain function-pointer value (or a value-dependent callee, which
+    // never occurs outside a template pattern this driver does not visit).
+    clang::Expr *callee_expr = call->getCallee();
+    if (const auto *ptr_mem =
+            llvm::dyn_cast<clang::BinaryOperator>(callee_expr->IgnoreParenCasts());
+        ptr_mem != nullptr && ptr_mem->isPtrMemOp()) {
+      handle_member_pointer_call(*caller, call, ptr_mem);
+      return true;
     }
-    const DispatchKind dispatch = llvm::isa<clang::CXXOperatorCallExpr>(call)
-                                       ? DispatchKind::Operator
-                                       : DispatchKind::Direct;
-    emit_call(*caller, callee, call->getCallee()->getSourceRange(), dispatch);
+    handle_function_pointer_call(*caller, call);
     return true;
   }
 
@@ -355,15 +491,50 @@ public:
     if (ctor == nullptr) {
       return true;
     }
-    emit_call(*caller, ctor, construct->getSourceRange(), DispatchKind::Constructor);
+    const std::optional<uint64_t> evidence =
+        emit_call(*caller, ctor, construct->getSourceRange(), DispatchKind::Constructor);
+    if (!evidence) {
+      return true;
+    }
+    if (const std::optional<uint32_t> record_symbol = ensure_symbol(ctor->getParent())) {
+      builder_.add_relation(RelationKind::Constructs, *caller, *record_symbol, *evidence);
+    }
     return true;
   }
 
-  // `references` (task 4): only for variables/fields/enumerators, never
-  // functions -- a function reference is already reported as a call site,
-  // and excluding functions here is what keeps the two from ever
-  // double-reporting the same site (a call's callee `DeclRefExpr`/
-  // `MemberExpr` always resolves to a `FunctionDecl`).
+  // Best-effort compiler-attributed implicit end-of-scope destructor calls
+  // (docs/semantic-model.md section 5.3's `destroys`: "best-effort; absence
+  // is not proof"): an automatic local variable of class type with a
+  // non-trivial destructor is destroyed when it goes out of scope, even
+  // though no `CXXDestructorDecl` call appears in the source. Explicit
+  // destructor calls (`w.~Widget()`) are handled in `handle_resolved_call`
+  // instead, since those already have their own `CXXMemberCallExpr` node.
+  bool VisitVarDecl(clang::VarDecl *var) {
+    const std::optional<uint32_t> caller = current_caller();
+    if (!caller || llvm::isa<clang::ParmVarDecl>(var) || !var->hasLocalStorage()) {
+      return true;
+    }
+    const clang::CXXRecordDecl *record = var->getType()->getAsCXXRecordDecl();
+    if (record == nullptr) {
+      return true;
+    }
+    const clang::CXXRecordDecl *def = record->getDefinition();
+    if (def == nullptr || def->hasTrivialDestructor()) {
+      return true;
+    }
+    clang::CXXDestructorDecl *dtor = def->getDestructor();
+    if (dtor == nullptr) {
+      return true;
+    }
+    emit_destructor_call(*caller, dtor, def, var->getSourceRange());
+    return true;
+  }
+
+  // `references`: only for variables/fields/enumerators, never functions --
+  // a function reference is already reported as a call site, and excluding
+  // functions here is what keeps the two from ever double-reporting the
+  // same site (a call's callee `DeclRefExpr`/`MemberExpr` always resolves
+  // to a `FunctionDecl`).
   bool VisitDeclRefExpr(clang::DeclRefExpr *expr) {
     handle_reference(expr->getDecl(), expr->getLocation());
     return true;
@@ -375,6 +546,25 @@ public:
   }
 
 private:
+  // A source range's spelling-location-based span, plus its
+  // expansion-location-based span when (and only when) the range's
+  // location is inside a macro expansion (docs/semantic-model.md section 8:
+  // `expansion_span` is populated only for a fact that exists solely
+  // post-expansion, alongside the spelling location).
+  struct SpanPair {
+    std::optional<SourceSpan> source_span;
+    std::optional<SourceSpan> expansion_span;
+  };
+
+  // The call-site id and evidence id of one just-emitted `CallSiteFact`,
+  // returned together so a caller that needs both (to add call targets, or
+  // to attach a same-evidence relation like `constructs`/`destroys`) does
+  // not have to look either back up.
+  struct EmittedCallSite {
+    uint32_t call_site = 0;
+    uint64_t evidence = 0;
+  };
+
   std::optional<uint32_t> current_caller() const {
     if (function_stack_.empty()) {
       return std::nullopt;
@@ -383,12 +573,10 @@ private:
   }
 
   // A function is only a valid call/reference *caller* when it is itself
-  // TU-local, non-system code (task 5: "CallExpr ... in non-system code
-  // with an enclosing emitted function symbol as caller"). This is a
-  // stricter condition than `ensure_symbol` alone enforces, since
-  // `ensure_symbol` still creates a declaration-only stub for a
-  // system-header symbol reached as a *callee* (task 2); that stub must
-  // never itself be treated as a caller context.
+  // TU-local, non-system code. This is a stricter condition than
+  // `ensure_symbol` alone enforces, since `ensure_symbol` still creates a
+  // declaration-only stub for a system-header symbol reached as a
+  // *callee*; that stub must never itself be treated as a caller context.
   std::optional<uint32_t> caller_symbol_for(const clang::FunctionDecl *function) {
     if (source_manager_.isInSystemHeader(function->getLocation())) {
       return std::nullopt;
@@ -408,33 +596,458 @@ private:
     if (!target) {
       return; // e.g. a local variable/parameter: never an emitted symbol.
     }
-    const std::optional<SourceSpan> span =
-        builder_.make_span(source_manager_, lang_opts_, clang::SourceRange(loc, loc));
-    const uint64_t evidence = builder_.add_evidence(span);
+    const SpanPair spans = make_span_pair(clang::SourceRange(loc, loc));
+    const uint64_t evidence = builder_.add_evidence(spans.source_span, spans.expansion_span);
     builder_.add_relation(RelationKind::References, *caller, *target, evidence);
   }
 
-  void emit_call(uint32_t caller, clang::FunctionDecl *callee, clang::SourceRange span_range,
-                 DispatchKind dispatch) {
+  // `range`'s spelling-location span (always), plus its expansion-location
+  // span when `range`'s location is inside a macro expansion (else
+  // `std::nullopt`) -- the pair `Evidence::source_span`/
+  // `Evidence::expansion_span` share.
+  SpanPair make_span_pair(clang::SourceRange range) {
+    SpanPair result;
+    result.source_span = builder_.make_span(source_manager_, lang_opts_, range);
+    if (range.getBegin().isMacroID()) {
+      result.expansion_span = builder_.make_expansion_span(source_manager_, lang_opts_, range);
+    }
+    return result;
+  }
+
+  // `dispatch`, unless `loc` is inside a macro expansion, in which case the
+  // call exists only post-expansion and is reported as `MacroGenerated`
+  // regardless of what dispatch it would otherwise have had
+  // (docs/semantic-model.md section 6: "the call exists only
+  // post-expansion; provenance keeps both spans" -- the underlying
+  // resolution/targets are unaffected, only the reported dispatch changes).
+  static DispatchKind macro_adjust(clang::SourceLocation loc, DispatchKind dispatch) {
+    return loc.isMacroID() ? DispatchKind::MacroGenerated : dispatch;
+  }
+
+  // The single low-level call-site emission point: computes both spans,
+  // resolves the macro-adjusted dispatch, and appends the `CallSiteFact`
+  // plus its `Evidence`. `range`'s *expansion* span becomes the call
+  // site's own `span` (docs/semantic-model.md section 6: "the call exists
+  // only post-expansion" -- the call site's span is where the code
+  // actually runs), while `Evidence::source_span`/`expansion_span` follow
+  // `make_span_pair`'s usual rule. Returns `std::nullopt` if the range's
+  // span cannot be computed (an invalid location).
+  std::optional<EmittedCallSite> emit_call_site(uint32_t caller, clang::SourceRange range,
+                                                DispatchKind dispatch, Resolution resolution,
+                                                std::optional<uint32_t> declared_target,
+                                                std::optional<uint32_t> receiver_type) {
+    const std::optional<SourceSpan> call_span =
+        builder_.make_expansion_span(source_manager_, lang_opts_, range);
+    if (!call_span) {
+      return std::nullopt;
+    }
+    const SpanPair evidence_spans = make_span_pair(range);
+    const uint64_t evidence =
+        builder_.add_evidence(evidence_spans.source_span, evidence_spans.expansion_span);
+    const DispatchKind adjusted = macro_adjust(range.getBegin(), dispatch);
+    const uint32_t call_site = builder_.add_call_site(caller, *call_span, adjusted,
+                                                       declared_target, receiver_type, resolution,
+                                                       evidence);
+    return EmittedCallSite{call_site, evidence};
+  }
+
+  // Emits a single-target, exactly-resolved call site to `callee` (the
+  // common case: direct/operator/constructor/destructor/resolved-
+  // function-pointer calls, and non-virtual member calls). Returns the
+  // evidence id shared with the call site, so a caller that also needs a
+  // `constructs`/`destroys` relation on the same evidence can attach it, or
+  // `std::nullopt` if `callee` is not an emitted symbol or the span is
+  // invalid.
+  std::optional<uint64_t> emit_call(uint32_t caller, clang::FunctionDecl *callee,
+                                    clang::SourceRange range, DispatchKind dispatch,
+                                    std::optional<uint32_t> receiver_type = std::nullopt) {
     const std::optional<uint32_t> target = ensure_symbol(callee);
     if (!target) {
-      return; // e.g. a templated callee: task 17's territory.
+      return std::nullopt; // e.g. a templated callee.
     }
-    const std::optional<SourceSpan> span =
-        builder_.make_span(source_manager_, lang_opts_, span_range);
-    if (!span) {
+    const std::optional<EmittedCallSite> site =
+        emit_call_site(caller, range, dispatch, Resolution::exact(), std::nullopt, receiver_type);
+    if (!site) {
+      return std::nullopt;
+    }
+    builder_.add_call_target(site->call_site, *target, EdgeModality::Must, site->evidence);
+    return site->evidence;
+  }
+
+  void emit_unresolved_call(uint32_t caller, clang::SourceRange range, DispatchKind dispatch,
+                            ResolutionFailure failure) {
+    emit_call_site(caller, range, dispatch, Resolution::unresolved(failure), std::nullopt,
+                   std::nullopt);
+  }
+
+  void emit_destructor_call(uint32_t caller, clang::CXXDestructorDecl *dtor,
+                            const clang::CXXRecordDecl *record, clang::SourceRange range) {
+    const std::optional<uint64_t> evidence =
+        emit_call(caller, dtor, range, DispatchKind::Destructor);
+    if (!evidence) {
       return;
     }
-    const uint64_t evidence = builder_.add_evidence(span);
-    const uint32_t call_site = builder_.add_call_site(caller, *span, dispatch, evidence);
-    builder_.add_call_target(call_site, *target, evidence);
+    if (const std::optional<uint32_t> record_symbol = ensure_symbol(record)) {
+      builder_.add_relation(RelationKind::Destroys, caller, *record_symbol, *evidence);
+    }
+  }
+
+  // Dispatches a call whose callee resolved to a single declaration:
+  // explicit destructor calls, virtual member calls, plain (non-virtual)
+  // member calls (which still carry a receiver type), and free/operator
+  // calls.
+  void handle_resolved_call(uint32_t caller, clang::CallExpr *call, clang::FunctionDecl *callee) {
+    if (auto *dtor = llvm::dyn_cast<clang::CXXDestructorDecl>(callee)) {
+      emit_destructor_call(caller, dtor, dtor->getParent(), call->getCallee()->getSourceRange());
+      return;
+    }
+    if (auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(callee)) {
+      if (auto *member_call = llvm::dyn_cast<clang::CXXMemberCallExpr>(call)) {
+        if (method->isVirtual()) {
+          handle_virtual_call(caller, member_call, method);
+        } else {
+          const std::optional<uint32_t> receiver_type =
+              intern_receiver_type(member_call->getRecordDecl());
+          emit_call(caller, method, member_call->getCallee()->getSourceRange(),
+                    DispatchKind::Direct, receiver_type);
+        }
+        return;
+      }
+    }
+    const DispatchKind dispatch = llvm::isa<clang::CXXOperatorCallExpr>(call)
+                                      ? DispatchKind::Operator
+                                      : DispatchKind::Direct;
+    emit_call(caller, callee, call->getCallee()->getSourceRange(), dispatch);
+  }
+
+  // Interns `record` (a receiver's static class type) into the batch's
+  // type table, using its definition when this TU has one (so a forward
+  // declaration and its definition intern as the same type) and linking it
+  // to its own `SymbolId` via `ensure_symbol` (task 1: "TypeFact.symbol
+  // links to the record's SymbolId when the record decl is an emitted
+  // symbol").
+  std::optional<uint32_t> intern_receiver_type(const clang::CXXRecordDecl *record) {
+    if (record == nullptr) {
+      return std::nullopt;
+    }
+    const clang::CXXRecordDecl *def = record->getDefinition();
+    const clang::CXXRecordDecl *for_naming = def != nullptr ? def : record;
+    const clang::Decl *canonical = for_naming->getCanonicalDecl();
+    const std::string name = qualified_name_of(for_naming, lang_opts_);
+    const std::optional<uint32_t> symbol = ensure_symbol(for_naming);
+    return builder_.intern_type(canonical, name, symbol);
+  }
+
+  // Collects the candidate target set for a virtual call declared against
+  // `method` (docs/semantic-model.md section 6, `CxxVirtual` ->
+  // `CandidateSet`): `method` itself (unless pure) plus every method that
+  // (transitively) overrides it, per `reverse_overrides_`, that is visible
+  // in this translation unit (unless pure). `reverse_overrides_` only ever
+  // relates a method to overriders in classes derived from its own
+  // declaring class, so the transitive closure computed here is exactly
+  // the set of methods declared in classes derived (directly or
+  // transitively) from `method`'s declaring class -- there is no separate
+  // "is this class derived from the receiver's static class" check to
+  // make.
+  //
+  // The completeness of this set is always `CompleteWithinBuildContext`:
+  // it is complete with respect to the class hierarchy visible to *this
+  // single compilation* (this translation unit plus the headers it
+  // includes). Widening it across translation units when the hierarchy is
+  // not sealed here (-> `RepositoryLocal`) and degrading it when a
+  // contributing TU failed to parse (-> `Partial`, see
+  // fixtures/cxx/partial_candidates, whose expected `partial` reflects the
+  // *merged* view across `good.cpp` and the unparseable `broken.cpp`) are
+  // both judgments that require seeing every build context in the
+  // repository at once, which is the normalizer/coordinator's job when
+  // merging per-TU extraction results, not this single-TU driver's.
+  std::vector<const clang::CXXMethodDecl *>
+  collect_virtual_candidates(const clang::CXXMethodDecl *method) const {
+    const auto *canonical_method = llvm::cast<clang::CXXMethodDecl>(method->getCanonicalDecl());
+    std::vector<const clang::CXXMethodDecl *> result;
+    llvm::SmallPtrSet<const clang::CXXMethodDecl *, 8> seen;
+    std::vector<const clang::CXXMethodDecl *> stack{canonical_method};
+    seen.insert(canonical_method);
+    while (!stack.empty()) {
+      const clang::CXXMethodDecl *current = stack.back();
+      stack.pop_back();
+      if (!current->isPureVirtual()) {
+        result.push_back(current);
+      }
+      const auto it = reverse_overrides_.find(current);
+      if (it == reverse_overrides_.end()) {
+        continue;
+      }
+      for (const clang::CXXMethodDecl *overrider : it->second) {
+        if (seen.insert(overrider).second) {
+          stack.push_back(overrider);
+        }
+      }
+    }
+    return result;
+  }
+
+  // Handles a `CXXMemberCallExpr` whose statically named method (`method`)
+  // is virtual. Devirtualizes first -- via the qualified-call syntax check
+  // (`Base::run()`) or Clang's own `CXXMethodDecl::getDevirtualizedMethod`
+  // (covers `final` methods/classes, prvalue receivers, and local
+  // variables of concrete record type) -- and falls back to a
+  // `CandidateSet` otherwise.
+  void handle_virtual_call(uint32_t caller, clang::CXXMemberCallExpr *member_call,
+                           clang::CXXMethodDecl *method) {
+    const std::optional<uint32_t> declared_symbol = ensure_symbol(method);
+    if (!declared_symbol) {
+      return;
+    }
+    const std::optional<uint32_t> receiver_type =
+        intern_receiver_type(member_call->getRecordDecl());
+    const clang::SourceRange range = member_call->getCallee()->getSourceRange();
+
+    clang::CXXMethodDecl *devirtualized =
+        is_devirtualized(member_call)
+            ? method
+            : method->getDevirtualizedMethod(member_call->getImplicitObjectArgument(),
+                                             /*IsAppleKext=*/false);
+    if (devirtualized != nullptr) {
+      const std::optional<uint32_t> target = ensure_symbol(devirtualized);
+      if (!target) {
+        return;
+      }
+      const std::optional<EmittedCallSite> site =
+          emit_call_site(caller, range, DispatchKind::CxxVirtual, Resolution::exact(),
+                         declared_symbol, receiver_type);
+      if (!site) {
+        return;
+      }
+      builder_.add_call_target(site->call_site, *target, EdgeModality::Must, site->evidence);
+      return;
+    }
+
+    const std::vector<const clang::CXXMethodDecl *> candidates =
+        collect_virtual_candidates(method);
+    const std::optional<EmittedCallSite> site = emit_call_site(
+        caller, range, DispatchKind::CxxVirtual,
+        Resolution::candidate_set(CandidateCompleteness::CompleteWithinBuildContext),
+        declared_symbol, receiver_type);
+    if (!site) {
+      return;
+    }
+    for (const clang::CXXMethodDecl *candidate : candidates) {
+      if (const std::optional<uint32_t> target = ensure_symbol(candidate)) {
+        builder_.add_call_target(site->call_site, *target, EdgeModality::May, site->evidence);
+      }
+    }
+  }
+
+  // Handles a call through a pointer-to-member-function (`(w.*fn)()`/
+  // `(w->*fn)()`): the candidate set is every non-special, non-static
+  // method of the member pointer's class whose type matches its pointee
+  // (member-pointer *value* flow is not tracked, so this is necessarily an
+  // over-approximation of the true target -- hence
+  // `CandidateCompleteness::Unknown` rather than a stronger claim).
+  void handle_member_pointer_call(uint32_t caller, clang::CallExpr *call,
+                                  const clang::BinaryOperator *ptr_mem) {
+    const clang::SourceRange range = call->getCallee()->getSourceRange();
+    const auto *member_ptr_type = ptr_mem->getRHS()->getType()->getAs<clang::MemberPointerType>();
+    clang::CXXRecordDecl *record =
+        member_ptr_type != nullptr ? member_ptr_type->getMostRecentCXXRecordDecl() : nullptr;
+
+    std::vector<clang::CXXMethodDecl *> candidates;
+    if (record != nullptr) {
+      const clang::QualType pointee = member_ptr_type->getPointeeType();
+      for (clang::CXXMethodDecl *candidate : record->methods()) {
+        if (candidate->isImplicit() || candidate->isStatic() ||
+            llvm::isa<clang::CXXConstructorDecl>(candidate) ||
+            llvm::isa<clang::CXXDestructorDecl>(candidate)) {
+          continue;
+        }
+        if (context_.hasSameType(candidate->getType(), pointee)) {
+          candidates.push_back(candidate);
+        }
+      }
+    }
+
+    if (candidates.empty()) {
+      emit_unresolved_call(caller, range, DispatchKind::CxxMemberPointer,
+                           ResolutionFailure::UnknownFunctionPointerTarget);
+      return;
+    }
+
+    const std::optional<uint32_t> receiver_type = intern_receiver_type(record);
+    const std::optional<EmittedCallSite> site = emit_call_site(
+        caller, range, DispatchKind::CxxMemberPointer,
+        Resolution::candidate_set(CandidateCompleteness::Unknown), std::nullopt, receiver_type);
+    if (!site) {
+      return;
+    }
+    for (clang::CXXMethodDecl *candidate : candidates) {
+      if (const std::optional<uint32_t> target = ensure_symbol(candidate)) {
+        builder_.add_call_target(site->call_site, *target, EdgeModality::May, site->evidence);
+      }
+    }
+  }
+
+  // What a call through a plain function-pointer *value* (as opposed to a
+  // pointer-to-member) resolves to, per the local-initialization heuristic:
+  // only the callee expression's own declaration and that variable's
+  // *sole* initializer are inspected -- no dataflow, no reassignment
+  // tracking. `Dlsym` is a distinct outcome (rather than folding into
+  // `None`) because it maps to a different, more specific
+  // `ResolutionFailure` (docs/semantic-model.md section 3.3).
+  struct PointerResolution {
+    enum class Kind { None, Function, Dlsym } kind = Kind::None;
+    clang::FunctionDecl *function = nullptr; // valid iff kind == Function.
+  };
+
+  static PointerResolution resolve_pointer_callee(clang::Expr *callee_expr) {
+    auto *decl_ref = llvm::dyn_cast<clang::DeclRefExpr>(callee_expr->IgnoreParenCasts());
+    if (decl_ref == nullptr) {
+      return {};
+    }
+    auto *var = llvm::dyn_cast<clang::VarDecl>(decl_ref->getDecl());
+    if (var == nullptr) {
+      return {};
+    }
+    clang::Expr *init = var->getInit();
+    if (init == nullptr) {
+      return {}; // no initializer at all -- covers parameters.
+    }
+    clang::Expr *init_stripped = init->IgnoreParenCasts();
+
+    // dlsym provenance: the initializer (through any cast, including
+    // `reinterpret_cast`) is itself a call to a function literally named
+    // "dlsym".
+    if (auto *init_call = llvm::dyn_cast<clang::CallExpr>(init_stripped)) {
+      if (clang::FunctionDecl *init_callee = init_call->getDirectCallee();
+          init_callee != nullptr && init_callee->getName() == "dlsym") {
+        return PointerResolution{PointerResolution::Kind::Dlsym, nullptr};
+      }
+    }
+
+    // A plain function reference: `&f` or `f`.
+    clang::Expr *target_expr = init_stripped;
+    if (auto *unary = llvm::dyn_cast<clang::UnaryOperator>(target_expr);
+        unary != nullptr && unary->getOpcode() == clang::UO_AddrOf) {
+      target_expr = unary->getSubExpr()->IgnoreParenCasts();
+    }
+    if (auto *fn_ref = llvm::dyn_cast<clang::DeclRefExpr>(target_expr)) {
+      if (auto *function = llvm::dyn_cast<clang::FunctionDecl>(fn_ref->getDecl())) {
+        return PointerResolution{PointerResolution::Kind::Function, function};
+      }
+    }
+    return {};
+  }
+
+  void handle_function_pointer_call(uint32_t caller, clang::CallExpr *call) {
+    const clang::SourceRange range = call->getCallee()->getSourceRange();
+    const PointerResolution resolution = resolve_pointer_callee(call->getCallee());
+    if (resolution.kind == PointerResolution::Kind::Function) {
+      emit_call(caller, resolution.function, range, DispatchKind::FunctionPointer);
+      return;
+    }
+    const ResolutionFailure failure = resolution.kind == PointerResolution::Kind::Dlsym
+                                          ? ResolutionFailure::UnsupportedDynamicLoading
+                                          : ResolutionFailure::UnknownFunctionPointerTarget;
+    emit_unresolved_call(caller, range, DispatchKind::FunctionPointer, failure);
+  }
+
+  // `overrides` edges: one per direct overridden method Clang resolved,
+  // object = the *canonical* overridden method's symbol. Overridden
+  // methods living in a system header are skipped entirely (no stub
+  // emitted for them) since no fixture needs one.
+  void emit_overrides_edges(const clang::CXXMethodDecl *method, uint32_t method_symbol,
+                            uint64_t evidence) {
+    for (const clang::CXXMethodDecl *overridden : method->overridden_methods()) {
+      const clang::Decl *canonical_overridden = overridden->getCanonicalDecl();
+      if (source_manager_.isInSystemHeader(canonical_overridden->getLocation())) {
+        continue;
+      }
+      if (const auto *overridden_named = llvm::dyn_cast<clang::NamedDecl>(canonical_overridden)) {
+        if (const std::optional<uint32_t> overridden_symbol = ensure_symbol(overridden_named)) {
+          builder_.add_relation(RelationKind::Overrides, method_symbol, *overridden_symbol,
+                                evidence);
+        }
+      }
+    }
+  }
+
+  // `specializes`/`instantiates` edges for a class template specialization:
+  // explicit specializations `specializes` the primary template; implicit
+  // instantiations `instantiates` it. Explicit instantiation
+  // declarations/definitions produce neither -- no fixture needs one, and
+  // this driver has no positive claim to make about them.
+  void emit_template_relation_for_record(const clang::ClassTemplateSpecializationDecl *spec,
+                                         uint32_t record_symbol, uint64_t evidence) {
+    clang::ClassTemplateDecl *primary = spec->getSpecializedTemplate();
+    if (primary == nullptr) {
+      return;
+    }
+    const std::optional<uint32_t> primary_symbol = ensure_symbol(primary);
+    if (!primary_symbol) {
+      return;
+    }
+    switch (spec->getSpecializationKind()) {
+    case clang::TSK_ExplicitSpecialization:
+      builder_.add_relation(RelationKind::Specializes, record_symbol, *primary_symbol, evidence);
+      return;
+    case clang::TSK_ImplicitInstantiation:
+      builder_.add_relation(RelationKind::Instantiates, record_symbol, *primary_symbol, evidence);
+      return;
+    case clang::TSK_Undeclared:
+    case clang::TSK_ExplicitInstantiationDeclaration:
+    case clang::TSK_ExplicitInstantiationDefinition:
+      return;
+    }
+  }
+
+  // `specializes`/`instantiates` edges for a function: a function template
+  // specialization (`identity<int>`) relates to its primary template; a
+  // member function instantiated as part of instantiating its enclosing
+  // class template (`Container<int>::front`) `instantiates` the member
+  // function *pattern* it was instantiated from (`Container::front`, via
+  // `getInstantiatedFromMemberFunction()`).
+  void emit_template_relation_for_function(const clang::FunctionDecl *function,
+                                           uint32_t function_symbol, uint64_t evidence) {
+    if (clang::FunctionTemplateDecl *primary = function->getPrimaryTemplate()) {
+      const std::optional<uint32_t> primary_symbol = ensure_symbol(primary);
+      if (!primary_symbol) {
+        return;
+      }
+      switch (function->getTemplateSpecializationKind()) {
+      case clang::TSK_ExplicitSpecialization:
+        builder_.add_relation(RelationKind::Specializes, function_symbol, *primary_symbol,
+                              evidence);
+        return;
+      case clang::TSK_ImplicitInstantiation:
+        builder_.add_relation(RelationKind::Instantiates, function_symbol, *primary_symbol,
+                              evidence);
+        return;
+      case clang::TSK_Undeclared:
+      case clang::TSK_ExplicitInstantiationDeclaration:
+      case clang::TSK_ExplicitInstantiationDefinition:
+        return;
+      }
+      return;
+    }
+    clang::FunctionDecl *pattern = function->getInstantiatedFromMemberFunction();
+    if (pattern != nullptr &&
+        function->getTemplateSpecializationKind() == clang::TSK_ImplicitInstantiation) {
+      if (const std::optional<uint32_t> pattern_symbol = ensure_symbol(pattern)) {
+        builder_.add_relation(RelationKind::Instantiates, function_symbol, *pattern_symbol,
+                              evidence);
+      }
+    }
   }
 
   // The single interning entry point behind every symbol this driver
   // emits, whether reached by declaration-order AST traversal
-  // (`VisitNamedDecl`) or by resolving a call/reference target ahead of
-  // that decl's own traversal. Idempotent per canonical decl: this method,
-  // not the AST visitation order, is what decides identity.
+  // (`VisitNamedDecl`) or by resolving a call/reference/receiver-type/
+  // template-relation target ahead of (or instead of) that decl's own
+  // traversal -- notably every class/function template instantiation or
+  // specialization this driver ever names is reached exactly this way,
+  // since `shouldVisitTemplateInstantiations() == false` means ordinary
+  // traversal never visits one. Idempotent per canonical decl: this
+  // method, not the AST visitation order, is what decides identity.
   std::optional<uint32_t> ensure_symbol(const clang::NamedDecl *decl) {
     if (decl == nullptr) {
       return std::nullopt;
@@ -450,8 +1063,9 @@ private:
     }
 
     // System-header symbols still get a declaration-only stub when reached
-    // as a call target (task 2): no definition span, no `contains` edge,
-    // but a full stable key/fingerprint so the stub is a stable identity.
+    // as a call target: no definition span, no `contains`/`overrides`/
+    // `specializes`/`instantiates` edge, but a full stable key/fingerprint
+    // so the stub is a stable identity.
     const bool system = source_manager_.isInSystemHeader(decl->getLocation());
 
     const std::string qualified = qualified_name_of(decl, lang_opts_);
@@ -460,19 +1074,19 @@ private:
 
     const uint32_t id = builder_.reserve_symbol_id(canonical);
 
+    const std::optional<clang::SourceRange> definition_range =
+        system ? std::nullopt : definition_range_of(canonical);
     std::optional<SourceSpan> definition_span;
-    if (!system) {
-      if (const std::optional<clang::SourceRange> range = definition_range_of(canonical)) {
-        definition_span = builder_.make_span(source_manager_, lang_opts_, *range);
-      }
+    SpanPair evidence_spans;
+    if (definition_range) {
+      definition_span = builder_.make_span(source_manager_, lang_opts_, *definition_range);
+      evidence_spans = make_span_pair(*definition_range);
+    } else {
+      evidence_spans =
+          make_span_pair(clang::SourceRange(decl->getLocation(), decl->getLocation()));
     }
-
-    std::optional<SourceSpan> evidence_span = definition_span;
-    if (!evidence_span) {
-      evidence_span = builder_.make_span(
-          source_manager_, lang_opts_, clang::SourceRange(decl->getLocation(), decl->getLocation()));
-    }
-    const uint64_t evidence_id = builder_.add_evidence(evidence_span);
+    const uint64_t evidence_id =
+        builder_.add_evidence(evidence_spans.source_span, evidence_spans.expansion_span);
 
     const Visibility visibility = system ? Visibility::Public : visibility_of(decl);
 
@@ -489,38 +1103,50 @@ private:
           }
         }
       }
+
+      if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(decl)) {
+        emit_overrides_edges(method, id, evidence_id);
+      }
+      if (const auto *spec = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(decl)) {
+        emit_template_relation_for_record(spec, id, evidence_id);
+      }
+      if (const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl)) {
+        emit_template_relation_for_function(function, id, evidence_id);
+      }
     }
 
     return id;
   }
 
   FactBuilder &builder_;
-  ExtractionStats &stats_;
+  clang::ASTContext &context_;
   clang::SourceManager &source_manager_;
   const clang::LangOptions &lang_opts_;
+  const ReverseOverrideIndex &reverse_overrides_;
   std::vector<std::optional<uint32_t>> function_stack_;
 };
 
 // Records `#include` directives as `File`-kind symbols plus `includes`
-// relations (task 4). Preprocessing happens before/alongside AST
-// construction, so this is a `PPCallbacks`, not part of `SemanticVisitor`.
-class InclusionRecorder : public clang::PPCallbacks {
+// relations, and preprocessor macro *definitions* as `Macro`-kind symbols.
+// Both are preprocessor concepts the AST does not represent, so this is a
+// `PPCallbacks`, not part of `SemanticVisitor`.
+class PreprocessorRecorder : public clang::PPCallbacks {
 public:
-  InclusionRecorder(FactBuilder &builder, clang::SourceManager &source_manager,
-                     const clang::LangOptions &lang_opts)
+  PreprocessorRecorder(FactBuilder &builder, clang::SourceManager &source_manager,
+                       const clang::LangOptions &lang_opts)
       : builder_(builder), source_manager_(source_manager), lang_opts_(lang_opts) {}
 
-  // Only records *that* an inclusion happened (task 4): resolving it to a
-  // `FileID` is deferred to `EndOfMainFile` (below), because the included
-  // file has not necessarily been entered into the `SourceManager` yet at
-  // this point -- `InclusionDirective` fires before the preprocessor
-  // decides whether to actually enter the file (e.g. it may be skipped by
-  // an include guard on a later inclusion, and on this, its *first*,
-  // inclusion the entry is only created afterward). Eagerly creating a
-  // `FileID` here (`SourceManager::getOrCreateFileID`) was tried and
-  // produces a second, unused `FileID` for the same physical file distinct
-  // from the one the header's own declarations actually end up spanned
-  // against, double-counting the file in the file table.
+  // Only records *that* an inclusion happened: resolving it to a `FileID`
+  // is deferred to `EndOfMainFile` (below), because the included file has
+  // not necessarily been entered into the `SourceManager` yet at this point
+  // -- `InclusionDirective` fires before the preprocessor decides whether
+  // to actually enter the file (e.g. it may be skipped by an include guard
+  // on a later inclusion, and on this, its *first*, inclusion the entry is
+  // only created afterward). Eagerly creating a `FileID` here
+  // (`SourceManager::getOrCreateFileID`) was tried and produces a second,
+  // unused `FileID` for the same physical file distinct from the one the
+  // header's own declarations actually end up spanned against,
+  // double-counting the file in the file table.
   void InclusionDirective(clang::SourceLocation hash_loc, const clang::Token & /*include_tok*/,
                            llvm::StringRef /*file_name*/, bool /*is_angled*/,
                            clang::CharSourceRange /*filename_range*/,
@@ -528,7 +1154,7 @@ public:
                            llvm::StringRef /*relative_path*/, const clang::Module * /*imported*/,
                            clang::SrcMgr::CharacteristicKind file_type) override {
     if (file_type != clang::SrcMgr::C_User) {
-      return; // the included file is a system header: skip (task 4).
+      return; // the included file is a system header: skip.
     }
     if (source_manager_.isInSystemHeader(hash_loc)) {
       return; // the includer itself is system code: not of interest.
@@ -580,6 +1206,40 @@ public:
     pending_.clear();
   }
 
+  // Emits one `Macro`-kind symbol per macro name defined in non-system
+  // code, the first time it is defined in this session (a redefinition of
+  // the same name is not reported a second time). Object-like and
+  // function-like macros are not distinguished (no fixture needs it):
+  // `CALL_ADD` (fixtures/cxx/macros) only asserts `kind = "macro"`.
+  void MacroDefined(const clang::Token &name_token,
+                    const clang::MacroDirective *directive) override {
+    if (directive == nullptr) {
+      return;
+    }
+    const clang::SourceLocation loc = name_token.getLocation();
+    if (loc.isInvalid() || source_manager_.isInSystemHeader(loc)) {
+      return;
+    }
+    // Excludes compiler-injected predefined macros (e.g.
+    // `__GCC_HAVE_DWARF2_CFI_ASM`), whose location is a scratch `<built-in>`
+    // buffer with no backing file on disk -- never in a system header, so
+    // not caught by the check above, but not user code either.
+    if (!source_manager_.getFileEntryRefForID(source_manager_.getFileID(loc))) {
+      return;
+    }
+    const clang::IdentifierInfo *identifier = name_token.getIdentifierInfo();
+    if (identifier == nullptr) {
+      return;
+    }
+    const std::string name = identifier->getName().str();
+    if (!recorded_macros_.insert(name).second) {
+      return;
+    }
+    const std::optional<SourceSpan> definition_span =
+        builder_.make_span(source_manager_, lang_opts_, clang::SourceRange(loc, loc));
+    builder_.intern_macro_symbol(name, definition_span);
+  }
+
 private:
   struct PendingInclude {
     clang::FileID includer_fid;
@@ -591,52 +1251,55 @@ private:
   clang::SourceManager &source_manager_;
   const clang::LangOptions &lang_opts_;
   std::vector<PendingInclude> pending_;
+  std::unordered_set<std::string> recorded_macros_;
 };
 
 class SemanticASTConsumer : public clang::ASTConsumer {
 public:
-  SemanticASTConsumer(FactBuilder &builder, ExtractionStats &stats)
-      : builder_(builder), stats_(stats) {}
+  explicit SemanticASTConsumer(FactBuilder &builder) : builder_(builder) {}
 
   void HandleTranslationUnit(clang::ASTContext &context) override {
-    SemanticVisitor visitor(builder_, stats_, context);
+    // Overrides may be declared later in the file than a virtual call that
+    // needs to see them, so the reverse-override index is built in a
+    // dedicated pre-pass, ahead of (and independent of) `SemanticVisitor`'s
+    // own single traversal.
+    OverrideIndexBuilder override_index_builder(context.getSourceManager());
+    override_index_builder.TraverseDecl(context.getTranslationUnitDecl());
+
+    SemanticVisitor visitor(builder_, context, override_index_builder.index());
     visitor.TraverseDecl(context.getTranslationUnitDecl());
   }
 
 private:
   FactBuilder &builder_;
-  ExtractionStats &stats_;
 };
 
 class SemanticFrontendAction : public clang::ASTFrontendAction {
 public:
-  SemanticFrontendAction(FactBuilder &builder, ExtractionStats &stats)
-      : builder_(builder), stats_(stats) {}
+  explicit SemanticFrontendAction(FactBuilder &builder) : builder_(builder) {}
 
   bool BeginSourceFileAction(clang::CompilerInstance &compiler) override {
     clang::Preprocessor &preprocessor = compiler.getPreprocessor();
-    preprocessor.addPPCallbacks(std::make_unique<InclusionRecorder>(
+    preprocessor.addPPCallbacks(std::make_unique<PreprocessorRecorder>(
         builder_, compiler.getSourceManager(), compiler.getLangOpts()));
     return true;
   }
 
   std::unique_ptr<clang::ASTConsumer>
   CreateASTConsumer(clang::CompilerInstance & /*compiler*/, llvm::StringRef /*file*/) override {
-    return std::make_unique<SemanticASTConsumer>(builder_, stats_);
+    return std::make_unique<SemanticASTConsumer>(builder_);
   }
 
 private:
   FactBuilder &builder_;
-  ExtractionStats &stats_;
 };
 
 } // namespace
 
-SemanticActionFactory::SemanticActionFactory(FactBuilder &builder, ExtractionStats &stats)
-    : builder_(builder), stats_(stats) {}
+SemanticActionFactory::SemanticActionFactory(FactBuilder &builder) : builder_(builder) {}
 
 std::unique_ptr<clang::FrontendAction> SemanticActionFactory::create() {
-  return std::make_unique<SemanticFrontendAction>(builder_, stats_);
+  return std::make_unique<SemanticFrontendAction>(builder_);
 }
 
 } // namespace codekb
