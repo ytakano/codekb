@@ -75,10 +75,12 @@ Completed:
 
 * Phase 7 complete: codekb-graph loads the call graph over norm identities (edges carry modality, candidate completeness, call site, evidence, and build context; unresolved sites sit in a caller-keyed side table). find_paths runs an iterative simple-path DFS with depth/path caps and a deadline, folds path modality from edge modalities, filters by contexts / candidate inclusion / minimum completeness (ordered Unknown < Partial < RepositoryLocal < CompleteWithinRepository < CompleteWithinBuildContext), and returns the deduplicated unresolved frontier over every visited node. reachable_within (bidirectional BFS), callers_of/callees_of, iterative Tarjan SCC (10k-node chain stack-safety tested), and topological_order (cycles returned as SCC payloads) round out the engine. 33 tests plus a store-backed end-to-end query. Bidirectional path search is deferred to Phase 15 profiling per the plan's optimization ordering.
 
+* Phase 8 complete: codekb-logic runs the Ascent rule pack (ascent 0.8, serial — parallel features off per the scaling policy) over norm-id inputs deduplicated across contexts: transitive_inheritance and transitive_trait_implementation with inheritance lifting, transitive_contains, seeded reaches_from forward reachability (no all-pairs computation), and the plan's change-impact program with definitely/possibly separation plus override-mediated possible edges; the API subtracts definite pairs from possibly and intersects with public API and test sets. witness_chain reconstructs a deterministic predecessor chain per derived pair whose folded modality provably matches the pair's classification (Phase 9 input). Every program is cross-checked against plain-Rust reference implementations on 20 seeded random graphs plus cycle/empty/monotonicity/determinism tests and a store-backed end-to-end impact test. Ascent-generated code carries a module-scoped lint relaxation per the generated-code tier.
+
 Next up (in order):
 
-1. Phase 8: codekb-logic Ascent rule pack — transitive hierarchy/trait implementation, transitive module/target dependency, change impact with definitely/possibly separation, seeded (not all-pairs) evaluation.
-2. Phase 9: explanation engine (witness paths, rule metadata, machine-readable derivations).
+1. Phase 9: explanation engine — machine-readable derivations combining witness_chain, graph path witnesses, evidence lookup, and candidate-completeness/build-context explanations.
+2. Phase 10: codekb-query typed query service + CLI query subcommands + MCP server.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

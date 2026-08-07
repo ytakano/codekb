@@ -1,0 +1,193 @@
+//! [`LogicInputs`]: the seeded, norm-id, deduplicated fact slices every
+//! Ascent program in this crate consumes (plan/codekb.md Phase 8, "seed
+//! symbol-level analyses from inputs" -- no global all-pairs recomputation).
+//!
+//! [`load_inputs`] is the only fallible operation in this crate: every
+//! Ascent program downstream ([`crate::compute_hierarchy`],
+//! [`crate::transitive_contains`], [`crate::reaches_from`],
+//! [`crate::change_impact`]) is a total function over an already-extracted
+//! [`LogicInputs`].
+//!
+//! Relation endpoints are session [`SymbolId`]s in the store; every pair
+//! here is translated through the snapshot's norm map first (the same
+//! translation `codekb-graph` performs when loading a [`CallGraph`]), so
+//! inference operates over one dense node space per snapshot rather than
+//! per-build-context symbol identities.
+//!
+//! This translation is deliberately cross-context: a `RelationFact` from
+//! build context A and an equivalent fact from build context B collapse to
+//! the same `(u32, u32)` pair once both endpoints resolve to the same norm
+//! ids. Base facts keep their per-context detail (`codekb-store`'s
+//! `all_relations`/`all_call_sites` etc. still return every context's
+//! copy); only this derived-inference input layer merges them, and pairs
+//! are deduplicated and sorted for determinism.
+
+use std::collections::{BTreeSet, HashMap};
+
+use codekb_graph::{callees_of, load_call_graph};
+use codekb_schema::{EdgeModality, RelationKind, SnapshotId, SymbolId, Visibility};
+use codekb_store::Store;
+
+use crate::error::LogicError;
+
+/// Seeded, norm-id, deduplicated relation slices for one snapshot (plan
+/// Phase 8).
+///
+/// Every pair is `(subject, object)` in the same direction as the base
+/// relation it was extracted from (docs/semantic-model.md section 5), with
+/// both endpoints translated to norm ids. `tests` and `public_api` are
+/// single norm ids rather than pairs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogicInputs {
+    /// `inherits`: derived type -> base type.
+    pub inherits: Vec<(u32, u32)>,
+    /// `implements`: type/impl -> trait.
+    pub implements: Vec<(u32, u32)>,
+    /// `contains`: container -> member.
+    pub contains: Vec<(u32, u32)>,
+    /// Exact (`Must`) call edges: caller -> target.
+    pub exact_calls: Vec<(u32, u32)>,
+    /// Candidate (`May`) call edges: caller -> target.
+    pub possible_calls: Vec<(u32, u32)>,
+    /// `overrides`: overriding method -> overridden method.
+    pub overrides: Vec<(u32, u32)>,
+    /// Norm ids of symbols declared as tests (`declares_test` objects).
+    ///
+    /// No extractor emits `declares_test` yet (plan section 7.7 lists it as
+    /// a base relation, but Phase 3/4 extraction does not produce it), so
+    /// this is empty today. The field stays so `affected_test` (in
+    /// [`crate::change_impact`]) has somewhere to read from once a producer
+    /// lands.
+    pub tests: Vec<u32>,
+    /// Norm ids whose canonical symbol has [`Visibility::Public`].
+    pub public_api: Vec<u32>,
+}
+
+/// Extracts [`LogicInputs`] for `snapshot` from `store`.
+///
+/// Calls are read through [`codekb_graph::load_call_graph`] (the same
+/// norm-id translation `codekb-graph` already performs and tests), split
+/// into `exact_calls`/`possible_calls` by edge modality. Every other
+/// relation is read via [`codekb_store::Store::all_relations`] and
+/// translated through the norm map directly. `public_api` cross-references
+/// [`codekb_store::Store::norm_symbols`]' canonical symbol against
+/// [`codekb_store::Store::all_symbols`]' visibility.
+///
+/// # Errors
+///
+/// Returns [`LogicError::Store`] on any store failure,
+/// [`LogicError::Graph`] if the call graph fails to load,
+/// [`LogicError::UnmappedSymbol`] if a relation endpoint has no norm-id
+/// mapping, and [`LogicError::MissingCanonicalSymbol`] if a norm symbol's
+/// canonical symbol id has no matching row -- all three indicate
+/// normalization has not (yet, or successfully) completed for `snapshot`.
+pub fn load_inputs(store: &Store, snapshot: SnapshotId) -> Result<LogicInputs, LogicError> {
+    let symbol_to_norm = store.all_norm_symbol_map(snapshot)?;
+    let norm_of = build_norm_lookup(&symbol_to_norm);
+
+    let mut inherits = BTreeSet::new();
+    let mut implements = BTreeSet::new();
+    let mut contains = BTreeSet::new();
+    let mut overrides = BTreeSet::new();
+    let mut tests = BTreeSet::new();
+
+    for relation in store.all_relations(snapshot)? {
+        match relation.kind {
+            RelationKind::Inherits => {
+                inherits.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
+            }
+            RelationKind::Implements => {
+                implements.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
+            }
+            RelationKind::Contains => {
+                contains.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
+            }
+            RelationKind::Overrides => {
+                overrides.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
+            }
+            RelationKind::DeclaresTest => {
+                tests.insert(norm_of(relation.object)?);
+            }
+            _ => {}
+        }
+    }
+
+    let graph = load_call_graph(store, snapshot)?;
+    let mut exact_calls = BTreeSet::new();
+    let mut possible_calls = BTreeSet::new();
+    for node in graph.nodes() {
+        for edge in callees_of(&graph, node, true) {
+            match edge.modality {
+                EdgeModality::Must => {
+                    exact_calls.insert((edge.caller, edge.target));
+                }
+                EdgeModality::May => {
+                    possible_calls.insert((edge.caller, edge.target));
+                }
+            }
+        }
+    }
+
+    let visibility_by_symbol: HashMap<SymbolId, Visibility> = store
+        .all_symbols(snapshot)?
+        .into_iter()
+        .map(|symbol| (symbol.id, symbol.visibility))
+        .collect();
+    let mut public_api = BTreeSet::new();
+    for norm in store.norm_symbols(snapshot)? {
+        let visibility = visibility_by_symbol.get(&norm.canonical_symbol_id).ok_or(
+            LogicError::MissingCanonicalSymbol {
+                norm_id: norm.id,
+                symbol: norm.canonical_symbol_id,
+            },
+        )?;
+        if *visibility == Visibility::Public {
+            public_api.insert(norm.id);
+        }
+    }
+
+    Ok(LogicInputs {
+        inherits: inherits.into_iter().collect(),
+        implements: implements.into_iter().collect(),
+        contains: contains.into_iter().collect(),
+        exact_calls: exact_calls.into_iter().collect(),
+        possible_calls: possible_calls.into_iter().collect(),
+        overrides: overrides.into_iter().collect(),
+        tests: tests.into_iter().collect(),
+        public_api: public_api.into_iter().collect(),
+    })
+}
+
+/// Builds a lookup closure over `symbol_to_norm`, without a second store
+/// round trip.
+fn build_norm_lookup(
+    symbol_to_norm: &[(SymbolId, u32)],
+) -> impl Fn(SymbolId) -> Result<u32, LogicError> + '_ {
+    let map: HashMap<SymbolId, u32> = symbol_to_norm.iter().copied().collect();
+    move |symbol: SymbolId| {
+        map.get(&symbol)
+            .copied()
+            .ok_or(LogicError::UnmappedSymbol { symbol })
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test code"
+)]
+mod tests {
+    use super::build_norm_lookup;
+    use codekb_schema::SymbolId;
+
+    #[test]
+    fn norm_lookup_resolves_and_reports_missing() {
+        let map = vec![(SymbolId(0), 10u32), (SymbolId(1), 11u32)];
+        let lookup = build_norm_lookup(&map);
+        assert_eq!(lookup(SymbolId(0)).unwrap(), 10);
+        assert_eq!(lookup(SymbolId(1)).unwrap(), 11);
+        assert!(lookup(SymbolId(2)).is_err());
+    }
+}

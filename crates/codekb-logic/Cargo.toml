@@ -6,6 +6,17 @@ license.workspace = true
 description = "Ascent-derived semantic relations."
 
 [dependencies]
+# Only the serial `ascent!` macro is used (scaling policy: parallel Ascent
+# only after serial profiling), so the "par" default feature (dashmap/
+# once_cell/rayon) is dropped.
+ascent = { version = "0.8.0", default-features = false }
+codekb-graph = { version = "0.1.0", path = "../codekb-graph" }
+codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
+codekb-store = { version = "0.1.0", path = "../codekb-store" }
+thiserror = "2.0.19"
+
+[dev-dependencies]
+codekb-normalize = { version = "0.1.0", path = "../codekb-normalize" }
 
 [lints]
 workspace = true
