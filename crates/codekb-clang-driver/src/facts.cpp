@@ -271,10 +271,13 @@ uint32_t FactBuilder::intern_file_symbol(uint32_t file_id, const std::string &re
   const uint32_t id = next_symbol_id_++;
   file_symbol_ids_.try_emplace(file_id, id);
 
-  std::string semantic_path = "file:" + relative_path;
-  // Fingerprinted on the relative path alone (not `semantic_path`, which
-  // just adds the fixed `"file:"` prefix and would not change which paths
-  // collide), matching task 4's "fingerprint = MD5 of the path string".
+  // The semantic path of a `File`-kind symbol is its relative path itself
+  // (docs/semantic-model.md section 4.3: "canonical qualified path"; a
+  // repository-relative path is already exactly that for a source file, and
+  // matches the bare paths fixtures such as `generated_headers` assert for
+  // an `includes` relation's endpoints). Fingerprinted on the same string,
+  // matching task 4's "fingerprint = MD5 of the path string".
+  const std::string &semantic_path = relative_path;
   std::string fingerprint = md5_hex(relative_path);
 
   StableSymbolKey key{schema_version_, semantic_path, SymbolKind::File, fingerprint};

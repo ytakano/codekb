@@ -24,6 +24,15 @@ pub enum CliError {
     #[error(transparent)]
     CxxDiscovery(#[from] codekb_build_cxx::CompileCommandsError),
 
+    /// Running `codekb-clang-driver` failed at the process/protocol level
+    /// (it could not be spawned, its output violated the wire protocol, or
+    /// it timed out). A driver session that completed but reported a
+    /// translation-unit parse/compile failure is *not* this variant --
+    /// that is recorded as a failed extractor run instead (see
+    /// `commands::update::extract_cxx`).
+    #[error(transparent)]
+    ExtractCxx(#[from] codekb_extract_cxx::ExtractCxxError),
+
     /// Probing the Rust toolchain or discovering Cargo build contexts
     /// failed.
     #[error(transparent)]

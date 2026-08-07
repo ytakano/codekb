@@ -13,4 +13,5 @@ thiserror = "2.0.19"
 workspace = true
 
 [dev-dependencies]
+codekb-build-cxx = { version = "0.1.0", path = "../codekb-build-cxx" }
 codekb-fixtures = { version = "0.1.0", path = "../codekb-fixtures" }

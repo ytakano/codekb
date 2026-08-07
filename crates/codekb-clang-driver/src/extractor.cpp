@@ -85,6 +85,48 @@ std::string qualified_name_of(const clang::NamedDecl *decl, const clang::LangOpt
   return out;
 }
 
+// The `FunctionDecl` whose parameter list determines `decl`'s printed
+// signature suffix (see `signature_suffix_of` below): `decl` itself when it
+// already is one (covers plain functions, methods, constructors, and
+// operators alike, since all four are `FunctionDecl` subclasses), or the
+// templated pattern when `decl` is a `FunctionTemplateDecl` (the class of
+// symbol `ensure_symbol` actually receives for a function template, per
+// `classify_kind`). Returns `nullptr` for every other decl kind (records,
+// namespaces, ...), which never need a signature suffix.
+const clang::FunctionDecl *function_decl_for_signature(const clang::NamedDecl *decl) {
+  if (const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl)) {
+    return function;
+  }
+  if (const auto *function_template = llvm::dyn_cast<clang::FunctionTemplateDecl>(decl)) {
+    return function_template->getTemplatedDecl();
+  }
+  return nullptr;
+}
+
+// Renders `function`'s parameter list exactly as Clang prints each parameter
+// type, e.g. `"(int)"` or `"(const Input &)"`. Appended to a function-like
+// symbol's plain name to produce `SymbolFact::display_name` (`qualified_name`
+// deliberately stays parameter-free; see this driver's module doc comment
+// and docs/semantic-model.md section 4.3), so a caller can reconstruct a
+// signature-qualified path from `qualified_name` + this suffix to
+// disambiguate overloads sharing one `semantic_path`.
+std::string signature_suffix_of(const clang::FunctionDecl *function,
+                                const clang::LangOptions &lang_opts) {
+  clang::PrintingPolicy policy(lang_opts);
+  policy.SuppressInlineNamespace = true;
+  std::string out = "(";
+  bool first = true;
+  for (const clang::ParmVarDecl *param : function->parameters()) {
+    if (!first) {
+      out += ", ";
+    }
+    first = false;
+    out += param->getType().getAsString(policy);
+  }
+  out += ")";
+  return out;
+}
+
 // Computes `StableSymbolKey::signature_fingerprint`: the MD5 of the decl's
 // Unified Symbol Resolution (USR) string, which already encodes parameter
 // types/const-ref qualifiers/etc., so two overloads sharing one
@@ -314,6 +356,49 @@ bool is_devirtualized(const clang::CallExpr *call) {
   const auto *member_expr =
       llvm::dyn_cast<clang::MemberExpr>(member_call->getCallee()->IgnoreParenImpCasts());
   return member_expr != nullptr && member_expr->hasQualifier();
+}
+
+// The static record type of the object expression `this_arg` -- e.g.
+// `Derived` for `d.greet()` even when `greet` is only declared on `Base`
+// and never redeclared on `Derived` (docs/semantic-model.md section 7.4:
+// "receiver_type holds the static receiver type";
+// fixtures/cxx/inheritance asserts exactly this case).
+// `CXXMemberCallExpr::getRecordDecl()` is not used for this because Sema
+// inserts an implicit `CK_(Unchecked)DerivedToBase` cast on the object
+// argument whenever the found member lives in a base class, which would
+// make `getRecordDecl()` report `Base` instead -- `IgnoreParenBaseCasts()`
+// strips exactly that adjustment (and no other) before the type is read.
+// Shared between `static_receiver_record` (a `.`/`->` member call's
+// implicit object argument) and `static_operator_receiver_record` (a
+// member operator invoked via operator syntax, whose implicit object
+// argument is the call's first argument instead).
+const clang::CXXRecordDecl *static_record_of(const clang::Expr *this_arg) {
+  if (this_arg == nullptr) {
+    return nullptr;
+  }
+  const clang::QualType type = this_arg->IgnoreParenBaseCasts()->getType();
+  if (type->isAnyPointerType()) {
+    return type->getPointeeType()->getAsCXXRecordDecl();
+  }
+  return type->getAsCXXRecordDecl();
+}
+
+const clang::CXXRecordDecl *static_receiver_record(const clang::CXXMemberCallExpr *member_call) {
+  return static_record_of(member_call->getImplicitObjectArgument());
+}
+
+// The static receiver type of a member operator invoked via operator
+// syntax (`a + b` where `operator+` is a member of `a`'s class): unlike a
+// `.`/`->` member call, this is a `CXXOperatorCallExpr`, not a
+// `CXXMemberCallExpr`, and its implicit object argument is `getArg(0)`
+// (the left operand) rather than a `MemberExpr` base
+// (fixtures/cxx/operators asserts `receiver_type` for exactly this case).
+const clang::CXXRecordDecl *
+static_operator_receiver_record(const clang::CXXOperatorCallExpr *operator_call) {
+  if (operator_call->getNumArgs() == 0) {
+    return nullptr;
+  }
+  return static_record_of(operator_call->getArg(0));
 }
 
 // A method's *direct* overriders, keyed by the *overridden* method
@@ -707,10 +792,21 @@ private:
           handle_virtual_call(caller, member_call, method);
         } else {
           const std::optional<uint32_t> receiver_type =
-              intern_receiver_type(member_call->getRecordDecl());
+              intern_receiver_type(static_receiver_record(member_call));
           emit_call(caller, method, member_call->getCallee()->getSourceRange(),
                     DispatchKind::Direct, receiver_type);
         }
+        return;
+      }
+      // A member operator invoked via operator syntax (`a + b`) is a
+      // `CXXOperatorCallExpr`, not a `CXXMemberCallExpr`, even when its
+      // callee is a member `CXXMethodDecl` -- handled separately here so it
+      // still carries a `receiver_type` (fixtures/cxx/operators).
+      if (auto *operator_call = llvm::dyn_cast<clang::CXXOperatorCallExpr>(call)) {
+        const std::optional<uint32_t> receiver_type =
+            intern_receiver_type(static_operator_receiver_record(operator_call));
+        emit_call(caller, method, call->getCallee()->getSourceRange(), DispatchKind::Operator,
+                  receiver_type);
         return;
       }
     }
@@ -800,7 +896,7 @@ private:
       return;
     }
     const std::optional<uint32_t> receiver_type =
-        intern_receiver_type(member_call->getRecordDecl());
+        intern_receiver_type(static_receiver_record(member_call));
     const clang::SourceRange range = member_call->getCallee()->getSourceRange();
 
     clang::CXXMethodDecl *devirtualized =
@@ -1069,7 +1165,20 @@ private:
     const bool system = source_manager_.isInSystemHeader(decl->getLocation());
 
     const std::string qualified = qualified_name_of(decl, lang_opts_);
-    const std::string display = decl->getNameAsString();
+    std::string display = decl->getNameAsString();
+    // For functions, methods, constructors, and operators, `display_name`
+    // carries the parameter list as Clang prints it (Part A: "driver
+    // signature display"), so overloads sharing one parameter-free
+    // `qualified_name` still have a display name a caller can use to
+    // reconstruct a signature-qualified path. Destructors are deliberately
+    // excluded: a destructor never takes parameters, so there is nothing to
+    // disambiguate.
+    if (*kind == SymbolKind::Function || *kind == SymbolKind::Method ||
+        *kind == SymbolKind::Constructor || *kind == SymbolKind::Operator) {
+      if (const clang::FunctionDecl *function = function_decl_for_signature(decl)) {
+        display += signature_suffix_of(function, lang_opts_);
+      }
+    }
     const std::string fingerprint = usr_fingerprint(canonical);
 
     const uint32_t id = builder_.reserve_symbol_id(canonical);

@@ -61,10 +61,12 @@ Completed:
 
 * Phase 3 (partial): dispatch semantics land in the driver — overrides edges, virtual calls devirtualized via qualified-call detection and Clang's getDevirtualizedMethod or emitted as candidate sets from a whole-TU reverse-override index with completeness complete_within_build_context (cross-TU widening to repository_local and failed-TU degradation to partial are merge-time jobs, per partial_candidates), declared_target and interned receiver types (type table in the batch), function-pointer calls unresolved with a local-init resolution heuristic and dlsym → unsupported_dynamic_loading provenance, member-pointer candidate sets over same-signature methods, template symbols with specializes/instantiates edges (member-level included), macro-generated call sites carrying spelling+expansion evidence spans, and constructs/destroys including best-effort end-of-scope destruction. All 24 C++ fixtures extract without crashes; structural tests cover the six semantically hardest.
 
+* Phase 3 complete / Phase 6 started: codekb update runs the clang driver per C++ context when available (120s timeout per TU), ingests batches transactionally, and records extractor runs; a failed shard (parse errors) is recorded as Failed without failing the update, while driver/protocol errors fail it. status --semantic now derives discovered/indexed/failed from recorded extractor runs. The golden harness (codekb-fixtures::check + codekb-extract-cxx golden tests) validates driver output against every C++ fixture's expected/facts.toml verbatim — signature-suffixed paths reconstruct from display_name — with three documented driver-level exceptions (parse_failure asserts the failed summary, missing_build_context's uncovered file is coordinator-scope, partial_candidates' partial completeness is a merge-time classification checked as complete_within_build_context at driver level). All 23 fixtures pass.
+
 Next up (in order):
 
-1. Phase 3/6: wire C++ extraction into codekb update (driver per TU, ingest batches, record extractor runs) and build the golden fixture harness comparing driver output against every fixture's expected/facts.toml.
-2. Phase 4: codekb-ra-worker Rust semantic extraction.
+1. Phase 4: codekb-ra-worker Rust semantic extraction (pinned rust-analyzer), speaking the same wire protocol, with codekb-extract-rust lifecycle and golden tests over the Rust fixture matrix.
+2. Phase 5: normalization (authority precedence, cross-TU dedup, snapshot-local ID renumbering, file-table reconciliation).
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

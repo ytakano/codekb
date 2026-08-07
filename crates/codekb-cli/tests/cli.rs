@@ -109,7 +109,7 @@ fn init_twice_errors_with_nonzero_exit() {
 }
 
 #[test]
-fn status_semantic_prints_coverage_placeholder() {
+fn status_semantic_reports_unindexed_contexts() {
     let dir = temp_dir("status-semantic");
 
     let init_output = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
@@ -134,9 +134,10 @@ fn status_semantic_prints_coverage_placeholder() {
     );
     let status_text = stdout_of(&status_output);
     assert!(status_text.contains("Semantic coverage"));
-    assert!(status_text.contains("indexed=0"));
-    assert!(status_text.contains("failed=0"));
-    assert!(status_text.contains("not yet implemented"));
+    // This repo has no C++ database and Rust disabled, so nothing is
+    // discovered and nothing is indexed; coverage must say so rather than
+    // fabricating data.
+    assert!(status_text.contains("discovered=0 indexed=0 failed=0"));
 }
 
 #[test]

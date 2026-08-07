@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+mod check;
+
+pub use check::{BatchView, TRANSLATION_UNIT_PLACEHOLDER, check};
+
 /// Errors produced while discovering or parsing fixtures.
 #[derive(Debug, thiserror::Error)]
 pub enum FixtureError {

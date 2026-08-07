@@ -9,13 +9,24 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use codekb_build_rust::SystemRunner;
 use codekb_core::{Config, RepoRoot};
-use codekb_schema::{FileId, Language, SnapshotId, SnapshotState};
+use codekb_extract_cxx::DriverConfig;
+use codekb_schema::{
+    BuildContextId, DiagnosticSeverity, FileId, Language, SnapshotId, SnapshotState,
+};
 use codekb_scip::{FileResolver, ScipImportAbort};
-use codekb_store::Store;
+use codekb_store::{ExtractorRunStatus, Store};
 use sha2::{Digest, Sha256};
+
+/// Wall-clock budget given to one `codekb-clang-driver` invocation during
+/// `codekb update` (plan/codekb.md Phase 3/6: "run it per context with a
+/// 120s timeout"). Larger than [`DriverConfig::new`]'s own default: a real
+/// translation unit (as opposed to the small fixtures the default timeout
+/// was sized for) can legitimately take longer to parse.
+const CXX_DRIVER_TIMEOUT: Duration = Duration::from_secs(120);
 
 use super::resolve_dir;
 use crate::error::CliError;
@@ -59,6 +70,21 @@ pub struct UpdateSummary {
     /// Number of documents in configured SCIP indexes whose language was
     /// not `cpp`/`c++`/`cxx`/`rust`, and so contributed nothing.
     pub scip_skipped_documents: usize,
+    /// Total number of C++ facts ingested from `codekb-clang-driver` output
+    /// (symbols, relations, and call sites summed across every batch of
+    /// every translation unit; `plan/codekb.md` Phase 3/6).
+    pub cxx_facts: usize,
+    /// Number of C++ translation units whose driver invocation completed a
+    /// protocol session but reported `summary.failed` (a parse/compile
+    /// failure in that shard). Recorded as coverage, not an update failure:
+    /// see [`extract_cxx`]'s doc comment.
+    pub cxx_failed_shards: usize,
+    /// True when C++ build contexts were discovered but
+    /// `codekb-clang-driver` could not be located, so no C++ semantic
+    /// extraction ran at all (facts limited to whatever
+    /// `[scip]`/build-context discovery itself produced). Extraction is
+    /// optional until the driver is packaged with the `codekb` binary.
+    pub cxx_extraction_skipped: bool,
 }
 
 /// Runs `codekb update --dir <dir>`.
@@ -73,8 +99,9 @@ pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
     let repo = RepoRoot::discover(&target)?;
     let config = Config::load(&repo.config_path())?;
     let store = Store::open(&repo.db_path())?;
+    let cxx_driver = locate_cxx_driver(&repo);
 
-    let summary = run_update(&repo, &config, &store)?;
+    let summary = run_update(&repo, &config, &store, cxx_driver.as_ref())?;
 
     println!("Snapshot {} activated", summary.snapshot.0);
     println!("  C++ build contexts interned: {}", summary.cxx_contexts);
@@ -93,7 +120,32 @@ pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
             summary.scip_skipped_documents
         );
     }
+    if config.cxx.compile_commands.is_some() {
+        println!("  C++ facts ingested: {}", summary.cxx_facts);
+        println!("  C++ failed shards: {}", summary.cxx_failed_shards);
+        if summary.cxx_extraction_skipped {
+            println!(
+                "  C++ semantic extraction skipped: codekb-clang-driver not found \
+                 (extraction is optional until the driver is packaged)"
+            );
+        }
+    }
     Ok(())
+}
+
+/// Resolves the [`DriverConfig`] `run` passes to [`run_update`], honoring
+/// `$CODEKB_CLANG_DRIVER` (via [`codekb_extract_cxx::locate_driver`]) or the
+/// default build-output location under `repo`, with the update-sized
+/// [`CXX_DRIVER_TIMEOUT`] rather than [`DriverConfig::new`]'s smaller
+/// default. Returns `None` when no driver binary can be found, which
+/// [`run_update`] reports as [`UpdateSummary::cxx_extraction_skipped`]
+/// rather than failing the update.
+fn locate_cxx_driver(repo: &RepoRoot) -> Option<DriverConfig> {
+    let binary = codekb_extract_cxx::locate_driver(Some(repo.path()))?;
+    Some(DriverConfig {
+        binary,
+        timeout: CXX_DRIVER_TIMEOUT,
+    })
 }
 
 /// Drives the Phase 1 update transaction against an already-open `store`:
@@ -121,18 +173,36 @@ pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
 ///
 /// # Errors
 ///
+/// `cxx_driver`, when `Some`, is used to run `codekb-clang-driver` once per
+/// discovered C++ build context (plan/codekb.md Phase 3/6: "wire C++
+/// extraction into `codekb update`"); when `None`, C++ semantic extraction
+/// is skipped and reported via [`UpdateSummary::cxx_extraction_skipped`]
+/// rather than failing the update — the driver is optional until it is
+/// packaged with the `codekb` binary. [`run`] computes this from the
+/// environment ([`codekb_extract_cxx::locate_driver`]); accepting it as a
+/// parameter here (rather than resolving it internally) lets tests select a
+/// specific driver binary, or force the driver-absent path, without
+/// touching process environment.
+///
+/// # Errors
+///
 /// Returns [`CliError::PathEscapesRepo`] if `config.cxx.compile_commands`
 /// or `config.rust.workspace_root` resolves outside `repo`, and otherwise
-/// propagates any [`CliError`] produced by build discovery or the store.
+/// propagates any [`CliError`] produced by build discovery or the store. A
+/// C++ driver-level error (it could not be spawned, its output violated the
+/// wire protocol, or it timed out) fails the update the same way; a shard
+/// that merely reports a parse/compile failure does not (see
+/// [`extract_cxx`]).
 pub fn run_update(
     repo: &RepoRoot,
     config: &Config,
     store: &Store,
+    cxx_driver: Option<&DriverConfig>,
 ) -> Result<UpdateSummary, CliError> {
     let snapshot =
         store.create_snapshot(codekb_schema::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"))?;
 
-    match extract_into_snapshot(repo, config, store, snapshot) {
+    match extract_into_snapshot(repo, config, store, snapshot, cxx_driver) {
         Ok(mut summary) => {
             let removed = store.collect_garbage()?;
             summary.gc_removed = removed.len();
@@ -173,6 +243,7 @@ fn extract_into_snapshot(
     config: &Config,
     store: &Store,
     snapshot: SnapshotId,
+    cxx_driver: Option<&DriverConfig>,
 ) -> Result<UpdateSummary, CliError> {
     store.advance_snapshot(snapshot, SnapshotState::Extracting)?;
 
@@ -187,10 +258,20 @@ fn extract_into_snapshot(
         scip_symbols: 0,
         scip_relations: 0,
         scip_skipped_documents: 0,
+        cxx_facts: 0,
+        cxx_failed_shards: 0,
+        cxx_extraction_skipped: false,
     };
 
     if let Some(compile_commands) = &config.cxx.compile_commands {
-        extract_cxx(repo, compile_commands, store, snapshot, &mut summary)?;
+        extract_cxx(
+            repo,
+            compile_commands,
+            store,
+            snapshot,
+            cxx_driver,
+            &mut summary,
+        )?;
     }
     if config.rust.enabled {
         extract_rust(repo, config, store, snapshot, &mut summary)?;
@@ -209,25 +290,133 @@ fn extract_into_snapshot(
 }
 
 /// Loads `compile_commands` (resolved against `repo`), interns each
-/// resulting C++ build context, and records its main file's content hash.
+/// resulting C++ build context, records its main file's content hash, and
+/// -- when `cxx_driver` is `Some` -- runs `codekb-clang-driver` against it
+/// and ingests the resulting facts.
+///
+/// A driver-level error ([`codekb_extract_cxx::ExtractCxxError`]: the
+/// driver could not be spawned, its output violated the wire protocol, or
+/// it timed out) is propagated with `?`, which fails the whole update the
+/// same way any other extraction failure does (the new snapshot is demoted,
+/// the previously active one is untouched). A driver session that completes
+/// but reports `summary.failed` (the translation unit itself failed to
+/// parse or compile) is *not* an error: it is recorded as a
+/// [`codekb_store::ExtractorRunStatus::Failed`] extractor run and counted
+/// in [`UpdateSummary::cxx_failed_shards`], and extraction continues with
+/// the next context, so one bad translation unit does not take down an
+/// otherwise-successful update (`plan/codekb.md` Phase 3: "Preserve
+/// diagnostics from failed translation units").
 fn extract_cxx(
     repo: &RepoRoot,
     compile_commands: &Path,
     store: &Store,
     snapshot: SnapshotId,
+    cxx_driver: Option<&DriverConfig>,
     summary: &mut UpdateSummary,
 ) -> Result<(), CliError> {
     let resolved = resolve_repo_relative(repo, compile_commands, "cxx.compile_commands")?;
     let contexts = codekb_build_cxx::load_compilation_database(&resolved)?;
 
+    if cxx_driver.is_none() {
+        summary.cxx_extraction_skipped = true;
+    }
+
     for context in &contexts {
         let identity_hash = context.identity_hash();
         let payload = context.payload_json()?;
-        store.intern_build_context(snapshot, Language::Cxx, &identity_hash, &payload)?;
+        let build_context =
+            store.intern_build_context(snapshot, Language::Cxx, &identity_hash, &payload)?;
         increment(&mut summary.cxx_contexts)?;
         record_main_file(repo, &context.main_file, store, snapshot, summary)?;
+
+        if let Some(driver) = cxx_driver {
+            extract_cxx_shard(
+                driver,
+                &resolved,
+                &context.main_file,
+                build_context,
+                store,
+                snapshot,
+                summary,
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Runs `codekb-clang-driver` for `main_file` (part of the `build_context`
+/// interned from `compile_commands`), ingests every fact batch it streams
+/// back, and records the run's outcome. See [`extract_cxx`]'s doc comment
+/// for the driver-error-vs-failed-shard distinction.
+fn extract_cxx_shard(
+    driver: &DriverConfig,
+    compile_commands: &Path,
+    main_file: &Path,
+    build_context: BuildContextId,
+    store: &Store,
+    snapshot: SnapshotId,
+    summary: &mut UpdateSummary,
+) -> Result<(), CliError> {
+    let extraction =
+        codekb_extract_cxx::run_driver(driver, compile_commands, main_file, build_context)?;
+
+    for batch in &extraction.batches {
+        let stats = store.ingest_batch(snapshot, batch)?;
+        let batch_facts = stats
+            .symbols
+            .checked_add(stats.relations)
+            .and_then(|total| total.checked_add(stats.call_sites))
+            .ok_or(CliError::CountOverflow)?;
+        summary.cxx_facts = summary
+            .cxx_facts
+            .checked_add(batch_facts)
+            .ok_or(CliError::CountOverflow)?;
+    }
+
+    let status = if extraction.summary.failed {
+        increment(&mut summary.cxx_failed_shards)?;
+        ExtractorRunStatus::Failed
+    } else {
+        ExtractorRunStatus::Succeeded
+    };
+    let diagnostics = extraction
+        .summary
+        .failed
+        .then(|| summarize_error_diagnostics(&extraction));
+
+    store.record_extractor_run(
+        snapshot,
+        Some(build_context),
+        &extraction.header.extractor_name,
+        &extraction.header.extractor_version,
+        Some(extraction.header.protocol_version),
+        status,
+        diagnostics.as_deref(),
+    )?;
+    Ok(())
+}
+
+/// A short, human-readable summary of why a driver shard failed: every
+/// error-severity diagnostic's message, joined; or, if the driver reported
+/// none (a failure with no accompanying diagnostic), its own
+/// `summary.failure_reason`, or a fixed fallback string if that is also
+/// absent. Recorded as [`codekb_store::ExtractorRun::diagnostics`].
+fn summarize_error_diagnostics(extraction: &codekb_extract_cxx::CxxExtraction) -> String {
+    let joined = extraction
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if !joined.is_empty() {
+        return joined;
+    }
+    extraction
+        .summary
+        .failure_reason
+        .clone()
+        .unwrap_or_else(|| "translation unit failed with no diagnostic detail".to_owned())
 }
 
 /// Probes the Rust toolchain, discovers this workspace's default build
@@ -449,6 +638,7 @@ fn increment(counter: &mut usize) -> Result<(), CliError> {
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
+    clippy::panic,
     reason = "test code"
 )]
 mod tests {
@@ -561,7 +751,7 @@ mod tests {
         let config = config_with_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store).unwrap();
+        let summary = run_update(&repo, &config, &store, None).unwrap();
 
         assert_eq!(summary.cxx_contexts, 1);
         assert_eq!(summary.rust_contexts, 0);
@@ -585,7 +775,7 @@ mod tests {
         assert!(config.rust.enabled);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store).unwrap();
+        let summary = run_update(&repo, &config, &store, None).unwrap();
 
         assert!(summary.rust_skipped_no_manifest);
         assert_eq!(summary.rust_contexts, 0);
@@ -598,14 +788,14 @@ mod tests {
         let good_config = config_with_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &good_config, &store).unwrap();
+        let first = run_update(&repo, &good_config, &store, None).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
         bad_config.cxx.compile_commands = Some(PathBuf::from("does/not/exist.json"));
 
         let before = store.list_snapshots().unwrap();
-        let err = run_update(&repo, &bad_config, &store).unwrap_err();
+        let err = run_update(&repo, &bad_config, &store, None).unwrap_err();
         assert!(matches!(err, CliError::CxxDiscovery(_)));
 
         // Phase 1 acceptance criterion: a failed update leaves the active
@@ -627,7 +817,7 @@ mod tests {
         config.cxx.compile_commands = Some(PathBuf::from("../outside.json"));
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let err = run_update(&repo, &config, &store).unwrap_err();
+        let err = run_update(&repo, &config, &store, None).unwrap_err();
         assert!(matches!(
             err,
             CliError::PathEscapesRepo {
@@ -675,7 +865,7 @@ mod tests {
         let config = config_with_scip_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store).unwrap();
+        let summary = run_update(&repo, &config, &store, None).unwrap();
 
         // One File symbol (src/lib.rs, resolved) plus MyStruct.
         assert_eq!(summary.scip_symbols, 2);
@@ -699,14 +889,14 @@ mod tests {
         let good_config = config_with_scip_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &good_config, &store).unwrap();
+        let first = run_update(&repo, &good_config, &store, None).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
         bad_config.scip.indexes = vec![PathBuf::from("does/not/exist.scip")];
 
         let before = store.list_snapshots().unwrap();
-        let err = run_update(&repo, &bad_config, &store).unwrap_err();
+        let err = run_update(&repo, &bad_config, &store, None).unwrap_err();
         assert!(matches!(err, CliError::Scip(_)));
 
         // A missing configured SCIP index is a hard error: it must not
@@ -719,5 +909,208 @@ mod tests {
             .find(|entry| !before.contains(entry))
             .expect("run_update creates a new snapshot even when it fails");
         assert_eq!(new_snapshot.1, SnapshotState::Failed);
+    }
+
+    // --- C++ semantic extraction wiring (plan/codekb.md Phase 3/6) ---
+
+    /// Invokes `tools/build-clang-driver.sh`, panicking if it fails. Called
+    /// through a shared `Once` so concurrently running tests share one
+    /// build rather than racing to build it multiple times. Duplicated
+    /// (rather than factored into a shared helper crate) from
+    /// `codekb-extract-cxx/tests/driver_integration.rs`'s own copy of this
+    /// same ~20-line bootstrap.
+    fn build_cxx_driver_once() {
+        static BUILD_ONCE: std::sync::Once = std::sync::Once::new();
+        BUILD_ONCE.call_once(|| {
+            let repo_root = codekb_fixtures::repo_root();
+            let script = repo_root.join("tools").join("build-clang-driver.sh");
+            let status = std::process::Command::new("bash")
+                .arg(&script)
+                .status()
+                .unwrap_or_else(|err| panic!("failed to spawn {}: {err}", script.display()));
+            assert!(
+                status.success(),
+                "{} exited with {status}",
+                script.display()
+            );
+        });
+    }
+
+    /// Resolves a [`DriverConfig`] for the real `codekb-clang-driver`,
+    /// building it first (via [`build_cxx_driver_once`]) if neither
+    /// `$CODEKB_CLANG_DRIVER` nor an already-built binary at the default
+    /// location is available.
+    fn real_cxx_driver_config() -> DriverConfig {
+        let repo_root = codekb_fixtures::repo_root();
+        let env_is_set = std::env::var(codekb_extract_cxx::DRIVER_ENV_VAR).is_ok();
+        if !env_is_set && codekb_extract_cxx::locate_driver(Some(&repo_root)).is_none() {
+            build_cxx_driver_once();
+        }
+        let binary = codekb_extract_cxx::locate_driver(Some(&repo_root)).unwrap_or_else(|| {
+            panic!(
+                "codekb-clang-driver not found after running tools/build-clang-driver.sh, \
+                 and {} is unset",
+                codekb_extract_cxx::DRIVER_ENV_VAR
+            )
+        });
+        DriverConfig::new(binary)
+    }
+
+    /// Writes a copy of `fixtures/cxx/member_calls`'s source file plus a
+    /// `compile_commands.json` pointing at it under `repo`, and returns a
+    /// `Config` pointing at that database with Rust disabled.
+    fn config_with_member_calls_fixture(repo: &RepoRoot) -> Config {
+        let fixture_source =
+            codekb_fixtures::repo_root().join("fixtures/cxx/member_calls/src/member_calls.cpp");
+        let source_text = fs::read_to_string(&fixture_source).unwrap();
+
+        let source_rel = "src/member_calls.cpp";
+        let source_abs = repo.path().join(source_rel);
+        fs::create_dir_all(source_abs.parent().unwrap()).unwrap();
+        fs::write(&source_abs, source_text).unwrap();
+
+        let compile_commands = json!([
+            {
+                "directory": repo.path().to_string_lossy(),
+                "file": source_rel,
+                "arguments": ["clang++", "-std=c++17", "-c", source_rel],
+            }
+        ]);
+        fs::write(
+            repo.path().join("compile_commands.json"),
+            serde_json::to_string_pretty(&compile_commands).unwrap(),
+        )
+        .unwrap();
+
+        Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection {
+                compile_commands: Some(PathBuf::from("compile_commands.json")),
+            },
+            rust: RustSection {
+                enabled: false,
+                ..RustSection::default()
+            },
+            scip: ScipSection::default(),
+        }
+    }
+
+    /// As [`config_with_member_calls_fixture`], but the `.cpp` file has a
+    /// deliberate syntax error, so its driver invocation completes a
+    /// protocol session with `summary.failed = true` rather than failing to
+    /// spawn or run at all.
+    fn config_with_broken_cxx_fixture(repo: &RepoRoot) -> Config {
+        let source_rel = "src/broken.cpp";
+        let source_abs = repo.path().join(source_rel);
+        fs::create_dir_all(source_abs.parent().unwrap()).unwrap();
+        fs::write(&source_abs, "int broken( {\n").unwrap();
+
+        let compile_commands = json!([
+            {
+                "directory": repo.path().to_string_lossy(),
+                "file": source_rel,
+                "arguments": ["clang++", "-std=c++17", "-c", source_rel],
+            }
+        ]);
+        fs::write(
+            repo.path().join("compile_commands.json"),
+            serde_json::to_string_pretty(&compile_commands).unwrap(),
+        )
+        .unwrap();
+
+        Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection {
+                compile_commands: Some(PathBuf::from("compile_commands.json")),
+            },
+            rust: RustSection {
+                enabled: false,
+                ..RustSection::default()
+            },
+            scip: ScipSection::default(),
+        }
+    }
+
+    #[test]
+    fn cxx_extraction_happy_path_ingests_facts_and_records_a_succeeded_run() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-happy-path");
+        let config = config_with_member_calls_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, Some(&driver)).unwrap();
+
+        assert!(!summary.cxx_extraction_skipped);
+        assert_eq!(summary.cxx_failed_shards, 0);
+        assert!(
+            summary.cxx_facts > 0,
+            "member_calls.cpp must contribute at least one fact"
+        );
+        assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
+
+        let counts = store.fact_counts(summary.snapshot).unwrap();
+        assert!(counts.symbols > 0);
+
+        let runs = store.extractor_runs(summary.snapshot).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].extractor_name, "codekb-clang-driver");
+        assert_eq!(runs[0].status, ExtractorRunStatus::Succeeded);
+        assert_eq!(
+            runs[0].protocol_version,
+            Some(codekb_schema::PROTOCOL_VERSION)
+        );
+        assert!(runs[0].diagnostics.is_none());
+    }
+
+    #[test]
+    fn cxx_extraction_failed_shard_does_not_fail_the_update() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-failed-shard");
+        let config = config_with_broken_cxx_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, Some(&driver)).unwrap();
+
+        assert!(!summary.cxx_extraction_skipped);
+        assert_eq!(summary.cxx_failed_shards, 1);
+        assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
+
+        let runs = store.extractor_runs(summary.snapshot).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, ExtractorRunStatus::Failed);
+        assert!(
+            runs[0]
+                .diagnostics
+                .as_deref()
+                .is_some_and(|text| !text.is_empty()),
+            "a failed shard must record a non-empty diagnostics summary"
+        );
+    }
+
+    #[test]
+    fn cxx_extraction_absent_driver_is_skipped_not_fatal() {
+        // No `DriverConfig` is even constructed here: `run_update` takes
+        // `cxx_driver: Option<&DriverConfig>` directly (rather than
+        // resolving it from `$CODEKB_CLANG_DRIVER`/the default build
+        // location itself), so the driver-absent path is exercised simply
+        // by passing `None` -- no process environment to fight with.
+        let repo = temp_repo("cxx-driver-absent");
+        let config = config_with_member_calls_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, None).unwrap();
+
+        assert!(summary.cxx_extraction_skipped);
+        assert_eq!(summary.cxx_facts, 0);
+        assert_eq!(summary.cxx_failed_shards, 0);
+        assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
+
+        let runs = store.extractor_runs(summary.snapshot).unwrap();
+        assert!(
+            runs.is_empty(),
+            "no extractor run should be recorded when the driver is unavailable"
+        );
     }
 }

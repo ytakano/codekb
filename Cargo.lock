@@ -211,6 +211,8 @@ dependencies = [
  "codekb-build-cxx",
  "codekb-build-rust",
  "codekb-core",
+ "codekb-extract-cxx",
+ "codekb-fixtures",
  "codekb-schema",
  "codekb-scip",
  "codekb-store",
@@ -238,6 +240,7 @@ dependencies = [
 name = "codekb-extract-cxx"
 version = "0.1.0"
 dependencies = [
+ "codekb-build-cxx",
  "codekb-fixtures",
  "codekb-schema",
  "thiserror 2.0.19",
@@ -251,7 +254,9 @@ version = "0.1.0"
 name = "codekb-fixtures"
 version = "0.1.0"
 dependencies = [
+ "codekb-schema",
  "serde",
+ "serde_json",
  "thiserror 2.0.19",
  "toml",
 ]
