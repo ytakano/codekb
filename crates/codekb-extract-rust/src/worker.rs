@@ -1,0 +1,275 @@
+//! Spawns `codekb-ra-worker`, decodes its extractor-protocol session, and
+//! enforces a wall-clock timeout (plan/codekb.md Phase 4:
+//! "codekb-extract-rust lifecycle management"). Mirrors
+//! `codekb-extract-cxx`'s `run_driver` almost exactly: same timeout-without-
+//! unsound-cross-thread-signaling design, same concurrent stderr draining.
+//! See that module's doc comments for the full rationale; only the
+//! process's argument list and the target-selection type differ here.
+
+use std::collections::VecDeque;
+use std::io::{BufReader, Read};
+use std::path::Path;
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+
+use codekb_schema::{
+    BuildContextId, ExtractorDiagnostic, ExtractorOutputHeader, ExtractorSession, ExtractorSummary,
+    FactBatch, ProtocolError, SessionEvent,
+};
+
+use crate::config::{RaWorkerConfig, RustTarget};
+use crate::error::ExtractRustError;
+
+/// Maximum number of trailing stderr bytes kept for
+/// [`ExtractRustError::WorkerExit`].
+const STDERR_TAIL_LEN: usize = 4096;
+
+/// The decoded result of one `codekb-ra-worker` run that completed a
+/// well-formed protocol session.
+///
+/// "Completed" means the worker sent a `Header`, any number of
+/// `Facts`/`Diagnostic` messages, then `Done` -- `summary.failed` may still
+/// be `true` if the crate instance itself could not be fully extracted.
+/// That is data about the crate instance for the caller to record, not a
+/// process error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustExtraction {
+    pub header: ExtractorOutputHeader,
+    pub batches: Vec<FactBatch>,
+    pub diagnostics: Vec<ExtractorDiagnostic>,
+    pub summary: ExtractorSummary,
+}
+
+/// What the reader thread sends back once the worker's stdout stream ends,
+/// one way or another.
+enum ReaderMessage {
+    /// A complete protocol session was decoded.
+    Session {
+        header: ExtractorOutputHeader,
+        batches: Vec<FactBatch>,
+        diagnostics: Vec<ExtractorDiagnostic>,
+        summary: ExtractorSummary,
+    },
+    /// The stream violated the protocol before a `Done` message was seen.
+    ProtocolFailure(ProtocolError),
+    /// The stream ended cleanly (`ExtractorSession::next_event` returned
+    /// `Ok(None)`) without a `Done` ever being observed by this reader. Per
+    /// `ExtractorSession`'s own contract this cannot happen (see
+    /// `codekb-extract-cxx/src/driver.rs`'s identical variant for the full
+    /// argument); modeled as data rather than `unreachable!()` per the
+    /// no-panics hardening rule.
+    ImpossibleCleanEndWithoutDone,
+}
+
+/// Runs `codekb-ra-worker` against `workspace_root` for `package`'s
+/// `target` under `build_context`, and decodes its extractor-protocol
+/// session.
+///
+/// # Errors
+///
+/// Returns [`ExtractRustError::Spawn`] if the worker cannot be started,
+/// [`ExtractRustError::Timeout`] if it does not complete a protocol session
+/// within `config.timeout`, [`ExtractRustError::Protocol`] if it exits
+/// cleanly but its output violates the wire protocol,
+/// [`ExtractRustError::WorkerExit`] if it exits (crashes) before completing
+/// a protocol session, or [`ExtractRustError::Internal`] if an internal
+/// invariant around process/thread lifecycle is violated. A worker that
+/// completes a protocol session with `summary.failed = true` is `Ok`: that
+/// failure is data about the crate instance, not a process error.
+pub fn run_worker(
+    config: &RaWorkerConfig,
+    workspace_root: &Path,
+    build_context: BuildContextId,
+    package: &str,
+    target: &RustTarget,
+) -> Result<RustExtraction, ExtractRustError> {
+    let mut command = Command::new(&config.binary);
+    command
+        .arg("--workspace-root")
+        .arg(workspace_root)
+        .arg("--build-context")
+        .arg(build_context.0.to_string())
+        .arg("--package")
+        .arg(package)
+        .arg("--target")
+        .arg(target.to_cli_arg());
+    if config.run_build_scripts {
+        command.arg("--run-build-scripts");
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| ExtractRustError::Spawn {
+            binary: config.binary.clone(),
+            source,
+        })?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ExtractRustError::Internal("ra worker stdout was not piped".to_owned()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ExtractRustError::Internal("ra worker stderr was not piped".to_owned()))?;
+
+    let (reader_tx, reader_rx) = mpsc::channel::<ReaderMessage>();
+    thread::spawn(move || {
+        let message = pump_session(BufReader::new(stdout));
+        if reader_tx.send(message).is_err() {
+            // The caller already returned (most likely its timeout fired
+            // first); there is no one left to deliver this result to.
+        }
+    });
+
+    let (stderr_tx, stderr_rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let tail = read_stderr_tail(stderr);
+        if stderr_tx.send(tail).is_err() {
+            // Same rationale as the reader thread above.
+        }
+    });
+
+    match reader_rx.recv_timeout(config.timeout) {
+        Ok(ReaderMessage::Session {
+            header,
+            batches,
+            diagnostics,
+            summary,
+        }) => {
+            // Reap the child so it never becomes a zombie. Its exit status
+            // is deliberately not consulted here: a completed protocol
+            // session is success regardless of the process's own exit
+            // code (see this function's doc comment).
+            reap_child(&mut child)?;
+            Ok(RustExtraction {
+                header,
+                batches,
+                diagnostics,
+                summary,
+            })
+        }
+        Ok(ReaderMessage::ProtocolFailure(source)) => {
+            let status = reap_child(&mut child)?;
+            if status.success() {
+                Err(ExtractRustError::Protocol { source })
+            } else {
+                Err(ExtractRustError::WorkerExit {
+                    status,
+                    stderr_tail: recv_stderr_tail(&stderr_rx),
+                })
+            }
+        }
+        Ok(ReaderMessage::ImpossibleCleanEndWithoutDone) => {
+            reap_child(&mut child)?;
+            Err(ExtractRustError::Internal(
+                "ra worker session ended cleanly without a Done message".to_owned(),
+            ))
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            kill_child(&mut child)?;
+            reap_child(&mut child)?;
+            Err(ExtractRustError::Timeout {
+                seconds: config.timeout.as_secs(),
+            })
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            reap_child(&mut child)?;
+            Err(ExtractRustError::Internal(
+                "ra worker reader thread ended without a result".to_owned(),
+            ))
+        }
+    }
+}
+
+/// Reads and decodes one extractor-protocol session from `reader` to
+/// completion (or to its first failure).
+fn pump_session<R: Read>(reader: R) -> ReaderMessage {
+    let mut session = ExtractorSession::new(reader);
+    let header = match session.header() {
+        Ok(header) => header.clone(),
+        Err(err) => return ReaderMessage::ProtocolFailure(err),
+    };
+
+    let mut batches = Vec::new();
+    let mut diagnostics = Vec::new();
+    loop {
+        match session.next_event() {
+            Ok(Some(SessionEvent::Facts(batch))) => batches.push(batch),
+            Ok(Some(SessionEvent::Diagnostic(diagnostic))) => diagnostics.push(diagnostic),
+            Ok(Some(SessionEvent::Done(summary))) => {
+                return ReaderMessage::Session {
+                    header,
+                    batches,
+                    diagnostics,
+                    summary,
+                };
+            }
+            Ok(None) => return ReaderMessage::ImpossibleCleanEndWithoutDone,
+            Err(err) => return ReaderMessage::ProtocolFailure(err),
+        }
+    }
+}
+
+/// Waits for `child` to exit, so it never becomes a zombie.
+fn reap_child(child: &mut Child) -> Result<ExitStatus, ExtractRustError> {
+    child.wait().map_err(|source| {
+        ExtractRustError::Internal(format!(
+            "failed to wait for the ra worker process: {source}"
+        ))
+    })
+}
+
+/// Kills `child` after a timeout. A kill that fails because the child had
+/// already exited on its own (a benign race between the timeout firing and
+/// the worker finishing) is not an error; any other failure is.
+fn kill_child(child: &mut Child) -> Result<(), ExtractRustError> {
+    match child.kill() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        Err(err) => Err(ExtractRustError::Internal(format!(
+            "failed to kill the ra worker after a timeout: {err}"
+        ))),
+    }
+}
+
+/// Drains `stderr` to end-of-stream, keeping only the last
+/// [`STDERR_TAIL_LEN`] bytes so an unbounded amount of worker output cannot
+/// make this allocate without limit.
+fn read_stderr_tail(mut stderr: ChildStderr) -> String {
+    let mut ring: VecDeque<u8> = VecDeque::with_capacity(STDERR_TAIL_LEN);
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &byte in chunk.iter().take(n) {
+                    if ring.len() >= STDERR_TAIL_LEN {
+                        ring.pop_front();
+                    }
+                    ring.push_back(byte);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let bytes: Vec<u8> = ring.into_iter().collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Blocks for the stderr tail the stderr-draining thread sends once
+/// `stderr` reaches end-of-stream. By the time this is called, the child
+/// has already been reaped, so its stderr pipe is closed and that thread
+/// has already sent (or is immediately about to send) its final message.
+fn recv_stderr_tail(rx: &mpsc::Receiver<String>) -> String {
+    // The stderr-draining thread only ever ends after sending its final
+    // message, so a disconnected channel here should not happen; if it
+    // ever does, an empty tail is not a loss of authoritative data, since
+    // this string is diagnostic context attached to a `WorkerExit`/
+    // `Internal` error, not the error's identity.
+    rx.recv().unwrap_or_default()
+}

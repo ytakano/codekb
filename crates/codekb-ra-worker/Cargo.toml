@@ -5,7 +5,41 @@ edition.workspace = true
 license.workspace = true
 description = "rust-analyzer HIR and semantic extraction worker."
 
+[[bin]]
+name = "codekb-ra-worker"
+path = "src/main.rs"
+
 [dependencies]
+# rust-analyzer's ra_ap_* library crates all version together as one release
+# train (one workspace, one version bump per publish); pinning every one of
+# them to the exact same version with `=0.0.345` is what keeps that set
+# internally consistent -- mixing versions across these crates would mix
+# incompatible copies of shared internal types (HIR ids, salsa database
+# traits, ...) and fail to compile or worse, silently misbehave. 0.0.345 was
+# the latest version on crates.io at the time this worker was written.
+ra_ap_hir = "=0.0.345"
+ra_ap_ide_db = "=0.0.345"
+ra_ap_load-cargo = "=0.0.345"
+ra_ap_paths = "=0.0.345"
+ra_ap_project_model = "=0.0.345"
+ra_ap_vfs = "=0.0.345"
+# `HasSource::source_with_range` returns spans as `text_size::TextRange`,
+# reached through rust-analyzer's own crates without ever naming the type
+# ourselves -- except where this worker's own helper functions need to name
+# it in a signature. `text-size` is the small, stable upstream crate every
+# ra_ap_* crate already re-exports that type from, so depending on it
+# directly (rather than reaching for one specific ra_ap_* crate's
+# re-export) names the same type with the least coupling to rust-analyzer's
+# internal module layout.
+text-size = "1.1.1"
+anyhow = "1.0.104"
+clap = { version = "4.6.6", features = ["derive"] }
+codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
+sha2 = "0.10.9"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+codekb-extract-rust = { version = "0.1.0", path = "../codekb-extract-rust" }
+codekb-fixtures = { version = "0.1.0", path = "../codekb-fixtures" }

@@ -63,9 +63,11 @@ Completed:
 
 * Phase 3 complete / Phase 6 started: codekb update runs the clang driver per C++ context when available (120s timeout per TU), ingests batches transactionally, and records extractor runs; a failed shard (parse errors) is recorded as Failed without failing the update, while driver/protocol errors fail it. status --semantic now derives discovered/indexed/failed from recorded extractor runs. The golden harness (codekb-fixtures::check + codekb-extract-cxx golden tests) validates driver output against every C++ fixture's expected/facts.toml verbatim — signature-suffixed paths reconstruct from display_name — with three documented driver-level exceptions (parse_failure asserts the failed summary, missing_build_context's uncovered file is coordinator-scope, partial_candidates' partial completeness is a merge-time classification checked as complete_within_build_context at driver level). All 23 fixtures pass.
 
+* Phase 4 (partial): codekb-ra-worker skeleton on ra_ap_* 0.0.345 (all rust-analyzer crates pinned to one version) loads the Cargo workspace, matches the requested package/target to its hir::Crate by root file, walks modules and impls (two-pass so Type::method paths are order-independent), and emits symbol/contains facts with defining-module semantic paths, visibility mapping, spans, and evidence over the native ExtractorWriter. codekb-extract-rust mirrors the C++ lifecycle crate. Integration test extracts fixtures/rust/modules and passes the checker on symbols and relations.
+
 Next up (in order):
 
-1. Phase 4: codekb-ra-worker Rust semantic extraction (pinned rust-analyzer), speaking the same wire protocol, with codekb-extract-rust lifecycle and golden tests over the Rust fixture matrix.
+1. Phase 4 (remainder): resolution facts from the worker — inherent/trait-static exact calls, trait-object candidate sets, reexports, implements/overrides, macro provenance, async/closures, FFI, unresolved records — then wire into codekb update with golden tests over the Rust fixture matrix.
 2. Phase 5: normalization (authority precedence, cross-TU dedup, snapshot-local ID renumbering, file-table reconciliation).
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
