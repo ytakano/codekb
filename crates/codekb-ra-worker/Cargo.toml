@@ -23,6 +23,13 @@ ra_ap_load-cargo = "=0.0.345"
 ra_ap_paths = "=0.0.345"
 ra_ap_project_model = "=0.0.345"
 ra_ap_vfs = "=0.0.345"
+# `ra_ap_hir` deliberately does not re-export `ra_ap_syntax` (see its lib.rs
+# comment: "Be careful with these re-exports ... hir is the boundary between
+# the compiler and the ide"), but the body-walking pass in `body.rs` needs
+# concrete `ast::*` node types (`MethodCallExpr`, `CallExpr`, `ClosureExpr`,
+# ...) and the `AstNode`/`SyntaxNode` traits to walk function bodies, so this
+# worker depends on it directly, pinned to the same release train.
+ra_ap_syntax = "=0.0.345"
 # `HasSource::source_with_range` returns spans as `text_size::TextRange`,
 # reached through rust-analyzer's own crates without ever naming the type
 # ourselves -- except where this worker's own helper functions need to name

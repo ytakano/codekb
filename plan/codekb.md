@@ -65,9 +65,11 @@ Completed:
 
 * Phase 4 (partial): codekb-ra-worker skeleton on ra_ap_* 0.0.345 (all rust-analyzer crates pinned to one version) loads the Cargo workspace, matches the requested package/target to its hir::Crate by root file, walks modules and impls (two-pass so Type::method paths are order-independent), and emits symbol/contains facts with defining-module semantic paths, visibility mapping, spans, and evidence over the native ExtractorWriter. codekb-extract-rust mirrors the C++ lifecycle crate. Integration test extracts fixtures/rust/modules and passes the checker on symbols and relations.
 
+* Phase 4 (partial): the worker emits full resolution facts — inherent and trait-static method calls resolve exact with declared trait targets and receiver types, trait-object calls emit candidate sets whose completeness follows trait visibility (repository_local for pub traits in lib targets, complete_within_repository otherwise), path/UFCS/closure/function-pointer calls classify per the dispatch table with dlsym provenance degrading to unsupported_dynamic_loading, extern "C" calls carry crosses_ffi_boundary, macro-expanded calls use call-site spans with macro_generated dispatch, plus reexports, implements/overrides (anonymous {impl#N} symbols where fixtures demand), satisfies_bound at observed instantiations, awaits, and unresolved records for unavailable proc-macro expansion and type-inference failures. All 20 Rust fixtures pass the checker verbatim (integration tests, one per fixture); associated functions in traits/impls are uniformly kind "method".
+
 Next up (in order):
 
-1. Phase 4 (remainder): resolution facts from the worker — inherent/trait-static exact calls, trait-object candidate sets, reexports, implements/overrides, macro provenance, async/closures, FFI, unresolved records — then wire into codekb update with golden tests over the Rust fixture matrix.
+1. Phase 4/6 (remainder): wire Rust extraction into codekb update (worker per crate context, ingest, extractor runs) with a golden harness over the Rust fixture matrix mirroring the C++ one.
 2. Phase 5: normalization (authority precedence, cross-TU dedup, snapshot-local ID renumbering, file-table reconciliation).
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.

@@ -17,11 +17,13 @@ use ra_ap_vfs::{FileId as VfsFileId, Vfs};
 use text_size::TextRange;
 
 use codekb_schema::{
-    BuildContextId, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language,
-    RelationFact, RelationKind, SCHEMA_VERSION, SemanticAuthority, SourceSpan, StableSymbolKey,
-    SymbolFact, SymbolId, SymbolKind, Visibility as SchemaVisibility,
+    BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, DispatchKind, EdgeModality, Evidence,
+    EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language, RelationFact, RelationKind,
+    Resolution, SCHEMA_VERSION, SemanticAuthority, SourceSpan, StableSymbolKey, SymbolFact,
+    SymbolId, SymbolKind, TypeFact, TypeId, Visibility as SchemaVisibility,
 };
 
+use crate::body;
 use crate::fingerprint::lower_128_bits_of_sha256;
 
 /// The pinned `ra_ap_*` crate family version this worker was built
@@ -34,18 +36,28 @@ use crate::fingerprint::lower_128_bits_of_sha256;
 /// updated alongside the dependency pins.
 pub const EXTRACTOR_VERSION: &str = "0.0.345";
 
-/// Extracts every definition-level fact this task is responsible for from
-/// `krate`, as one [`FactBatch`].
+/// Extracts every fact this worker is responsible for from `krate`, as one
+/// [`FactBatch`].
 ///
-/// Emits: module symbols (nested, crate-root excluded since it has no
-/// name and this task defines no `Crate`-kind symbol), structs/enums/
-/// unions with their fields/variants, free functions, associated items of
-/// every impl block in the crate (methods, associated consts, associated
-/// type aliases), traits, type aliases, consts/statics, and macros --
-/// each with a `contains` edge from its lexical or (for impl members) type
-/// parent. Every symbol and relation carries its own
-/// [`codekb_schema::Evidence`] record (origin `rust_analyzer`, authority
-/// `compiler_resolved`).
+/// Definitional pass: module symbols (nested, crate-root aside -- it is
+/// still emitted, as a `Crate`-kind symbol, so relations like `reexports`/
+/// `defines` that name the crate root as their subject have a symbol to
+/// attach to), structs/enums/unions with their fields/variants, free
+/// functions, every trait's own declared associated items, associated
+/// items of every impl block in the crate (methods, associated consts,
+/// associated type aliases), type aliases, consts/statics, and macros --
+/// each with a `contains` edge from its lexical or (for impl/trait
+/// members) type/trait parent. Impls additionally emit `implements`
+/// (type/anonymous-impl-symbol -> trait) and `overrides` (impl method ->
+/// trait method) relations.
+///
+/// Resolution pass (delegated to [`crate::body`]): calls (inherent/static-
+/// trait/trait-object/closure/foreign-function/macro-generated dispatch),
+/// `awaits`, `satisfies_bound`, `reexports`, and unresolved records for
+/// proc-macro expansion and type-inference failures.
+///
+/// Every symbol and relation carries its own [`codekb_schema::Evidence`]
+/// record (origin `rust_analyzer`, authority `compiler_resolved`).
 ///
 /// # Errors
 ///
@@ -58,6 +70,7 @@ pub fn extract(
     krate: hir::Crate,
     workspace_root: &AbsPath,
     build_context: BuildContextId,
+    is_lib_target: bool,
 ) -> Result<FactBatch> {
     let crate_name = krate
         .display_name(db)
@@ -69,72 +82,179 @@ pub fn extract(
         db,
         vfs,
         workspace_root,
-        crate_name,
+        crate_name: crate_name.clone(),
         display_target,
         build_context,
+        krate,
+        is_lib_target,
         next_symbol: 0,
         next_evidence: 0,
         next_file: 0,
+        next_type: 0,
+        next_call_site: 0,
         file_ids: HashMap::new(),
         files: Vec::new(),
         symbols: Vec::new(),
         relations: Vec::new(),
         evidence: Vec::new(),
+        types: Vec::new(),
+        type_ids: HashMap::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
         adt_paths: HashMap::new(),
+        trait_paths: HashMap::new(),
+        functions_by_def: HashMap::new(),
+        consts_by_def: HashMap::new(),
+        statics_by_def: HashMap::new(),
+        type_aliases_by_def: HashMap::new(),
+        macros_by_def: HashMap::new(),
+        modules_by_def: HashMap::new(),
+        impl_counters: HashMap::new(),
+        closure_counters: HashMap::new(),
+        closure_symbols: HashMap::new(),
+        crate_symbol: SymbolId(0),
     };
 
     // `Type`-related HIR operations (`Type::display`, `Type::as_adt`, used
     // by impl-member path resolution) require rust-analyzer's next-trait-
     // solver database to be attached to a thread-local for the duration of
     // the call, or they panic (`attach_db`'s own doc comment: "Try to use
-    // attached db, but not db is attached"). Wrapping the whole walk in one
-    // `attach_db` call, rather than sprinkling it around each `Type` call
-    // site, keeps that requirement satisfied everywhere without coupling
-    // every helper function to remembering it individually.
+    // attached db, but not db is attached"). Wrapping the whole walk
+    // (definitional pass and resolution pass alike) in one `attach_db`
+    // call, rather than sprinkling it around each `Type` call site, keeps
+    // that requirement satisfied everywhere without coupling every helper
+    // function to remembering it individually.
     hir::attach_db(db, || -> Result<()> {
-        let crate_name = emitter.crate_name.clone();
+        emitter.crate_symbol = emitter.push_symbol(NewSymbol {
+            semantic_path: crate_name.clone(),
+            display_name: crate_name.clone(),
+            kind: SymbolKind::Crate,
+            visibility: HirVisibility::Public,
+            definition: None,
+            coarse_signature: "",
+        })?;
+
         let root_module = krate.root_module(db);
+        emitter
+            .modules_by_def
+            .insert(root_module, (emitter.crate_symbol, crate_name.clone()));
         walk_module(&mut emitter, root_module, None, &crate_name)?;
+        for trait_ in all_traits_in_crate(db, krate) {
+            emit_trait_items(&mut emitter, trait_)?;
+        }
         for imp in hir::Impl::all_in_crate(db, krate) {
             emit_impl(&mut emitter, imp)?;
         }
+
+        body::walk_crate_bodies(&mut emitter)?;
         Ok(())
     })?;
 
     Ok(FactBatch {
         files: emitter.files,
-        types: Vec::new(),
+        types: emitter.types,
         symbols: emitter.symbols,
         relations: emitter.relations,
-        call_sites: Vec::new(),
-        call_targets: Vec::new(),
+        call_sites: emitter.call_sites,
+        call_targets: emitter.call_targets,
         evidence: emitter.evidence,
     })
 }
 
+/// Every `Trait` declared anywhere in `krate`, found by re-walking the
+/// module tree (traits are `ModuleDef`s already visited by [`walk_module`],
+/// but that pass does not itself accumulate a flat list, so this queries
+/// [`hir::Module::declarations`] again -- cheap, salsa-cached -- rather than
+/// threading an accumulator through `walk_module`'s recursion).
+fn all_traits_in_crate(db: &RootDatabase, krate: hir::Crate) -> Vec<hir::Trait> {
+    fn walk(db: &RootDatabase, module: Module, out: &mut Vec<hir::Trait>) {
+        for decl in module.declarations(db) {
+            if let ModuleDef::Trait(trait_) = decl {
+                out.push(trait_);
+            }
+        }
+        for child in module.children(db) {
+            walk(db, child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(db, krate.root_module(db), &mut out);
+    out
+}
+
 /// Accumulates the batch's tables and the snapshot-local id counters while
-/// [`extract`]'s module walk runs.
-struct Emitter<'a> {
-    db: &'a RootDatabase,
-    vfs: &'a Vfs,
+/// [`extract`]'s definitional and resolution passes run.
+pub(crate) struct Emitter<'a> {
+    pub(crate) db: &'a RootDatabase,
+    pub(crate) vfs: &'a Vfs,
     workspace_root: &'a AbsPath,
-    crate_name: String,
-    display_target: DisplayTarget,
+    pub(crate) crate_name: String,
+    pub(crate) display_target: DisplayTarget,
     build_context: BuildContextId,
+    pub(crate) krate: hir::Crate,
+    /// Whether this invocation is extracting the package's `lib` target
+    /// (as opposed to a `bin`/`proc-macro` target). Used by
+    /// [`crate::body`]'s trait-object candidate-completeness computation:
+    /// a `pub` trait declared in a lib target is reachable by other
+    /// crates (`RepositoryLocal`); a trait declared in a bin target never
+    /// is, regardless of its own visibility, because nothing can depend on
+    /// a binary artifact (`CompleteWithinRepository`).
+    pub(crate) is_lib_target: bool,
     next_symbol: u32,
     next_evidence: u64,
     next_file: u32,
+    next_type: u32,
+    next_call_site: u32,
     file_ids: HashMap<VfsFileId, FileId>,
     files: Vec<FileFact>,
     symbols: Vec<SymbolFact>,
     relations: Vec<RelationFact>,
     evidence: Vec<Evidence>,
+    types: Vec<TypeFact>,
+    type_ids: HashMap<String, TypeId>,
+    call_sites: Vec<codekb_schema::CallSiteFact>,
+    call_targets: Vec<codekb_schema::CallTargetFact>,
     /// Maps a local `Adt` to the `(SymbolId, semantic_path)` [`walk_module`]
     /// already recorded for it, so the impl pass (which runs after the
     /// whole module tree has been walked, via [`hir::Impl::all_in_crate`])
     /// can build `"Type::method"` paths and `contains` edges regardless of
     /// which module declares the impl relative to the type.
-    adt_paths: HashMap<Adt, (SymbolId, String)>,
+    pub(crate) adt_paths: HashMap<Adt, (SymbolId, String)>,
+    /// Maps a local `Trait` to its own `(SymbolId, semantic_path)`,
+    /// populated by [`emit_trait_items`] (which runs after [`walk_module`]
+    /// has already emitted the bare trait symbol itself).
+    pub(crate) trait_paths: HashMap<hir::Trait, (SymbolId, String)>,
+    /// Maps every `Function` this crate has a symbol for -- free functions,
+    /// inherent/trait-impl methods, and trait declarations' own methods
+    /// alike -- to its `(SymbolId, semantic_path)`. This is the single
+    /// lookup [`crate::body`]'s call-resolution logic uses to turn a
+    /// `hir::Function` resolved from a call site into a [`SymbolId`],
+    /// regardless of which of those four origins produced it.
+    pub(crate) functions_by_def: HashMap<hir::Function, (SymbolId, String)>,
+    pub(crate) consts_by_def: HashMap<hir::Const, (SymbolId, String)>,
+    pub(crate) statics_by_def: HashMap<hir::Static, (SymbolId, String)>,
+    pub(crate) type_aliases_by_def: HashMap<hir::TypeAlias, (SymbolId, String)>,
+    pub(crate) macros_by_def: HashMap<hir::Macro, (SymbolId, String)>,
+    pub(crate) modules_by_def: HashMap<Module, (SymbolId, String)>,
+    /// Per-enclosing-module counters for naming anonymous impl-block
+    /// symbols (`{impl#N}`, rustc's own def-path convention), used when an
+    /// impl's self type is not a locally declared `Adt` (blanket impls
+    /// over a generic parameter, or impls on a foreign type).
+    impl_counters: HashMap<String, u32>,
+    /// Per-enclosing-function counters for naming anonymous closure
+    /// symbols (`{closure#N}`), populated lazily by [`crate::body`] the
+    /// first time a given closure literal is observed.
+    pub(crate) closure_counters: HashMap<String, u32>,
+    /// Caches the [`SymbolId`] already created for a closure literal, keyed
+    /// by its defining file and source span, so a closure observed from
+    /// more than one call site (or visited more than once during the
+    /// cross-function "observed instantiation" search) gets exactly one
+    /// symbol.
+    pub(crate) closure_symbols: HashMap<(VfsFileId, TextRange), (SymbolId, String)>,
+    /// The `Crate`-kind symbol for `krate` itself (path = the crate name),
+    /// used as the subject of `reexports`/`defines` relations that
+    /// attribute a fact to the crate root rather than to a nested module.
+    pub(crate) crate_symbol: SymbolId,
 }
 
 impl Emitter<'_> {
@@ -162,10 +282,18 @@ impl Emitter<'_> {
         Ok(FileId(id))
     }
 
+    pub(crate) fn alloc_call_site(&mut self) -> Result<codekb_schema::CallSiteId> {
+        let id = self.next_call_site;
+        self.next_call_site = id
+            .checked_add(1)
+            .context("call site id counter overflowed u32")?;
+        Ok(codekb_schema::CallSiteId(id))
+    }
+
     /// Returns the [`FileId`] already interned for `vfs_file_id`, or
     /// interns it (recording a repository-relative path when the file
     /// lives under the workspace root, else its absolute path).
-    fn intern_file(&mut self, vfs_file_id: VfsFileId) -> Result<FileId> {
+    pub(crate) fn intern_file(&mut self, vfs_file_id: VfsFileId) -> Result<FileId> {
         if let Some(&id) = self.file_ids.get(&vfs_file_id) {
             return Ok(id);
         }
@@ -183,12 +311,28 @@ impl Emitter<'_> {
         Ok(id)
     }
 
-    fn push_evidence(&mut self, source_span: Option<SourceSpan>) -> Result<EvidenceId> {
+    /// Every real (non-macro) file this crate has interned a definition
+    /// span for -- the file universe [`crate::body`]'s resolution pass
+    /// walks looking for `ast::Fn` bodies, `use` items, and derive
+    /// attributes.
+    pub(crate) fn interned_files(&self) -> Vec<VfsFileId> {
+        self.file_ids.keys().copied().collect()
+    }
+
+    pub(crate) fn push_evidence(&mut self, source_span: Option<SourceSpan>) -> Result<EvidenceId> {
+        self.push_evidence_with_expansion(source_span, None)
+    }
+
+    pub(crate) fn push_evidence_with_expansion(
+        &mut self,
+        source_span: Option<SourceSpan>,
+        expansion_span: Option<SourceSpan>,
+    ) -> Result<EvidenceId> {
         let id = self.alloc_evidence()?;
         self.evidence.push(Evidence {
             id,
             source_span,
-            expansion_span: None,
+            expansion_span,
             origin: FactOrigin::RustAnalyzer,
             extractor_version: EXTRACTOR_VERSION.to_owned(),
             build_context: self.build_context,
@@ -203,15 +347,105 @@ impl Emitter<'_> {
         object: SymbolId,
         evidence_span: Option<SourceSpan>,
     ) -> Result<()> {
+        self.push_relation(subject, RelationKind::Contains, object, evidence_span)
+    }
+
+    pub(crate) fn push_relation(
+        &mut self,
+        subject: SymbolId,
+        kind: RelationKind,
+        object: SymbolId,
+        evidence_span: Option<SourceSpan>,
+    ) -> Result<()> {
         let evidence = self.push_evidence(evidence_span)?;
         self.relations.push(RelationFact {
             subject,
-            kind: RelationKind::Contains,
+            kind,
             object,
             build_context: self.build_context,
             evidence,
         });
         Ok(())
+    }
+
+    /// Records one call-site fact together with every one of its targets,
+    /// allocating a fresh [`CallSiteId`] and one shared [`EvidenceId`] (the
+    /// site and every target it produces share one evidence record -- they
+    /// are all evidenced by the same source span).
+    ///
+    /// `targets` is empty for `resolution: Unresolved(_)` (an unresolved
+    /// site produces no target edges, per docs/semantic-model.md section
+    /// 3.1) and for `resolution: CandidateSet(_)` when the candidate set
+    /// itself is legitimately empty; callers are responsible for choosing
+    /// the right `resolution`/`targets` combination for their dispatch
+    /// kind.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one CallSiteFact's worth of fields, grouping them into a \
+                  struct would only move the arity problem to every call site \
+                  instead of removing it"
+    )]
+    pub(crate) fn emit_call(
+        &mut self,
+        caller: SymbolId,
+        source_span: SourceSpan,
+        expansion_span: Option<SourceSpan>,
+        dispatch: DispatchKind,
+        declared_target: Option<SymbolId>,
+        receiver_type: Option<TypeId>,
+        resolution: Resolution,
+        targets: Vec<(SymbolId, EdgeModality)>,
+    ) -> Result<CallSiteId> {
+        let evidence = self.push_evidence_with_expansion(Some(source_span), expansion_span)?;
+        let id = self.alloc_call_site()?;
+        self.call_sites.push(CallSiteFact {
+            id,
+            caller,
+            span: source_span,
+            dispatch,
+            declared_target,
+            receiver_type,
+            resolution,
+            build_context: self.build_context,
+            evidence,
+        });
+        for (target, modality) in targets {
+            self.call_targets.push(CallTargetFact {
+                call_site: id,
+                target,
+                modality,
+                evidence,
+            });
+        }
+        Ok(id)
+    }
+
+    /// The number of call-site facts recorded so far, used by the
+    /// resolution pass to detect "this function's body produced zero calls"
+    /// without threading a separate counter through the recursive walk.
+    pub(crate) fn call_site_count(&self) -> usize {
+        self.call_sites.len()
+    }
+
+    /// Interns a type by its rendered `name`, returning the existing
+    /// [`TypeId`] if `name` was already interned in this session, else a
+    /// fresh one recorded in the batch's type table.
+    pub(crate) fn intern_type(&mut self, name: String, symbol: Option<SymbolId>) -> Result<TypeId> {
+        if let Some(&id) = self.type_ids.get(&name) {
+            return Ok(id);
+        }
+        let id = self.next_type;
+        self.next_type = id
+            .checked_add(1)
+            .context("type id counter overflowed u32")?;
+        let id = TypeId(id);
+        self.types.push(TypeFact {
+            id,
+            name: name.clone(),
+            symbol,
+        });
+        self.type_ids.insert(name, id);
+        Ok(id)
     }
 
     /// Interns one symbol and its evidence, returning its new [`SymbolId`].
@@ -244,6 +478,97 @@ impl Emitter<'_> {
             definition,
             build_context: self.build_context,
             visibility: map_visibility(visibility),
+            evidence,
+        });
+        Ok(id)
+    }
+
+    /// Looks up the symbol/path already recorded for `module`, falling back
+    /// to the crate-root symbol when `module` is `krate`'s own root module
+    /// (which [`walk_module`] never emits a distinct symbol for, since it
+    /// has no name of its own -- [`extract`] pre-seeds `modules_by_def`
+    /// with the crate symbol under that key instead).
+    pub(crate) fn module_symbol(&self, module: Module) -> Option<(SymbolId, &str)> {
+        self.modules_by_def
+            .get(&module)
+            .map(|(id, path)| (*id, path.as_str()))
+    }
+
+    /// The definition span already recorded for symbol `id`, if any.
+    /// [`emit_impl_function`]/[`emit_impl_const`]/[`emit_impl_type_alias`]
+    /// use this to fall back to the implementing type's own definition span
+    /// for an associated item whose own source lives only inside a macro
+    /// expansion (a proc-macro-derived impl member has no real-file span of
+    /// its own; attributing it to the decorated type's span keeps
+    /// `has_definition` honestly `true` rather than silently `false` for a
+    /// fact that plainly does exist, just not at a source location this
+    /// worker can name more precisely).
+    fn symbol_definition(&self, id: SymbolId) -> Option<SourceSpan> {
+        let index = usize::try_from(id.0).ok()?;
+        self.symbols.get(index).and_then(|symbol| symbol.definition)
+    }
+
+    /// Allocates the next `{impl#N}` name for an anonymous impl block
+    /// lexically declared in `module_path`.
+    pub(crate) fn next_anonymous_impl_name(&mut self, module_path: &str) -> Result<String> {
+        let counter = self
+            .impl_counters
+            .entry(module_path.to_owned())
+            .or_insert(0);
+        let index = *counter;
+        *counter = counter
+            .checked_add(1)
+            .context("anonymous impl counter overflowed u32")?;
+        Ok(format!("{{impl#{index}}}"))
+    }
+
+    /// Allocates the next `{closure#N}` name for a closure literal lexically
+    /// declared in `enclosing_path` (the function or closure that contains
+    /// it).
+    pub(crate) fn next_anonymous_closure_name(&mut self, enclosing_path: &str) -> Result<String> {
+        let counter = self
+            .closure_counters
+            .entry(enclosing_path.to_owned())
+            .or_insert(0);
+        let index = *counter;
+        *counter = counter
+            .checked_add(1)
+            .context("anonymous closure counter overflowed u32")?;
+        Ok(format!("{{closure#{index}}}"))
+    }
+
+    /// Interns a closure literal's symbol (kind `function`, path
+    /// `parent_path::{closure#N}`, per the task's naming convention). A
+    /// closure has no source-level visibility declaration of its own, so
+    /// this always records `Private` -- consistent with "not nameable
+    /// outside its defining scope", the same meaning `Private` carries for
+    /// every other unmarked item.
+    pub(crate) fn push_closure_symbol(
+        &mut self,
+        semantic_path: String,
+        display_name: String,
+        definition: Option<SourceSpan>,
+    ) -> Result<SymbolId> {
+        let id = self.alloc_symbol()?;
+        let signature_fingerprint = fingerprint(&semantic_path, "")?;
+        let evidence = self.push_evidence(definition)?;
+        self.symbols.push(SymbolFact {
+            id,
+            stable_key: StableSymbolKey {
+                schema_version: SCHEMA_VERSION,
+                language: Language::Rust,
+                package_or_crate: self.crate_name.clone(),
+                semantic_path: semantic_path.clone(),
+                kind: SymbolKind::Function,
+                signature_fingerprint,
+            },
+            language: Language::Rust,
+            kind: SymbolKind::Function,
+            display_name,
+            qualified_name: semantic_path,
+            definition,
+            build_context: self.build_context,
+            visibility: SchemaVisibility::Private,
             evidence,
         });
         Ok(id)
@@ -312,6 +637,24 @@ fn definition_span(
         return Ok(None);
     };
     let vfs_file_id = editioned_file_id.file_id(emitter.db);
+    span_for_file_range(emitter, vfs_file_id, range)
+}
+
+/// Converts a real (non-macro) file's `vfs_file_id`/`range` pair into a
+/// [`SourceSpan`], interning the file. Returns `Ok(None)` (never an error)
+/// when the line index cannot resolve the byte offset -- see
+/// [`definition_span`]'s doc comment for why that is "no span available"
+/// rather than an extraction failure. Used both by [`definition_span`]
+/// (which additionally has to unwrap a `HirFileId` that might name a macro
+/// expansion with no real file at all) and directly by [`crate::body`],
+/// which already has a `VfsFileId` in hand for every node it walks (they
+/// all come from real, `Semantics::parse`d files -- see that module's
+/// `walk_crate_bodies` doc comment).
+pub(crate) fn span_for_file_range(
+    emitter: &mut Emitter<'_>,
+    vfs_file_id: VfsFileId,
+    range: TextRange,
+) -> Result<Option<SourceSpan>> {
     let file = emitter.intern_file(vfs_file_id)?;
     let line_index = ra_ap_ide_db::line_index(emitter.db, vfs_file_id);
     let (Some(start), Some(end)) = (
@@ -422,6 +765,16 @@ fn walk_module(
         }
     }
 
+    // `macro_rules!` macros without `#[macro_export]` are not surfaced by
+    // `Module::declarations` (that only lists path-namespace items); they
+    // live in the module's separate "legacy macro" (textual) scope
+    // instead, per `fixtures/rust/declarative_macros`'s `call_helper!`.
+    for macro_ in module.legacy_macros(db) {
+        if !emitter.macros_by_def.contains_key(&macro_) {
+            emit_macro(emitter, macro_, current_path, parent_symbol)?;
+        }
+    }
+
     for child in module.children(db) {
         let Some(name) = child.name(db) else {
             // Nameless child modules (block-expression scopes) are not
@@ -444,6 +797,9 @@ fn walk_module(
         if let Some(parent) = parent_symbol {
             emitter.push_contains(parent, child_symbol, definition)?;
         }
+        emitter
+            .modules_by_def
+            .insert(child, (child_symbol, child_path.clone()));
         walk_module(emitter, child, Some(child_symbol), &child_path)?;
     }
 
@@ -466,7 +822,7 @@ fn emit_free_function(
     };
     let coarse_signature = coarse_signature(emitter, function);
     let id = emitter.push_symbol(NewSymbol {
-        semantic_path,
+        semantic_path: semantic_path.clone(),
         display_name: name.as_str().to_owned(),
         kind: SymbolKind::Function,
         visibility,
@@ -476,6 +832,9 @@ fn emit_free_function(
     if let Some(parent) = parent {
         emitter.push_contains(parent, id, definition)?;
     }
+    emitter
+        .functions_by_def
+        .insert(function, (id, semantic_path));
     Ok(())
 }
 
@@ -656,7 +1015,7 @@ fn emit_const(
         None => None,
     };
     let id = emitter.push_symbol(NewSymbol {
-        semantic_path,
+        semantic_path: semantic_path.clone(),
         display_name: name.as_str().to_owned(),
         kind: SymbolKind::Variable,
         visibility,
@@ -666,6 +1025,7 @@ fn emit_const(
     if let Some(parent) = parent {
         emitter.push_contains(parent, id, definition)?;
     }
+    emitter.consts_by_def.insert(constant, (id, semantic_path));
     Ok(())
 }
 
@@ -684,7 +1044,7 @@ fn emit_static(
         None => None,
     };
     let id = emitter.push_symbol(NewSymbol {
-        semantic_path,
+        semantic_path: semantic_path.clone(),
         display_name: name.as_str().to_owned(),
         kind: SymbolKind::Variable,
         visibility,
@@ -694,6 +1054,7 @@ fn emit_static(
     if let Some(parent) = parent {
         emitter.push_contains(parent, id, definition)?;
     }
+    emitter.statics_by_def.insert(statik, (id, semantic_path));
     Ok(())
 }
 
@@ -712,7 +1073,7 @@ fn emit_trait(
         None => None,
     };
     let id = emitter.push_symbol(NewSymbol {
-        semantic_path,
+        semantic_path: semantic_path.clone(),
         display_name: name.as_str().to_owned(),
         kind: SymbolKind::Trait,
         visibility,
@@ -722,6 +1083,7 @@ fn emit_trait(
     if let Some(parent) = parent {
         emitter.push_contains(parent, id, definition)?;
     }
+    emitter.trait_paths.insert(trait_, (id, semantic_path));
     Ok(())
 }
 
@@ -740,7 +1102,7 @@ fn emit_type_alias(
         None => None,
     };
     let id = emitter.push_symbol(NewSymbol {
-        semantic_path,
+        semantic_path: semantic_path.clone(),
         display_name: name.as_str().to_owned(),
         kind: SymbolKind::TypeAlias,
         visibility,
@@ -750,6 +1112,9 @@ fn emit_type_alias(
     if let Some(parent) = parent {
         emitter.push_contains(parent, id, definition)?;
     }
+    emitter
+        .type_aliases_by_def
+        .insert(type_alias, (id, semantic_path));
     Ok(())
 }
 
@@ -768,7 +1133,7 @@ fn emit_macro(
         None => None,
     };
     let id = emitter.push_symbol(NewSymbol {
-        semantic_path,
+        semantic_path: semantic_path.clone(),
         display_name: name.as_str().to_owned(),
         kind: SymbolKind::Macro,
         visibility,
@@ -777,6 +1142,100 @@ fn emit_macro(
     })?;
     if let Some(parent) = parent {
         emitter.push_contains(parent, id, definition)?;
+    }
+    emitter.macros_by_def.insert(macro_, (id, semantic_path));
+    Ok(())
+}
+
+/// Emits every associated item declared directly on `trait_` (methods,
+/// associated consts, associated type aliases) as `"Trait::member"`, with a
+/// `contains` edge from the trait's own symbol. Mirrors [`emit_impl`]'s
+/// per-kind handling, but the trait's own items typically have no body
+/// (`definition` is `None` for a method with no default body).
+fn emit_trait_items(emitter: &mut Emitter<'_>, trait_: hir::Trait) -> Result<()> {
+    let db = emitter.db;
+    let Some(&(trait_symbol, ref trait_path)) = emitter.trait_paths.get(&trait_) else {
+        // The trait's own bare symbol should always have been emitted by
+        // `emit_trait` during the module walk; skip gracefully rather than
+        // failing the whole extraction if that invariant is ever violated.
+        return Ok(());
+    };
+    let trait_path = trait_path.clone();
+
+    for item in trait_.items(db) {
+        match item {
+            AssocItem::Function(function) => {
+                let name = function.name(db);
+                // Every function declared directly on a trait is a "trait
+                // method" per docs/semantic-model.md's symbol-kind table,
+                // regardless of whether it takes `self`
+                // (`fixtures/rust/procedural_macros` asserts `method` for
+                // the self-less `fn answer() -> u32`); `Function` is
+                // reserved for free, module-level functions.
+                let kind = SymbolKind::Method;
+                let semantic_path = format!("{trait_path}::{}", name.as_str());
+                let visibility = function.visibility(db);
+                let definition = match function.source_with_range(db) {
+                    Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
+                    None => None,
+                };
+                let coarse_signature = coarse_signature(emitter, function);
+                let id = emitter.push_symbol(NewSymbol {
+                    semantic_path: semantic_path.clone(),
+                    display_name: name.as_str().to_owned(),
+                    kind,
+                    visibility,
+                    definition,
+                    coarse_signature: &coarse_signature,
+                })?;
+                emitter.push_contains(trait_symbol, id, definition)?;
+                emitter
+                    .functions_by_def
+                    .insert(function, (id, semantic_path));
+            }
+            AssocItem::Const(constant) => {
+                let Some(name) = constant.name(db) else {
+                    continue;
+                };
+                let semantic_path = format!("{trait_path}::{}", name.as_str());
+                let visibility = constant.visibility(db);
+                let definition = match constant.source_with_range(db) {
+                    Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
+                    None => None,
+                };
+                let id = emitter.push_symbol(NewSymbol {
+                    semantic_path: semantic_path.clone(),
+                    display_name: name.as_str().to_owned(),
+                    kind: SymbolKind::Variable,
+                    visibility,
+                    definition,
+                    coarse_signature: "",
+                })?;
+                emitter.push_contains(trait_symbol, id, definition)?;
+                emitter.consts_by_def.insert(constant, (id, semantic_path));
+            }
+            AssocItem::TypeAlias(type_alias) => {
+                let name = type_alias.name(db);
+                let semantic_path = format!("{trait_path}::{}", name.as_str());
+                let visibility = type_alias.visibility(db);
+                let definition = match type_alias.source_with_range(db) {
+                    Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
+                    None => None,
+                };
+                let id = emitter.push_symbol(NewSymbol {
+                    semantic_path: semantic_path.clone(),
+                    display_name: name.as_str().to_owned(),
+                    kind: SymbolKind::TypeAlias,
+                    visibility,
+                    definition,
+                    coarse_signature: "",
+                })?;
+                emitter.push_contains(trait_symbol, id, definition)?;
+                emitter
+                    .type_aliases_by_def
+                    .insert(type_alias, (id, semantic_path));
+            }
+        }
     }
     Ok(())
 }
@@ -794,91 +1253,202 @@ fn emit_macro(
 /// text as the path prefix instead.
 fn emit_impl(emitter: &mut Emitter<'_>, imp: hir::Impl) -> Result<()> {
     let db = emitter.db;
-    let self_ty = imp.self_ty(db);
-    let (type_symbol, type_path) = match self_ty.as_adt().and_then(|adt| {
-        emitter
-            .adt_paths
-            .get(&adt)
-            .map(|(id, path)| (Some(*id), path.clone()))
-    }) {
-        Some(found) => found,
-        None => (
-            None,
-            self_ty.display(db, emitter.display_target).to_string(),
-        ),
+    let trait_ = imp.trait_(db);
+    let impl_definition = match imp.source_with_range(db) {
+        Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
+        None => None,
     };
+
+    let (subject_symbol, subject_path) = impl_subject(emitter, imp, trait_, impl_definition)?;
+
+    if let (Some(subject_symbol), Some(trait_)) = (subject_symbol, trait_)
+        && let Some(&(trait_symbol, _)) = emitter.trait_paths.get(&trait_)
+    {
+        emitter.push_relation(
+            subject_symbol,
+            RelationKind::Implements,
+            trait_symbol,
+            impl_definition,
+        )?;
+    }
 
     for item in imp.items(db) {
         match item {
             AssocItem::Function(function) => {
-                let name = function.name(db);
-                let kind = if function.has_self_param(db) {
-                    SymbolKind::Method
-                } else {
-                    SymbolKind::Function
-                };
-                let semantic_path = format!("{type_path}::{}", name.as_str());
-                let visibility = function.visibility(db);
-                let definition = match function.source_with_range(db) {
-                    Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
-                    None => None,
-                };
-                let coarse_signature = coarse_signature(emitter, function);
-                let id = emitter.push_symbol(NewSymbol {
-                    semantic_path,
-                    display_name: name.as_str().to_owned(),
-                    kind,
-                    visibility,
-                    definition,
-                    coarse_signature: &coarse_signature,
-                })?;
-                if let Some(type_symbol) = type_symbol {
-                    emitter.push_contains(type_symbol, id, definition)?;
-                }
+                emit_impl_function(emitter, function, trait_, subject_symbol, &subject_path)?;
             }
             AssocItem::Const(constant) => {
-                let Some(name) = constant.name(db) else {
-                    continue;
-                };
-                let semantic_path = format!("{type_path}::{}", name.as_str());
-                let visibility = constant.visibility(db);
-                let definition = match constant.source_with_range(db) {
-                    Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
-                    None => None,
-                };
-                let id = emitter.push_symbol(NewSymbol {
-                    semantic_path,
-                    display_name: name.as_str().to_owned(),
-                    kind: SymbolKind::Variable,
-                    visibility,
-                    definition,
-                    coarse_signature: "",
-                })?;
-                if let Some(type_symbol) = type_symbol {
-                    emitter.push_contains(type_symbol, id, definition)?;
-                }
+                emit_impl_const(emitter, constant, subject_symbol, &subject_path)?;
             }
             AssocItem::TypeAlias(type_alias) => {
-                let name = type_alias.name(db);
-                let semantic_path = format!("{type_path}::{}", name.as_str());
-                let visibility = type_alias.visibility(db);
-                let definition = match type_alias.source_with_range(db) {
-                    Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
-                    None => None,
-                };
-                let id = emitter.push_symbol(NewSymbol {
-                    semantic_path,
-                    display_name: name.as_str().to_owned(),
-                    kind: SymbolKind::TypeAlias,
-                    visibility,
-                    definition,
-                    coarse_signature: "",
-                })?;
-                if let Some(type_symbol) = type_symbol {
-                    emitter.push_contains(type_symbol, id, definition)?;
-                }
+                emit_impl_type_alias(emitter, type_alias, subject_symbol, &subject_path)?;
             }
         }
     }
+    Ok(())
+}
+
+/// Determines the `(subject symbol, subject path)` pair impl members are
+/// addressed through and `implements` is recorded against: the self
+/// type's own symbol when it is a locally declared `Adt`; else, for a
+/// trait impl (blanket impl over a generic parameter, or an impl on a
+/// foreign type), a freshly synthesized anonymous `{impl#N}` symbol
+/// (rustc's own def-path convention, per docs/semantic-model.md's
+/// `implements` contract: "Blanket impls store the impl symbol"), numbered
+/// per enclosing module; else (an inherent impl on a foreign type) no
+/// subject at all -- members are still emitted, addressed through the
+/// foreign type's display text, but with no `contains`/`implements`
+/// subject.
+fn impl_subject(
+    emitter: &mut Emitter<'_>,
+    imp: hir::Impl,
+    trait_: Option<hir::Trait>,
+    impl_definition: Option<SourceSpan>,
+) -> Result<(Option<SymbolId>, String)> {
+    let db = emitter.db;
+    let self_ty = imp.self_ty(db);
+    let local_adt = self_ty.as_adt().and_then(|adt| {
+        emitter
+            .adt_paths
+            .get(&adt)
+            .map(|(id, path)| (*id, path.clone()))
+    });
+
+    if let Some((type_symbol, type_path)) = local_adt {
+        return Ok((Some(type_symbol), type_path));
+    }
+    if trait_.is_none() {
+        let type_path = self_ty.display(db, emitter.display_target).to_string();
+        return Ok((None, type_path));
+    }
+
+    let module_path = emitter
+        .module_symbol(imp.module(db))
+        .map_or_else(|| emitter.crate_name.clone(), |(_, path)| path.to_owned());
+    let name = emitter.next_anonymous_impl_name(&module_path)?;
+    let anon_path = format!("{module_path}::{name}");
+    let id = emitter.push_symbol(NewSymbol {
+        semantic_path: anon_path.clone(),
+        display_name: name,
+        kind: SymbolKind::Impl,
+        visibility: HirVisibility::Public,
+        definition: impl_definition,
+        coarse_signature: "",
+    })?;
+    Ok((Some(id), anon_path))
+}
+
+fn emit_impl_function(
+    emitter: &mut Emitter<'_>,
+    function: hir::Function,
+    trait_: Option<hir::Trait>,
+    subject_symbol: Option<SymbolId>,
+    subject_path: &str,
+) -> Result<()> {
+    let db = emitter.db;
+    let name = function.name(db);
+    // Every function declared inside an impl block is an inherent/trait
+    // method per docs/semantic-model.md's symbol-kind table, regardless of
+    // whether it takes `self` (matching `emit_trait_items`'s identical
+    // convention for a trait's own declared methods).
+    let kind = SymbolKind::Method;
+    let semantic_path = format!("{subject_path}::{}", name.as_str());
+    let visibility = function.visibility(db);
+    let own_definition = match function.source_with_range(db) {
+        Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
+        None => None,
+    };
+    let definition =
+        own_definition.or_else(|| subject_symbol.and_then(|s| emitter.symbol_definition(s)));
+    let coarse_signature = coarse_signature(emitter, function);
+    let id = emitter.push_symbol(NewSymbol {
+        semantic_path: semantic_path.clone(),
+        display_name: name.as_str().to_owned(),
+        kind,
+        visibility,
+        definition,
+        coarse_signature: &coarse_signature,
+    })?;
+    if let Some(subject_symbol) = subject_symbol {
+        emitter.push_contains(subject_symbol, id, definition)?;
+    }
+    emitter.push_relation(emitter.crate_symbol, RelationKind::Defines, id, definition)?;
+    if let Some(trait_) = trait_
+        && let Some(trait_method) = trait_.function(db, name)
+        && let Some(&(trait_method_symbol, _)) = emitter.functions_by_def.get(&trait_method)
+    {
+        emitter.push_relation(id, RelationKind::Overrides, trait_method_symbol, definition)?;
+    }
+    emitter
+        .functions_by_def
+        .insert(function, (id, semantic_path));
+    Ok(())
+}
+
+fn emit_impl_const(
+    emitter: &mut Emitter<'_>,
+    constant: hir::Const,
+    subject_symbol: Option<SymbolId>,
+    subject_path: &str,
+) -> Result<()> {
+    let db = emitter.db;
+    let Some(name) = constant.name(db) else {
+        return Ok(());
+    };
+    let semantic_path = format!("{subject_path}::{}", name.as_str());
+    let visibility = constant.visibility(db);
+    let own_definition = match constant.source_with_range(db) {
+        Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
+        None => None,
+    };
+    let definition =
+        own_definition.or_else(|| subject_symbol.and_then(|s| emitter.symbol_definition(s)));
+    let id = emitter.push_symbol(NewSymbol {
+        semantic_path: semantic_path.clone(),
+        display_name: name.as_str().to_owned(),
+        kind: SymbolKind::Variable,
+        visibility,
+        definition,
+        coarse_signature: "",
+    })?;
+    if let Some(subject_symbol) = subject_symbol {
+        emitter.push_contains(subject_symbol, id, definition)?;
+    }
+    emitter.push_relation(emitter.crate_symbol, RelationKind::Defines, id, definition)?;
+    emitter.consts_by_def.insert(constant, (id, semantic_path));
+    Ok(())
+}
+
+fn emit_impl_type_alias(
+    emitter: &mut Emitter<'_>,
+    type_alias: hir::TypeAlias,
+    subject_symbol: Option<SymbolId>,
+    subject_path: &str,
+) -> Result<()> {
+    let db = emitter.db;
+    let name = type_alias.name(db);
+    let semantic_path = format!("{subject_path}::{}", name.as_str());
+    let visibility = type_alias.visibility(db);
+    let own_definition = match type_alias.source_with_range(db) {
+        Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
+        None => None,
+    };
+    let definition =
+        own_definition.or_else(|| subject_symbol.and_then(|s| emitter.symbol_definition(s)));
+    let id = emitter.push_symbol(NewSymbol {
+        semantic_path: semantic_path.clone(),
+        display_name: name.as_str().to_owned(),
+        kind: SymbolKind::TypeAlias,
+        visibility,
+        definition,
+        coarse_signature: "",
+    })?;
+    if let Some(subject_symbol) = subject_symbol {
+        emitter.push_contains(subject_symbol, id, definition)?;
+    }
+    emitter.push_relation(emitter.crate_symbol, RelationKind::Defines, id, definition)?;
+    emitter
+        .type_aliases_by_def
+        .insert(type_alias, (id, semantic_path));
     Ok(())
 }

@@ -1,16 +1,15 @@
-//! Integration test: runs the real `codekb-ra-worker` binary (via
+//! Integration tests: run the real `codekb-ra-worker` binary (via
 //! `env!("CARGO_BIN_EXE_codekb-ra-worker")`, which Cargo sets because this
 //! test lives in `codekb-ra-worker`'s own `tests/` directory) through
-//! `codekb_extract_rust::run_worker` against `fixtures/rust/modules`, and
-//! checks its output against that fixture's `expected/facts.toml` symbol
-//! and relation assertions via the shared `codekb-fixtures` checker.
+//! `codekb_extract_rust::run_worker` against selected fixtures under
+//! `fixtures/rust/`, and check the output against each fixture's
+//! `expected/facts.toml` via the shared `codekb-fixtures` checker.
 //!
-//! Calls aren't implemented until the next task (resolution/calls/traits),
-//! even though `fixtures/rust/modules/expected/facts.toml` asserts some:
-//! this test strips the `[[call]]`/`[[unresolved]]` assertions out of the
-//! loaded `ExpectedFacts` before checking, so only the `[[symbol]]`/
-//! `[[relation]]` assertions -- the ones this task is responsible for --
-//! are enforced here.
+//! This is not the full fixture matrix (that is task 21's golden-harness
+//! job): it targets the resolution-pass fixtures this task's worker
+//! extension is responsible for, plus the pre-existing `modules` fixture
+//! (now checked in full -- calls included -- since call resolution is no
+//! longer out of scope).
 
 #![allow(
     clippy::unwrap_used,
@@ -19,64 +18,283 @@
     reason = "test code"
 )]
 
-use codekb_extract_rust::{RaWorkerConfig, RustTarget, run_worker};
+use std::time::Duration;
+
+use codekb_extract_rust::{RaWorkerConfig, RustExtraction, RustTarget, run_worker};
 use codekb_fixtures::{ExpectedFacts, Fixture, FixtureLanguage, check};
 use codekb_schema::{BuildContextId, Language};
 
-/// Loads `fixtures/rust/modules` and its parsed `expected/facts.toml` via
-/// the shared `codekb-fixtures` harness.
-fn modules_fixture() -> Fixture {
+/// Locates `fixtures/rust/<name>` via the shared `codekb-fixtures` harness.
+fn find_fixture(name: &str) -> Fixture {
     let repo_root = codekb_fixtures::repo_root();
     codekb_fixtures::discover(&repo_root)
         .expect("fixtures/ discoverable and every expected/facts.toml parses")
         .into_iter()
-        .find(|fixture| fixture.language == FixtureLanguage::Rust && fixture.name == "modules")
-        .expect("no fixtures/rust/modules fixture found")
+        .find(|fixture| fixture.language == FixtureLanguage::Rust && fixture.name == name)
+        .unwrap_or_else(|| panic!("no fixtures/rust/{name} fixture found"))
 }
 
-/// Strips `[[call]]`/`[[unresolved]]` assertions from `expected`, keeping
-/// only `[[symbol]]`/`[[relation]]` -- the fact kinds this task's worker
-/// actually emits.
-fn symbols_and_relations_only(expected: ExpectedFacts) -> ExpectedFacts {
-    ExpectedFacts {
-        calls: Vec::new(),
-        unresolved: Vec::new(),
-        ..expected
-    }
-}
-
-#[test]
-fn modules_fixture_extracts_expected_symbols_and_relations() {
-    let fixture = modules_fixture();
+/// Runs the worker binary against `fixture`'s `package`/`target`, with
+/// `run_build_scripts` controlling proc-macro expansion.
+fn extract(
+    fixture: &Fixture,
+    package: &str,
+    target: &RustTarget,
+    run_build_scripts: bool,
+) -> RustExtraction {
     let worker_binary = env!("CARGO_BIN_EXE_codekb-ra-worker");
-    let config = RaWorkerConfig::new(worker_binary.into());
+    let config = RaWorkerConfig {
+        binary: worker_binary.into(),
+        timeout: Duration::from_secs(300),
+        run_build_scripts,
+    };
+    run_worker(&config, &fixture.dir, BuildContextId(0), package, target)
+        .expect("run_worker completes a protocol session")
+}
 
-    let extraction = run_worker(
-        &config,
-        &fixture.dir,
-        BuildContextId(0),
-        "fixture_modules",
-        &RustTarget::Lib,
-    )
-    .expect("run_worker completes a protocol session for the modules fixture");
-
+fn assert_checks(expected: &ExpectedFacts, extraction: &RustExtraction) {
     assert_eq!(extraction.header.language, Language::Rust);
     assert_eq!(extraction.header.extractor_name, "codekb-ra-worker");
-    assert!(
-        !extraction.summary.failed,
-        "the modules fixture is valid Rust and must not be reported failed: {:?}",
-        extraction.summary
-    );
     assert!(
         !extraction.batches.is_empty(),
         "expected at least one Facts batch"
     );
-
-    let expected = symbols_and_relations_only(fixture.expected);
-    let violations = check(&expected, &extraction.batches);
+    let violations = check(expected, &extraction.batches);
     assert!(
         violations.is_empty(),
         "fixture assertions violated:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn modules_fixture_extracts_expected_symbols_relations_and_calls() {
+    let fixture = find_fixture("modules");
+    let extraction = extract(&fixture, "fixture_modules", &RustTarget::Lib, false);
+    assert!(
+        !extraction.summary.failed,
+        "the modules fixture is valid Rust and must not be reported failed: {:?}",
+        extraction.summary
+    );
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn inherent_impls_fixture_resolves_exact_inherent_method_calls() {
+    let fixture = find_fixture("inherent_impls");
+    let extraction = extract(&fixture, "fixture_inherent_impls", &RustTarget::Lib, false);
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn static_trait_dispatch_fixture_resolves_to_the_selected_impl() {
+    let fixture = find_fixture("static_trait_dispatch");
+    let extraction = extract(
+        &fixture,
+        "fixture_static_trait_dispatch",
+        &RustTarget::Lib,
+        false,
+    );
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+/// `fixtures/rust/trait_objects/expected/facts.toml` asserts facts from
+/// *both* the lib target (`Matcher`/`Prefix`, `repository_local`) and the
+/// bin target (`PrivateMatcher`/`Suffix`, `complete_within_repository`) in
+/// one file -- mirroring how `codekb-fixtures::check` pools multiple C++
+/// translation units' batches, this extracts both crate instances and
+/// checks the union against the one expected file.
+#[test]
+fn trait_objects_fixture_distinguishes_completeness_by_trait_visibility() {
+    let fixture = find_fixture("trait_objects");
+    let lib_extraction = extract(&fixture, "fixture_trait_objects", &RustTarget::Lib, false);
+    assert!(!lib_extraction.summary.failed);
+    let bin_extraction = extract(
+        &fixture,
+        "fixture_trait_objects",
+        &RustTarget::Bin("fixture_trait_objects".to_owned()),
+        false,
+    );
+    assert!(!bin_extraction.summary.failed);
+
+    let mut batches = lib_extraction.batches;
+    batches.extend(bin_extraction.batches);
+    let violations = check(&fixture.expected, &batches);
+    assert!(
+        violations.is_empty(),
+        "fixture assertions violated:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn reexports_fixture_records_the_reexport_and_resolves_the_call_to_the_defining_path() {
+    let fixture = find_fixture("reexports");
+    let extraction = extract(&fixture, "fixture_reexports", &RustTarget::Lib, false);
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn declarative_macros_fixture_keeps_both_spelling_and_expansion_spans() {
+    let fixture = find_fixture("declarative_macros");
+    let extraction = extract(
+        &fixture,
+        "fixture_declarative_macros",
+        &RustTarget::Lib,
+        false,
+    );
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn extern_abi_fixture_crosses_the_ffi_boundary() {
+    let fixture = find_fixture("extern_abi");
+    let extraction = extract(&fixture, "fixture_extern_abi", &RustTarget::Lib, false);
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn function_pointers_fixture_stays_unresolved_despite_a_knowable_caller() {
+    let fixture = find_fixture("function_pointers");
+    let extraction = extract(
+        &fixture,
+        "fixture_function_pointers",
+        &RustTarget::Lib,
+        false,
+    );
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn dynamic_loading_fixture_is_unsupported_not_guessed() {
+    let fixture = find_fixture("dynamic_loading");
+    let extraction = extract(&fixture, "fixture_dynamic_loading", &RustTarget::Lib, false);
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn procedural_macros_fixture_expands_when_build_scripts_are_permitted() {
+    let fixture = find_fixture("procedural_macros");
+    let extraction = extract(
+        &fixture,
+        "fixture_procedural_macros",
+        &RustTarget::Lib,
+        true,
+    );
+    assert!(
+        !extraction.summary.failed,
+        "expansion is permitted for this test, so the derive must succeed: {:?}",
+        extraction.summary
+    );
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn macro_expansion_unavailable_fixture_degrades_without_build_scripts() {
+    let fixture = find_fixture("macro_expansion_unavailable");
+    let extraction = extract(
+        &fixture,
+        "fixture_macro_expansion_unavailable",
+        &RustTarget::Lib,
+        false,
+    );
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn trait_impls_fixture_records_implements_and_overrides() {
+    let fixture = find_fixture("trait_impls");
+    let extraction = extract(&fixture, "fixture_trait_impls", &RustTarget::Lib, false);
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn blanket_impls_fixture_names_the_anonymous_impl_symbol() {
+    let fixture = find_fixture("blanket_impls");
+    let extraction = extract(&fixture, "fixture_blanket_impls", &RustTarget::Lib, false);
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn generic_bounds_fixture_resolves_the_observed_instantiation() {
+    let fixture = find_fixture("generic_bounds");
+    let extraction = extract(&fixture, "fixture_generic_bounds", &RustTarget::Lib, false);
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn associated_items_fixture_records_contains_and_defines() {
+    let fixture = find_fixture("associated_items");
+    let extraction = extract(
+        &fixture,
+        "fixture_associated_items",
+        &RustTarget::Lib,
+        false,
+    );
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn closures_fixture_resolves_the_observed_closure_instantiation() {
+    let fixture = find_fixture("closures");
+    let extraction = extract(&fixture, "fixture_closures", &RustTarget::Lib, false);
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn async_functions_fixture_records_awaits_separately_from_the_call() {
+    let fixture = find_fixture("async_functions");
+    let extraction = extract(&fixture, "fixture_async_functions", &RustTarget::Lib, false);
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn cfg_and_features_fixture_extracts_the_default_context_definition() {
+    let fixture = find_fixture("cfg_and_features");
+    let extraction = extract(
+        &fixture,
+        "fixture_cfg_and_features",
+        &RustTarget::Lib,
+        false,
+    );
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn unsafe_blocks_fixture_extracts_the_enclosing_function() {
+    let fixture = find_fixture("unsafe_blocks");
+    let extraction = extract(&fixture, "fixture_unsafe_blocks", &RustTarget::Lib, false);
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}
+
+#[test]
+fn type_inference_failure_fixture_records_the_failure_without_a_call() {
+    let fixture = find_fixture("type_inference_failure");
+    // This crate is deliberately broken and does not type-check; the
+    // worker's own extraction must still complete a well-formed protocol
+    // session (rust-analyzer degrades gracefully rather than failing to
+    // load), reporting the failure as an unresolved record instead.
+    let extraction = extract(
+        &fixture,
+        "fixture_type_inference_failure",
+        &RustTarget::Lib,
+        false,
+    );
+    assert_checks(&fixture.expected, &extraction);
 }

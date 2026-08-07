@@ -2,11 +2,14 @@
 //! Phase 4).
 //!
 //! Loads one Cargo package/target as a rust-analyzer crate instance and
-//! streams its semantic facts (this task: symbol definitions and
-//! `contains` relations; resolution, calls, and traits/impls land in the
-//! next task) over stdout using the `codekb-schema` extractor wire
-//! protocol.
+//! streams its semantic facts -- definitions, structural/type relations
+//! (`contains`, `implements`, `overrides`, `reexports`, `satisfies_bound`,
+//! `defines`), and resolved call sites (inherent/static-trait/trait-object/
+//! closure/foreign-function/macro-generated dispatch, `awaits`, and
+//! unresolved records; see `emit.rs` and `body.rs`) -- over stdout using
+//! the `codekb-schema` extractor wire protocol.
 
+mod body;
 mod cli;
 mod emit;
 mod fingerprint;
@@ -19,9 +22,12 @@ use codekb_schema::{
     Language, PROTOCOL_VERSION, SCHEMA_VERSION,
 };
 
+use cli::TargetSelector;
+
 fn main() -> Result<()> {
     let args = cli::Args::parse();
     let build_context = BuildContextId(args.build_context);
+    let is_lib_target = matches!(args.target, TargetSelector::Lib);
 
     let loaded = workspace::load(
         &args.workspace_root,
@@ -37,6 +43,7 @@ fn main() -> Result<()> {
         loaded.krate,
         &loaded.workspace_root,
         build_context,
+        is_lib_target,
     )
     .context("failed to extract semantic facts")?;
 
@@ -49,7 +56,13 @@ fn main() -> Result<()> {
         extractor_version: emit::EXTRACTOR_VERSION.to_owned(),
         language: Language::Rust,
         build_context,
-        capabilities: vec![ExtractorCapability::Symbols],
+        capabilities: vec![
+            ExtractorCapability::Symbols,
+            ExtractorCapability::Calls,
+            ExtractorCapability::Types,
+            ExtractorCapability::Overrides,
+            ExtractorCapability::MacroProvenance,
+        ],
     };
 
     let stdout = std::io::stdout();
