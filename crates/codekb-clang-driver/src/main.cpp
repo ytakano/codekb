@@ -40,6 +40,8 @@
 #include <string>
 #include <vector>
 
+#include "extractor.hpp"
+#include "facts.hpp"
 #include "protocol.hpp"
 
 namespace {
@@ -299,11 +301,17 @@ int run(const Cli &cli) {
   codekb::FrameWriter writer(std::cout);
   ProtocolDiagnosticConsumer diagnostics(writer);
 
-  // Only "diagnostics" is advertised: this skeleton parses the
-  // translation unit and reports diagnostics, but does not yet extract
-  // symbols, calls, or any other fact kind (a following change adds
-  // that; see `FrameWriter::emit_empty_facts_batch`).
-  writer.emit_header(cli.build_context, {"diagnostics"});
+  // Symbols, references, direct calls, and inheritance are extracted (see
+  // extractor.cpp); virtual dispatch, templates, and macros are not (task
+  // 17), and are surfaced instead as `Diagnostic` notes below when
+  // encountered.
+  writer.emit_header(cli.build_context,
+                      {"symbols", "references", "calls", "inheritance", "diagnostics"});
+
+  codekb::FactBuilder builder(cli.build_context, std::string(codekb::kExtractorVersion),
+                               matched_directory);
+  codekb::ExtractionStats stats;
+  codekb::SemanticActionFactory factory(builder, stats);
 
   // `ClangTool` resolves the source paths given to its constructor to
   // absolute paths immediately, using the process's *current* working
@@ -315,9 +323,7 @@ int run(const Cli &cli) {
   clang::tooling::ClangTool tool(fixed_database, {requested_file});
   tool.setDiagnosticConsumer(&diagnostics);
 
-  const int tool_result = tool.run(
-      clang::tooling::newFrontendActionFactory<clang::SyntaxOnlyAction>()
-          .get());
+  const int tool_result = tool.run(&factory);
 
   // A nonzero tool result or any error-level diagnostic means the
   // translation unit did not fully parse. That failure is *data* about
@@ -330,8 +336,39 @@ int run(const Cli &cli) {
   if (failed) {
     failure_reason = "translation unit failed to parse or compile";
   }
-  writer.emit_done(/*batches_sent=*/0, /*facts_sent=*/0, failed,
-                    failure_reason);
+
+  // Skipped call sites are counted, not silently dropped, so the coverage
+  // loss from not implementing virtual dispatch / function-pointer targets
+  // yet (task 17) is visible on every run that hits one.
+  if (stats.skipped_virtual_calls > 0) {
+    writer.emit_diagnostic(
+        codekb::Severity::Note,
+        "skipped " + std::to_string(stats.skipped_virtual_calls) +
+            " virtual call site(s): virtual dispatch is not yet implemented",
+        std::nullopt, std::nullopt);
+  }
+  if (stats.skipped_function_pointer_calls > 0) {
+    writer.emit_diagnostic(
+        codekb::Severity::Note,
+        "skipped " + std::to_string(stats.skipped_function_pointer_calls) +
+            " call(s) with no statically resolvable callee (e.g. through a function "
+            "pointer): unresolved call records are not yet implemented",
+        std::nullopt, std::nullopt);
+  }
+
+  // One `Facts` frame carries the whole batch (chunking large translation
+  // units into several frames can come later); only sent when non-empty,
+  // per `FrameWriter::emit_facts`'s doc comment.
+  uint64_t batches_sent = 0;
+  uint64_t facts_sent = 0;
+  if (!builder.empty()) {
+    facts_sent = builder.total_facts();
+    const codekb::FactBatch batch = builder.take_batch();
+    writer.emit_facts(batch);
+    batches_sent = 1;
+  }
+
+  writer.emit_done(batches_sent, facts_sent, failed, failure_reason);
 
   return 0;
 }

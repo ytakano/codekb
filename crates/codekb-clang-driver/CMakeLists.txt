@@ -27,6 +27,8 @@ find_package(Clang REQUIRED CONFIG HINTS /usr/lib/llvm-18/lib/cmake/clang)
 add_executable(codekb-clang-driver
   src/main.cpp
   src/protocol.cpp
+  src/facts.cpp
+  src/extractor.cpp
 )
 
 target_include_directories(codekb-clang-driver SYSTEM PRIVATE

@@ -20,6 +20,153 @@ std::string_view severity_name(Severity severity) {
   return "note";
 }
 
+void write_span(MsgpackWriter &w, const SourceSpan &span) {
+  w.write_map_header(5);
+  w.write_str("file");
+  w.write_uint(span.file);
+  w.write_str("start_line");
+  w.write_uint(span.start_line);
+  w.write_str("start_col");
+  w.write_uint(span.start_col);
+  w.write_str("end_line");
+  w.write_uint(span.end_line);
+  w.write_str("end_col");
+  w.write_uint(span.end_col);
+}
+
+void write_optional_span(MsgpackWriter &w, const std::optional<SourceSpan> &span) {
+  if (!span.has_value()) {
+    w.write_nil();
+    return;
+  }
+  write_span(w, *span);
+}
+
+void write_stable_key(MsgpackWriter &w, const StableSymbolKey &key) {
+  w.write_map_header(6);
+  w.write_str("schema_version");
+  w.write_uint(key.schema_version);
+  w.write_str("language");
+  w.write_str("cxx");
+  w.write_str("package_or_crate");
+  w.write_str(".");
+  w.write_str("semantic_path");
+  w.write_str(key.semantic_path);
+  w.write_str("kind");
+  w.write_str(symbol_kind_name(key.kind));
+  w.write_str("signature_fingerprint");
+  w.write_str(key.signature_fingerprint);
+}
+
+void write_symbol_fact(MsgpackWriter &w, const SymbolFact &fact) {
+  w.write_map_header(10);
+  w.write_str("id");
+  w.write_uint(fact.id);
+  w.write_str("stable_key");
+  write_stable_key(w, fact.stable_key);
+  w.write_str("language");
+  w.write_str("cxx");
+  w.write_str("kind");
+  w.write_str(symbol_kind_name(fact.kind));
+  w.write_str("display_name");
+  w.write_str(fact.display_name);
+  w.write_str("qualified_name");
+  w.write_str(fact.qualified_name);
+  w.write_str("definition");
+  write_optional_span(w, fact.definition);
+  w.write_str("build_context");
+  w.write_uint(fact.build_context);
+  w.write_str("visibility");
+  w.write_str(visibility_name(fact.visibility));
+  w.write_str("evidence");
+  w.write_uint(fact.evidence);
+}
+
+void write_relation_fact(MsgpackWriter &w, const RelationFact &fact) {
+  w.write_map_header(5);
+  w.write_str("subject");
+  w.write_uint(fact.subject);
+  w.write_str("kind");
+  w.write_str(relation_kind_name(fact.kind));
+  w.write_str("object");
+  w.write_uint(fact.object);
+  w.write_str("build_context");
+  w.write_uint(fact.build_context);
+  w.write_str("evidence");
+  w.write_uint(fact.evidence);
+}
+
+// `CallSiteFact` on the wire always carries `declared_target: nil`,
+// `receiver_type: nil`, and `resolution: "exact"`: this driver never emits
+// a call site it did not resolve exactly (see facts.hpp's `DispatchKind`
+// doc comment), and builds no type table to populate `receiver_type` yet.
+void write_call_site_fact(MsgpackWriter &w, const CallSiteFact &fact) {
+  w.write_map_header(9);
+  w.write_str("id");
+  w.write_uint(fact.id);
+  w.write_str("caller");
+  w.write_uint(fact.caller);
+  w.write_str("span");
+  write_span(w, fact.span);
+  w.write_str("dispatch");
+  w.write_str(dispatch_kind_name(fact.dispatch));
+  w.write_str("declared_target");
+  w.write_nil();
+  w.write_str("receiver_type");
+  w.write_nil();
+  w.write_str("resolution");
+  w.write_str("exact");
+  w.write_str("build_context");
+  w.write_uint(fact.build_context);
+  w.write_str("evidence");
+  w.write_uint(fact.evidence);
+}
+
+// `modality` is always `"must"`: every call site this driver emits
+// resolves `Resolution::Exact`, and `Must` iff `Exact`
+// (docs/semantic-model.md section 5.3).
+void write_call_target_fact(MsgpackWriter &w, const CallTargetFact &fact) {
+  w.write_map_header(4);
+  w.write_str("call_site");
+  w.write_uint(fact.call_site);
+  w.write_str("target");
+  w.write_uint(fact.target);
+  w.write_str("modality");
+  w.write_str("must");
+  w.write_str("evidence");
+  w.write_uint(fact.evidence);
+}
+
+// `expansion_span` is always `nil` (no macro-expansion provenance tracked
+// yet), `origin` is always `"clang"`, and `semantic_authority` is always
+// `"compiler_resolved"`: every fact this driver emits comes straight from
+// the Clang AST.
+void write_evidence(MsgpackWriter &w, const Evidence &evidence) {
+  w.write_map_header(7);
+  w.write_str("id");
+  w.write_uint(evidence.id);
+  w.write_str("source_span");
+  write_optional_span(w, evidence.source_span);
+  w.write_str("expansion_span");
+  w.write_nil();
+  w.write_str("origin");
+  w.write_str("clang");
+  w.write_str("extractor_version");
+  w.write_str(evidence.extractor_version);
+  w.write_str("build_context");
+  w.write_uint(evidence.build_context);
+  w.write_str("semantic_authority");
+  w.write_str("compiler_resolved");
+}
+
+void write_file_fact(MsgpackWriter &w, const FileFact &file) {
+  w.write_map_header(2);
+  w.write_str("id");
+  w.write_uint(file.id);
+  w.write_str("relative_path");
+  w.write_str(file.relative_path);
+}
+
 } // namespace
 
 void FrameWriter::write_frame(const std::vector<uint8_t> &payload) {
@@ -59,7 +206,7 @@ void FrameWriter::emit_header(uint32_t build_context,
   w.write_str("extractor_name");
   w.write_str("codekb-clang-driver");
   w.write_str("extractor_version");
-  w.write_str("0.1.0");
+  w.write_str(kExtractorVersion);
   w.write_str("language");
   w.write_str("cxx");
   w.write_str("build_context");
@@ -97,20 +244,40 @@ void FrameWriter::emit_diagnostic(Severity severity, const std::string &message,
   write_tagged_frame("diagnostic", body);
 }
 
-void FrameWriter::emit_empty_facts_batch() {
+void FrameWriter::emit_facts(const FactBatch &batch) {
   std::vector<uint8_t> body;
   MsgpackWriter w(body);
-  w.write_map_header(5);
+  w.write_map_header(6);
+  w.write_str("files");
+  w.write_array_header(batch.files.size());
+  for (const FileFact &file : batch.files) {
+    write_file_fact(w, file);
+  }
   w.write_str("symbols");
-  w.write_array_header(0);
+  w.write_array_header(batch.symbols.size());
+  for (const SymbolFact &symbol : batch.symbols) {
+    write_symbol_fact(w, symbol);
+  }
   w.write_str("relations");
-  w.write_array_header(0);
+  w.write_array_header(batch.relations.size());
+  for (const RelationFact &relation : batch.relations) {
+    write_relation_fact(w, relation);
+  }
   w.write_str("call_sites");
-  w.write_array_header(0);
+  w.write_array_header(batch.call_sites.size());
+  for (const CallSiteFact &call_site : batch.call_sites) {
+    write_call_site_fact(w, call_site);
+  }
   w.write_str("call_targets");
-  w.write_array_header(0);
+  w.write_array_header(batch.call_targets.size());
+  for (const CallTargetFact &call_target : batch.call_targets) {
+    write_call_target_fact(w, call_target);
+  }
   w.write_str("evidence");
-  w.write_array_header(0);
+  w.write_array_header(batch.evidence.size());
+  for (const Evidence &evidence : batch.evidence) {
+    write_evidence(w, evidence);
+  }
   write_tagged_frame("facts", body);
 }
 

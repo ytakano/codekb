@@ -57,9 +57,11 @@ Completed:
 
 * Phase 3 (partial): the codekb-clang-driver skeleton builds under CMake against system Clang 18 (linking clang-cpp/LLVM shared libs), speaks the wire protocol over stdout via a hand-rolled zero-dependency MessagePack encoder (map-keyed structs, string/single-key-map tagged enums — contract documented in protocol.rs "Wire encoding for foreign emitters" and conformance-tested from raw bytes on the Rust side), loads the compile command for --file (with absolute-path matching because Clang's FileMatchTrie drops relative-directory entries), runs SyntaxOnlyAction, forwards diagnostics, and reports parse failure as data in Done rather than as a process error. codekb-extract-cxx spawns the driver with a timeout watchdog and concurrent stderr draining, returning header/batches/diagnostics/summary; integration tests build the real driver (shared std::sync::Once) and exercise member_calls (clean) and parse_failure (failed shard). tools/build-clang-driver.sh builds it.
 
+* Phase 3 (partial): the clang driver emits compiler-resolved core facts — symbols with USR-derived MD5 fingerprints and definition spans (C++ struct and class both normalize to kind "class" per the fixture vocabulary), contains/inherits/references relations, includes edges via PPCallbacks with file-symbol interning (deferred FileID resolution avoids duplicate file entries), and exact direct/constructor/operator calls with must targets; system headers are skipped except as callee stubs; virtual and function-pointer call sites are counted and reported as diagnostics until the dispatch task lands. Integration tests assert the member_calls and overload_resolution fixture expectations structurally.
+
 Next up (in order):
 
-1. Phase 3 (remainder): emit real C++ facts from the driver — symbols/references/direct calls, then hierarchy/virtual dispatch/templates/macros — and wire extraction into codekb update with golden fixture tests.
+1. Phase 3 (remainder): virtual dispatch candidate sets with completeness, devirtualization, templates/specializations, macro provenance, function-pointer unresolved records; then wire extraction into codekb update with golden fixture tests (Phase 6 start).
 2. Phase 4: codekb-ra-worker Rust semantic extraction.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.

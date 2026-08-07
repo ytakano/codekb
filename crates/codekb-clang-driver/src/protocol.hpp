@@ -7,6 +7,8 @@
 #include <string_view>
 #include <vector>
 
+#include "facts.hpp"
+
 namespace codekb {
 
 // The extractor wire protocol version this driver speaks. Must match
@@ -18,6 +20,12 @@ constexpr uint32_t kProtocolVersion = 1;
 // match `codekb_schema::SCHEMA_VERSION` on the Rust side
 // (crates/codekb-schema/src/lib.rs).
 constexpr uint32_t kSchemaVersion = 1;
+
+// This driver's own version string, reported both on the session `Header`
+// (`extractor_version`) and on every `Evidence` record this driver emits
+// (`Evidence::extractor_version`) -- one constant so the two can never
+// drift apart.
+constexpr std::string_view kExtractorVersion = "0.1.0";
 
 // The severity of one diagnostic (`codekb_schema::protocol::
 // DiagnosticSeverity`).
@@ -49,13 +57,12 @@ public:
                         const std::optional<std::string> &file,
                         const std::optional<uint32_t> &line);
 
-  // Emits one `Facts` message carrying an empty `FactBatch` (every list
-  // empty). Fact extraction itself is not implemented yet (plan/codekb.md
-  // Phase 3's later bullets: resolving calls, emitting types, and so on);
-  // this method exists so the wire slot for real fact batches is already
-  // in place, compiled and ready for a following change to call. Unused
-  // by `main.cpp` today.
-  void emit_empty_facts_batch();
+  // Emits one `Facts` message carrying `batch`. Callers should not emit an
+  // empty batch (`main.cpp` only calls this when `FactBuilder::empty()` is
+  // false); nothing here prevents it, but the protocol has no requirement
+  // either way (`codekb_schema::protocol::FactBatch`'s doc comment: "a
+  // batch may be empty").
+  void emit_facts(const FactBatch &batch);
 
   // Emits the session's terminal `Done` message. Must be the last frame
   // written.
