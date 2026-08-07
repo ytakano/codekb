@@ -47,12 +47,12 @@ Completed:
 * Phase 0 complete: docs/semantic-model.md is normative; the codekb-fixtures harness parses expected/facts.toml (schema v1); the full fixture matrix exists under fixtures/ — all 19 C++ features plus supplementary dynamic_loading, parse_failure, missing_build_context, and partial_candidates fixtures, and all 17 Rust features plus dynamic_loading, type_inference_failure, and macro_expansion_unavailable. Harness tests enforce matrix completeness, vocabulary validity, resolution/completeness consistency, coverage of every source-derivable ResolutionFailure variant, and coverage of all five CandidateCompleteness variants. Compilable fixtures compile (clang++ 18 / cargo check); deliberately broken ones fail as intended.
 
 * Phase 1 (partial): codekb-schema implements the section 7 fact types (IDs, Resolution with payloads, facts, evidence, relations, shard keys) with snake_case serde matching the fixture vocabulary; codekb-core implements RepoRoot discovery, lexical path containment, versioned .codekb/config.toml with build-script execution off by default, and init_repository.
+* Phase 1 (partial): codekb-store implements the SQLite foundation — user_version-tracked migrations (newer schemas rejected), the full snapshot state machine with the legal-transition table enforced (Ready→Active and Active→GarbageCollectable reserved for the transactional activate_snapshot), atomic activation that demotes the previous active snapshot in the same transaction, per-snapshot dense build-context/file interning with identity-hash dedup and conflict errors, extractor-run metadata, immutability of non-building snapshots, and garbage collection with cascading deletes. Fact tables intentionally deferred to extractor ingestion.
 
 Next up (in order):
 
-1. Phase 1 (remainder): codekb-store — SQLite migrations, snapshot lifecycle with legal state transitions, atomic activation, build-context dedup, file hashing, extractor-run metadata, garbage collection.
-2. Phase 1 (remainder): build discovery — codekb-build-cxx compilation-database ingestion, codekb-build-rust cargo metadata and crate contexts, toolchain fingerprinting.
-3. Phase 2: versioned extractor protocol and SCIP bootstrap.
+1. Phase 1 (remainder): build discovery — codekb-build-cxx compilation-database ingestion and flag normalization, codekb-build-rust cargo metadata and crate contexts, toolchain fingerprinting; then wire codekb init/update/status skeletons in codekb-cli.
+2. Phase 2: versioned extractor protocol and SCIP bootstrap.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

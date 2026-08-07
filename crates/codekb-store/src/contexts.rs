@@ -1,0 +1,371 @@
+//! Build-context, file, and extractor-run bookkeeping scoped to a snapshot
+//! (plan/codekb.md Phase 1).
+//!
+//! Every mutation here is rejected once its snapshot leaves the mutable
+//! part of the lifecycle (`Creating`, `Extracting`, `Normalizing`,
+//! `Validating`); see [`ensure_mutable`].
+
+use codekb_schema::{BuildContextId, FileId, Language, SnapshotId};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::error::StoreError;
+use crate::store::{
+    MUTABLE_STATES, Store, build_context_id_to_sql, i64_to_u32, snapshot_id_to_sql,
+    snapshot_state_conn, sql_to_build_context_id, sql_to_file_id,
+};
+
+fn ensure_mutable(conn: &Connection, snapshot: SnapshotId) -> Result<(), StoreError> {
+    let state = snapshot_state_conn(conn, snapshot)?;
+    if MUTABLE_STATES.contains(&state) {
+        Ok(())
+    } else {
+        Err(StoreError::FrozenSnapshot { snapshot, state })
+    }
+}
+
+/// Map a [`Language`] to the `TEXT` spelling stored in the `language`
+/// column, matching the `snake_case` name `Language`'s `serde`
+/// implementation produces.
+fn language_to_text(language: Language) -> &'static str {
+    match language {
+        Language::Cxx => "cxx",
+        Language::Rust => "rust",
+    }
+}
+
+fn language_from_text(text: &str) -> Result<Language, StoreError> {
+    match text {
+        "cxx" => Ok(Language::Cxx),
+        "rust" => Ok(Language::Rust),
+        other => Err(StoreError::Corruption(format!(
+            "unrecognized language {other:?}"
+        ))),
+    }
+}
+
+/// The outcome of one extractor invocation, recorded by
+/// [`Store::record_extractor_run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExtractorRunStatus {
+    /// The extractor completed and produced output.
+    Succeeded,
+    /// The extractor exited with a failure.
+    Failed,
+    /// The extractor was killed after exceeding its time budget.
+    TimedOut,
+}
+
+fn extractor_run_status_to_text(status: ExtractorRunStatus) -> &'static str {
+    match status {
+        ExtractorRunStatus::Succeeded => "succeeded",
+        ExtractorRunStatus::Failed => "failed",
+        ExtractorRunStatus::TimedOut => "timed_out",
+    }
+}
+
+fn extractor_run_status_from_text(text: &str) -> Result<ExtractorRunStatus, StoreError> {
+    match text {
+        "succeeded" => Ok(ExtractorRunStatus::Succeeded),
+        "failed" => Ok(ExtractorRunStatus::Failed),
+        "timed_out" => Ok(ExtractorRunStatus::TimedOut),
+        other => Err(StoreError::Corruption(format!(
+            "unrecognized extractor run status {other:?}"
+        ))),
+    }
+}
+
+/// One recorded extractor invocation, as returned by
+/// [`Store::extractor_runs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractorRun {
+    /// Dense ID of this run within its snapshot.
+    pub id: u32,
+    /// Build context this run targeted, if any.
+    pub build_context: Option<BuildContextId>,
+    /// Name of the extractor that ran (for example `"clang-driver"`).
+    pub extractor_name: String,
+    /// Version string of the extractor that ran.
+    pub extractor_version: String,
+    /// Extractor protocol version used, if the extractor speaks the
+    /// versioned protocol (plan/codekb.md Phase 2).
+    pub protocol_version: Option<u32>,
+    /// Outcome of the run.
+    pub status: ExtractorRunStatus,
+    /// Free-form diagnostics text, if any.
+    pub diagnostics: Option<String>,
+}
+
+impl Store {
+    /// Intern a build context identified by `identity_hash` within
+    /// `snapshot`, returning its dense [`BuildContextId`].
+    ///
+    /// If a build context with this `identity_hash` was already interned
+    /// in `snapshot`, its existing ID is returned as long as
+    /// `payload_json` matches what was stored; a different payload for the
+    /// same identity hash is an error. Otherwise a new dense ID is
+    /// allocated: IDs are dense per snapshot, starting at `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, [`StoreError::BuildContextPayloadMismatch`] if
+    /// `identity_hash` already exists in `snapshot` with a different
+    /// payload, and [`StoreError::IdOverflow`] if the next dense ID would
+    /// not fit a `u32`.
+    pub fn intern_build_context(
+        &self,
+        snapshot: SnapshotId,
+        language: Language,
+        identity_hash: &str,
+        payload_json: &str,
+    ) -> Result<BuildContextId, StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, payload FROM build_contexts \
+                 WHERE snapshot_id = ?1 AND identity_hash = ?2",
+                params![snapshot_sql, identity_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((existing_id, existing_payload)) = existing {
+            return if existing_payload == payload_json {
+                sql_to_build_context_id(existing_id)
+            } else {
+                Err(StoreError::BuildContextPayloadMismatch {
+                    snapshot,
+                    identity_hash: identity_hash.to_owned(),
+                })
+            };
+        }
+
+        let next_id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), -1) + 1 FROM build_contexts WHERE snapshot_id = ?1",
+            params![snapshot_sql],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO build_contexts (snapshot_id, id, language, identity_hash, payload) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                snapshot_sql,
+                next_id,
+                language_to_text(language),
+                identity_hash,
+                payload_json,
+            ],
+        )?;
+        tx.commit()?;
+        sql_to_build_context_id(next_id)
+    }
+
+    /// Record `path` with `content_hash` within `snapshot`, returning its
+    /// dense [`FileId`].
+    ///
+    /// If `path` was already recorded in `snapshot`, its existing ID is
+    /// returned as long as `content_hash` matches; a different hash for
+    /// the same path is an error. Otherwise a new dense ID is allocated:
+    /// IDs are dense per snapshot, starting at `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, [`StoreError::FileHashMismatch`] if `path` already
+    /// exists in `snapshot` with a different content hash, and
+    /// [`StoreError::IdOverflow`] if the next dense ID would not fit a
+    /// `u32`.
+    pub fn record_file(
+        &self,
+        snapshot: SnapshotId,
+        path: &str,
+        content_hash: &str,
+    ) -> Result<FileId, StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, content_hash FROM files WHERE snapshot_id = ?1 AND path = ?2",
+                params![snapshot_sql, path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((existing_id, existing_hash)) = existing {
+            return if existing_hash == content_hash {
+                sql_to_file_id(existing_id)
+            } else {
+                Err(StoreError::FileHashMismatch {
+                    snapshot,
+                    path: path.to_owned(),
+                })
+            };
+        }
+
+        let next_id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), -1) + 1 FROM files WHERE snapshot_id = ?1",
+            params![snapshot_sql],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO files (snapshot_id, id, path, content_hash) VALUES (?1, ?2, ?3, ?4)",
+            params![snapshot_sql, next_id, path, content_hash],
+        )?;
+        tx.commit()?;
+        sql_to_file_id(next_id)
+    }
+
+    /// Record the outcome of one extractor invocation within `snapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, or [`StoreError::IdOverflow`] if the next dense run
+    /// ID would not fit a `u32`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the extractor_runs table's columns 1:1; the plan's Phase 1 design fixes this signature"
+    )]
+    pub fn record_extractor_run(
+        &self,
+        snapshot: SnapshotId,
+        build_context: Option<BuildContextId>,
+        extractor_name: &str,
+        extractor_version: &str,
+        protocol_version: Option<u32>,
+        status: ExtractorRunStatus,
+        diagnostics: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let build_context_sql = build_context.map(build_context_id_to_sql);
+        let protocol_version_sql = protocol_version.map(i64::from);
+
+        let next_id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), -1) + 1 FROM extractor_runs WHERE snapshot_id = ?1",
+            params![snapshot_sql],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO extractor_runs \
+             (snapshot_id, id, build_context_id, extractor_name, extractor_version, \
+              protocol_version, status, diagnostics) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                snapshot_sql,
+                next_id,
+                build_context_sql,
+                extractor_name,
+                extractor_version,
+                protocol_version_sql,
+                extractor_run_status_to_text(status),
+                diagnostics,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List every build context interned in `snapshot`, as
+    /// `(id, language, identity_hash)` triples ordered by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored language string is not
+    /// recognized.
+    pub fn build_contexts(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<(BuildContextId, Language, String)>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT id, language, identity_hash FROM build_contexts \
+             WHERE snapshot_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            let id: i64 = row.get(0)?;
+            let language: String = row.get(1)?;
+            let identity_hash: String = row.get(2)?;
+            Ok((id, language, identity_hash))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, language, identity_hash) = row?;
+            out.push((
+                sql_to_build_context_id(id)?,
+                language_from_text(&language)?,
+                identity_hash,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// List every extractor run recorded in `snapshot`, ordered by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored status string is not
+    /// recognized.
+    pub fn extractor_runs(&self, snapshot: SnapshotId) -> Result<Vec<ExtractorRun>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT id, build_context_id, extractor_name, extractor_version, \
+             protocol_version, status, diagnostics \
+             FROM extractor_runs WHERE snapshot_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            let id: i64 = row.get(0)?;
+            let build_context_id: Option<i64> = row.get(1)?;
+            let extractor_name: String = row.get(2)?;
+            let extractor_version: String = row.get(3)?;
+            let protocol_version: Option<i64> = row.get(4)?;
+            let status: String = row.get(5)?;
+            let diagnostics: Option<String> = row.get(6)?;
+            Ok((
+                id,
+                build_context_id,
+                extractor_name,
+                extractor_version,
+                protocol_version,
+                status,
+                diagnostics,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                build_context_id,
+                extractor_name,
+                extractor_version,
+                protocol_version,
+                status,
+                diagnostics,
+            ) = row?;
+            out.push(ExtractorRun {
+                id: i64_to_u32(id)?,
+                build_context: build_context_id.map(sql_to_build_context_id).transpose()?,
+                extractor_name,
+                extractor_version,
+                protocol_version: protocol_version.map(i64_to_u32).transpose()?,
+                status: extractor_run_status_from_text(&status)?,
+                diagnostics,
+            });
+        }
+        Ok(out)
+    }
+}

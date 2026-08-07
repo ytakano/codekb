@@ -1,0 +1,116 @@
+//! Errors produced by the `codekb-store` snapshot store.
+
+use codekb_schema::{SnapshotId, SnapshotState};
+use thiserror::Error;
+
+/// Errors produced while opening, migrating, or operating on a
+/// [`crate::Store`].
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// The underlying SQLite connection reported an error.
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    /// Applying the migration that takes the schema from `from` to `to`
+    /// failed.
+    #[error("migration from schema version {from} to {to} failed: {source}")]
+    Migration {
+        /// Schema version the database was at before this migration step.
+        from: u32,
+        /// Schema version this migration step would have produced.
+        to: u32,
+        /// Underlying SQLite failure.
+        source: rusqlite::Error,
+    },
+
+    /// The database's `PRAGMA user_version` is newer than this build of
+    /// `codekb-store` understands; opening it would risk silently
+    /// downgrading its schema.
+    #[error(
+        "database schema version {found} is newer than the highest version \
+         ({supported}) this build of codekb-store supports"
+    )]
+    NewerSchema {
+        /// Schema version recorded in the database.
+        found: u32,
+        /// Highest schema version this build knows how to migrate to.
+        supported: u32,
+    },
+
+    /// `snapshot` cannot move from `from` to `to`: that transition is not
+    /// part of the Phase 1 snapshot lifecycle exposed through
+    /// [`crate::Store::advance_snapshot`].
+    #[error("snapshot {snapshot:?} cannot transition from {from:?} to {to:?}")]
+    IllegalTransition {
+        /// Snapshot the caller tried to advance.
+        snapshot: SnapshotId,
+        /// State the snapshot was actually in.
+        from: SnapshotState,
+        /// State the caller requested.
+        to: SnapshotState,
+    },
+
+    /// No snapshot with this ID exists.
+    #[error("snapshot {0:?} not found")]
+    SnapshotNotFound(SnapshotId),
+
+    /// `snapshot` was not `Ready`, so it cannot be activated.
+    #[error("snapshot {snapshot:?} is not ready for activation (state: {state:?})")]
+    NotReady {
+        /// Snapshot the caller tried to activate.
+        snapshot: SnapshotId,
+        /// State the snapshot was actually in.
+        state: SnapshotState,
+    },
+
+    /// `snapshot` is not in a mutable lifecycle state, so its build
+    /// contexts, files, and extractor runs cannot be changed.
+    #[error("snapshot {snapshot:?} is frozen in state {state:?} and cannot be mutated")]
+    FrozenSnapshot {
+        /// Snapshot the caller tried to mutate.
+        snapshot: SnapshotId,
+        /// State that makes it immutable.
+        state: SnapshotState,
+    },
+
+    /// A build context with this `identity_hash` was already interned in
+    /// this snapshot with a different payload.
+    #[error(
+        "build context identity hash {identity_hash:?} already exists in \
+         snapshot {snapshot:?} with a different payload"
+    )]
+    BuildContextPayloadMismatch {
+        /// Snapshot the build context was interned into.
+        snapshot: SnapshotId,
+        /// Identity hash that collided.
+        identity_hash: String,
+    },
+
+    /// A file at this path was already recorded in this snapshot with a
+    /// different content hash.
+    #[error(
+        "file {path:?} already exists in snapshot {snapshot:?} with a \
+         different content hash"
+    )]
+    FileHashMismatch {
+        /// Snapshot the file was recorded into.
+        snapshot: SnapshotId,
+        /// Path that collided.
+        path: String,
+    },
+
+    /// A dense ID (or an intermediate count used to allocate one) no longer
+    /// fits its storage width.
+    #[error("a dense id overflowed its storage width")]
+    IdOverflow,
+
+    /// The database contains a value that violates an invariant this crate
+    /// relies on (for example, an unrecognized state string).
+    #[error("store data corruption: {0}")]
+    Corruption(String),
+
+    /// The internal connection mutex was poisoned by a panic in another
+    /// thread while holding the lock.
+    #[error("internal store lock was poisoned")]
+    LockPoisoned,
+}

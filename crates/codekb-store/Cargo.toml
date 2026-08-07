@@ -6,6 +6,9 @@ license.workspace = true
 description = "SQLite snapshot store, migrations, and full-text search."
 
 [dependencies]
+codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
+rusqlite = { version = "0.40.1", features = ["bundled"] }
+thiserror = "2.0.19"
 
 [lints]
 workspace = true
