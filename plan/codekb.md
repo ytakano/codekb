@@ -53,10 +53,12 @@ Completed:
 
 * Phase 1 complete: the codekb binary wires init / update / status end to end. update runs the snapshot transaction (create → intern discovered C++ and Rust contexts → record main-file hashes → lifecycle to Ready → atomic activation → garbage collection); any failure demotes the new snapshot to Failed and leaves the previous active snapshot untouched (unit-tested acceptance criterion). Rust discovery is auto-skipped with an explicit report when the workspace has no Cargo.toml (enabled-by-default is not user intent); a relative compilation-database `directory` is anchored at the database's own location; error Displays no longer embed their source (the CLI prints the cause chain). status --semantic reports an honest discovered/indexed=0 placeholder until extraction lands.
 
+* Phase 2 complete: the extractor wire protocol lives in codekb-schema::protocol (length-prefixed MessagePack frames with a 64 MiB cap, header with protocol/schema version validation and capability negotiation, streaming fact batches, diagnostics, terminating summary; ExtractorSession/ExtractorWriter enforce sequencing on both sides so malformed output cannot corrupt a snapshot). codekb-store migration 2 adds transactional fact ingestion (evidence/symbols/relations/call_sites/call_targets with rollback on duplicate IDs) and read-back APIs. codekb-scip imports SCIP indexes (scip 0.9 bindings): symbols with stable keys derived from SCIP symbol strings, definition spans, file-level defines/references edges (documented bootstrap granularity), implements relationships, per-(index, language) build contexts, all recorded as SemanticIndexer authority; wired into codekb update via [scip] indexes config. codekb doctor reports every dependency check without short-circuiting. Authority-precedence enforcement (CompilerResolved supersedes SemanticIndexer) is defined in the semantic model and lands with Phase 5 normalization.
+
 Next up (in order):
 
-1. Phase 2: versioned extractor protocol (streaming fact batches, capability negotiation, schema-version validation, cancellation/timeouts) and SCIP import bootstrap; codekb doctor.
-2. Phase 3: codekb-clang-driver C++ semantic extraction.
+1. Phase 3: codekb-clang-driver (C++/CMake, Clang LibTooling) semantic extraction speaking the wire protocol, plus codekb-extract-cxx process lifecycle.
+2. Phase 4: codekb-ra-worker Rust semantic extraction.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

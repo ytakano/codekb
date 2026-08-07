@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use codekb_build_rust::SystemRunner;
 use codekb_core::{Config, RepoRoot};
-use codekb_schema::{Language, SnapshotId, SnapshotState};
+use codekb_schema::{FileId, Language, SnapshotId, SnapshotState};
+use codekb_scip::{FileResolver, ScipImportAbort};
 use codekb_store::Store;
 use sha2::{Digest, Sha256};
 
@@ -50,6 +51,14 @@ pub struct UpdateSummary {
     /// without a Cargo manifest must not fail the whole update; the skip is
     /// reported here instead.
     pub rust_skipped_no_manifest: bool,
+    /// Number of symbols imported from every configured SCIP index
+    /// (`config.scip.indexes`).
+    pub scip_symbols: usize,
+    /// Number of relations imported from every configured SCIP index.
+    pub scip_relations: usize,
+    /// Number of documents in configured SCIP indexes whose language was
+    /// not `cpp`/`c++`/`cxx`/`rust`, and so contributed nothing.
+    pub scip_skipped_documents: usize,
 }
 
 /// Runs `codekb update --dir <dir>`.
@@ -75,6 +84,14 @@ pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
     println!("  Garbage-collected snapshots: {}", summary.gc_removed);
     if summary.rust_skipped_no_manifest {
         println!("  Rust discovery skipped: no Cargo.toml under rust.workspace_root");
+    }
+    if !config.scip.indexes.is_empty() {
+        println!("  SCIP symbols imported: {}", summary.scip_symbols);
+        println!("  SCIP relations imported: {}", summary.scip_relations);
+        println!(
+            "  SCIP documents skipped (unsupported language): {}",
+            summary.scip_skipped_documents
+        );
     }
     Ok(())
 }
@@ -167,6 +184,9 @@ fn extract_into_snapshot(
         missing_files: 0,
         gc_removed: 0,
         rust_skipped_no_manifest: false,
+        scip_symbols: 0,
+        scip_relations: 0,
+        scip_skipped_documents: 0,
     };
 
     if let Some(compile_commands) = &config.cxx.compile_commands {
@@ -175,6 +195,7 @@ fn extract_into_snapshot(
     if config.rust.enabled {
         extract_rust(repo, config, store, snapshot, &mut summary)?;
     }
+    extract_scip(repo, config, store, snapshot, &mut summary)?;
 
     // Normalization and validation have no extractor output to act on yet
     // (plan/codekb.md Phase 1 leaves fact-level extraction to later phases);
@@ -239,6 +260,123 @@ fn extract_rust(
         record_main_file(repo, &context.crate_root, store, snapshot, summary)?;
     }
     Ok(())
+}
+
+/// Loads every configured SCIP index (`config.scip.indexes`), interns one
+/// build context per (index, language) pair it contains, and ingests the
+/// resulting facts (`plan/codekb.md` Phase 2: "Import SCIP symbols,
+/// definitions, references, and implementation relations").
+///
+/// A configured index path is explicit user configuration, so a missing or
+/// unreadable index file is a hard error (propagated from
+/// [`codekb_scip::load_index`]) rather than a countable, non-fatal
+/// condition like [`UpdateSummary::missing_files`].
+fn extract_scip(
+    repo: &RepoRoot,
+    config: &Config,
+    store: &Store,
+    snapshot: SnapshotId,
+    summary: &mut UpdateSummary,
+) -> Result<(), CliError> {
+    for configured_path in &config.scip.indexes {
+        let index_path = resolve_repo_relative(repo, configured_path, "scip.indexes")?;
+        let index = codekb_scip::load_index(&index_path)?;
+        let tool_identity = index.tool_identity();
+        let index_rel = repo_relative_string(repo, &index_path);
+
+        let mut skipped_documents_recorded = false;
+        for language in index.languages() {
+            let language_tag = scip_language_tag(language);
+            let identity_hash = hex::encode(Sha256::digest(
+                format!("scip\0{tool_identity}\0{index_rel}\0{language_tag}").as_bytes(),
+            ));
+            let payload = serde_json::to_string(&serde_json::json!({
+                "kind": "scip",
+                "index": index_rel,
+                "tool": tool_identity,
+                "language": language_tag,
+            }))
+            .map_err(CliError::ScipContextPayload)?;
+            let build_context =
+                store.intern_build_context(snapshot, language, &identity_hash, &payload)?;
+
+            let mut resolver = SnapshotFileResolver {
+                repo,
+                store,
+                snapshot,
+            };
+            let import = index.import(language, build_context, &mut resolver)?;
+
+            if !skipped_documents_recorded {
+                summary.scip_skipped_documents = summary
+                    .scip_skipped_documents
+                    .checked_add(import.skipped_documents)
+                    .ok_or(CliError::CountOverflow)?;
+                skipped_documents_recorded = true;
+            }
+
+            let stats = store.ingest_batch(snapshot, &import.batch)?;
+            summary.scip_symbols = summary
+                .scip_symbols
+                .checked_add(stats.symbols)
+                .ok_or(CliError::CountOverflow)?;
+            summary.scip_relations = summary
+                .scip_relations
+                .checked_add(stats.relations)
+                .ok_or(CliError::CountOverflow)?;
+        }
+    }
+    Ok(())
+}
+
+/// The `language` string stored in a SCIP build context's identity hash
+/// input and JSON payload.
+fn scip_language_tag(language: Language) -> &'static str {
+    match language {
+        Language::Cxx => "cxx",
+        Language::Rust => "rust",
+    }
+}
+
+/// Resolves a SCIP document's `relative_path` against `repo`'s root,
+/// hashing and recording the file when it exists there.
+///
+/// Mirrors [`record_main_file`]'s missing-file tolerance, but returns the
+/// [`FileId`] directly (as [`codekb_scip::FileResolver`] requires) instead
+/// of updating an [`UpdateSummary`] counter: [`ScipImport::unresolved_files`]
+/// (docs on [`codekb_scip::ScipImport`]) already reports this count back to
+/// the caller.
+struct SnapshotFileResolver<'a> {
+    repo: &'a RepoRoot,
+    store: &'a Store,
+    snapshot: SnapshotId,
+}
+
+impl FileResolver for SnapshotFileResolver<'_> {
+    fn resolve(&mut self, relative_path: &str) -> Result<Option<FileId>, ScipImportAbort> {
+        let absolute = self.repo.path().join(relative_path);
+        if !self.repo.contains(&absolute) {
+            // A SCIP document path that lexically escapes the repository
+            // root cannot be recorded against this snapshot; treat it the
+            // same as "missing on disk" rather than aborting the whole
+            // import over one untrustworthy path.
+            return Ok(None);
+        }
+        match fs::read(&absolute) {
+            Ok(bytes) => {
+                let content_hash = hex::encode(Sha256::digest(&bytes));
+                self.store
+                    .record_file(self.snapshot, relative_path, &content_hash)
+                    .map(Some)
+                    .map_err(|source| ScipImportAbort::new(CliError::Store(source)))
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(ScipImportAbort::new(CliError::ReadFile {
+                path: absolute,
+                source,
+            })),
+        }
+    }
 }
 
 /// Hashes `path`'s contents with SHA-256 and records it in `snapshot` under
@@ -315,7 +453,7 @@ fn increment(counter: &mut usize) -> Result<(), CliError> {
 )]
 mod tests {
     use codekb_core::{
-        CONFIG_VERSION, CxxSection, RepositorySection, RustSection, init_repository,
+        CONFIG_VERSION, CxxSection, RepositorySection, RustSection, ScipSection, init_repository,
     };
     use codekb_schema::SnapshotState;
     use serde_json::json;
@@ -368,7 +506,53 @@ mod tests {
                 enabled: false,
                 ..RustSection::default()
             },
+            scip: ScipSection::default(),
         }
+    }
+
+    /// Writes a minimal single-document, single-symbol SCIP index to
+    /// `path`: one Rust document `src/lib.rs` defining `MyStruct`.
+    fn write_minimal_scip_index(path: &Path) {
+        use scip::types::symbol_information::Kind as ScipKind;
+        use scip::types::{Document, Index, Metadata, Occurrence, SymbolInformation, ToolInfo};
+
+        // `scip::types::SymbolRole::Definition`'s bit value; spelled out as
+        // a constant so this test does not need `protobuf::Enum` in scope
+        // just to call `.value()`.
+        const DEFINITION_ROLE: i32 = 1;
+
+        let document = Document {
+            language: "rust".to_owned(),
+            relative_path: "src/lib.rs".to_owned(),
+            symbols: vec![SymbolInformation {
+                symbol: "rust-analyzer cargo demo 0.1.0 MyStruct#".to_owned(),
+                kind: ScipKind::Struct.into(),
+                display_name: "MyStruct".to_owned(),
+                ..Default::default()
+            }],
+            occurrences: vec![Occurrence {
+                range: vec![0, 7, 15],
+                symbol: "rust-analyzer cargo demo 0.1.0 MyStruct#".to_owned(),
+                symbol_roles: DEFINITION_ROLE,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let index = Index {
+            metadata: Some(Metadata {
+                tool_info: Some(ToolInfo {
+                    name: "test-indexer".to_owned(),
+                    version: "0.1.0".to_owned(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .into(),
+            documents: vec![document],
+            ..Default::default()
+        };
+        scip::write_message_to_file(path, index).unwrap();
     }
 
     #[test]
@@ -460,5 +644,80 @@ mod tests {
                 .iter()
                 .all(|(_, state)| *state == SnapshotState::Failed)
         );
+    }
+
+    /// A repo with SCIP indexing configured, C++ disabled and Rust disabled
+    /// (so the SCIP import is the only source of facts), and a real
+    /// `src/lib.rs` under the repo root so the importer's [`FileResolver`]
+    /// resolves it.
+    fn config_with_scip_fixture(repo: &RepoRoot) -> Config {
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join("src/lib.rs"), "struct MyStruct;\n").unwrap();
+        write_minimal_scip_index(&repo.path().join("index.scip"));
+
+        Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection::default(),
+            rust: RustSection {
+                enabled: false,
+                ..RustSection::default()
+            },
+            scip: ScipSection {
+                indexes: vec![PathBuf::from("index.scip")],
+            },
+        }
+    }
+
+    #[test]
+    fn scip_index_is_imported_into_the_active_snapshot() {
+        let repo = temp_repo("scip-happy-path");
+        let config = config_with_scip_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store).unwrap();
+
+        // One File symbol (src/lib.rs, resolved) plus MyStruct.
+        assert_eq!(summary.scip_symbols, 2);
+        // One Defines edge from the file to MyStruct.
+        assert_eq!(summary.scip_relations, 1);
+        assert_eq!(summary.scip_skipped_documents, 0);
+
+        assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
+        let counts = store.fact_counts(summary.snapshot).unwrap();
+        assert_eq!(counts.symbols, 2);
+        assert_eq!(counts.relations, 1);
+
+        let contexts = store.build_contexts(summary.snapshot).unwrap();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].1, Language::Rust);
+    }
+
+    #[test]
+    fn missing_scip_index_fails_the_update_and_leaves_previous_snapshot_active() {
+        let repo = temp_repo("scip-missing-index");
+        let good_config = config_with_scip_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &good_config, &store).unwrap();
+        assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
+
+        let mut bad_config = good_config.clone();
+        bad_config.scip.indexes = vec![PathBuf::from("does/not/exist.scip")];
+
+        let before = store.list_snapshots().unwrap();
+        let err = run_update(&repo, &bad_config, &store).unwrap_err();
+        assert!(matches!(err, CliError::Scip(_)));
+
+        // A missing configured SCIP index is a hard error: it must not
+        // touch the previously active snapshot.
+        assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
+
+        let after = store.list_snapshots().unwrap();
+        let new_snapshot = after
+            .iter()
+            .find(|entry| !before.contains(entry))
+            .expect("run_update creates a new snapshot even when it fails");
+        assert_eq!(new_snapshot.1, SnapshotState::Failed);
     }
 }

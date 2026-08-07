@@ -30,6 +30,8 @@ pub struct Config {
     pub cxx: CxxSection,
     /// Rust indexing configuration.
     pub rust: RustSection,
+    /// SCIP navigation-bootstrap import configuration.
+    pub scip: ScipSection,
 }
 
 /// `[repository]` section: optional overrides for repository-level metadata.
@@ -91,6 +93,24 @@ fn default_workspace_root() -> PathBuf {
     PathBuf::from(".")
 }
 
+/// `[scip]` section: SCIP navigation-bootstrap import configuration
+/// (`plan/codekb.md` Phase 2: "Import SCIP symbols, definitions,
+/// references, and implementation relations").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScipSection {
+    /// Repository-relative paths to SCIP index files (`index.scip`) to
+    /// import on every `codekb update`.
+    ///
+    /// Empty by default: SCIP import is opt-in, since it requires the user
+    /// to have already run a SCIP indexer. A configured path that cannot be
+    /// read or parsed is a hard error (explicit configuration means an
+    /// unusable configured index is a real failure, not something to skip
+    /// quietly).
+    #[serde(default)]
+    pub indexes: Vec<PathBuf>,
+}
+
 /// On-disk shape of `config.toml`: the `[config]` table carries the version,
 /// keeping it separate from [`Config`]'s flattened, caller-friendly shape.
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +123,8 @@ struct ConfigFile {
     cxx: CxxSection,
     #[serde(default)]
     rust: RustSection,
+    #[serde(default)]
+    scip: ScipSection,
 }
 
 /// `[config]` table: schema metadata.
@@ -124,6 +146,7 @@ impl Config {
             },
             cxx: CxxSection::default(),
             rust: RustSection::default(),
+            scip: ScipSection::default(),
         }
     }
 
@@ -155,6 +178,7 @@ impl Config {
             repository: file.repository,
             cxx: file.cxx,
             rust: file.rust,
+            scip: file.scip,
         })
     }
 
@@ -178,6 +202,7 @@ impl Config {
             repository: self.repository.clone(),
             cxx: self.cxx.clone(),
             rust: self.rust.clone(),
+            scip: self.scip.clone(),
         };
         let text = toml::to_string_pretty(&file).map_err(|source| CoreError::ConfigSerialize {
             source: Box::new(source),
@@ -245,6 +270,27 @@ mod tests {
         assert!(config.rust.enabled);
         assert!(!config.rust.run_build_scripts);
         assert_eq!(config.rust.workspace_root, PathBuf::from("."));
+        assert_eq!(config.scip.indexes, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn scip_section_parses_configured_indexes() {
+        let dir = temp_dir("scip-indexes");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[config]\nversion = 1\n[scip]\nindexes = [\"index.scip\", \"vendor/index.scip\"]\n",
+        )
+        .unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.scip.indexes,
+            vec![
+                PathBuf::from("index.scip"),
+                PathBuf::from("vendor/index.scip")
+            ]
+        );
     }
 
     #[test]
@@ -290,6 +336,9 @@ mod tests {
                 enabled: true,
                 workspace_root: PathBuf::from("."),
                 run_build_scripts: true,
+            },
+            scip: ScipSection {
+                indexes: vec![PathBuf::from("index.scip")],
             },
         };
 

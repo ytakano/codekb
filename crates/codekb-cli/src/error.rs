@@ -34,6 +34,19 @@ pub enum CliError {
     #[error("failed to serialize a Rust build context: {0}")]
     RustContextPayload(#[from] serde_json::Error),
 
+    /// Loading a configured SCIP index or importing its facts failed.
+    #[error(transparent)]
+    Scip(#[from] codekb_scip::ScipError),
+
+    /// A SCIP build context's identity payload could not be serialized to
+    /// JSON.
+    ///
+    /// A separate variant from [`CliError::RustContextPayload`] since both
+    /// wrap `serde_json::Error` and `#[from]` cannot be implemented twice
+    /// for the same source type.
+    #[error("failed to serialize a SCIP build context payload: {0}")]
+    ScipContextPayload(serde_json::Error),
+
     /// `path` (given via `--dir`, or the current directory) could not be
     /// resolved to an absolute path.
     #[error("failed to resolve {path} to an absolute path")]

@@ -14,7 +14,7 @@ mod repo;
 use std::fs;
 use std::path::Path;
 
-pub use config::{CONFIG_VERSION, Config, CxxSection, RepositorySection, RustSection};
+pub use config::{CONFIG_VERSION, Config, CxxSection, RepositorySection, RustSection, ScipSection};
 pub use error::CoreError;
 pub use repo::{CODEKB_DIR_NAME, CONFIG_FILE_NAME, DB_FILE_NAME, RepoRoot};
 
