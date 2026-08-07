@@ -49,9 +49,11 @@ Completed:
 * Phase 1 (partial): codekb-schema implements the section 7 fact types (IDs, Resolution with payloads, facts, evidence, relations, shard keys) with snake_case serde matching the fixture vocabulary; codekb-core implements RepoRoot discovery, lexical path containment, versioned .codekb/config.toml with build-script execution off by default, and init_repository.
 * Phase 1 (partial): codekb-store implements the SQLite foundation — user_version-tracked migrations (newer schemas rejected), the full snapshot state machine with the legal-transition table enforced (Ready→Active and Active→GarbageCollectable reserved for the transactional activate_snapshot), atomic activation that demotes the previous active snapshot in the same transaction, per-snapshot dense build-context/file interning with identity-hash dedup and conflict errors, extractor-run metadata, immutability of non-building snapshots, and garbage collection with cascading deletes. Fact tables intentionally deferred to extractor ingestion.
 
+* Phase 1 (partial): build discovery implemented. codekb-build-cxx parses compile_commands.json (arguments and command forms, conservative shell splitting), normalizes flags before hashing (GCC-only deny-list recorded in removed_flags, dependency-generation and diagnostic flags stripped, -Wp, unwrapped, -std last-wins, include/define order preserved), and produces CxxBuildContext with a SHA-256 identity hash over the section 3.1 identity fields plus payload JSON. codekb-build-rust probes the toolchain via an injectable CommandRunner (rustc -vV), discovers default contexts per the semantic model (workspace member lib targets plus root-package bins, package-local default-feature resolution), and produces RustBuildContext with dependency-graph fingerprint and identity hash; run_build_scripts participates in identity.
+
 Next up (in order):
 
-1. Phase 1 (remainder): build discovery — codekb-build-cxx compilation-database ingestion and flag normalization, codekb-build-rust cargo metadata and crate contexts, toolchain fingerprinting; then wire codekb init/update/status skeletons in codekb-cli.
+1. Phase 1 (remainder): wire codekb init / update / status skeletons in codekb-cli using core + store + build discovery (update creates a snapshot, interns discovered contexts, records file hashes, and advances the lifecycle without extraction yet).
 2. Phase 2: versioned extractor protocol and SCIP bootstrap.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
