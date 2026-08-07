@@ -190,3 +190,60 @@ fn update_with_rust_enabled_discovers_a_context() {
     assert!(status_output.status.success());
     assert!(stdout_of(&status_output).contains("Rust build contexts: 1"));
 }
+
+#[test]
+fn doctor_in_uninitialized_dir_fails_but_still_prints_a_summary() {
+    let dir = temp_dir("doctor-uninitialized");
+
+    let doctor_output = codekb(&["doctor", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        !doctor_output.status.success(),
+        "doctor unexpectedly succeeded outside a repository"
+    );
+    let doctor_text = stdout_of(&doctor_output);
+    assert!(doctor_text.contains("fail: repository"));
+    // Even outside a repository, doctor never aborts early: it still runs
+    // (and prints) the tool checks, and always ends with a summary line.
+    assert!(doctor_text.contains("rustc"));
+    assert!(doctor_text.contains("cargo"));
+    assert!(
+        doctor_text
+            .lines()
+            .last()
+            .is_some_and(|line| line.contains(" ok, ")
+                && line.contains(" warn, ")
+                && line.contains(" fail"))
+    );
+}
+
+/// Runs `codekb doctor` in an initialized repository with Rust disabled
+/// (this environment has a real `rustc`/`cargo`/`clang++` on `PATH`, so
+/// disabling Rust and leaving `cxx.compile_commands` unset keeps this test
+/// deterministic: every check that can fail is either skipped or backed by
+/// a real, present tool).
+#[test]
+fn doctor_in_initialized_repo_with_rust_disabled_succeeds() {
+    let dir = temp_dir("doctor-initialized");
+
+    let init_output = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(init_output.status.success());
+    disable_rust(&dir);
+
+    let doctor_output = codekb(&["doctor", "--dir", dir.to_str().unwrap()], &dir);
+    let doctor_text = stdout_of(&doctor_output);
+    assert!(
+        doctor_output.status.success(),
+        "doctor failed: stdout={doctor_text} stderr={}",
+        stderr_of(&doctor_output)
+    );
+    assert!(doctor_text.contains("ok: repository"));
+    assert!(doctor_text.contains("ok: config"));
+    assert!(
+        doctor_text
+            .lines()
+            .last()
+            .is_some_and(|line| line.contains(" ok, ")
+                && line.contains(" warn, ")
+                && line.contains("0 fail"))
+    );
+}

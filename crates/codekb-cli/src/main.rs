@@ -49,17 +49,42 @@ enum Command {
         #[arg(long)]
         semantic: bool,
     },
+    /// Report every missing or incompatible dependency (rustc, cargo,
+    /// clang++, cmake, the configured compile database, ...).
+    Doctor {
+        /// Repository root to inspect. Defaults to the current directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    let result = match cli.command {
-        Command::Init { dir } => commands::init::run(dir.as_deref()),
-        Command::Update { dir } => commands::update::run(dir.as_deref()),
-        Command::Status { dir, semantic } => commands::status::run(dir.as_deref(), semantic),
-    };
+    match cli.command {
+        Command::Init { dir } => finish(commands::init::run(dir.as_deref())),
+        Command::Update { dir } => finish(commands::update::run(dir.as_deref())),
+        Command::Status { dir, semantic } => {
+            finish(commands::status::run(dir.as_deref(), semantic))
+        }
+        // `codekb doctor` never treats a failing check as a `CliError`: it
+        // reports every check and encodes overall pass/fail in the
+        // `ExitCode` it returns directly, rather than in `main`'s
+        // `Ok(()) -> SUCCESS` / `Err(_) -> FAILURE` convention used by every
+        // other subcommand (see `commands::doctor::run`'s doc comment).
+        Command::Doctor { dir } => match commands::doctor::run(dir.as_deref()) {
+            Ok(code) => code,
+            Err(err) => {
+                print_error(&err);
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
 
+/// Converts a subcommand's `Result<(), CliError>` into an [`ExitCode`],
+/// printing the error (and its cause chain) first if it failed.
+fn finish(result: Result<(), CliError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
