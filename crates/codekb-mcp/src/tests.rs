@@ -26,7 +26,7 @@ use codekb_schema::{
 use codekb_store::Store;
 
 use crate::McpError;
-use crate::params::SearchSymbolsParams;
+use crate::params::{GetContextBundleParams, SearchSymbolsParams};
 
 fn temp_repo(tag: &str) -> RepoRoot {
     let root = std::env::temp_dir().join(format!("codekb-mcp-test-{tag}-{}", std::process::id()));
@@ -169,4 +169,81 @@ fn search_symbols_smoke_test_returns_the_full_response_envelope() {
     assert_eq!(results[0]["qualified_name"], "app::Foo");
     assert_eq!(object["truncated"], false);
     assert_eq!(object["unresolved_frontier"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn get_context_bundle_smoke_test_returns_the_wrapped_envelope() {
+    let repo = temp_repo("context-smoke");
+    let store = Store::open(&repo.db_path()).expect("open store");
+    build_active_snapshot_with_one_symbol(&store);
+    // `plan_bundle` opens its own `Store` handle from `repo`, not this one,
+    // deliberately -- see `codekb_context::plan_bundle`'s module docs.
+    drop(store);
+
+    // `build_active_snapshot_with_one_symbol` records `app::Foo`'s
+    // definition at `src/app.cpp:1`; a real file has to exist there for
+    // `plan_bundle`'s snippet extraction to read anything.
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    fs::write(
+        repo.path().join("src").join("app.cpp"),
+        "int Foo() { return 0; }\n",
+    )
+    .unwrap();
+
+    let params = GetContextBundleParams {
+        symbol: "Foo".to_owned(),
+        purpose: "understand".to_owned(),
+        budget: None,
+    };
+    let value = crate::tools::tool_get_context_bundle(&repo, &params).expect("tool call");
+
+    let object = value.as_object().expect("response is a JSON object");
+    for key in [
+        "snapshot_id",
+        "semantic_coverage",
+        "results",
+        "unresolved_frontier",
+        "truncated",
+        "diagnostics",
+    ] {
+        assert!(object.contains_key(key), "missing envelope key {key:?}");
+    }
+
+    let bundle = object["results"]
+        .as_object()
+        .expect("results is a context bundle object");
+    for key in [
+        "target",
+        "purpose",
+        "budget",
+        "estimated_tokens",
+        "primary",
+        "supporting",
+        "unresolved",
+        "omitted",
+        "selection_reasons",
+    ] {
+        assert!(bundle.contains_key(key), "missing bundle key {key:?}");
+    }
+    assert_eq!(bundle["purpose"], "understand");
+    assert_eq!(bundle["budget"], 12_000);
+    let primary = bundle["primary"].as_array().expect("primary is an array");
+    assert_eq!(primary.len(), 1);
+    assert_eq!(primary[0]["role"], "target_definition");
+}
+
+#[test]
+fn get_context_bundle_rejects_an_unknown_purpose() {
+    let repo = temp_repo("context-bad-purpose");
+    let store = Store::open(&repo.db_path()).expect("open store");
+    build_active_snapshot_with_one_symbol(&store);
+    drop(store);
+
+    let params = GetContextBundleParams {
+        symbol: "Foo".to_owned(),
+        purpose: "bogus".to_owned(),
+        budget: None,
+    };
+    let err = crate::tools::tool_get_context_bundle(&repo, &params).unwrap_err();
+    assert!(matches!(err, McpError::InvalidContextPurpose(_)));
 }

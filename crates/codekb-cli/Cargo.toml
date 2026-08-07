@@ -13,6 +13,7 @@ path = "src/main.rs"
 clap = { version = "4.6.6", features = ["derive"] }
 codekb-build-cxx = { version = "0.1.0", path = "../codekb-build-cxx" }
 codekb-build-rust = { version = "0.1.0", path = "../codekb-build-rust" }
+codekb-context = { version = "0.1.0", path = "../codekb-context" }
 codekb-core = { version = "0.1.0", path = "../codekb-core" }
 codekb-extract-cxx = { version = "0.1.0", path = "../codekb-extract-cxx" }
 codekb-extract-rust = { version = "0.1.0", path = "../codekb-extract-rust" }

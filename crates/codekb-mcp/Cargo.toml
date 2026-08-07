@@ -6,6 +6,7 @@ license.workspace = true
 description = "MCP tools and resources."
 
 [dependencies]
+codekb-context = { version = "0.1.0", path = "../codekb-context" }
 codekb-core = { version = "0.1.0", path = "../codekb-core" }
 codekb-query = { version = "0.1.0", path = "../codekb-query" }
 codekb-schema = { version = "0.1.0", path = "../codekb-schema" }

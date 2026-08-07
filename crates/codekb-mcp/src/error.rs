@@ -46,6 +46,16 @@ pub enum McpError {
     )]
     InvalidCandidateCompleteness(String),
 
+    /// `get_context_bundle`'s `purpose` parameter was not one of the six
+    /// documented `snake_case` [`codekb_context::ContextPurpose`] names.
+    #[error(transparent)]
+    InvalidContextPurpose(#[from] codekb_context::ContextPurposeParseError),
+
+    /// [`codekb_context::plan_bundle`] failed (an unknown norm id, a store
+    /// failure reading definition spans, or no active snapshot).
+    #[error(transparent)]
+    Context(#[from] codekb_context::ContextError),
+
     /// A repository's `.codekb/config.toml` could not be loaded (needed by
     /// `repository_overview`).
     #[error(transparent)]

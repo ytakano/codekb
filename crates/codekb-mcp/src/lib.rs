@@ -7,17 +7,19 @@
 //! answers from (Phase 10 acceptance criterion: "CLI and MCP use the same
 //! query service").
 //!
-//! # Tool set (14 of the plan's 15 MVP tools)
+//! # Tool set (all 15 of the plan's MVP tools)
 //!
 //! `knowledge_base_status`, `semantic_coverage`, `repository_overview`,
 //! `list_build_contexts`, `search_symbols`, `get_symbol`, `find_references`,
 //! `find_callers`, `find_callees`, `find_implementations`, `find_overrides`,
-//! `find_paths`, `change_impact`, `explain_relation`.
+//! `find_paths`, `change_impact`, `explain_relation`, `get_context_bundle`.
 //!
-//! `get_context_bundle` is **omitted**: it is Phase 12's context bundle
-//! planner (`codekb-context`), which does not exist yet. Adding it here
-//! ahead of that crate would mean either faking its output or blocking this
-//! server's release on unrelated work, neither of which the plan calls for.
+//! `get_context_bundle` (Phase 12's context bundle planner) delegates to
+//! `codekb-context`'s [`codekb_context::plan_bundle`] the same way every
+//! other tool delegates to [`codekb_query::QueryService`]; see
+//! [`tools::context`]'s module docs for why its answer is still wrapped in
+//! a [`codekb_query::Response`] envelope even though `plan_bundle` itself
+//! does not return one.
 //!
 //! # Every tool is read-only
 //!

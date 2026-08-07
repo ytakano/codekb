@@ -524,6 +524,89 @@ fn query_subcommands_answer_against_a_real_snapshot() {
     let impact_text = stdout_of(&impact_output);
     assert!(impact_text.contains("definitely"), "{impact_text}");
 
+    // `context app::Base::run --purpose modify` (Phase 12's context bundle
+    // planner) exits 0, always shows the target's own snippet
+    // (`role=target_definition`), and always states its token budget.
+    let context_output = codekb_with_driver(
+        &[
+            "query",
+            "context",
+            "app::Base::run",
+            "--purpose",
+            "modify",
+            "--dir",
+            dir.to_str().unwrap(),
+        ],
+        &dir,
+        &driver,
+    );
+    assert!(
+        context_output.status.success(),
+        "context failed: {}",
+        stderr_of(&context_output)
+    );
+    let context_text = stdout_of(&context_output);
+    assert!(
+        context_text.contains("role=target_definition"),
+        "{context_text}"
+    );
+    assert!(context_text.contains("budget:"), "{context_text}");
+
+    // `--json` prints the full `ContextBundle` shape (not a `Response<T>`
+    // envelope -- see `codekb-cli`'s `commands::query::render` module docs).
+    let context_json_output = codekb_with_driver(
+        &[
+            "query",
+            "context",
+            "app::Base::run",
+            "--purpose",
+            "modify",
+            "--json",
+            "--dir",
+            dir.to_str().unwrap(),
+        ],
+        &dir,
+        &driver,
+    );
+    assert!(context_json_output.status.success());
+    let context_json_text = stdout_of(&context_json_output);
+    let bundle: serde_json::Value = serde_json::from_str(&context_json_text)
+        .unwrap_or_else(|err| panic!("invalid JSON: {err}\n{context_json_text}"));
+    for key in [
+        "target",
+        "purpose",
+        "budget",
+        "estimated_tokens",
+        "primary",
+        "supporting",
+        "unresolved",
+        "omitted",
+        "selection_reasons",
+    ] {
+        assert!(
+            bundle.get(key).is_some(),
+            "missing bundle key {key:?} in {context_json_text}"
+        );
+    }
+    assert_eq!(bundle["purpose"], "modify");
+
+    // An unknown `--purpose` value is rejected by `clap` itself, before
+    // `codekb-cli`'s own command dispatch runs.
+    let bad_purpose_output = codekb_with_driver(
+        &[
+            "query",
+            "context",
+            "app::Base::run",
+            "--purpose",
+            "bogus",
+            "--dir",
+            dir.to_str().unwrap(),
+        ],
+        &dir,
+        &driver,
+    );
+    assert!(!bad_purpose_output.status.success());
+
     // A repository with no active snapshot refuses every `codekb query`
     // subcommand with a specific, non-panicking error rather than an
     // internal failure.

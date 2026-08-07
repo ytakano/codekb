@@ -113,6 +113,21 @@ pub struct ExplainRelationParams {
     pub affected: String,
 }
 
+/// Parameters for `get_context_bundle` (plan/codekb.md Phase 12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GetContextBundleParams {
+    /// A numeric norm id, or a search pattern naming exactly one symbol.
+    pub symbol: String,
+    /// Why context is wanted, as a `snake_case`
+    /// [`codekb_context::ContextPurpose`] name (`"understand"`, `"modify"`,
+    /// `"debug"`, `"review"`, `"test"`, or `"refactor"`).
+    pub purpose: String,
+    /// Maximum total estimated tokens across every included snippet.
+    /// Defaults to [`codekb_context::DEFAULT_BUDGET_TOKENS`] (12,000);
+    /// capped at 50,000 even if a larger value is given.
+    pub budget: Option<usize>,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 mod tests {
@@ -121,7 +136,8 @@ mod tests {
 
     use super::{
         ChangeImpactParams, ExplainRelationParams, FindCallsParams, FindPathsParams,
-        FindReferencesParams, FindRelationParams, GetSymbolParams, SearchSymbolsParams,
+        FindReferencesParams, FindRelationParams, GetContextBundleParams, GetSymbolParams,
+        SearchSymbolsParams,
     };
 
     fn round_trip<T>(value: &T)
@@ -215,5 +231,26 @@ mod tests {
             root: "1".to_owned(),
             affected: "2".to_owned(),
         });
+    }
+
+    #[test]
+    fn get_context_bundle_params_round_trips() {
+        round_trip(&GetContextBundleParams {
+            symbol: "app::Base::run".to_owned(),
+            purpose: "modify".to_owned(),
+            budget: Some(20_000),
+        });
+        round_trip(&GetContextBundleParams {
+            symbol: "1".to_owned(),
+            purpose: "understand".to_owned(),
+            budget: None,
+        });
+    }
+
+    #[test]
+    fn get_context_bundle_params_deserializes_with_omitted_budget() {
+        let params: GetContextBundleParams =
+            serde_json::from_str(r#"{"symbol":"1","purpose":"understand"}"#).unwrap();
+        assert_eq!(params.budget, None);
     }
 }

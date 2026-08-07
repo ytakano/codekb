@@ -209,6 +209,17 @@ pub enum CliError {
     /// background task driving it).
     #[error(transparent)]
     Mcp(#[from] codekb_mcp::McpError),
+
+    /// [`codekb_context::plan_bundle`] failed (an unknown norm id, a store
+    /// failure reading definition spans, or no active snapshot).
+    ///
+    /// `codekb query context --purpose`'s own parse failures never reach
+    /// this type: `--purpose` is typed as [`codekb_context::ContextPurpose`]
+    /// directly in the `clap` derive, so `clap` rejects an invalid value
+    /// during argument parsing, before `codekb-cli`'s own command dispatch
+    /// ever runs.
+    #[error(transparent)]
+    Context(#[from] codekb_context::ContextError),
 }
 
 /// Maps `codekb_query::QueryService::resolve_symbol`'s error into the two

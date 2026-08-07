@@ -140,8 +140,8 @@ impl Drop for McpChild {
 }
 
 /// The exact tool set `codekb-mcp` exposes today (`plan/codekb.md` Phase 10
-/// MCP tools minus `get_context_bundle`, which is Phase 12 and not yet
-/// implemented -- see `codekb_mcp`'s crate docs).
+/// MCP tools plus `get_context_bundle`, Phase 12's context bundle planner --
+/// see `codekb_mcp`'s crate docs).
 const EXPECTED_TOOL_NAMES: &[&str] = &[
     "knowledge_base_status",
     "semantic_coverage",
@@ -157,6 +157,7 @@ const EXPECTED_TOOL_NAMES: &[&str] = &[
     "find_paths",
     "change_impact",
     "explain_relation",
+    "get_context_bundle",
 ];
 
 #[test]

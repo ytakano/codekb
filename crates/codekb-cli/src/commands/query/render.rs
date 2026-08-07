@@ -14,6 +14,7 @@
 //! public-facing text rendering should not depend on an internal `Serialize`
 //! impl staying exactly as it is today.
 
+use codekb_context::{ContextBundle, OmittedCandidate, Snippet};
 use codekb_query::{
     CallRef, Derivation, ImpactPair, ImpactResponse, Overrides, Path, Response, SourceLocation,
     SymbolDetails, SymbolRef,
@@ -52,6 +53,80 @@ where
         print_frontier(response);
     }
     Ok(())
+}
+
+/// Prints a [`ContextBundle`] (`codekb query context`): as pretty JSON when
+/// `json`, otherwise a header (target, purpose, budget, estimated tokens),
+/// every primary/supporting snippet's role/reason/file:lines, and the
+/// unresolved/omitted sections -- [`ContextBundle`] is `codekb-context`'s
+/// own output shape, not a `codekb-query` [`Response`], so it does not go
+/// through [`emit`].
+///
+/// # Errors
+///
+/// Returns [`CliError::QueryJsonRender`] if `json` is set and `bundle`
+/// cannot be serialized (never expected in practice: every field of
+/// [`ContextBundle`] is composed of `Serialize`-derived types).
+pub(super) fn emit_context_bundle(bundle: &ContextBundle, json: bool) -> Result<(), CliError> {
+    if json {
+        let text = serde_json::to_string_pretty(bundle).map_err(CliError::QueryJsonRender)?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    println!(
+        "target: {} (norm {})",
+        bundle.target.qualified_name, bundle.target.norm_id
+    );
+    println!("purpose: {}", bundle.purpose);
+    println!(
+        "budget: {} estimated_tokens: {}",
+        bundle.budget, bundle.estimated_tokens
+    );
+
+    println!("primary ({}):", bundle.primary.len());
+    for snippet in &bundle.primary {
+        print_snippet(snippet);
+    }
+    println!("supporting ({}):", bundle.supporting.len());
+    for snippet in &bundle.supporting {
+        print_snippet(snippet);
+    }
+
+    println!("unresolved ({}):", bundle.unresolved.len());
+    for site in &bundle.unresolved {
+        println!(
+            "  {}:{} caller={} reason={}",
+            site.file, site.line, site.caller, site.reason
+        );
+    }
+
+    println!("omitted ({}):", bundle.omitted.len());
+    for candidate in &bundle.omitted {
+        print_omitted_candidate(candidate);
+    }
+    Ok(())
+}
+
+fn print_snippet(snippet: &Snippet) {
+    println!(
+        "  role={} {}:{}-{} reason={}",
+        snippet.role, snippet.file, snippet.start_line, snippet.end_line, snippet.reason
+    );
+    println!(
+        "    {} (norm {})",
+        snippet.symbol.qualified_name, snippet.symbol.norm_id
+    );
+}
+
+fn print_omitted_candidate(candidate: &OmittedCandidate) {
+    println!(
+        "  {} (norm {}) score={} reason={}",
+        candidate.symbol.qualified_name,
+        candidate.symbol.norm_id,
+        candidate.score,
+        candidate.reason_included_would_be
+    );
 }
 
 /// Prints the coverage line every human-readable response starts with, plus

@@ -83,11 +83,12 @@ Completed:
 
 * Phase 10 complete: codekb-mcp (rmcp 3.1, stdio transport, newline-delimited JSON-RPC) serves the 14 read-only tools of the MVP list except get_context_bundle (Phase 12): knowledge_base_status, semantic_coverage, repository_overview, list_build_contexts, search_symbols, get_symbol, find_references, find_callers/find_callees, find_implementations/find_overrides, find_paths, change_impact, explain_relation. Tools are plain testable functions behind thin SDK glue; each call re-opens the query service against the current active snapshot; caller-supplied limits clamp down to the plan defaults and the timeout is fixed; the server binds one RepoRoot and accepts no filesystem paths. codekb serve --mcp wires it (bare serve errors). The name-or-id resolver moved into codekb-query so CLI and MCP share it; the store gained a build_context_payload accessor. Integration test speaks real JSON-RPC to the spawned binary.
 
+* Phase 12 complete: codekb-context plans token-bounded bundles — candidates gathered from the target's definition, exact callers/callees, dispatch candidates, declared interfaces, implementations, and related symbols, scored by a documented integer table with purpose adjustments (Modify/Refactor boost callers, Debug boosts callees, Test boosts implementations), greedy budget fill with duplicate-span dedup, whole-line snippets capped at 120 lines with ceil(bytes/4) token estimates and repo-root path safety, every snippet carrying its role and inclusion reason, over-budget and unreadable candidates reported as omitted, and neighborhood unresolved sites surfaced. Exposed as codekb query context and the get_context_bundle MCP tool (budget clamped to 50k, response wrapped in the standard envelope with truncated = any budget omission). The MVP agent-tool surface (plan section 9) is now fully served.
+
 Next up (in order):
 
-1. Phase 12: context bundle planner (get_context_bundle tool + CLI) — ranked, token-bounded snippet selection with inclusion reasons and omitted-candidate reporting.
-2. Phase 11: incremental semantic updates (shard invalidation, reuse, full-equivalence tests).
-3. Phase 13-15: effect facts, visualization, scaling/hardening/release.
+1. Phase 11: incremental semantic updates — shard keys, invalidation from changed files/configs, unchanged-shard fact reuse, full-vs-incremental equivalence tests, stale-context reporting in status.
+2. Phase 13-15: effect facts, visualization, scaling/hardening/release.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

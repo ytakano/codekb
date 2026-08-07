@@ -352,6 +352,7 @@ dependencies = [
  "clap",
  "codekb-build-cxx",
  "codekb-build-rust",
+ "codekb-context",
  "codekb-core",
  "codekb-extract-cxx",
  "codekb-extract-rust",
@@ -375,6 +376,16 @@ dependencies = [
 [[package]]
 name = "codekb-context"
 version = "0.1.0"
+dependencies = [
+ "codekb-core",
+ "codekb-normalize",
+ "codekb-query",
+ "codekb-schema",
+ "codekb-store",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+]
 
 [[package]]
 name = "codekb-core"
@@ -441,6 +452,7 @@ dependencies = [
 name = "codekb-mcp"
 version = "0.1.0"
 dependencies = [
+ "codekb-context",
  "codekb-core",
  "codekb-normalize",
  "codekb-query",

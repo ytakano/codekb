@@ -27,7 +27,8 @@ use serde_json::Value;
 use crate::error::McpError;
 use crate::params::{
     ChangeImpactParams, ExplainRelationParams, FindCallsParams, FindPathsParams,
-    FindReferencesParams, FindRelationParams, GetSymbolParams, SearchSymbolsParams,
+    FindReferencesParams, FindRelationParams, GetContextBundleParams, GetSymbolParams,
+    SearchSymbolsParams,
 };
 use crate::tools;
 
@@ -166,6 +167,19 @@ impl CodekbServer {
         Parameters(params): Parameters<ExplainRelationParams>,
     ) -> CallToolResult {
         respond(tools::tool_explain_relation(&self.repo, &params))
+    }
+
+    /// Ranked, token-bounded context bundle for one symbol and purpose
+    /// (`plan/codekb.md` Phase 12): the target's definition, exact callers/
+    /// callees, candidate dispatch edges, trait/base declarations,
+    /// implementations/overrides, and referrers, each with why it was
+    /// included, plus every unresolved call site and omitted candidate.
+    #[tool]
+    fn get_context_bundle(
+        &self,
+        Parameters(params): Parameters<GetContextBundleParams>,
+    ) -> CallToolResult {
+        respond(tools::tool_get_context_bundle(&self.repo, &params))
     }
 }
 

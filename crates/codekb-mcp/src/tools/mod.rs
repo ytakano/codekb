@@ -25,9 +25,11 @@
 //! response from a freshly initialized repository is always the same clear
 //! instruction to run `codekb update`, never a tool-specific error shape.
 
+mod context;
 mod overview;
 mod query;
 
+pub(crate) use context::tool_get_context_bundle;
 pub(crate) use overview::{
     tool_knowledge_base_status, tool_list_build_contexts, tool_repository_overview,
     tool_semantic_coverage,

@@ -16,6 +16,12 @@
 //! search pattern: a non-numeric argument is resolved through
 //! [`codekb_query::QueryService::resolve_symbol`] (shared with the MCP
 //! server), succeeding only when it matches exactly one symbol.
+//!
+//! `codekb query context` is the one exception to the `Response<T>`
+//! rendering described above: it answers from `codekb-context`'s
+//! [`codekb_context::plan_bundle`] (Phase 12), whose
+//! [`codekb_context::ContextBundle`] is its own output shape, not a
+//! `codekb-query` `Response<T>`. See [`render::emit_context_bundle`].
 
 mod render;
 mod resolve;
@@ -24,6 +30,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
+use codekb_context::{BundleRequest, ContextPurpose, plan_bundle};
 use codekb_core::RepoRoot;
 use codekb_query::{QueryLimits, QueryService};
 use codekb_store::Store;
@@ -171,6 +178,23 @@ pub enum QueryCommand {
         #[command(flatten)]
         args: QueryArgs,
     },
+    /// Plan a ranked, token-bounded context bundle for a symbol
+    /// (`plan/codekb.md` Phase 12: "Context Bundle Planner").
+    Context {
+        /// A numeric norm id, or a search pattern naming exactly one
+        /// symbol.
+        symbol: String,
+        /// Why context is wanted: `understand`, `modify`, `debug`,
+        /// `review`, `test`, or `refactor`.
+        #[arg(long)]
+        purpose: ContextPurpose,
+        /// Maximum total estimated tokens across every included snippet.
+        /// Defaults to `codekb-context`'s documented default (12000).
+        #[arg(long)]
+        budget: Option<usize>,
+        #[command(flatten)]
+        args: QueryArgs,
+    },
 }
 
 /// Runs `codekb query <SUBCOMMAND>`.
@@ -179,9 +203,11 @@ pub enum QueryCommand {
 ///
 /// Returns [`CliError::NoActiveSnapshot`] if the repository has no active
 /// snapshot, [`CliError::Query`] if the underlying query fails (including
-/// `NotDerivable` from `codekb query explain`), and
+/// `NotDerivable` from `codekb query explain`),
 /// [`CliError::SymbolNotFound`] / [`CliError::AmbiguousSymbol`] if a
-/// name-based symbol argument does not resolve to exactly one symbol.
+/// name-based symbol argument does not resolve to exactly one symbol, and
+/// [`CliError::Context`] if `codekb query context`'s
+/// [`codekb_context::plan_bundle`] fails.
 pub fn run(command: QueryCommand) -> Result<(), CliError> {
     match command {
         QueryCommand::SearchSymbols { pattern, args } => run_search_symbols(&pattern, &args),
@@ -222,6 +248,12 @@ pub fn run(command: QueryCommand) -> Result<(), CliError> {
             affected,
             args,
         } => run_explain(&root, &affected, &args),
+        QueryCommand::Context {
+            symbol,
+            purpose,
+            budget,
+            args,
+        } => run_context(&symbol, purpose, budget, &args),
     }
 }
 
@@ -238,13 +270,29 @@ fn with_service<F>(args: &QueryArgs, body: F) -> Result<(), CliError>
 where
     F: FnOnce(&QueryService<'_>, QueryLimits) -> Result<(), CliError>,
 {
+    with_service_and_repo(args, |service, _repo, limits| body(service, limits))
+}
+
+/// Like [`with_service`], but also hands `body` the [`RepoRoot`] the
+/// service was opened against -- needed only by `codekb query context`,
+/// whose [`codekb_context::plan_bundle`] reads definition spans directly
+/// from the repository's store (see that function's docs).
+///
+/// # Errors
+///
+/// Returns [`CliError::NoActiveSnapshot`] if the repository has no active
+/// snapshot, or whatever error `body` returns.
+fn with_service_and_repo<F>(args: &QueryArgs, body: F) -> Result<(), CliError>
+where
+    F: FnOnce(&QueryService<'_>, &RepoRoot, QueryLimits) -> Result<(), CliError>,
+{
     let target = resolve_dir(args.dir.as_deref())?;
     let repo = RepoRoot::discover(&target)?;
     let store = Store::open(&repo.db_path())?;
     let snapshot = store.active_snapshot()?.ok_or(CliError::NoActiveSnapshot)?;
     let service = QueryService::open(&store, snapshot)?;
     let limits = limits_from(args);
-    body(&service, limits)
+    body(&service, &repo, limits)
 }
 
 /// Builds this invocation's [`QueryLimits`] from `args`' `--limit` and
@@ -392,5 +440,22 @@ fn run_explain(root: &str, affected: &str, args: &QueryArgs) -> Result<(), CliEr
         let affected_id = resolve_arg(service, &limits, affected)?;
         let response = service.explain_impact(root_id, affected_id)?;
         render::emit(&response, args.json, render::print_derivation)
+    })
+}
+
+fn run_context(
+    symbol: &str,
+    purpose: ContextPurpose,
+    budget: Option<usize>,
+    args: &QueryArgs,
+) -> Result<(), CliError> {
+    with_service_and_repo(args, |service, repo, limits| {
+        let norm_id = resolve_arg(service, &limits, symbol)?;
+        let mut request = BundleRequest::new(norm_id, purpose);
+        if let Some(budget) = budget {
+            request = request.with_budget_tokens(budget);
+        }
+        let bundle = plan_bundle(service, repo, &request)?;
+        render::emit_context_bundle(&bundle, args.json)
     })
 }
