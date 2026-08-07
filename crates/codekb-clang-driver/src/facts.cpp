@@ -322,6 +322,9 @@ uint64_t FactBuilder::add_evidence(std::optional<SourceSpan> source_span,
 
 void FactBuilder::add_relation(RelationKind kind, uint32_t subject, uint32_t object,
                                 uint64_t evidence) {
+  if (!emitted_relations_.emplace(static_cast<int>(kind), subject, object).second) {
+    return;
+  }
   batch_.relations.push_back(RelationFact{subject, kind, object, build_context_, evidence});
 }
 

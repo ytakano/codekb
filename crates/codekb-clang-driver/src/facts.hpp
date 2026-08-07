@@ -18,8 +18,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -436,6 +438,13 @@ private:
 
   uint32_t next_call_site_id_ = 0;
   uint64_t next_evidence_id_ = 0;
+
+  // Relation edges already emitted, keyed by (kind, subject, object).
+  // The store's relations table has exactly this primary key (per snapshot
+  // and build context), so emitting the same edge twice — e.g. two uses of
+  // the same member inside one function body — would be rejected at
+  // ingestion. First evidence wins; duplicates are dropped here.
+  std::set<std::tuple<int, uint32_t, uint32_t>> emitted_relations_;
 
   // Computes the wire `SourceSpan` for `range`, resolving each endpoint via
   // `resolve_loc` (either `SourceManager::getSpellingLoc` or
