@@ -1,0 +1,223 @@
+//! Repository root discovery and path-safety helpers.
+
+use std::path::{Component, Path, PathBuf};
+
+use crate::error::CoreError;
+
+/// Name of the directory that marks an initialized `codekb` repository.
+pub const CODEKB_DIR_NAME: &str = ".codekb";
+
+/// Name of the configuration file inside [`CODEKB_DIR_NAME`].
+pub const CONFIG_FILE_NAME: &str = "config.toml";
+
+/// Name of the snapshot database file inside [`CODEKB_DIR_NAME`].
+pub const DB_FILE_NAME: &str = "codekb.sqlite3";
+
+/// The root directory of an initialized `codekb` repository.
+///
+/// A `RepoRoot` is a validated (or, via [`RepoRoot::new_unchecked`],
+/// deliberately unvalidated) path to the directory that contains the
+/// repository's `.codekb/` state directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RepoRoot(PathBuf);
+
+impl RepoRoot {
+    /// Wrap `path` as a repository root without checking that a `.codekb/`
+    /// directory exists there.
+    ///
+    /// Intended for tests and for tools (such as `codekb init`) that are
+    /// about to create the `.codekb/` directory themselves. Prefer
+    /// [`RepoRoot::discover`] whenever the repository is expected to already
+    /// exist.
+    #[must_use]
+    pub fn new_unchecked(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+
+    /// Walk upward from `start`, returning the first ancestor (inclusive of
+    /// `start` itself) that contains a `.codekb/` directory.
+    ///
+    /// `start` is not otherwise canonicalized: callers that need a
+    /// filesystem-canonical result (for example to resolve symlinks) must
+    /// canonicalize `start` themselves before calling this function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::NotARepository`] if no ancestor of `start`
+    /// (including `start`) contains a `.codekb/` directory.
+    pub fn discover(start: &Path) -> Result<Self, CoreError> {
+        let mut current = start.to_path_buf();
+        loop {
+            if current.join(CODEKB_DIR_NAME).is_dir() {
+                return Ok(Self(current));
+            }
+            match current.parent() {
+                Some(parent) => current = parent.to_path_buf(),
+                None => {
+                    return Err(CoreError::NotARepository {
+                        path: start.to_path_buf(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// The repository root path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The repository's `.codekb/` state directory.
+    #[must_use]
+    pub fn codekb_dir(&self) -> PathBuf {
+        self.0.join(CODEKB_DIR_NAME)
+    }
+
+    /// The repository's `.codekb/config.toml` configuration file.
+    #[must_use]
+    pub fn config_path(&self) -> PathBuf {
+        self.codekb_dir().join(CONFIG_FILE_NAME)
+    }
+
+    /// The repository's `.codekb/codekb.sqlite3` snapshot database.
+    #[must_use]
+    pub fn db_path(&self) -> PathBuf {
+        self.codekb_dir().join(DB_FILE_NAME)
+    }
+
+    /// Returns `true` iff `candidate`, after lexical normalization, stays
+    /// under this repository root (also lexically normalized).
+    ///
+    /// Normalization here is purely lexical: `.` components are dropped and
+    /// `..` components are resolved against the preceding component without
+    /// touching the filesystem. This function does **not** resolve
+    /// symlinks; a candidate that lexically stays under the root can still
+    /// escape it via a symlink at I/O time. Callers that hand a path to the
+    /// filesystem must additionally canonicalize it (for example with
+    /// `fs::canonicalize`) and re-check containment against a canonicalized
+    /// root before using it.
+    ///
+    /// A `candidate` that is not absolute (or not rooted the same way as
+    /// this repository root) will not be reported as contained, since a
+    /// relative path cannot lexically start with an absolute root.
+    #[must_use]
+    pub fn contains(&self, candidate: &Path) -> bool {
+        let root = normalize_lexically(&self.0);
+        let candidate = normalize_lexically(candidate);
+        candidate.starts_with(&root)
+    }
+}
+
+/// Lexically resolve `.` and `..` components of `path` without touching the
+/// filesystem.
+///
+/// A `..` that would climb above a root or path prefix is dropped (mirroring
+/// how the OS treats `/..` as `/`); a `..` with nothing to cancel in a
+/// relative path is preserved.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::CurDir | Component::ParentDir) | None => {
+                    stack.push(component);
+                }
+            },
+            other => stack.push(other),
+        }
+    }
+    stack.into_iter().collect()
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test code"
+)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "codekb-core-repo-test-{tag}-{}",
+            std::process::id()
+        ));
+        if fs::remove_dir_all(&root).is_err() {
+            // first run: nothing to clean up
+        }
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn discover_finds_root_from_nested_dir() {
+        let root = temp_root("discover-found");
+        fs::create_dir_all(root.join(".codekb")).unwrap();
+        let nested = root.join("a").join("b").join("c");
+        fs::create_dir_all(&nested).unwrap();
+
+        let found = RepoRoot::discover(&nested).unwrap();
+        assert_eq!(found.path(), root);
+    }
+
+    #[test]
+    fn discover_errors_when_not_a_repository() {
+        let root = temp_root("discover-missing");
+        let nested = root.join("a").join("b");
+        fs::create_dir_all(&nested).unwrap();
+
+        // Nothing under `nested` (nor, in a normal test environment, any
+        // ancestor up to the filesystem root) has a `.codekb` directory.
+        assert!(matches!(
+            RepoRoot::discover(&nested),
+            Err(CoreError::NotARepository { .. })
+        ));
+    }
+
+    #[test]
+    fn accessors_compute_expected_paths() {
+        let root = temp_root("accessors");
+        let repo = RepoRoot::new_unchecked(root.clone());
+        assert_eq!(repo.path(), root);
+        assert_eq!(repo.codekb_dir(), root.join(".codekb"));
+        assert_eq!(repo.config_path(), root.join(".codekb").join("config.toml"));
+        assert_eq!(repo.db_path(), root.join(".codekb").join("codekb.sqlite3"));
+    }
+
+    #[test]
+    fn contains_sub_path_is_true() {
+        let root = temp_root("contains-sub");
+        let repo = RepoRoot::new_unchecked(root.clone());
+        assert!(repo.contains(&root.join("sub").join("file")));
+    }
+
+    #[test]
+    fn contains_parent_escape_is_false() {
+        let root = temp_root("contains-escape");
+        let repo = RepoRoot::new_unchecked(root.clone());
+        assert!(!repo.contains(&root.join("..").join("evil")));
+    }
+
+    #[test]
+    fn contains_unrelated_absolute_path_is_false() {
+        let root = temp_root("contains-unrelated");
+        let repo = RepoRoot::new_unchecked(root);
+        assert!(!repo.contains(Path::new("/definitely/not/the/repo")));
+    }
+
+    #[test]
+    fn contains_internal_dotdot_that_stays_inside_is_true() {
+        let root = temp_root("contains-internal-dotdot");
+        let repo = RepoRoot::new_unchecked(root.clone());
+        assert!(repo.contains(&root.join("a").join("..").join("b")));
+    }
+}
