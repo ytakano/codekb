@@ -44,9 +44,11 @@ Completed:
 * Cargo workspace scaffolding per section 6: all 20 Rust member crates exist as stubs, workspace-level hardening lints are enforced, release builds keep overflow checks, and build, test, clippy `-D warnings`, and rustfmt all pass.
 * Phase 0 (partial): docs/semantic-model.md written — normative definitions of build-context identity, default context selection, Resolution/completeness/modality, symbol kinds, stable keys, every core relation's direction and contract, dispatch-kind resolution contracts, query completeness metadata, evidence and authority precedence, MVP supported/unsupported constructs, and fixture obligations.
 
+* Phase 0 (partial): codekb-fixtures harness implemented — discovers fixture projects under fixtures/{cxx,rust}/<feature>/, parses expected/facts.toml (schema v1: symbols, relations, calls with declared target/receiver/completeness/targets, unresolved sites with reasons), validates schema version and language placement, deterministic ordering, unit-tested. Expected files are feature assertions, not exhaustive dumps.
+
 Next up (in order):
 
-1. Phase 0 (remainder): fixture matrix under fixtures/ with expected semantic-fact files.
+1. Phase 0 (remainder): fixture projects under fixtures/ with expected/facts.toml for every feature in the Phase 0 matrices, plus harness tests asserting matrix completeness.
 2. Phase 1: codekb-schema types, codekb-core, codekb-store snapshot lifecycle.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.

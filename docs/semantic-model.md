@@ -415,8 +415,11 @@ resolution.
 ## 10. Fixture obligations
 
 Every feature listed in plan Phase 0's fixture matrices has a fixture project under
-`fixtures/{cxx,rust}/<feature>/` with an `expected/facts.yaml` capturing the
+`fixtures/{cxx,rust}/<feature>/` with an `expected/facts.toml` capturing the
 expected symbols, relations, resolutions, completeness values, and unresolved
-reasons. Every `ResolutionFailure` variant and every `CandidateCompleteness` variant
-appears in at least one expected file. Fixture projects are standalone builds,
-excluded from the workspace.
+reasons. Expected files are **assertions about the feature under test**, not
+exhaustive fact dumps: they list the facts an extractor must produce for the
+fixture to pass, and extra facts are not failures. The file format is defined and
+parsed by the `codekb-fixtures` crate. Every `ResolutionFailure` variant and every
+`CandidateCompleteness` variant appears in at least one expected file. Fixture
+projects are standalone builds, excluded from the workspace.
