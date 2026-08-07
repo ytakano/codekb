@@ -227,6 +227,36 @@ impl Store {
         sql_to_file_id(next_id)
     }
 
+    /// Look up the content hash recorded for `path` in `snapshot`'s
+    /// discovery-time `files` table (populated by [`Store::record_file`]),
+    /// if any.
+    ///
+    /// Distinct from [`Store::files`] (lists every recorded `(id, path)`
+    /// pair but not its hash): Phase 11 incremental updates
+    /// (`plan/codekb.md` Phase 11) compare a shard's previously recorded
+    /// hash for a path against a fresh read of that same path, one path at
+    /// a time, which this targets directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn file_hash(
+        &self,
+        snapshot: SnapshotId,
+        path: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let hash: Option<String> = guard
+            .query_row(
+                "SELECT content_hash FROM files WHERE snapshot_id = ?1 AND path = ?2",
+                params![snapshot_sql, path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(hash)
+    }
+
     /// Record the outcome of one extractor invocation within `snapshot`.
     ///
     /// # Errors

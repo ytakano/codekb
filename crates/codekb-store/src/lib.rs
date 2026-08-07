@@ -30,7 +30,13 @@
 //!   [`Store::norm_id_of`], [`Store::session_symbols_of`],
 //!   [`Store::all_norm_symbol_map`], [`Store::norm_files`]; see the `norm`
 //!   module docs) -- the SQL side of `codekb-normalize`'s
-//!   `normalize_snapshot`.
+//!   `normalize_snapshot`;
+//! * Phase 11 shard-level fact reconstruction
+//!   ([`Store::shard_batch`]/[`retag_context`]; see the `reuse` module docs)
+//!   -- used by `codekb-cli`'s incremental update path to copy an unchanged
+//!   shard's facts into a new snapshot instead of re-extracting it, and
+//!   [`Store::file_hash`], the discovery-time file-hash lookup that
+//!   invalidation decisions compare a fresh read against.
 
 mod contexts;
 mod error;
@@ -38,6 +44,7 @@ mod facts;
 mod migrations;
 mod norm;
 mod offsets;
+mod reuse;
 mod store;
 
 #[cfg(test)]
@@ -48,4 +55,5 @@ pub use error::StoreError;
 pub use facts::{FactCounts, IngestStats};
 pub use norm::NormSymbol;
 pub use offsets::{FactOffsets, offset_batch};
+pub use reuse::retag_context;
 pub use store::{SnapshotMeta, Store};

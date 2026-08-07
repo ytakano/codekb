@@ -342,6 +342,26 @@ fn record_file_dedups_by_path_and_rejects_hash_conflicts() {
 }
 
 #[test]
+fn file_hash_looks_up_recorded_content_hash_by_path() {
+    let (store, _path) = open_store("file-hash");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .record_file(snapshot, "src/lib.rs", "hash-1")
+        .expect("record file");
+
+    assert_eq!(
+        store.file_hash(snapshot, "src/lib.rs").expect("file_hash"),
+        Some("hash-1".to_owned())
+    );
+    assert_eq!(
+        store
+            .file_hash(snapshot, "src/missing.rs")
+            .expect("file_hash missing"),
+        None
+    );
+}
+
+#[test]
 fn mutation_on_ready_snapshot_is_rejected() {
     let (store, _path) = open_store("mutation-frozen");
     let snapshot = make_ready(&store);

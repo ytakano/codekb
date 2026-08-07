@@ -6,11 +6,25 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use codekb_core::{Config, RepoRoot};
-use codekb_schema::{BuildContextId, Language};
+use codekb_schema::{BuildContextId, Language, SnapshotId};
 use codekb_store::{ExtractorRunStatus, Store};
 
 use super::resolve_dir;
+use super::update::hash_repo_relative_file;
 use crate::error::CliError;
+
+/// Above which [`print_stale_contexts`] skips its per-file hash check
+/// entirely (`plan/codekb.md` Phase 11: "hash check bounded"). A snapshot
+/// recording more files than this would make `codekb status --semantic`
+/// re-hash a large fraction of the repository on every invocation, turning
+/// a status query into an extraction-sized amount of I/O; skipping with an
+/// explicit note keeps that cost bounded and visible rather than silently
+/// slow.
+const MAX_FILES_FOR_STALE_CHECK: usize = 10_000;
+
+/// Above which [`print_stale_contexts`] stops naming individual stale
+/// contexts (`plan/codekb.md` Phase 11: "up to 5 named contexts").
+const MAX_NAMED_STALE_CONTEXTS: usize = 5;
 
 /// Runs `codekb status --dir <dir> [--semantic]`.
 ///
@@ -73,6 +87,9 @@ pub fn run(dir: Option<&Path>, semantic: bool) -> Result<(), CliError> {
 
     if semantic {
         print_semantic_coverage(&coverage);
+        if let Some(active) = store.active_snapshot()? {
+            print_stale_contexts(&store, &repo, active)?;
+        }
     }
 
     println!("Snapshots:");
@@ -91,6 +108,107 @@ struct Coverage {
     discovered: usize,
     indexed: BTreeSet<BuildContextId>,
     failed: BTreeSet<BuildContextId>,
+}
+
+/// The result of [`compute_stale_contexts`]: either the check ran (naming
+/// every stale build context it found), or it was skipped because
+/// `snapshot` records more files than [`MAX_FILES_FOR_STALE_CHECK`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StaleReport {
+    /// The check ran; every `(context, language)` found stale, in
+    /// [`codekb_store::Store::build_contexts`] order.
+    Checked(Vec<(BuildContextId, Language)>),
+    /// The check did not run: `snapshot` records more than
+    /// [`MAX_FILES_FOR_STALE_CHECK`] files.
+    Skipped {
+        /// How many files `snapshot` records (for the printed note).
+        total_files: usize,
+    },
+}
+
+/// Computes which of `snapshot`'s build contexts are stale (`plan/codekb.md`
+/// Phase 11: "`codekb status --semantic` reports stale contexts").
+///
+/// A build context is stale iff any file its own shard referenced
+/// ([`codekb_store::Store::shard_batch`]) either was never recorded with a
+/// content hash, is missing on disk now, or hashes differently now than the
+/// hash recorded for it in `snapshot`. Bounded per
+/// [`MAX_FILES_FOR_STALE_CHECK`]: a snapshot recording more files than that
+/// returns [`StaleReport::Skipped`] rather than re-hashing an unbounded
+/// fraction of the repository on every `status` call.
+///
+/// Split out from [`print_stale_contexts`] (pure computation, no I/O other
+/// than the store/filesystem reads the check itself requires) so it is
+/// unit-testable without capturing `println!` output.
+///
+/// # Errors
+///
+/// Propagates any [`CliError`] the underlying store reads can produce.
+pub(crate) fn compute_stale_contexts(
+    store: &Store,
+    repo: &RepoRoot,
+    snapshot: SnapshotId,
+) -> Result<StaleReport, CliError> {
+    let total_files = store.files(snapshot)?.len();
+    if total_files > MAX_FILES_FOR_STALE_CHECK {
+        return Ok(StaleReport::Skipped { total_files });
+    }
+
+    let mut stale = Vec::new();
+    for (context, language, _identity_hash) in store.build_contexts(snapshot)? {
+        let shard = store.shard_batch(snapshot, context)?;
+        let mut is_stale = false;
+        for file in &shard.files {
+            let current = hash_repo_relative_file(repo, &file.relative_path);
+            let unchanged = match (store.file_hash(snapshot, &file.relative_path)?, current) {
+                (Some(recorded), Some(current)) => recorded == current,
+                (None, _) | (_, None) => false,
+            };
+            if !unchanged {
+                is_stale = true;
+                break;
+            }
+        }
+        if is_stale {
+            stale.push((context, language));
+        }
+    }
+    Ok(StaleReport::Checked(stale))
+}
+
+/// Prints the `--semantic` stale-contexts line, from [`compute_stale_contexts`].
+fn print_stale_contexts(
+    store: &Store,
+    repo: &RepoRoot,
+    snapshot: SnapshotId,
+) -> Result<(), CliError> {
+    match compute_stale_contexts(store, repo, snapshot)? {
+        StaleReport::Skipped { total_files } => println!(
+            "Stale contexts: skipped ({total_files} files recorded exceeds the \
+             {MAX_FILES_FOR_STALE_CHECK}-file bound)"
+        ),
+        StaleReport::Checked(stale) => {
+            println!("Stale contexts: {}", stale.len());
+            for (context, language) in stale.iter().take(MAX_NAMED_STALE_CONTEXTS) {
+                println!(
+                    "  build_context {} ({})",
+                    context.0,
+                    match language {
+                        Language::Cxx => "cxx",
+                        Language::Rust => "rust",
+                    }
+                );
+            }
+            if stale.len() > MAX_NAMED_STALE_CONTEXTS {
+                let more = stale
+                    .len()
+                    .checked_sub(MAX_NAMED_STALE_CONTEXTS)
+                    .ok_or(CliError::CountOverflow)?;
+                println!("  ... and {more} more");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Prints the `--semantic` coverage section.
@@ -165,7 +283,8 @@ mod tests {
         let repo = temp_repo("with-update");
         let config = Config::load(&repo.config_path()).unwrap();
         let store = Store::open(&repo.db_path()).unwrap();
-        let summary = super::super::update::run_update(&repo, &config, &store, None, None).unwrap();
+        let summary =
+            super::super::update::run_update(&repo, &config, &store, None, None, false).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
 
         run(Some(repo.path()), true).unwrap();

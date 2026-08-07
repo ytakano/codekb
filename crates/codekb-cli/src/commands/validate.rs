@@ -136,7 +136,8 @@ mod tests {
         let repo = temp_repo("valid-snapshot");
         let config = Config::load(&repo.config_path()).unwrap();
         let store = Store::open(&repo.db_path()).unwrap();
-        let summary = super::super::update::run_update(&repo, &config, &store, None, None).unwrap();
+        let summary =
+            super::super::update::run_update(&repo, &config, &store, None, None, false).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
 
         let code = run(Some(repo.path()), false).unwrap();

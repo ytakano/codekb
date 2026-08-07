@@ -35,10 +35,21 @@ enum Command {
         dir: Option<PathBuf>,
     },
     /// Discover build contexts, extract facts, and activate a new snapshot.
+    ///
+    /// Incremental (plan/codekb.md Phase 11) is the default whenever a
+    /// previous active snapshot exists: a build context whose identity is
+    /// unchanged, whose last extraction succeeded, and whose referenced
+    /// files still hash the same on disk reuses its previous facts instead
+    /// of re-running the extractor. `--full` forces every discovered
+    /// context to be extracted fresh, regardless.
     Update {
         /// Repository root to update. Defaults to the current directory.
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Force re-extraction of every discovered build context, ignoring
+        /// any previous active snapshot's shards.
+        #[arg(long)]
+        full: bool,
     },
     /// Report the repository's active snapshot and build-context coverage.
     Status {
@@ -93,7 +104,7 @@ fn main() -> ExitCode {
 
     match cli.command {
         Command::Init { dir } => finish(commands::init::run(dir.as_deref())),
-        Command::Update { dir } => finish(commands::update::run(dir.as_deref())),
+        Command::Update { dir, full } => finish(commands::update::run(dir.as_deref(), full)),
         Command::Status { dir, semantic } => {
             finish(commands::status::run(dir.as_deref(), semantic))
         }

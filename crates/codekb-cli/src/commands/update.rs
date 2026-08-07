@@ -7,6 +7,7 @@
 //! toolchain invocation (beyond what the test itself chooses to enable).
 //! [`run`] is the CLI-facing wrapper that discovers all three from `--dir`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,12 +17,14 @@ use codekb_core::{Config, RepoRoot};
 use codekb_extract_cxx::DriverConfig;
 use codekb_extract_rust::{RaWorkerConfig, RustTarget};
 use codekb_schema::{
-    BuildContextId, DiagnosticSeverity, ExtractorDiagnostic, FileId, Language, SnapshotId,
-    SnapshotState,
+    BuildContextId, DiagnosticSeverity, ExtractorDiagnostic, FactBatch, FileId, Language,
+    SnapshotId, SnapshotState,
 };
 use codekb_scip::{FileResolver, ScipImportAbort};
 use codekb_store::{ExtractorRunStatus, FactOffsets, Store};
 use sha2::{Digest, Sha256};
+
+mod incremental;
 
 /// Wall-clock budget given to one `codekb-clang-driver` invocation during
 /// `codekb update` (plan/codekb.md Phase 3/6: "run it per context with a
@@ -137,16 +140,49 @@ pub struct UpdateSummary {
     pub validation_candidate_set: usize,
     /// Number of call sites with `Resolution::Unresolved(_)`.
     pub validation_unresolved: usize,
+    /// Number of build-context shards (plan/codekb.md Phase 11: one C++
+    /// translation unit or one Rust crate instance) whose facts were reused
+    /// verbatim from the previous active snapshot instead of being
+    /// re-extracted.
+    pub shards_reused: usize,
+    /// Number of build-context shards that were extracted fresh -- either
+    /// because no reusable previous shard existed, or because `--full` was
+    /// requested.
+    pub shards_extracted: usize,
+    /// Why each extracted shard could not reuse a previous one, keyed by its
+    /// new-snapshot [`BuildContextId::0`]. Empty entries mean every
+    /// discovered shard was reused (or this is the first update, or `--full`
+    /// forced everything, in which case every shard has an entry).
+    pub invalidation_reasons: BTreeMap<u32, String>,
+    /// Number of extractor session-local files (`FactBatch::files`, per
+    /// shard) that could not be hashed and recorded against the snapshot's
+    /// discovery-time file table -- a path that lexically escapes the
+    /// repository root, or that could not be read (including a Clang
+    /// scratch-buffer name like `<built-in>` with no backing file). Not
+    /// fatal: see [`record_shard_files`]'s doc comment. A file counted here
+    /// can never be verified unchanged on a later incremental update, so the
+    /// shard that referenced it is always re-extracted.
+    pub touched_files_unreadable: usize,
 }
 
-/// Runs `codekb update --dir <dir>`.
+/// Maximum number of invalidated-shard reasons [`run`] prints, per
+/// `codekb update`'s summary (plan/codekb.md Phase 11: the invalidation
+/// printout is capped so a repository with thousands of always-reextracted
+/// shards does not flood the terminal).
+const MAX_INVALIDATION_LINES: usize = 10;
+
+/// Runs `codekb update --dir <dir> [--full]`.
+///
+/// `full` forces every discovered build context to be extracted fresh; see
+/// [`run_update`]'s doc comment for the incremental decision it makes by
+/// default.
 ///
 /// # Errors
 ///
 /// Returns [`CliError`] if repository discovery, configuration loading,
 /// opening the snapshot database, or the update transaction itself
 /// ([`run_update`]) fails.
-pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
+pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
     let target = resolve_dir(dir)?;
     let repo = RepoRoot::discover(&target)?;
     let config = Config::load(&repo.config_path())?;
@@ -160,6 +196,7 @@ pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
         &store,
         cxx_driver.as_ref(),
         ra_worker.as_ref(),
+        full,
     )?;
 
     println!("Snapshot {} activated", summary.snapshot.0);
@@ -167,7 +204,33 @@ pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
     println!("  Rust build contexts interned: {}", summary.rust_contexts);
     println!("  Files recorded: {}", summary.files_recorded);
     println!("  Missing files: {}", summary.missing_files);
+    println!(
+        "  Touched files unreadable: {}",
+        summary.touched_files_unreadable
+    );
     println!("  Garbage-collected snapshots: {}", summary.gc_removed);
+    println!(
+        "  Shards reused: {} extracted: {}",
+        summary.shards_reused, summary.shards_extracted
+    );
+    if !summary.invalidation_reasons.is_empty() {
+        println!("  Invalidated shards:");
+        for (context_id, reason) in summary
+            .invalidation_reasons
+            .iter()
+            .take(MAX_INVALIDATION_LINES)
+        {
+            println!("    build_context {context_id}: {reason}");
+        }
+        if summary.invalidation_reasons.len() > MAX_INVALIDATION_LINES {
+            let more = summary
+                .invalidation_reasons
+                .len()
+                .checked_sub(MAX_INVALIDATION_LINES)
+                .ok_or(CliError::CountOverflow)?;
+            println!("    ... and {more} more");
+        }
+    }
     if summary.rust_skipped_no_manifest {
         println!("  Rust discovery skipped: no Cargo.toml under rust.workspace_root");
     }
@@ -257,6 +320,19 @@ fn locate_ra_worker(repo: &RepoRoot, config: &Config) -> Option<RaWorkerConfig> 
 /// the snapshot through `Extracting -> Normalizing -> Validating -> Ready`
 /// and activates it.
 ///
+/// # Incremental extraction (plan/codekb.md Phase 11)
+///
+/// Unless `full` is `true`, each discovered build context is checked
+/// against the store's *current* active snapshot (read once, before this
+/// snapshot activates, via [`Store::active_snapshot`]) for reuse: if a
+/// context with the same identity hash existed there, its last extraction
+/// succeeded, and every file its facts referenced still hashes the same on
+/// disk, its facts are copied into this snapshot instead of re-running the
+/// extractor (see the `incremental` submodule). `full = true` forces every
+/// context to be extracted fresh regardless -- `codekb update --full`, and
+/// the path the plan's Phase 6 full-vs-incremental equivalence gate needs
+/// alongside the default incremental path.
+///
 /// # Failure semantics
 ///
 /// If any step after [`Store::create_snapshot`] fails, the new snapshot is
@@ -304,11 +380,12 @@ pub fn run_update(
     store: &Store,
     cxx_driver: Option<&DriverConfig>,
     ra_worker: Option<&RaWorkerConfig>,
+    full: bool,
 ) -> Result<UpdateSummary, CliError> {
     let snapshot =
         store.create_snapshot(codekb_schema::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"))?;
 
-    match extract_into_snapshot(repo, config, store, snapshot, cxx_driver, ra_worker) {
+    match extract_into_snapshot(repo, config, store, snapshot, cxx_driver, ra_worker, full) {
         Ok(mut summary) => {
             let removed = store.collect_garbage()?;
             summary.gc_removed = removed.len();
@@ -351,8 +428,16 @@ fn extract_into_snapshot(
     snapshot: SnapshotId,
     cxx_driver: Option<&DriverConfig>,
     ra_worker: Option<&RaWorkerConfig>,
+    full: bool,
 ) -> Result<UpdateSummary, CliError> {
     store.advance_snapshot(snapshot, SnapshotState::Extracting)?;
+
+    // The previous active snapshot, read once, up front: nothing before
+    // this new snapshot's own (successful) activation demotes it, so this
+    // stays a stable reuse baseline for every shard decision made below
+    // (plan/codekb.md Phase 11 acceptance criterion: "previous active
+    // snapshots remain available until activation succeeds").
+    let prev_snapshot = store.active_snapshot()?;
 
     let mut summary = UpdateSummary {
         snapshot,
@@ -381,6 +466,10 @@ fn extract_into_snapshot(
         validation_exact: 0,
         validation_candidate_set: 0,
         validation_unresolved: 0,
+        shards_reused: 0,
+        shards_extracted: 0,
+        invalidation_reasons: BTreeMap::new(),
+        touched_files_unreadable: 0,
     };
 
     // One running set of per-family id offsets, shared across every batch
@@ -391,6 +480,11 @@ fn extract_into_snapshot(
     // call below goes through `offsets.shift` first.
     let mut offsets = FactOffsets::default();
 
+    // The running tally of shard-level reuse/extraction decisions,
+    // accumulated across both languages (plan/codekb.md Phase 11); folded
+    // into `summary` once extraction finishes below.
+    let mut plan = incremental::ShardPlan::default();
+
     if let Some(compile_commands) = &config.cxx.compile_commands {
         extract_cxx(
             repo,
@@ -400,6 +494,9 @@ fn extract_into_snapshot(
             cxx_driver,
             &mut offsets,
             &mut summary,
+            prev_snapshot,
+            full,
+            &mut plan,
         )?;
     }
     if config.rust.enabled {
@@ -411,9 +508,16 @@ fn extract_into_snapshot(
             ra_worker,
             &mut offsets,
             &mut summary,
+            prev_snapshot,
+            full,
+            &mut plan,
         )?;
     }
     extract_scip(repo, config, store, snapshot, &mut offsets, &mut summary)?;
+
+    summary.shards_reused = plan.reused.len();
+    summary.shards_extracted = plan.extracted.len();
+    summary.invalidation_reasons = plan.invalidation_reasons;
 
     // Phase 5 normalization: build the snapshot-wide symbol identity
     // overlay (stable-key grouping, authority precedence, file-table
@@ -492,9 +596,11 @@ fn summarize_violation_rules(violations: &[codekb_validate::Violation]) -> Strin
 }
 
 /// Loads `compile_commands` (resolved against `repo`), interns each
-/// resulting C++ build context, records its main file's content hash, and
-/// -- when `cxx_driver` is `Some` -- runs `codekb-clang-driver` against it
-/// and ingests the resulting facts.
+/// resulting C++ build context, and either reuses that context's shard from
+/// `prev_snapshot` (plan/codekb.md Phase 11; see [`incremental::decide_shard`])
+/// or records its main file's content hash and -- when `cxx_driver` is
+/// `Some` -- runs `codekb-clang-driver` against it and ingests the
+/// resulting facts.
 ///
 /// A driver-level error ([`codekb_extract_cxx::ExtractCxxError`]: the
 /// driver could not be spawned, its output violated the wire protocol, or
@@ -508,6 +614,12 @@ fn summarize_violation_rules(violations: &[codekb_validate::Violation]) -> Strin
 /// the next context, so one bad translation unit does not take down an
 /// otherwise-successful update (`plan/codekb.md` Phase 3: "Preserve
 /// diagnostics from failed translation units").
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan) through \
+              the existing per-context extraction loop; splitting further would need its \
+              own bundling struct for no real gain over the existing IngestSink pattern"
+)]
 fn extract_cxx(
     repo: &RepoRoot,
     compile_commands: &Path,
@@ -516,6 +628,9 @@ fn extract_cxx(
     cxx_driver: Option<&DriverConfig>,
     offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
+    prev_snapshot: Option<SnapshotId>,
+    full: bool,
+    plan: &mut incremental::ShardPlan,
 ) -> Result<(), CliError> {
     let resolved = resolve_repo_relative(repo, compile_commands, "cxx.compile_commands")?;
     let contexts = codekb_build_cxx::load_compilation_database(&resolved)?;
@@ -530,21 +645,61 @@ fn extract_cxx(
         let build_context =
             store.intern_build_context(snapshot, Language::Cxx, &identity_hash, &payload)?;
         increment(&mut summary.cxx_contexts)?;
-        record_main_file(repo, &context.main_file, store, snapshot, summary)?;
 
-        if let Some(driver) = cxx_driver {
-            extract_cxx_shard(
-                driver,
-                &resolved,
-                &context.main_file,
-                build_context,
-                &mut IngestSink {
-                    store,
-                    snapshot,
-                    offsets,
-                    summary,
-                },
-            )?;
+        match incremental::decide_shard(
+            store,
+            repo,
+            prev_snapshot,
+            Language::Cxx,
+            &identity_hash,
+            full,
+        )? {
+            incremental::ShardDecision::Reuse {
+                prev_snapshot,
+                prev_context,
+                extractor_version,
+                protocol_version,
+            } => {
+                let facts = incremental::reuse_shard(
+                    prev_snapshot,
+                    prev_context,
+                    build_context,
+                    &extractor_version,
+                    protocol_version,
+                    &mut IngestSink {
+                        store,
+                        snapshot,
+                        offsets,
+                        summary,
+                    },
+                )?;
+                summary.cxx_facts = summary
+                    .cxx_facts
+                    .checked_add(facts)
+                    .ok_or(CliError::CountOverflow)?;
+                plan.reused.push(build_context);
+            }
+            incremental::ShardDecision::Extract { reason } => {
+                plan.extracted.push(build_context);
+                plan.invalidation_reasons.insert(build_context.0, reason);
+                record_main_file(repo, &context.main_file, store, snapshot, summary)?;
+
+                if let Some(driver) = cxx_driver {
+                    extract_cxx_shard(
+                        repo,
+                        driver,
+                        &resolved,
+                        &context.main_file,
+                        build_context,
+                        &mut IngestSink {
+                            store,
+                            snapshot,
+                            offsets,
+                            summary,
+                        },
+                    )?;
+                }
+            }
         }
     }
     Ok(())
@@ -567,10 +722,12 @@ struct IngestSink<'a> {
 /// Runs `codekb-clang-driver` for `main_file` (part of the `build_context`
 /// interned from `compile_commands`), ingests every fact batch it streams
 /// back (after shifting its ids past `sink.offsets`, so it cannot collide
-/// with a batch already ingested into `sink.snapshot`), and records the
-/// run's outcome. See [`extract_cxx`]'s doc comment for the
+/// with a batch already ingested into `sink.snapshot`), records every file
+/// the batch's extractor session referenced ([`record_shard_files`]), and
+/// records the run's outcome. See [`extract_cxx`]'s doc comment for the
 /// driver-error-vs-failed-shard distinction.
 fn extract_cxx_shard(
+    repo: &RepoRoot,
     driver: &DriverConfig,
     compile_commands: &Path,
     main_file: &Path,
@@ -593,6 +750,7 @@ fn extract_cxx_shard(
             .cxx_facts
             .checked_add(batch_facts)
             .ok_or(CliError::CountOverflow)?;
+        record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
     }
 
     let status = if extraction.summary.failed {
@@ -662,6 +820,11 @@ fn summarize_error_diagnostics(
 /// the next context, so one bad crate instance does not take down an
 /// otherwise-successful update (mirrors [`extract_cxx`]'s treatment of a
 /// failed translation unit).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan) through \
+              the existing per-context extraction loop; mirrors extract_cxx"
+)]
 fn extract_rust(
     repo: &RepoRoot,
     config: &Config,
@@ -670,6 +833,9 @@ fn extract_rust(
     ra_worker: Option<&RaWorkerConfig>,
     offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
+    prev_snapshot: Option<SnapshotId>,
+    full: bool,
+    plan: &mut incremental::ShardPlan,
 ) -> Result<(), CliError> {
     let workspace_root =
         resolve_repo_relative(repo, &config.rust.workspace_root, "rust.workspace_root")?;
@@ -694,21 +860,61 @@ fn extract_rust(
         let build_context =
             store.intern_build_context(snapshot, Language::Rust, &identity_hash, &payload)?;
         increment(&mut summary.rust_contexts)?;
-        record_main_file(repo, &context.crate_root, store, snapshot, summary)?;
 
-        if let Some(worker) = ra_worker {
-            extract_rust_shard(
-                worker,
-                &workspace_root,
-                build_context,
-                context,
-                &mut IngestSink {
-                    store,
-                    snapshot,
-                    offsets,
-                    summary,
-                },
-            )?;
+        match incremental::decide_shard(
+            store,
+            repo,
+            prev_snapshot,
+            Language::Rust,
+            &identity_hash,
+            full,
+        )? {
+            incremental::ShardDecision::Reuse {
+                prev_snapshot,
+                prev_context,
+                extractor_version,
+                protocol_version,
+            } => {
+                let facts = incremental::reuse_shard(
+                    prev_snapshot,
+                    prev_context,
+                    build_context,
+                    &extractor_version,
+                    protocol_version,
+                    &mut IngestSink {
+                        store,
+                        snapshot,
+                        offsets,
+                        summary,
+                    },
+                )?;
+                summary.rust_facts = summary
+                    .rust_facts
+                    .checked_add(facts)
+                    .ok_or(CliError::CountOverflow)?;
+                plan.reused.push(build_context);
+            }
+            incremental::ShardDecision::Extract { reason } => {
+                plan.extracted.push(build_context);
+                plan.invalidation_reasons.insert(build_context.0, reason);
+                record_main_file(repo, &context.crate_root, store, snapshot, summary)?;
+
+                if let Some(worker) = ra_worker {
+                    extract_rust_shard(
+                        repo,
+                        worker,
+                        &workspace_root,
+                        build_context,
+                        context,
+                        &mut IngestSink {
+                            store,
+                            snapshot,
+                            offsets,
+                            summary,
+                        },
+                    )?;
+                }
+            }
         }
     }
     Ok(())
@@ -717,9 +923,12 @@ fn extract_rust(
 /// Runs `codekb-ra-worker` for `context` (interned as `build_context`),
 /// ingests every fact batch it streams back (after shifting its ids past
 /// `sink.offsets`, so it cannot collide with a batch already ingested into
-/// `sink.snapshot`), and records the run's outcome. See [`extract_rust`]'s
-/// doc comment for the worker-error-vs-failed-shard distinction.
+/// `sink.snapshot`), records every file the batch's extractor session
+/// referenced ([`record_shard_files`]), and records the run's outcome. See
+/// [`extract_rust`]'s doc comment for the worker-error-vs-failed-shard
+/// distinction.
 fn extract_rust_shard(
+    repo: &RepoRoot,
     worker: &RaWorkerConfig,
     workspace_root: &Path,
     build_context: BuildContextId,
@@ -748,6 +957,7 @@ fn extract_rust_shard(
             .rust_facts
             .checked_add(batch_facts)
             .ok_or(CliError::CountOverflow)?;
+        record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
     }
 
     let status = if extraction.summary.failed {
@@ -936,6 +1146,66 @@ fn record_main_file(
     }
 }
 
+/// Reads and SHA-256-hashes the file at `repo`-root-relative `relative_path`
+/// (`repo.path().join(relative_path)`), returning `None` if the resolved
+/// path lexically escapes `repo` or cannot be read.
+///
+/// Shared by [`record_shard_files`] (hashing to *record* a fresh value) and
+/// [`incremental::decide_shard`] (hashing to *compare against* a previously
+/// recorded value): both need exactly this tolerant, no-error-propagated
+/// read, for the same reason -- see [`record_shard_files`]'s doc comment.
+pub(super) fn hash_repo_relative_file(repo: &RepoRoot, relative_path: &str) -> Option<String> {
+    let absolute = repo.path().join(relative_path);
+    if !repo.contains(&absolute) {
+        return None;
+    }
+    fs::read(&absolute)
+        .ok()
+        .map(|bytes| hex::encode(Sha256::digest(&bytes)))
+}
+
+/// Hashes and records every file `batch`'s extractor session referenced
+/// (`batch.files`) into `snapshot`'s discovery-time file table, in addition
+/// to the shard's own main file [`record_main_file`] already recorded
+/// before extraction ran.
+///
+/// This is what Phase 11 incremental updates key invalidation on
+/// (`plan/codekb.md` Phase 11): [`incremental::decide_shard`] compares a
+/// shard's recorded file hashes against a fresh read of the same paths to
+/// decide whether the shard can be reused on the next update. A file this
+/// loop cannot read -- a path that lexically escapes the repository root,
+/// or a genuinely unreadable one, including a Clang scratch-buffer name
+/// like `<built-in>` that has no backing file at all -- is skipped and
+/// counted in [`UpdateSummary::touched_files_unreadable`] rather than
+/// failing the update: it simply can never be verified unchanged on a later
+/// update, so the shard that referenced it is always re-extracted (a
+/// conservative, safe default, not a correctness gap).
+///
+/// A file this loop *can* read but whose hash conflicts with an
+/// already-recorded hash for the same path is a genuine error
+/// ([`codekb_store::StoreError::FileHashMismatch`], propagated through
+/// [`CliError::Store`]): every file in one `codekb update` snapshot must
+/// have exactly one content hash, so a path whose content changed
+/// mid-update must be surfaced, not silently ignored.
+fn record_shard_files(
+    repo: &RepoRoot,
+    batch: &FactBatch,
+    store: &Store,
+    snapshot: SnapshotId,
+    summary: &mut UpdateSummary,
+) -> Result<(), CliError> {
+    for file in &batch.files {
+        match hash_repo_relative_file(repo, &file.relative_path) {
+            Some(content_hash) => {
+                store.record_file(snapshot, &file.relative_path, &content_hash)?;
+                increment(&mut summary.files_recorded)?;
+            }
+            None => increment(&mut summary.touched_files_unreadable)?,
+        }
+    }
+    Ok(())
+}
+
 /// Resolves `relative` (a configuration path, expected to be relative to
 /// `repo`) against `repo`'s root, rejecting the result if it lexically
 /// escapes the root.
@@ -980,10 +1250,14 @@ fn increment(counter: &mut usize) -> Result<(), CliError> {
     reason = "test code"
 )]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use codekb_core::{
         CONFIG_VERSION, CxxSection, RepositorySection, RustSection, ScipSection, init_repository,
     };
-    use codekb_schema::SnapshotState;
+    use codekb_schema::{
+        DispatchKind, RelationKind, Resolution, SnapshotState, StableSymbolKey, SymbolId,
+    };
     use serde_json::json;
 
     use super::*;
@@ -1089,7 +1363,7 @@ mod tests {
         let config = config_with_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
 
         assert_eq!(summary.cxx_contexts, 1);
         assert_eq!(summary.rust_contexts, 0);
@@ -1123,7 +1397,7 @@ mod tests {
         assert!(config.rust.enabled);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
 
         assert!(summary.rust_skipped_no_manifest);
         assert_eq!(summary.rust_contexts, 0);
@@ -1136,14 +1410,14 @@ mod tests {
         let good_config = config_with_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &good_config, &store, None, None).unwrap();
+        let first = run_update(&repo, &good_config, &store, None, None, false).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
         bad_config.cxx.compile_commands = Some(PathBuf::from("does/not/exist.json"));
 
         let before = store.list_snapshots().unwrap();
-        let err = run_update(&repo, &bad_config, &store, None, None).unwrap_err();
+        let err = run_update(&repo, &bad_config, &store, None, None, false).unwrap_err();
         assert!(matches!(err, CliError::CxxDiscovery(_)));
 
         // Phase 1 acceptance criterion: a failed update leaves the active
@@ -1165,7 +1439,7 @@ mod tests {
         config.cxx.compile_commands = Some(PathBuf::from("../outside.json"));
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let err = run_update(&repo, &config, &store, None, None).unwrap_err();
+        let err = run_update(&repo, &config, &store, None, None, false).unwrap_err();
         assert!(matches!(
             err,
             CliError::PathEscapesRepo {
@@ -1213,7 +1487,7 @@ mod tests {
         let config = config_with_scip_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
 
         // One File symbol (src/lib.rs, resolved) plus MyStruct.
         assert_eq!(summary.scip_symbols, 2);
@@ -1237,14 +1511,14 @@ mod tests {
         let good_config = config_with_scip_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &good_config, &store, None, None).unwrap();
+        let first = run_update(&repo, &good_config, &store, None, None, false).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
         bad_config.scip.indexes = vec![PathBuf::from("does/not/exist.scip")];
 
         let before = store.list_snapshots().unwrap();
-        let err = run_update(&repo, &bad_config, &store, None, None).unwrap_err();
+        let err = run_update(&repo, &bad_config, &store, None, None, false).unwrap_err();
         assert!(matches!(err, CliError::Scip(_)));
 
         // A missing configured SCIP index is a hard error: it must not
@@ -1388,7 +1662,7 @@ mod tests {
         let config = config_with_member_calls_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None).unwrap();
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
 
         assert!(!summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_failed_shards, 0);
@@ -1452,7 +1726,7 @@ mod tests {
         let config = config_with_broken_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None).unwrap();
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
 
         assert!(!summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_failed_shards, 1);
@@ -1481,7 +1755,7 @@ mod tests {
         let config = config_with_member_calls_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
 
         assert!(summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_facts, 0);
@@ -1635,7 +1909,7 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, Some(&worker)).unwrap();
+        let summary = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
 
         assert!(!summary.rust_extraction_skipped);
         assert_eq!(summary.rust_failed_shards, 0);
@@ -1670,7 +1944,7 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
 
         assert!(summary.rust_extraction_skipped);
         assert_eq!(summary.rust_facts, 0);
@@ -1683,5 +1957,374 @@ mod tests {
             runs.is_empty(),
             "no extractor run should be recorded when the worker is unavailable"
         );
+    }
+
+    // --- Phase 11: incremental semantic updates (plan/codekb.md Phase 11) ---
+
+    /// Writes `src/shard_a.cpp`/`src/shard_b.cpp` under `repo`, each defining
+    /// an independent `helper_*`/`compute_*` pair where `compute_*` directly
+    /// calls `helper_*` (so each shard contributes at least one symbol and
+    /// one exact call site). `a_return` is `helper_a`'s return value: calling
+    /// this again with a different value is how these tests touch exactly
+    /// `shard_a.cpp` without touching `shard_b.cpp`.
+    fn write_two_cxx_sources(repo: &RepoRoot, a_return: i32) {
+        let a = format!(
+            "int helper_a() {{ return {a_return}; }}\nint compute_a() {{ return helper_a(); }}\n"
+        );
+        let b = "int helper_b() { return 2; }\nint compute_b() { return helper_b(); }\n";
+        for (rel, contents) in [("src/shard_a.cpp", a.as_str()), ("src/shard_b.cpp", b)] {
+            let abs = repo.path().join(rel);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            fs::write(&abs, contents).unwrap();
+        }
+    }
+
+    /// Writes a `compile_commands.json` with one entry per `sources`, all
+    /// using `repo.path()` as their working directory.
+    fn write_compile_commands(repo: &RepoRoot, sources: &[&str]) {
+        let entries: Vec<_> = sources
+            .iter()
+            .map(|source| {
+                json!({
+                    "directory": repo.path().to_string_lossy(),
+                    "file": source,
+                    "arguments": ["clang++", "-std=c++17", "-c", source],
+                })
+            })
+            .collect();
+        fs::write(
+            repo.path().join("compile_commands.json"),
+            serde_json::to_string_pretty(&entries).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A `Config` pointing `cxx.compile_commands` at `compile_commands.json`
+    /// (written by [`write_compile_commands`]), Rust disabled.
+    fn config_with_cxx_compile_commands() -> Config {
+        Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection {
+                compile_commands: Some(PathBuf::from("compile_commands.json")),
+            },
+            rust: RustSection {
+                enabled: false,
+                ..RustSection::default()
+            },
+            scip: ScipSection::default(),
+        }
+    }
+
+    /// Every symbol's [`StableSymbolKey`] in `snapshot` -- the identity that
+    /// survives across independently built snapshots even though dense ids
+    /// do not (`plan/codekb.md` Phase 11's full-vs-incremental equivalence
+    /// gate compares snapshots this way).
+    fn stable_symbol_keys(store: &Store, snapshot: SnapshotId) -> HashSet<StableSymbolKey> {
+        store
+            .all_symbols(snapshot)
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.stable_key)
+            .collect()
+    }
+
+    /// Maps every symbol id in `snapshot` to its [`StableSymbolKey`], for
+    /// projecting relations/call sites onto stable identity below.
+    fn stable_key_index(store: &Store, snapshot: SnapshotId) -> HashMap<SymbolId, StableSymbolKey> {
+        store
+            .all_symbols(snapshot)
+            .unwrap()
+            .into_iter()
+            .map(|symbol| (symbol.id, symbol.stable_key))
+            .collect()
+    }
+
+    /// Every relation in `snapshot`, projected to `(subject stable key,
+    /// kind, object stable key)`: the shape the Phase 11 full-vs-incremental
+    /// equivalence test compares, since raw subject/object ids are not
+    /// expected to match between two independently built snapshots.
+    fn relation_stable_projection(
+        store: &Store,
+        snapshot: SnapshotId,
+    ) -> HashSet<(StableSymbolKey, RelationKind, StableSymbolKey)> {
+        let keys = stable_key_index(store, snapshot);
+        store
+            .all_relations(snapshot)
+            .unwrap()
+            .into_iter()
+            .filter_map(|relation| {
+                let subject = keys.get(&relation.subject)?.clone();
+                let object = keys.get(&relation.object)?.clone();
+                Some((subject, relation.kind, object))
+            })
+            .collect()
+    }
+
+    /// Every call site in `snapshot`, projected to `(caller stable key,
+    /// dispatch, resolution)` and counted: the shape the Phase 11
+    /// full-vs-incremental equivalence test compares.
+    fn call_site_stable_counts(
+        store: &Store,
+        snapshot: SnapshotId,
+    ) -> HashMap<(StableSymbolKey, DispatchKind, Resolution), usize> {
+        let keys = stable_key_index(store, snapshot);
+        let mut counts = HashMap::new();
+        for call_site in store.all_call_sites(snapshot).unwrap() {
+            let Some(caller) = keys.get(&call_site.caller) else {
+                continue;
+            };
+            let key = (caller.clone(), call_site.dispatch, call_site.resolution);
+            let counter = counts.entry(key).or_insert(0_usize);
+            *counter = counter.checked_add(1).expect("call site count overflow");
+        }
+        counts
+    }
+
+    /// `(start_line, start_col, end_line, end_col)` of the single symbol
+    /// named `qualified_name` in `snapshot`'s definition span, ignoring its
+    /// `FileId` (which is not expected to be stable across snapshots even
+    /// when the file's content is unchanged, since file ids are assigned by
+    /// intern order).
+    fn definition_span(
+        store: &Store,
+        snapshot: SnapshotId,
+        qualified_name: &str,
+    ) -> (u32, u32, u32, u32) {
+        let symbols = store
+            .symbol_by_qualified_name(snapshot, qualified_name)
+            .unwrap();
+        assert_eq!(
+            symbols.len(),
+            1,
+            "expected exactly one symbol named {qualified_name}, got {symbols:?}"
+        );
+        let span = symbols[0]
+            .definition
+            .unwrap_or_else(|| panic!("{qualified_name} has no definition span"));
+        (span.start_line, span.start_col, span.end_line, span.end_col)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "test code: one lifecycle test intentionally walks steps (a)-(d) over a \
+                  single driver-backed repo, sharing its setup and the driver build Once"
+    )]
+    fn incremental_update_reuses_unchanged_shards_and_full_matches_incremental() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("incremental-lifecycle");
+        write_two_cxx_sources(&repo, 1);
+        write_compile_commands(&repo, &["src/shard_a.cpp", "src/shard_b.cpp"]);
+        let config = config_with_cxx_compile_commands();
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        // (a) First update: no previous active snapshot, so both shards are
+        // extracted fresh.
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        assert_eq!(first.cxx_contexts, 2);
+        assert_eq!(first.shards_reused, 0);
+        assert_eq!(first.shards_extracted, 2);
+        assert_eq!(first.invalidation_reasons.len(), 2);
+        assert!(
+            first
+                .invalidation_reasons
+                .values()
+                .all(|reason| reason == "new context")
+        );
+        let runs_first = store.extractor_runs(first.snapshot).unwrap();
+        assert_eq!(runs_first.len(), 2);
+        assert!(
+            runs_first
+                .iter()
+                .all(|run| run.extractor_name == "codekb-clang-driver"
+                    && run.status == ExtractorRunStatus::Succeeded)
+        );
+
+        // Captured now, as owned values: `codekb update` garbage-collects a
+        // demoted previous snapshot as soon as the next one activates (Phase
+        // 1 behavior, unrelated to Phase 11), so `first.snapshot`'s rows
+        // will be gone once `second`'s update below succeeds.
+        let keys_first = stable_symbol_keys(&store, first.snapshot);
+        let counts_first = store.fact_counts(first.snapshot).unwrap();
+        let changed_shard_span_before = definition_span(&store, first.snapshot, "helper_a");
+        let reused_shard_span_before = definition_span(&store, first.snapshot, "helper_b");
+
+        // (b) Second update, nothing changed on disk: both shards are
+        // reused, none extracted.
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        assert_eq!(second.shards_reused, 2);
+        assert_eq!(second.shards_extracted, 0);
+        assert!(second.invalidation_reasons.is_empty());
+
+        let runs_second = store.extractor_runs(second.snapshot).unwrap();
+        assert_eq!(runs_second.len(), 2);
+        assert!(runs_second.iter().all(|run| {
+            run.extractor_name == "shard-reuse"
+                && run.status == ExtractorRunStatus::Succeeded
+                && run
+                    .diagnostics
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("reused from snapshot"))
+        }));
+
+        // fact_counts and the stable-key set are unchanged (ids may have
+        // shifted through `FactOffsets`; stable keys and counts do not
+        // depend on ids).
+        assert_eq!(store.fact_counts(second.snapshot).unwrap(), counts_first);
+        assert_eq!(stable_symbol_keys(&store, second.snapshot), keys_first);
+
+        // (c) Third update: `shard_a.cpp`'s body changes. Exactly one shard
+        // is extracted (the changed one), the other reused.
+        write_two_cxx_sources(&repo, 42);
+        let third = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        assert_eq!(third.shards_reused, 1);
+        assert_eq!(third.shards_extracted, 1);
+        assert_eq!(third.invalidation_reasons.len(), 1);
+        let reason = third.invalidation_reasons.values().next().unwrap();
+        assert!(
+            reason.starts_with("changed file"),
+            "expected a changed-file reason, got {reason:?}"
+        );
+
+        let runs_third = store.extractor_runs(third.snapshot).unwrap();
+        assert_eq!(
+            runs_third
+                .iter()
+                .filter(|run| run.extractor_name == "shard-reuse")
+                .count(),
+            1
+        );
+        assert_eq!(
+            runs_third
+                .iter()
+                .filter(|run| run.extractor_name == "codekb-clang-driver")
+                .count(),
+            1
+        );
+
+        // The changed TU's own facts differ (the extra digit in `42` shifts
+        // `helper_a`'s definition span); the reused TU's facts are
+        // byte-identical (mod ids) to what was ingested the very first time.
+        assert_ne!(
+            definition_span(&store, third.snapshot, "helper_a"),
+            changed_shard_span_before,
+            "shard_a's definition span should shift when its source changes"
+        );
+        assert_eq!(
+            definition_span(&store, third.snapshot, "helper_b"),
+            reused_shard_span_before,
+            "shard_b's definition span must be identical: it was reused, not re-extracted"
+        );
+
+        // (d) `--full` re-extracts both shards even though nothing further
+        // changed on disk -- and the plan's Phase 6 acceptance criterion is
+        // that this from-scratch snapshot and the incremental one built in
+        // step (c) are semantically equivalent. Capture (c)'s projections
+        // now: `run_update` below will garbage-collect `third.snapshot` as
+        // soon as its own successor activates.
+        let counts_third = store.fact_counts(third.snapshot).unwrap();
+        let symbols_third = stable_symbol_keys(&store, third.snapshot);
+        let relations_third = relation_stable_projection(&store, third.snapshot);
+        let call_sites_third = call_site_stable_counts(&store, third.snapshot);
+
+        let fourth = run_update(&repo, &config, &store, Some(&driver), None, true).unwrap();
+        assert_eq!(fourth.shards_reused, 0);
+        assert_eq!(fourth.shards_extracted, 2);
+        assert!(
+            fourth
+                .invalidation_reasons
+                .values()
+                .all(|reason| reason == "full update requested")
+        );
+
+        assert_eq!(store.fact_counts(fourth.snapshot).unwrap(), counts_third);
+        assert_eq!(stable_symbol_keys(&store, fourth.snapshot), symbols_third);
+        assert_eq!(
+            relation_stable_projection(&store, fourth.snapshot),
+            relations_third
+        );
+        assert_eq!(
+            call_site_stable_counts(&store, fourth.snapshot),
+            call_sites_third
+        );
+    }
+
+    #[test]
+    fn deleted_shard_and_its_symbols_are_absent_from_the_new_snapshot() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("incremental-deletion");
+        write_two_cxx_sources(&repo, 1);
+        write_compile_commands(&repo, &["src/shard_a.cpp", "src/shard_b.cpp"]);
+        let config = config_with_cxx_compile_commands();
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        assert_eq!(first.cxx_contexts, 2);
+        assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
+
+        // Delete `shard_b.cpp` and its `compile_commands.json` entry: the
+        // context it produced no longer exists to discover at all.
+        fs::remove_file(repo.path().join("src/shard_b.cpp")).unwrap();
+        write_compile_commands(&repo, &["src/shard_a.cpp"]);
+
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        assert_eq!(second.cxx_contexts, 1);
+        assert_eq!(second.shards_reused, 1);
+        assert_eq!(store.active_snapshot().unwrap(), Some(second.snapshot));
+
+        let contexts = store.build_contexts(second.snapshot).unwrap();
+        assert_eq!(contexts.len(), 1);
+
+        // Deleted facts cannot survive: `helper_b`/`compute_b`'s stable keys
+        // are gone from the new snapshot; `shard_a`'s survive (reused).
+        let remaining_paths: HashSet<_> = stable_symbol_keys(&store, second.snapshot)
+            .into_iter()
+            .map(|key| key.semantic_path)
+            .collect();
+        assert!(!remaining_paths.contains("helper_b"));
+        assert!(!remaining_paths.contains("compute_b"));
+        assert!(remaining_paths.contains("helper_a"));
+        assert!(remaining_paths.contains("compute_a"));
+    }
+
+    #[test]
+    fn status_stale_contexts_detects_a_file_modified_after_activation() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("incremental-stale-status");
+        write_two_cxx_sources(&repo, 1);
+        write_compile_commands(&repo, &["src/shard_a.cpp", "src/shard_b.cpp"]);
+        let config = config_with_cxx_compile_commands();
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        let active = store.active_snapshot().unwrap().unwrap();
+        assert_eq!(active, summary.snapshot);
+
+        match super::super::status::compute_stale_contexts(&store, &repo, active).unwrap() {
+            super::super::status::StaleReport::Checked(stale) => {
+                assert!(
+                    stale.is_empty(),
+                    "freshly activated snapshot must not be stale"
+                );
+            }
+            super::super::status::StaleReport::Skipped { .. } => {
+                panic!("this snapshot's file count must be well under the bound")
+            }
+        }
+
+        // Modify `shard_a.cpp` *after* activation: `codekb update` never ran
+        // again, so the active snapshot's own facts are untouched, but the
+        // file on disk no longer matches what was recorded for it.
+        write_two_cxx_sources(&repo, 99);
+
+        match super::super::status::compute_stale_contexts(&store, &repo, active).unwrap() {
+            super::super::status::StaleReport::Checked(stale) => {
+                assert_eq!(stale.len(), 1, "exactly the shard_a context is now stale");
+            }
+            super::super::status::StaleReport::Skipped { .. } => {
+                panic!("this snapshot's file count must be well under the bound")
+            }
+        }
     }
 }
