@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
     /// An I/O operation on `path` failed.
-    #[error("I/O error at {path}: {source}")]
+    #[error("I/O error at {path}")]
     Io {
         /// Path the failing operation targeted.
         path: PathBuf,
@@ -17,7 +17,7 @@ pub enum CoreError {
     },
 
     /// `path` could not be parsed as a `codekb` configuration file.
-    #[error("failed to parse configuration {path}: {source}")]
+    #[error("failed to parse configuration {path}")]
     ConfigParse {
         /// Path of the configuration file that failed to parse.
         path: PathBuf,
@@ -26,7 +26,7 @@ pub enum CoreError {
     },
 
     /// A [`Config`](crate::Config) could not be serialized to TOML.
-    #[error("failed to serialize configuration: {source}")]
+    #[error("failed to serialize configuration")]
     ConfigSerialize {
         /// Underlying TOML serialization failure.
         source: Box<toml::ser::Error>,

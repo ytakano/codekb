@@ -106,16 +106,31 @@ pub(crate) fn parse_compilation_database(
     let mut seen = HashSet::new();
     for entry in entries {
         let argv = argv_for_entry(&entry)?;
-        let normalized = build_context(
-            &entry.directory,
-            &entry.file,
-            entry.output.as_deref(),
-            &argv,
-        )?;
+        // The spec makes `directory` the base for every relative path in the
+        // entry, but says nothing about `directory` itself being relative.
+        // Real databases written by hand (and our fixtures) sometimes use
+        // ".", so anchor a relative `directory` at the database's own
+        // location before it anchors anything else.
+        let directory = anchor_directory(&entry.directory, path);
+        let normalized = build_context(&directory, &entry.file, entry.output.as_deref(), &argv)?;
         let key = (normalized.main_file.clone(), normalized.identity_hash());
         if seen.insert(key) {
             contexts.push(normalized);
         }
     }
     Ok(contexts)
+}
+
+/// Resolves a relative entry `directory` against the compilation database's
+/// own parent directory; absolute directories pass through unchanged.
+fn anchor_directory(directory: &str, database_path: &Path) -> String {
+    let dir = Path::new(directory);
+    if dir.is_absolute() {
+        return directory.to_owned();
+    }
+    let base = database_path.parent().unwrap_or_else(|| Path::new("."));
+    // `directory` itself came out of a JSON string, so the only non-UTF-8
+    // component can be the database path; a lossy rendering of that is
+    // acceptable for the working-directory string.
+    base.join(dir).to_string_lossy().into_owned()
 }

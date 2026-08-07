@@ -51,10 +51,12 @@ Completed:
 
 * Phase 1 (partial): build discovery implemented. codekb-build-cxx parses compile_commands.json (arguments and command forms, conservative shell splitting), normalizes flags before hashing (GCC-only deny-list recorded in removed_flags, dependency-generation and diagnostic flags stripped, -Wp, unwrapped, -std last-wins, include/define order preserved), and produces CxxBuildContext with a SHA-256 identity hash over the section 3.1 identity fields plus payload JSON. codekb-build-rust probes the toolchain via an injectable CommandRunner (rustc -vV), discovers default contexts per the semantic model (workspace member lib targets plus root-package bins, package-local default-feature resolution), and produces RustBuildContext with dependency-graph fingerprint and identity hash; run_build_scripts participates in identity.
 
+* Phase 1 complete: the codekb binary wires init / update / status end to end. update runs the snapshot transaction (create → intern discovered C++ and Rust contexts → record main-file hashes → lifecycle to Ready → atomic activation → garbage collection); any failure demotes the new snapshot to Failed and leaves the previous active snapshot untouched (unit-tested acceptance criterion). Rust discovery is auto-skipped with an explicit report when the workspace has no Cargo.toml (enabled-by-default is not user intent); a relative compilation-database `directory` is anchored at the database's own location; error Displays no longer embed their source (the CLI prints the cause chain). status --semantic reports an honest discovered/indexed=0 placeholder until extraction lands.
+
 Next up (in order):
 
-1. Phase 1 (remainder): wire codekb init / update / status skeletons in codekb-cli using core + store + build discovery (update creates a snapshot, interns discovered contexts, records file hashes, and advances the lifecycle without extraction yet).
-2. Phase 2: versioned extractor protocol and SCIP bootstrap.
+1. Phase 2: versioned extractor protocol (streaming fact batches, capability negotiation, schema-version validation, cancellation/timeouts) and SCIP import bootstrap; codekb doctor.
+2. Phase 3: codekb-clang-driver C++ semantic extraction.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

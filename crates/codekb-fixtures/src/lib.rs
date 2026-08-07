@@ -15,12 +15,12 @@ use serde::Deserialize;
 /// Errors produced while discovering or parsing fixtures.
 #[derive(Debug, thiserror::Error)]
 pub enum FixtureError {
-    #[error("failed to read {path}: {source}")]
+    #[error("failed to read {path}")]
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("failed to parse {path}: {source}")]
+    #[error("failed to parse {path}")]
     Parse {
         path: PathBuf,
         source: Box<toml::de::Error>,

@@ -499,6 +499,19 @@ fn relative_file_is_resolved_against_directory() {
 }
 
 #[test]
+fn relative_directory_is_anchored_at_database_location() {
+    let json = r#"[{
+        "directory": ".",
+        "file": "src/a.cpp",
+        "arguments": ["clang++", "-c", "src/a.cpp"]
+    }]"#;
+    let contexts =
+        parse_compilation_database(json, Path::new("/repo/compile_commands.json")).unwrap();
+    assert_eq!(contexts[0].working_directory, PathBuf::from("/repo/."));
+    assert_eq!(contexts[0].main_file, PathBuf::from("/repo/./src/a.cpp"));
+}
+
+#[test]
 fn absolute_file_is_kept_as_is() {
     let ctx = build_context(
         "/repo",
@@ -551,23 +564,25 @@ fn command_form_is_supported_end_to_end() {
 
 #[test]
 fn loads_virtual_override_fixture() {
-    let path = repo_root().join("fixtures/cxx/virtual_override/compile_commands.json");
-    let contexts = load_compilation_database(&path).unwrap();
+    let fixture_dir = repo_root().join("fixtures/cxx/virtual_override");
+    let contexts = load_compilation_database(&fixture_dir.join("compile_commands.json")).unwrap();
     assert_eq!(contexts.len(), 1);
+    // The fixture's relative `directory: "."` is anchored at the database's
+    // own location, so the main file is absolute under the fixture dir.
     assert_eq!(
         contexts[0].main_file,
-        PathBuf::from("./src/virtual_override.cpp")
+        fixture_dir.join("./src/virtual_override.cpp")
     );
     assert_eq!(contexts[0].language_standard.as_deref(), Some("c++17"));
 }
 
 #[test]
 fn loads_partial_candidates_fixture() {
-    let path = repo_root().join("fixtures/cxx/partial_candidates/compile_commands.json");
-    let contexts = load_compilation_database(&path).unwrap();
+    let fixture_dir = repo_root().join("fixtures/cxx/partial_candidates");
+    let contexts = load_compilation_database(&fixture_dir.join("compile_commands.json")).unwrap();
     assert_eq!(contexts.len(), 2);
-    assert_eq!(contexts[0].main_file, PathBuf::from("./src/good.cpp"));
-    assert_eq!(contexts[1].main_file, PathBuf::from("./src/broken.cpp"));
+    assert_eq!(contexts[0].main_file, fixture_dir.join("./src/good.cpp"));
+    assert_eq!(contexts[1].main_file, fixture_dir.join("./src/broken.cpp"));
 }
 
 // ---------------------------------------------------------------------

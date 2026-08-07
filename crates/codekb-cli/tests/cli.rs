@@ -1,0 +1,192 @@
+//! Integration tests for the `codekb` binary, driven through
+//! `std::process::Command` against the built executable
+//! (`env!("CARGO_BIN_EXE_codekb")`).
+//!
+//! Hermetic by construction: every test works inside its own temp
+//! directory and writes `config.toml` directly to control which sections
+//! are active, rather than relying on network access or a shared
+//! repository. `rust.enabled` stays `false` in every test except
+//! [`update_with_rust_enabled_discovers_a_context`], which points
+//! `rust.workspace_root` at a small vendored Cargo project (no
+//! dependencies, so `cargo metadata` never touches the network) created
+//! inside the test's own temp directory.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test code"
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "codekb-cli-integration-test-{tag}-{}",
+        std::process::id()
+    ));
+    if fs::remove_dir_all(&dir).is_err() {
+        // first run: nothing to clean up
+    }
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn codekb(args: &[&str], dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_codekb"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("spawn codekb")
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Disables Rust indexing (so `codekb update` never spawns `cargo`) by
+/// overwriting `<dir>/.codekb/config.toml` outright, after `codekb init`
+/// created it.
+fn disable_rust(dir: &Path) {
+    fs::write(
+        dir.join(".codekb").join("config.toml"),
+        "[config]\nversion = 1\n\n[rust]\nenabled = false\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn init_update_status_report_an_active_snapshot() {
+    let dir = temp_dir("happy-path");
+
+    let init_output = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        init_output.status.success(),
+        "init failed: {}",
+        stderr_of(&init_output)
+    );
+    assert!(dir.join(".codekb").join("config.toml").is_file());
+
+    disable_rust(&dir);
+
+    let update_output = codekb(&["update", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        update_output.status.success(),
+        "update failed: {}",
+        stderr_of(&update_output)
+    );
+    assert!(stdout_of(&update_output).contains("activated"));
+
+    let status_output = codekb(&["status", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        status_output.status.success(),
+        "status failed: {}",
+        stderr_of(&status_output)
+    );
+    let status_text = stdout_of(&status_output);
+    assert!(status_text.contains("Active snapshot"));
+}
+
+#[test]
+fn init_twice_errors_with_nonzero_exit() {
+    let dir = temp_dir("init-twice");
+
+    let first = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(first.status.success(), "first init failed");
+
+    let second = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        !second.status.success(),
+        "second init unexpectedly succeeded"
+    );
+    assert!(stderr_of(&second).starts_with("error:"));
+}
+
+#[test]
+fn status_semantic_prints_coverage_placeholder() {
+    let dir = temp_dir("status-semantic");
+
+    let init_output = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(init_output.status.success());
+    disable_rust(&dir);
+
+    let update_output = codekb(&["update", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        update_output.status.success(),
+        "update failed: {}",
+        stderr_of(&update_output)
+    );
+
+    let status_output = codekb(
+        &["status", "--dir", dir.to_str().unwrap(), "--semantic"],
+        &dir,
+    );
+    assert!(
+        status_output.status.success(),
+        "status --semantic failed: {}",
+        stderr_of(&status_output)
+    );
+    let status_text = stdout_of(&status_output);
+    assert!(status_text.contains("Semantic coverage"));
+    assert!(status_text.contains("indexed=0"));
+    assert!(status_text.contains("failed=0"));
+    assert!(status_text.contains("not yet implemented"));
+}
+
+#[test]
+fn status_without_update_reports_no_active_snapshot() {
+    let dir = temp_dir("status-no-update");
+
+    let init_output = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(init_output.status.success());
+
+    let status_output = codekb(&["status", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(status_output.status.success());
+    assert!(stdout_of(&status_output).contains("No active snapshot"));
+}
+
+/// The only integration test that enables Rust indexing: it points
+/// `rust.workspace_root` at a minimal vendored Cargo project (edition 2021,
+/// no dependencies) created inside the temp repository, so `cargo metadata`
+/// and `rustc -vV` run for real but never touch the network.
+#[test]
+fn update_with_rust_enabled_discovers_a_context() {
+    let dir = temp_dir("rust-enabled");
+
+    let init_output = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(init_output.status.success());
+
+    let crate_dir = dir.join("rustproj");
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"rustproj\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(crate_dir.join("src").join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+    fs::write(
+        dir.join(".codekb").join("config.toml"),
+        "[config]\nversion = 1\n\n[rust]\nenabled = true\nworkspace_root = \"rustproj\"\nrun_build_scripts = false\n",
+    )
+    .unwrap();
+
+    let update_output = codekb(&["update", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        update_output.status.success(),
+        "update failed: {}",
+        stderr_of(&update_output)
+    );
+    let update_text = stdout_of(&update_output);
+    assert!(update_text.contains("Rust build contexts interned: 1"));
+
+    let status_output = codekb(&["status", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(status_output.status.success());
+    assert!(stdout_of(&status_output).contains("Rust build contexts: 1"));
+}

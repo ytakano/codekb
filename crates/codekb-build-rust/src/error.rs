@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 pub enum RustDiscoveryError {
     /// `cargo metadata` failed to run, or its output could not be parsed.
-    #[error("cargo metadata failed: {source}")]
+    #[error("cargo metadata failed")]
     CargoMetadata {
         /// Underlying `cargo_metadata` failure.
         source: Box<cargo_metadata::Error>,
@@ -27,7 +27,7 @@ pub enum RustDiscoveryError {
     },
 
     /// An I/O operation failed while spawning or running `path`.
-    #[error("I/O error running {path:?}: {source}")]
+    #[error("I/O error running {path:?}")]
     Io {
         /// Path of the program the failing operation targeted.
         path: PathBuf,

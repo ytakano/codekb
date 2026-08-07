@@ -1,3 +1,81 @@
-//! Command-line interface for the codekb semantic knowledge base.
+//! Command-line interface for the codekb semantic knowledge base
+//! (`plan/codekb.md` section 1, Phase 1).
+//!
+//! This binary is deliberately thin: argument parsing and error printing
+//! only. Every subcommand's actual work lives in [`commands`], and
+//! `codekb update`'s orchestration is further factored into a
+//! dependency-injected `run_update` (see [`commands::update`]) so it can be
+//! driven by tests without spawning this binary.
 
-fn main() {}
+mod commands;
+mod error;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+use error::CliError;
+
+/// codekb: a local semantic knowledge base for large C++ and Rust
+/// repositories.
+#[derive(Debug, Parser)]
+#[command(name = "codekb", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Bootstrap a new codekb repository (`.codekb/config.toml`).
+    Init {
+        /// Repository root to initialize. Defaults to the current directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Discover build contexts, extract facts, and activate a new snapshot.
+    Update {
+        /// Repository root to update. Defaults to the current directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Report the repository's active snapshot and build-context coverage.
+    Status {
+        /// Repository root to inspect. Defaults to the current directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Also print a semantic-coverage summary.
+        #[arg(long)]
+        semantic: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    let result = match cli.command {
+        Command::Init { dir } => commands::init::run(dir.as_deref()),
+        Command::Update { dir } => commands::update::run(dir.as_deref()),
+        Command::Status { dir, semantic } => commands::status::run(dir.as_deref(), semantic),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            print_error(&err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Prints `err` as a single `error: {err}` line, followed by one
+/// `caused by: ` line per cause in its [`std::error::Error::source`] chain.
+fn print_error(err: &CliError) {
+    eprintln!("error: {err}");
+    let mut cause = std::error::Error::source(err);
+    while let Some(source) = cause {
+        eprintln!("caused by: {source}");
+        cause = source.source();
+    }
+}

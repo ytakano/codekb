@@ -1,0 +1,80 @@
+//! The `codekb` CLI's error type.
+//!
+//! Every fallible operation in this binary returns [`CliError`]. `main`
+//! never unwinds on a domain error: it prints `CliError`'s `Display` (and,
+//! per the error's `source()` chain, one `caused by:` line per cause) and
+//! exits with a non-zero status instead.
+
+use std::path::PathBuf;
+
+/// Errors produced by the `codekb` CLI.
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    /// A `codekb-core` operation failed (repository discovery, config
+    /// load/save, `init_repository`).
+    #[error(transparent)]
+    Core(#[from] codekb_core::CoreError),
+
+    /// A `codekb-store` operation failed (opening the snapshot database,
+    /// snapshot lifecycle transitions, build-context/file interning).
+    #[error(transparent)]
+    Store(#[from] codekb_store::StoreError),
+
+    /// Loading or normalizing `compile_commands.json` failed.
+    #[error(transparent)]
+    CxxDiscovery(#[from] codekb_build_cxx::CompileCommandsError),
+
+    /// Probing the Rust toolchain or discovering Cargo build contexts
+    /// failed.
+    #[error(transparent)]
+    RustDiscovery(#[from] codekb_build_rust::RustDiscoveryError),
+
+    /// A [`codekb_build_rust::RustBuildContext`] could not be serialized to
+    /// its JSON storage payload.
+    #[error("failed to serialize a Rust build context: {0}")]
+    RustContextPayload(#[from] serde_json::Error),
+
+    /// `path` (given via `--dir`, or the current directory) could not be
+    /// resolved to an absolute path.
+    #[error("failed to resolve {path} to an absolute path")]
+    ResolveDir {
+        /// The path that could not be resolved.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        source: std::io::Error,
+    },
+
+    /// A repository-relative configuration path (`cxx.compile_commands` or
+    /// `rust.workspace_root`) resolves outside the repository root.
+    #[error("{field} ({path}) is outside the repository root")]
+    PathEscapesRepo {
+        /// The configuration field naming the offending path (e.g.
+        /// `"cxx.compile_commands"`).
+        field: &'static str,
+        /// The resolved (and rejected) absolute path.
+        path: PathBuf,
+    },
+
+    /// A discovered build context's main file could not be read to compute
+    /// its content hash.
+    ///
+    /// A missing file is deliberately *not* represented by this variant:
+    /// `codekb update` treats a missing main file as a countable, non-fatal
+    /// condition (see `commands::update`), not an error.
+    #[error("failed to read {path}")]
+    ReadFile {
+        /// Path that could not be read.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        source: std::io::Error,
+    },
+
+    /// A summary counter would have overflowed `usize`.
+    ///
+    /// Not expected to happen in practice (it would require more discovered
+    /// build contexts or recorded files than fit in a `usize`), but the
+    /// counters are incremented with checked arithmetic regardless, per the
+    /// project's hardening rules.
+    #[error("an internal counter overflowed while summarizing the update")]
+    CountOverflow,
+}

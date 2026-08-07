@@ -10,7 +10,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum CompileCommandsError {
     /// The compilation database file could not be read.
-    #[error("failed to read compilation database {path:?}: {source}")]
+    #[error("failed to read compilation database {path:?}")]
     Io {
         /// Path of the compilation database that could not be read.
         path: PathBuf,
@@ -21,7 +21,7 @@ pub enum CompileCommandsError {
     /// The compilation database (or a value derived from it, such as a
     /// serialized [`crate::CxxBuildContext`] payload) is not valid JSON, or
     /// does not match the expected shape.
-    #[error("failed to parse compilation database {path:?}: {source}")]
+    #[error("failed to parse compilation database {path:?}")]
     Json {
         /// Path associated with the failure: the compilation database file
         /// when parsing fails, or a build context's `main_file` when

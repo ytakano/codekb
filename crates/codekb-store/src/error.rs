@@ -13,7 +13,7 @@ pub enum StoreError {
 
     /// Applying the migration that takes the schema from `from` to `to`
     /// failed.
-    #[error("migration from schema version {from} to {to} failed: {source}")]
+    #[error("migration from schema version {from} to {to} failed")]
     Migration {
         /// Schema version the database was at before this migration step.
         from: u32,
