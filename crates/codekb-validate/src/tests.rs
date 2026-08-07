@@ -1,0 +1,701 @@
+//! Unit tests for [`crate::validate_snapshot`], run against a real temporary
+//! [`Store`] with hand-crafted batches -- mirroring
+//! `codekb-normalize/src/tests.rs`'s style. The store's `ingest_batch` only
+//! checks primary-key collisions (plan/codekb.md Phase 2), so every
+//! deliberately-broken scenario below is happily accepted at ingest time;
+//! that is exactly why the validator exists.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test code"
+)]
+
+use std::path::PathBuf;
+
+use codekb_schema::{
+    BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
+    EdgeModality, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language,
+    RelationFact, RelationKind, Resolution, ResolutionFailure, SemanticAuthority, SnapshotId,
+    SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeFact, TypeId,
+    Visibility,
+};
+use codekb_store::{NormSymbol, Store};
+
+use crate::validate_snapshot;
+
+fn temp_store(tag: &str) -> (Store, PathBuf) {
+    let path = std::env::temp_dir().join(format!(
+        "codekb-validate-test-{tag}-{}.sqlite3",
+        std::process::id()
+    ));
+    if std::fs::remove_file(&path).is_err() {
+        // first run: nothing to clean up
+    }
+    let store = Store::open(&path).expect("open store");
+    (store, path)
+}
+
+fn empty_batch() -> FactBatch {
+    FactBatch {
+        files: Vec::new(),
+        types: Vec::new(),
+        symbols: Vec::new(),
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: Vec::new(),
+    }
+}
+
+fn span(file: FileId, line: u32) -> SourceSpan {
+    SourceSpan {
+        file,
+        start_line: line,
+        start_col: 1,
+        end_line: line,
+        end_col: 2,
+    }
+}
+
+fn key(path: &str, kind: SymbolKind, fingerprint: u128) -> StableSymbolKey {
+    StableSymbolKey {
+        schema_version: 1,
+        language: Language::Cxx,
+        package_or_crate: "app".to_owned(),
+        semantic_path: path.to_owned(),
+        kind,
+        signature_fingerprint: fingerprint,
+    }
+}
+
+fn evidence(id: u64, build_context: BuildContextId, file: FileId) -> Evidence {
+    Evidence {
+        id: EvidenceId(id),
+        source_span: Some(span(file, 1)),
+        expansion_span: None,
+        origin: FactOrigin::Clang,
+        extractor_version: "1.0.0".to_owned(),
+        build_context,
+        semantic_authority: SemanticAuthority::CompilerResolved,
+    }
+}
+
+fn symbol(
+    id: u32,
+    key: &StableSymbolKey,
+    build_context: BuildContextId,
+    evidence_id: u64,
+    definition: Option<SourceSpan>,
+) -> SymbolFact {
+    SymbolFact {
+        id: SymbolId(id),
+        stable_key: key.clone(),
+        language: key.language,
+        kind: key.kind,
+        display_name: key.semantic_path.clone(),
+        qualified_name: key.semantic_path.clone(),
+        definition,
+        build_context,
+        visibility: Visibility::Public,
+        evidence: EvidenceId(evidence_id),
+    }
+}
+
+/// Creates a snapshot in the `Extracting` state with one interned C++ build
+/// context, ingests `batch`, and returns the snapshot id and build context.
+fn snapshot_with_batch(store: &Store, batch: &FactBatch) -> (SnapshotId, BuildContextId) {
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    store.ingest_batch(snapshot, batch).expect("ingest batch");
+    (snapshot, build_context)
+}
+
+fn only_rule(report: &crate::ValidationReport, rule: &str) -> bool {
+    !report.violations.is_empty() && report.violations.iter().all(|v| v.rule == rule)
+}
+
+// --- A fully valid snapshot: zero violations, expected metrics ---
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "test code: one large fixture construction covering every rule's happy path"
+)]
+fn fully_valid_snapshot_has_zero_violations_and_expected_metrics() {
+    let (store, _path) = temp_store("valid");
+
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc0 = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern bc0");
+
+    let main_key = key("app::main", SymbolKind::Function, 0x1);
+    let helper_key = key("app::helper", SymbolKind::Function, 0x2);
+    let base_run_key = key("app::Base::run", SymbolKind::Method, 0x3);
+    let derived_run_key = key("app::Derived::run", SymbolKind::Method, 0x4);
+
+    let file0 = FileId(0);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        types: vec![TypeFact {
+            id: TypeId(0),
+            name: "app::Base".to_owned(),
+            symbol: None,
+        }],
+        symbols: vec![
+            symbol(0, &main_key, bc0, 0, None),
+            symbol(1, &helper_key, bc0, 1, Some(span(file0, 2))),
+            symbol(2, &base_run_key, bc0, 2, Some(span(file0, 3))),
+            symbol(3, &derived_run_key, bc0, 3, Some(span(file0, 4))),
+        ],
+        relations: vec![RelationFact {
+            subject: SymbolId(0),
+            kind: RelationKind::Contains,
+            object: SymbolId(1),
+            build_context: bc0,
+            evidence: EvidenceId(4),
+        }],
+        call_sites: vec![
+            CallSiteFact {
+                id: CallSiteId(0),
+                caller: SymbolId(0),
+                span: span(file0, 5),
+                dispatch: DispatchKind::Direct,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::Exact,
+                build_context: bc0,
+                evidence: EvidenceId(5),
+            },
+            CallSiteFact {
+                id: CallSiteId(1),
+                caller: SymbolId(0),
+                span: span(file0, 6),
+                dispatch: DispatchKind::CxxVirtual,
+                declared_target: Some(SymbolId(2)),
+                receiver_type: Some(TypeId(0)),
+                resolution: Resolution::CandidateSet(
+                    CandidateCompleteness::CompleteWithinBuildContext,
+                ),
+                build_context: bc0,
+                evidence: EvidenceId(6),
+            },
+            CallSiteFact {
+                id: CallSiteId(2),
+                caller: SymbolId(0),
+                span: span(file0, 7),
+                dispatch: DispatchKind::FunctionPointer,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::Unresolved(ResolutionFailure::UnknownFunctionPointerTarget),
+                build_context: bc0,
+                evidence: EvidenceId(7),
+            },
+        ],
+        call_targets: vec![
+            CallTargetFact {
+                call_site: CallSiteId(0),
+                target: SymbolId(1),
+                modality: EdgeModality::Must,
+                evidence: EvidenceId(8),
+            },
+            CallTargetFact {
+                call_site: CallSiteId(1),
+                target: SymbolId(2),
+                modality: EdgeModality::May,
+                evidence: EvidenceId(9),
+            },
+            CallTargetFact {
+                call_site: CallSiteId(1),
+                target: SymbolId(3),
+                modality: EdgeModality::May,
+                evidence: EvidenceId(10),
+            },
+        ],
+        evidence: (0..=10).map(|id| evidence(id, bc0, file0)).collect(),
+    };
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .record_extractor_run(
+            snapshot,
+            Some(bc0),
+            "test-extractor",
+            "1.0.0",
+            Some(1),
+            codekb_store::ExtractorRunStatus::Succeeded,
+            None,
+        )
+        .expect("record extractor run");
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    let norm_rows: Vec<NormSymbol> = batch
+        .symbols
+        .iter()
+        .enumerate()
+        .map(|(i, s)| NormSymbol {
+            id: u32::try_from(i).unwrap(),
+            stable_key: s.stable_key.clone(),
+            display_name: s.display_name.clone(),
+            qualified_name: s.qualified_name.clone(),
+            kind: s.kind,
+            canonical_symbol_id: s.id,
+            authority: SemanticAuthority::CompilerResolved,
+            representative_count: 1,
+            corroborated_by_lower_authority: false,
+        })
+        .collect();
+    let symbol_map: Vec<(SymbolId, u32)> = batch
+        .symbols
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id, u32::try_from(i).unwrap()))
+        .collect();
+    store
+        .write_normalization(snapshot, &norm_rows, &symbol_map, &[(file0, None)])
+        .expect("write normalization");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Validating)
+        .expect("normalizing -> validating");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        report.violations.is_empty(),
+        "expected zero violations, got {:#?}",
+        report.violations
+    );
+
+    let metrics = &report.metrics;
+    assert_eq!(metrics.symbols, 4);
+    assert_eq!(metrics.relations, 1);
+    assert_eq!(metrics.call_sites.exact, 1);
+    assert_eq!(metrics.call_sites.candidate_set, 1);
+    assert_eq!(metrics.call_sites.unresolved, 1);
+    assert!((metrics.unresolved_rate - (1.0 / 3.0)).abs() < 1e-9);
+    assert!((metrics.facts_with_source_span - 1.0).abs() < 1e-9);
+    assert_eq!(metrics.contexts.discovered, 1);
+    assert_eq!(metrics.contexts.indexed, 1);
+    assert_eq!(metrics.contexts.failed, 0);
+    assert_eq!(metrics.norm.session_symbols, 4);
+    assert_eq!(metrics.norm.norm_symbols, 4);
+    assert_eq!(metrics.norm.cross_context_groups, 0);
+    assert_eq!(metrics.symbols_by_language.cxx, 4);
+    assert_eq!(metrics.symbols_by_language.rust, 0);
+}
+
+// --- One deliberately broken batch per rule ---
+
+#[test]
+fn rule_evidence_exists_flags_a_symbol_with_no_matching_evidence_row() {
+    let (store, _path) = temp_store("evidence-exists");
+    let batch = FactBatch {
+        symbols: vec![symbol(
+            0,
+            &key("app::orphan", SymbolKind::Function, 0x1),
+            BuildContextId(0),
+            999, // no evidence row with this id is ingested
+            None,
+        )],
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(only_rule(&report, "evidence_exists"), "{report:#?}");
+    assert_eq!(report.violations.len(), 1);
+}
+
+#[test]
+fn rule_relation_endpoints_exist_flags_missing_subject_and_object() {
+    let (store, _path) = temp_store("relation-endpoints");
+    let batch = FactBatch {
+        relations: vec![RelationFact {
+            subject: SymbolId(0), // never ingested
+            kind: RelationKind::Contains,
+            object: SymbolId(1), // never ingested
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(0),
+        }],
+        evidence: vec![evidence(0, BuildContextId(0), FileId(0))],
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        only_rule(&report, "relation_endpoints_exist"),
+        "{report:#?}"
+    );
+    assert_eq!(report.violations.len(), 2);
+}
+
+#[test]
+fn rule_call_site_caller_exists_flags_a_caller_never_ingested() {
+    let (store, _path) = temp_store("call-site-caller");
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0), // never ingested
+            span: span(FileId(0), 1),
+            dispatch: DispatchKind::Direct,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::Unresolved(ResolutionFailure::ExtractorFailure),
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(0),
+        }],
+        evidence: vec![evidence(0, BuildContextId(0), FileId(0))],
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(only_rule(&report, "call_site_caller_exists"), "{report:#?}");
+    assert_eq!(report.violations.len(), 1);
+}
+
+#[test]
+fn rule_call_target_refs_exist_flags_a_target_symbol_never_ingested() {
+    let (store, _path) = temp_store("call-target-refs");
+    let caller_key = key("app::main", SymbolKind::Function, 0x1);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![symbol(0, &caller_key, BuildContextId(0), 0, None)],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(FileId(0), 1),
+            dispatch: DispatchKind::CxxVirtual,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(CandidateCompleteness::Unknown),
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(1),
+        }],
+        call_targets: vec![CallTargetFact {
+            call_site: CallSiteId(0),
+            target: SymbolId(99), // never ingested
+            modality: EdgeModality::May,
+            evidence: EvidenceId(2),
+        }],
+        evidence: vec![
+            evidence(0, BuildContextId(0), FileId(0)),
+            evidence(1, BuildContextId(0), FileId(0)),
+            evidence(2, BuildContextId(0), FileId(0)),
+        ],
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(only_rule(&report, "call_target_refs_exist"), "{report:#?}");
+    assert_eq!(report.violations.len(), 1);
+}
+
+#[test]
+fn rule_exact_has_one_must_target_flags_two_targets_on_an_exact_call() {
+    let (store, _path) = temp_store("exact-one-target");
+    let caller_key = key("app::main", SymbolKind::Function, 0x1);
+    let callee_a = key("app::a", SymbolKind::Function, 0x2);
+    let callee_b = key("app::b", SymbolKind::Function, 0x3);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![
+            symbol(0, &caller_key, BuildContextId(0), 0, None),
+            symbol(1, &callee_a, BuildContextId(0), 1, None),
+            symbol(2, &callee_b, BuildContextId(0), 2, None),
+        ],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(FileId(0), 1),
+            dispatch: DispatchKind::Direct,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::Exact,
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(3),
+        }],
+        call_targets: vec![
+            CallTargetFact {
+                call_site: CallSiteId(0),
+                target: SymbolId(1),
+                modality: EdgeModality::Must,
+                evidence: EvidenceId(4),
+            },
+            CallTargetFact {
+                call_site: CallSiteId(0),
+                target: SymbolId(2),
+                modality: EdgeModality::Must,
+                evidence: EvidenceId(5),
+            },
+        ],
+        evidence: (0..=5)
+            .map(|id| evidence(id, BuildContextId(0), FileId(0)))
+            .collect(),
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        only_rule(&report, "exact_has_one_must_target"),
+        "{report:#?}"
+    );
+    assert_eq!(report.violations.len(), 1);
+}
+
+#[test]
+fn rule_candidate_set_targets_are_may_flags_a_must_target() {
+    let (store, _path) = temp_store("candidate-may");
+    let caller_key = key("app::main", SymbolKind::Function, 0x1);
+    let callee = key("app::Base::run", SymbolKind::Method, 0x2);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![
+            symbol(0, &caller_key, BuildContextId(0), 0, None),
+            symbol(1, &callee, BuildContextId(0), 1, None),
+        ],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(FileId(0), 1),
+            dispatch: DispatchKind::CxxVirtual,
+            declared_target: Some(SymbolId(1)),
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(2),
+        }],
+        call_targets: vec![CallTargetFact {
+            call_site: CallSiteId(0),
+            target: SymbolId(1),
+            modality: EdgeModality::Must, // should be May
+            evidence: EvidenceId(3),
+        }],
+        evidence: (0..=3)
+            .map(|id| evidence(id, BuildContextId(0), FileId(0)))
+            .collect(),
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        only_rule(&report, "candidate_set_targets_are_may"),
+        "{report:#?}"
+    );
+    assert_eq!(report.violations.len(), 1);
+}
+
+#[test]
+fn rule_unresolved_has_no_targets_flags_a_target_on_an_unresolved_call() {
+    let (store, _path) = temp_store("unresolved-no-targets");
+    let caller_key = key("app::main", SymbolKind::Function, 0x1);
+    let callee = key("app::a", SymbolKind::Function, 0x2);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![
+            symbol(0, &caller_key, BuildContextId(0), 0, None),
+            symbol(1, &callee, BuildContextId(0), 1, None),
+        ],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(FileId(0), 1),
+            dispatch: DispatchKind::FunctionPointer,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::Unresolved(ResolutionFailure::UnknownFunctionPointerTarget),
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(2),
+        }],
+        call_targets: vec![CallTargetFact {
+            call_site: CallSiteId(0),
+            target: SymbolId(1),
+            modality: EdgeModality::May,
+            evidence: EvidenceId(3),
+        }],
+        evidence: (0..=3)
+            .map(|id| evidence(id, BuildContextId(0), FileId(0)))
+            .collect(),
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        only_rule(&report, "unresolved_has_no_targets"),
+        "{report:#?}"
+    );
+    assert_eq!(report.violations.len(), 1);
+}
+
+#[test]
+fn rule_span_files_declared_flags_a_definition_in_an_undeclared_file() {
+    let (store, _path) = temp_store("span-files");
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![symbol(
+            0,
+            &key("app::main", SymbolKind::Function, 0x1),
+            BuildContextId(0),
+            0,
+            Some(span(FileId(42), 1)), // FileId(42) was never declared in `files`
+        )],
+        evidence: vec![evidence(0, BuildContextId(0), FileId(0))],
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(only_rule(&report, "span_files_declared"), "{report:#?}");
+    assert_eq!(report.violations.len(), 1);
+}
+
+#[test]
+fn rule_fact_context_exists_flags_a_symbol_in_an_uninterned_build_context() {
+    let (store, _path) = temp_store("fact-context");
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![symbol(
+            0,
+            &key("app::main", SymbolKind::Function, 0x1),
+            BuildContextId(99), // never interned
+            0,
+            None,
+        )],
+        evidence: vec![evidence(0, BuildContextId(99), FileId(0))],
+        ..empty_batch()
+    };
+    // Deliberately does not use `snapshot_with_batch`: no build context is
+    // interned at all, so `BuildContextId(99)` cannot exist.
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(only_rule(&report, "fact_context_exists"), "{report:#?}");
+    // Both the symbol and its evidence reference `BuildContextId(99)`.
+    assert_eq!(report.violations.len(), 2);
+}
+
+#[test]
+fn rule_norm_map_complete_flags_a_symbol_left_out_of_the_norm_map() {
+    let (store, _path) = temp_store("norm-map-complete");
+    let key0 = key("app::mapped", SymbolKind::Function, 0x1);
+    let key1 = key("app::unmapped", SymbolKind::Function, 0x2);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![
+            symbol(0, &key0, BuildContextId(0), 0, None),
+            symbol(1, &key1, BuildContextId(0), 1, None),
+        ],
+        evidence: vec![
+            evidence(0, BuildContextId(0), FileId(0)),
+            evidence(1, BuildContextId(0), FileId(0)),
+        ],
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    let norm_rows = vec![NormSymbol {
+        id: 0,
+        stable_key: key0.clone(),
+        display_name: "app::mapped".to_owned(),
+        qualified_name: "app::mapped".to_owned(),
+        kind: SymbolKind::Function,
+        canonical_symbol_id: SymbolId(0),
+        authority: SemanticAuthority::CompilerResolved,
+        representative_count: 1,
+        corroborated_by_lower_authority: false,
+    }];
+    // `SymbolId(1)` is deliberately left out of the map.
+    store
+        .write_normalization(snapshot, &norm_rows, &[(SymbolId(0), 0)], &[])
+        .expect("write normalization");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(only_rule(&report, "norm_map_complete"), "{report:#?}");
+    assert_eq!(report.violations.len(), 1);
+    assert!(report.violations[0].detail.contains('1'));
+}
+
+#[test]
+fn norm_map_complete_is_skipped_when_normalization_never_ran() {
+    // Other-rule tests above never populate the norm tables at all; this
+    // confirms that omission is deliberate policy, not an accidental gap:
+    // `norm_map_complete` must not fire against a snapshot that has not
+    // reached `Normalizing` yet.
+    let (store, _path) = temp_store("norm-map-skip");
+    let batch = FactBatch {
+        symbols: vec![symbol(
+            0,
+            &key("app::main", SymbolKind::Function, 0x1),
+            BuildContextId(0),
+            0,
+            None,
+        )],
+        evidence: vec![evidence(0, BuildContextId(0), FileId(0))],
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        report
+            .violations
+            .iter()
+            .all(|v| v.rule != "norm_map_complete"),
+        "{report:#?}"
+    );
+}

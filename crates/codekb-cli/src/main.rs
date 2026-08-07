@@ -56,6 +56,18 @@ enum Command {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+    /// Validate the active snapshot's semantic invariants and print quality
+    /// metrics (`plan/codekb.md` Phase 6: "Semantic Validation and Quality
+    /// Gates").
+    Validate {
+        /// Repository root to inspect. Defaults to the current directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Reserved for a future, more expensive validation pass; currently
+        /// equivalent to the default (see `commands::validate::run`).
+        #[arg(long)]
+        semantic: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -79,6 +91,18 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        // Mirrors `Command::Doctor`: a violation is encoded in the returned
+        // `ExitCode` directly, not as a `CliError` (see
+        // `commands::validate::run`'s doc comment).
+        Command::Validate { dir, semantic } => {
+            match commands::validate::run(dir.as_deref(), semantic) {
+                Ok(code) => code,
+                Err(err) => {
+                    print_error(&err);
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 

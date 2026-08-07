@@ -123,6 +123,20 @@ pub struct UpdateSummary {
     pub norm_files_matched: usize,
     /// Number of extractor-local files that could not be matched.
     pub norm_files_unmatched: usize,
+    /// Number of Phase 6 validation violations found
+    /// (`codekb_validate::validate_snapshot`; `plan/codekb.md` Phase 6).
+    /// Always `0` by the time [`run`] prints it: any violation fails the
+    /// update outright (see [`extract_into_snapshot`]'s doc comment), so a
+    /// summary is only ever printed for a snapshot that passed validation
+    /// cleanly.
+    pub validation_violations: usize,
+    /// Number of call sites with `Resolution::Exact`, from the same
+    /// validation pass.
+    pub validation_exact: usize,
+    /// Number of call sites with `Resolution::CandidateSet(_)`.
+    pub validation_candidate_set: usize,
+    /// Number of call sites with `Resolution::Unresolved(_)`.
+    pub validation_unresolved: usize,
 }
 
 /// Runs `codekb update --dir <dir>`.
@@ -193,6 +207,13 @@ pub fn run(dir: Option<&Path>) -> Result<(), CliError> {
         summary.norm_cross_context_groups,
         summary.norm_files_matched,
         summary.norm_files_unmatched
+    );
+    println!(
+        "  Validation: {} violations; exact={} candidate={} unresolved={}",
+        summary.validation_violations,
+        summary.validation_exact,
+        summary.validation_candidate_set,
+        summary.validation_unresolved
     );
     Ok(())
 }
@@ -356,6 +377,10 @@ fn extract_into_snapshot(
         norm_corroborated: 0,
         norm_files_matched: 0,
         norm_files_unmatched: 0,
+        validation_violations: 0,
+        validation_exact: 0,
+        validation_candidate_set: 0,
+        validation_unresolved: 0,
     };
 
     // One running set of per-family id offsets, shared across every batch
@@ -406,14 +431,64 @@ fn extract_into_snapshot(
     summary.norm_files_matched = norm_stats.files_matched;
     summary.norm_files_unmatched = norm_stats.files_unmatched;
 
-    // Validation has no extractor output of its own to act on yet
-    // (plan/codekb.md Phase 6 is not implemented); advancing through it
-    // records that the snapshot passed this step.
+    // Phase 6 semantic validation: check every base-fact invariant
+    // docs/semantic-model.md promises over the snapshot just normalized.
+    // Any violation fails the whole update -- an internally-inconsistent
+    // snapshot must never be promoted to `Ready`/`Active` (plan/codekb.md
+    // Phase 1: "an incomplete snapshot is never queryable as active",
+    // restated as a Phase 6 release gate). `validate_snapshot` runs to
+    // completion regardless of outcome, so `summary`'s resolution counts are
+    // always populated, even on the failure path -- but note the update
+    // returns `Err` before reaching `run`'s print statements in that case,
+    // so `run`'s "Validation: N violations" line is only ever seen with
+    // `N == 0`.
     store.advance_snapshot(snapshot, SnapshotState::Validating)?;
+    let validation = codekb_validate::validate_snapshot(store, snapshot)?;
+    summary.validation_violations = validation.violations.len();
+    summary.validation_exact = validation.metrics.call_sites.exact;
+    summary.validation_candidate_set = validation.metrics.call_sites.candidate_set;
+    summary.validation_unresolved = validation.metrics.call_sites.unresolved;
+    if !validation.violations.is_empty() {
+        return Err(CliError::ValidationFailed {
+            count: validation.violations.len(),
+            rules_summary: summarize_violation_rules(&validation.violations),
+        });
+    }
+
     store.advance_snapshot(snapshot, SnapshotState::Ready)?;
     store.activate_snapshot(snapshot)?;
 
     Ok(summary)
+}
+
+/// Maximum number of distinct rule ids named in
+/// [`CliError::ValidationFailed`]'s `rules_summary`.
+const MAX_VIOLATION_RULES_IN_SUMMARY: usize = 3;
+
+/// Summarizes `violations` for [`CliError::ValidationFailed`]: up to the
+/// first [`MAX_VIOLATION_RULES_IN_SUMMARY`] distinct rule ids, in the order
+/// they were found, joined by `", "`, with a trailing `", ..."` when more
+/// distinct rules were found than fit.
+fn summarize_violation_rules(violations: &[codekb_validate::Violation]) -> String {
+    let mut distinct = Vec::new();
+    for violation in violations {
+        if !distinct.contains(&violation.rule) {
+            distinct.push(violation.rule);
+        }
+        if distinct.len() >= MAX_VIOLATION_RULES_IN_SUMMARY {
+            break;
+        }
+    }
+    let total_distinct = violations
+        .iter()
+        .map(|violation| violation.rule)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    if total_distinct > distinct.len() {
+        format!("{}, ...", distinct.join(", "))
+    } else {
+        distinct.join(", ")
+    }
 }
 
 /// Loads `compile_commands` (resolved against `repo`), interns each
@@ -1028,6 +1103,16 @@ mod tests {
         let contexts = store.build_contexts(summary.snapshot).unwrap();
         assert_eq!(contexts.len(), 1);
         assert_eq!(contexts[0].1, Language::Cxx);
+
+        // Phase 6 validation ran as part of the `Validating` stage and
+        // found the snapshot clean: no C++ semantic extraction happened
+        // here (`cxx_driver` is `None`), so there are no call sites at all,
+        // and the resolution-count metrics it carried into the summary must
+        // reflect that.
+        assert_eq!(summary.validation_violations, 0);
+        assert_eq!(summary.validation_exact, 0);
+        assert_eq!(summary.validation_candidate_set, 0);
+        assert_eq!(summary.validation_unresolved, 0);
     }
 
     #[test]

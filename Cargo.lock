@@ -273,6 +273,7 @@ dependencies = [
  "codekb-schema",
  "codekb-scip",
  "codekb-store",
+ "codekb-validate",
  "hex",
  "scip",
  "serde_json",
@@ -404,6 +405,11 @@ dependencies = [
 [[package]]
 name = "codekb-validate"
 version = "0.1.0"
+dependencies = [
+ "codekb-schema",
+ "codekb-store",
+ "thiserror 2.0.19",
+]
 
 [[package]]
 name = "codekb-viz"

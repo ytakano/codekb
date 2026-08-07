@@ -20,6 +20,7 @@ codekb-normalize = { version = "0.1.0", path = "../codekb-normalize" }
 codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
 codekb-scip = { version = "0.1.0", path = "../codekb-scip" }
 codekb-store = { version = "0.1.0", path = "../codekb-store" }
+codekb-validate = { version = "0.1.0", path = "../codekb-validate" }
 hex = "0.4"
 serde_json = "1.0.151"
 sha2 = "0.10.9"

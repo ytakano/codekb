@@ -193,6 +193,35 @@ fn update_with_rust_enabled_discovers_a_context() {
 }
 
 #[test]
+fn validate_after_update_exits_zero_and_prints_metrics() {
+    let dir = temp_dir("validate-happy-path");
+
+    let init_output = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(init_output.status.success());
+    disable_rust(&dir);
+
+    let update_output = codekb(&["update", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        update_output.status.success(),
+        "update failed: {}",
+        stderr_of(&update_output)
+    );
+
+    let validate_output = codekb(&["validate", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        validate_output.status.success(),
+        "validate failed: {}",
+        stderr_of(&validate_output)
+    );
+    let validate_text = stdout_of(&validate_output);
+    assert!(
+        validate_text.contains("Validation metrics:"),
+        "expected a metrics line, got: {validate_text}"
+    );
+    assert!(!validate_text.contains("violation:"));
+}
+
+#[test]
 fn doctor_in_uninitialized_dir_fails_but_still_prints_a_summary() {
     let dir = temp_dir("doctor-uninitialized");
 

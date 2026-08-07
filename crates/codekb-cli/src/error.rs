@@ -61,6 +61,30 @@ pub enum CliError {
     #[error(transparent)]
     Scip(#[from] codekb_scip::ScipError),
 
+    /// Phase 6 semantic validation itself failed to run (reading a
+    /// snapshot's fact tables, or a metric counter overflow) --
+    /// distinct from [`CliError::ValidationFailed`], which is validation
+    /// running to completion and reporting a violation.
+    #[error(transparent)]
+    Validate(#[from] codekb_validate::ValidateError),
+
+    /// Phase 6 semantic validation ran to completion during `codekb
+    /// update`'s `Validating` stage and found at least one invariant
+    /// violation: the plan's "an incomplete snapshot is never queryable as
+    /// active" release-gate spirit (plan/codekb.md Phase 1 acceptance
+    /// criterion, restated as a Phase 6 release gate), enforced here by
+    /// failing the update outright instead of activating an
+    /// internally-inconsistent snapshot.
+    #[error("semantic validation found {count} violation(s): {rules_summary}")]
+    ValidationFailed {
+        /// Total number of violations found.
+        count: usize,
+        /// A short, human-readable summary naming the first few distinct
+        /// rule ids that failed (see
+        /// `commands::update::summarize_violation_rules`).
+        rules_summary: String,
+    },
+
     /// A SCIP build context's identity payload could not be serialized to
     /// JSON.
     ///

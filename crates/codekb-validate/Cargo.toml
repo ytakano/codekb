@@ -6,6 +6,9 @@ license.workspace = true
 description = "Semantic consistency and quality validation."
 
 [dependencies]
+codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
+codekb-store = { version = "0.1.0", path = "../codekb-store" }
+thiserror = "2.0.19"
 
 [lints]
 workspace = true
