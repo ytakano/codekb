@@ -1,0 +1,122 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+codekb is a local semantic knowledge base for large C++ and Rust repositories. It extracts
+compiler-resolved facts (Clang LibTooling for C++, a pinned rust-analyzer worker for Rust),
+normalizes them into a language-neutral schema in SQLite, derives relations with Ascent
+(embedded Datalog), and serves bounded, evidence-carrying queries to coding agents over MCP
+and a CLI.
+
+**`plan/codekb.md` is the authoritative design document.** Read the relevant section before
+implementing anything; if a task conflicts with the plan, surface the conflict instead of
+guessing. The plan defines the semantic contracts, the crate layout, the fact schema, and the
+phase/milestone order.
+
+## Current state
+
+Pre-implementation. `Cargo.toml` is a single stub package and `src/main.rs` is "Hello, world!".
+The plan (section 6) targets a Cargo workspace of `crates/codekb-*` members plus a separately
+built CMake C++ driver (`codekb-clang-driver`). When the workspace conversion happens,
+extraction-target fixture projects go under `fixtures/` and are excluded from the workspace
+(they contain deliberate compile errors and cfg variations).
+
+## Commands
+
+```
+cargo build
+cargo test
+cargo test <test_name>                      # single test
+cargo clippy --all-targets -- -D warnings   # must be clean
+cargo fmt
+```
+
+Before declaring any Rust change done: build, test, and clippy must all pass, and the code
+must be rustfmt-formatted.
+
+## Rust code rules
+
+All Rust code follows the `rust-hardening` skill (`.claude/skills/rust-hardening/SKILL.md`) —
+invoke it when writing or reviewing Rust. The non-negotiable gates:
+
+- Zero warnings and zero clippy findings (`-D warnings`).
+- No panicking constructs in non-test code: no `unwrap`/`expect`/`panic!`/`todo!`, no `a[i]`
+  indexing or slicing — use `.get()` and propagate `Result`.
+- No bare integer arithmetic (`+ - * / %`); use `checked_*` and propagate failure.
+- No `as` casts; use `From`/`TryFrom`.
+- No swallowed failures: no `.ok()` to drop errors, no default substitution, no `_ = fallible()`.
+- Test code (`#[cfg(test)]`, `tests/`, `benches/`, `examples/`) is exempt from the panic bans.
+- Suppression only via narrow `#[expect(..., reason = "...")]`, never blanket `#[allow]`.
+
+FFI work (the Clang driver boundary) additionally follows `.claude/skills/rust-c-ffi-safety`.
+Coverage work follows `.claude/skills/rust-coverage-meaningful-tests`.
+
+## Architecture (from plan/codekb.md)
+
+Data flows one way through a pipeline; later stages must never reach around earlier ones:
+
+1. **Build discovery** (`codekb-build-cxx`, `codekb-build-rust`) — compilation databases and
+   Cargo metadata become explicit *build contexts*. Every fact belongs to exactly one build
+   context (translation unit + flags for C++, crate instance + features/cfg for Rust).
+2. **Extraction** — out-of-process extractors (`codekb-clang-driver` C++/CMake,
+   `codekb-ra-worker` pinned rust-analyzer) speak a versioned IPC protocol to the Rust core.
+   Extractor-specific representations never cross into query code. SCIP import is a
+   lower-authority navigation bootstrap.
+3. **Normalization and validation** (`codekb-normalize`, `codekb-validate`) — snapshot-local
+   dense IDs, stable cross-snapshot symbol keys, authority-based precedence, quality gates.
+4. **Storage** (`codekb-store`) — SQLite is authoritative. Snapshots are atomic: a failed
+   update never touches the active snapshot.
+5. **Inference and graphs** (`codekb-logic` with Ascent, `codekb-graph`) — derived relations
+   and bounded path search with witness reconstruction.
+6. **Query surface** (`codekb-query` → CLI / `codekb-mcp` / `codekb-context` /
+   `codekb-viz`) — CLI and MCP share one query service; MCP tools are read-only.
+
+Semantic contracts that every layer must preserve (plan section 3):
+
+- **Resolution is explicit**: `Resolution::{Exact, CandidateSet(CandidateCompleteness),
+  Unresolved(ResolutionFailure)}` — invalid state combinations are unrepresentable by design.
+- **Modality is separate from resolution**: edges are `Must` or `May`; a path containing any
+  `May` edge is a `May` path; derived results are never stronger than their inputs.
+- **Unknowns stay visible**: queries report their unresolved frontier; absence of a relation
+  must be distinguishable from incomplete analysis.
+- **Evidence is mandatory**: every fact carries source span, build context, extractor
+  identity/version, and authority. Fields holding an `EvidenceId` are named `evidence`.
+- **Determinism**: fixed inputs produce identical normalized facts.
+
+Implementation proceeds in the phase order of plan section 8 (build-context correctness first,
+then symbol/call resolution, then inference, then agent-facing features). Don't build later
+phases on shortcuts that violate earlier-phase contracts.
+
+## Sub-agents
+
+Two project agents are defined under `.claude/agents/` and are launched with the Agent tool
+(`subagent_type: "implementer"` / `"Explore"`). Independent tasks should be launched in
+parallel in a single message.
+
+### implementer
+
+For **well-specified implementation work only**: writing Rust from an approved design or plan
+section, mechanical refactors, tests that follow existing patterns, Cargo/module boilerplate.
+It runs on Sonnet with the `rust-hardening` skill preloaded, and it verifies with
+`cargo build`, `cargo test`, and `cargo clippy --all-targets -- -D warnings` before finishing.
+
+Do **not** send it design decisions, architecture changes, or ambiguous requirements — it is
+instructed to stop and report rather than guess. The intended workflow is:
+
+1. Resolve the design in the main conversation against `plan/codekb.md` (use the `Plan` agent
+   for larger implementation strategies).
+2. Hand the implementer a self-contained task: which crate/files, the exact plan section it
+   implements, and acceptance criteria. It cannot see the conversation, so the prompt must
+   carry all context.
+3. Review its report; it reports build/test/clippy results honestly, including failures.
+
+### Explore
+
+Fast read-only repository search on Haiku (Read/Grep/Glob plus read-only Bash such as
+`git grep` and `cargo metadata` — it never modifies anything). It checks `plan/codekb.md`
+first for architecture, schema, phase, and milestone questions. Use it for fan-out questions
+where only the conclusion matters ("where is X handled", "which crates reference Y"), to keep
+file dumps out of the main context. For a single lookup where the location is already known,
+search directly instead.
