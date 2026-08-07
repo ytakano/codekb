@@ -15,6 +15,22 @@ pub const WORKER_ENV_VAR: &str = "CODEKB_RA_WORKER";
 /// `codekb-extract-cxx`'s.
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 
+/// Default `RLIMIT_AS` (virtual address-space) limit applied to the
+/// `codekb-ra-worker` child process, in bytes: 8 GiB (`8 * 1024^3`).
+///
+/// Larger than `codekb-extract-cxx`'s 4 GiB default: rust-analyzer loads an
+/// entire crate graph (plus, when enabled, build-script/proc-macro output)
+/// into memory at once, rather than one translation unit at a time, and is
+/// considerably hungrier as a result (`plan/codekb.md` Phase 15 security
+/// requirement: "Extractor CPU, memory, and time limits"). See
+/// [`crate::run_worker`]'s module docs for how this is enforced (`setrlimit`
+/// from a `pre_exec` hook, Unix only).
+const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 8_589_934_592;
+
+/// Default `RLIMIT_CPU` (CPU time) limit applied to the `codekb-ra-worker`
+/// child process, in seconds.
+const DEFAULT_CPU_TIME_LIMIT_SECS: u64 = 600;
+
 /// Configuration for one `codekb-ra-worker` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RaWorkerConfig {
@@ -28,17 +44,33 @@ pub struct RaWorkerConfig {
     /// build scripts and proc macros is arbitrary code execution, so it is
     /// opt-in per repository rather than always-on).
     pub run_build_scripts: bool,
+    /// `RLIMIT_AS` (virtual address-space) limit applied to the worker
+    /// child process, in bytes. `None` leaves the limit unset. Enforced
+    /// only on Unix, via a `pre_exec` hook in [`crate::run_worker`];
+    /// silently ignored on other platforms (`setrlimit` has no portable
+    /// equivalent there -- full sandboxing beyond rlimits is
+    /// `plan/codekb.md` Phase 15 future work, not implemented by this
+    /// field).
+    pub memory_limit_bytes: Option<u64>,
+    /// `RLIMIT_CPU` (CPU time) limit applied to the worker child process, in
+    /// seconds. `None` leaves the limit unset. Enforced only on Unix; see
+    /// [`RaWorkerConfig::memory_limit_bytes`].
+    pub cpu_time_limit_secs: Option<u64>,
 }
 
 impl RaWorkerConfig {
     /// Builds a config that runs `binary` with the default timeout (see
-    /// [`DEFAULT_TIMEOUT_SECS`]) and build scripts disabled.
+    /// [`DEFAULT_TIMEOUT_SECS`]), build scripts disabled, and the default
+    /// resource limits (see [`DEFAULT_MEMORY_LIMIT_BYTES`],
+    /// [`DEFAULT_CPU_TIME_LIMIT_SECS`]).
     #[must_use]
     pub fn new(binary: PathBuf) -> Self {
         Self {
             binary,
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             run_build_scripts: false,
+            memory_limit_bytes: Some(DEFAULT_MEMORY_LIMIT_BYTES),
+            cpu_time_limit_secs: Some(DEFAULT_CPU_TIME_LIMIT_SECS),
         }
     }
 }
@@ -152,6 +184,15 @@ mod tests {
         let config = RaWorkerConfig::new("worker".into());
         assert_eq!(config.timeout, std::time::Duration::from_secs(300));
         assert!(!config.run_build_scripts);
+    }
+
+    #[test]
+    fn worker_config_new_sets_sensible_default_resource_limits() {
+        let config = RaWorkerConfig::new("worker".into());
+        // Larger than the clang driver's default: rust-analyzer loads an
+        // entire crate graph at once, not one translation unit.
+        assert_eq!(config.memory_limit_bytes, Some(8_589_934_592));
+        assert_eq!(config.cpu_time_limit_secs, Some(600));
     }
 
     #[test]

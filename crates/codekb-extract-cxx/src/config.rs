@@ -12,6 +12,21 @@ pub const DRIVER_ENV_VAR: &str = "CODEKB_CLANG_DRIVER";
 /// invocation before killing it.
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
+/// Default `RLIMIT_AS` (virtual address-space) limit applied to the clang
+/// driver child process, in bytes: 4 GiB (`4 * 1024^3`).
+///
+/// One driver invocation processes a single translation unit, so 4 GiB
+/// comfortably covers ordinary TUs while still bounding a pathological one
+/// (deeply nested template instantiation, a huge generated header, ...)
+/// (`plan/codekb.md` Phase 15 security requirement: "Extractor CPU, memory,
+/// and time limits"). See [`crate::run_driver`]'s module docs for how this
+/// is enforced (`setrlimit` from a `pre_exec` hook, Unix only).
+const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 4_294_967_296;
+
+/// Default `RLIMIT_CPU` (CPU time) limit applied to the clang driver child
+/// process, in seconds.
+const DEFAULT_CPU_TIME_LIMIT_SECS: u64 = 600;
+
 /// Configuration for one `codekb-clang-driver` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverConfig {
@@ -20,16 +35,30 @@ pub struct DriverConfig {
     /// Wall-clock budget for one invocation before [`crate::run_driver`]
     /// kills it and returns [`crate::ExtractCxxError::Timeout`].
     pub timeout: Duration,
+    /// `RLIMIT_AS` (virtual address-space) limit applied to the driver child
+    /// process, in bytes. `None` leaves the limit unset. Enforced only on
+    /// Unix, via a `pre_exec` hook in [`crate::run_driver`]; silently
+    /// ignored on other platforms (`setrlimit` has no portable equivalent
+    /// there -- full sandboxing beyond rlimits is `plan/codekb.md` Phase 15
+    /// future work, not implemented by this field).
+    pub memory_limit_bytes: Option<u64>,
+    /// `RLIMIT_CPU` (CPU time) limit applied to the driver child process, in
+    /// seconds. `None` leaves the limit unset. Enforced only on Unix; see
+    /// [`DriverConfig::memory_limit_bytes`].
+    pub cpu_time_limit_secs: Option<u64>,
 }
 
 impl DriverConfig {
-    /// Builds a config that runs `binary` with the default timeout
-    /// (see [`DEFAULT_TIMEOUT_SECS`]).
+    /// Builds a config that runs `binary` with the default timeout (see
+    /// [`DEFAULT_TIMEOUT_SECS`]) and the default resource limits (see
+    /// [`DEFAULT_MEMORY_LIMIT_BYTES`], [`DEFAULT_CPU_TIME_LIMIT_SECS`]).
     #[must_use]
     pub fn new(binary: PathBuf) -> Self {
         Self {
             binary,
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            memory_limit_bytes: Some(DEFAULT_MEMORY_LIMIT_BYTES),
+            cpu_time_limit_secs: Some(DEFAULT_CPU_TIME_LIMIT_SECS),
         }
     }
 }
@@ -85,6 +114,13 @@ mod tests {
     fn driver_config_new_uses_the_default_timeout() {
         let config = DriverConfig::new("driver".into());
         assert_eq!(config.timeout, std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn driver_config_new_sets_sensible_default_resource_limits() {
+        let config = DriverConfig::new("driver".into());
+        assert_eq!(config.memory_limit_bytes, Some(4_294_967_296));
+        assert_eq!(config.cpu_time_limit_secs, Some(600));
     }
 
     #[test]

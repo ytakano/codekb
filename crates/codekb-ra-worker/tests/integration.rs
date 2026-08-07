@@ -44,9 +44,9 @@ fn extract(
 ) -> RustExtraction {
     let worker_binary = env!("CARGO_BIN_EXE_codekb-ra-worker");
     let config = RaWorkerConfig {
-        binary: worker_binary.into(),
         timeout: Duration::from_secs(300),
         run_build_scripts,
+        ..RaWorkerConfig::new(worker_binary.into())
     };
     run_worker(&config, &fixture.dir, BuildContextId(0), package, target)
         .expect("run_worker completes a protocol session")

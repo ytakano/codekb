@@ -322,6 +322,15 @@ dependencies = [
 [[package]]
 name = "codekb-bench"
 version = "0.1.0"
+dependencies = [
+ "codekb-build-cxx",
+ "codekb-extract-cxx",
+ "codekb-fixtures",
+ "codekb-schema",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+]
 
 [[package]]
 name = "codekb-build-cxx"
@@ -403,6 +412,7 @@ dependencies = [
  "codekb-build-cxx",
  "codekb-fixtures",
  "codekb-schema",
+ "libc",
  "thiserror 2.0.19",
 ]
 
@@ -412,6 +422,7 @@ version = "0.1.0"
 dependencies = [
  "codekb-fixtures",
  "codekb-schema",
+ "libc",
  "thiserror 2.0.19",
 ]
 

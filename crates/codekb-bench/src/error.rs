@@ -1,0 +1,82 @@
+//! Errors produced by the `codekb-bench` harness.
+
+use std::path::PathBuf;
+use std::process::ExitStatus;
+
+/// Errors produced by [`crate::run_timing_bench`], [`crate::run_accuracy_bench`],
+/// [`crate::build_merged_cxx_repo`], and [`crate::write_json_report`].
+///
+/// `#[non_exhaustive]` so a future refinement can add a variant without
+/// breaking downstream `match` expressions.
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum BenchError {
+    /// A filesystem operation failed.
+    #[error("I/O error at {path:?}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A JSON value could not be parsed or serialized.
+    #[error("invalid JSON at {path:?}")]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: Box<serde_json::Error>,
+    },
+
+    /// A subprocess (`codekb`) could not be started.
+    #[error("failed to spawn: {command}")]
+    Spawn {
+        command: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A subprocess exited with a non-zero status.
+    #[error("`{command}` exited with {status}\n--- stderr ---\n{stderr}")]
+    CommandFailed {
+        command: String,
+        status: ExitStatus,
+        stderr: String,
+    },
+
+    /// The `codekb` binary could not be located. See
+    /// [`crate::CODEKB_BIN_ENV_VAR`].
+    #[error(
+        "could not locate the `codekb` binary; run `cargo build` first, or set \
+         CODEKB_BENCH_CODEKB_BIN"
+    )]
+    CodekbBinaryNotFound,
+
+    /// The `codekb-clang-driver` binary could not be located. See
+    /// [`codekb_extract_cxx::DRIVER_ENV_VAR`].
+    #[error(
+        "could not locate codekb-clang-driver; run tools/build-clang-driver.sh first, or set \
+         CODEKB_CLANG_DRIVER"
+    )]
+    ClangDriverNotFound,
+
+    /// A subprocess's `--json` output did not have the shape this harness
+    /// expected (for example, an empty `results` array where at least one
+    /// entry was needed to discover a symbol id to query further).
+    #[error("unexpected JSON shape in the output of `{command}`")]
+    ResponseShape { command: String },
+
+    /// An internal invariant (e.g. a non-empty sample set for a min/median
+    /// computation) did not hold. Modeled as a typed error rather than a
+    /// panic per the project's hardening rules, even though it documents a
+    /// case this code believes cannot occur.
+    #[error("internal invariant violated in codekb-bench: {0}")]
+    Internal(String),
+
+    /// Discovering or parsing the fixture matrix failed.
+    #[error(transparent)]
+    Fixture(#[from] codekb_fixtures::FixtureError),
+
+    /// Loading a fixture's own `compile_commands.json` failed.
+    #[error(transparent)]
+    CompileCommands(#[from] codekb_build_cxx::CompileCommandsError),
+}

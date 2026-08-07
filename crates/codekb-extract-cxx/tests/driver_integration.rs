@@ -19,7 +19,9 @@
 use std::path::Path;
 use std::sync::Once;
 
-use codekb_extract_cxx::{DRIVER_ENV_VAR, DriverConfig, locate_driver, run_driver};
+use codekb_extract_cxx::{
+    DRIVER_ENV_VAR, DriverConfig, ExtractCxxError, locate_driver, run_driver,
+};
 use codekb_fixtures::{Fixture, FixtureLanguage};
 use codekb_schema::{
     BuildContextId, CallSiteFact, CandidateCompleteness, DiagnosticSeverity, DispatchKind,
@@ -610,4 +612,65 @@ fn member_pointers_fixture_produces_unknown_candidate_set() {
         target_count, 2,
         "expected exactly the 2 may-targets above, no more"
     );
+}
+
+/// Resource limits (plan/codekb.md Phase 15 security requirement:
+/// "Extractor CPU, memory, and time limits"): [`DriverConfig::new`]'s
+/// default limits are generous enough that they never break a normal
+/// extraction, and an absurdly tiny `RLIMIT_AS` reliably prevents the
+/// driver from running at all. Under a 1-byte address-space limit, the
+/// forked child's own `execve` cannot even map the new program image, so it
+/// dies (empirically, on Linux, to `SIGSEGV` while the dynamic linker tries
+/// to run) before ever writing a protocol header -- `run_driver` observes a
+/// truncated/empty stdout stream plus a non-zero, signal-terminated exit
+/// status, which decodes as [`ExtractCxxError::DriverExit`] rather than
+/// [`ExtractCxxError::Spawn`]: `setrlimit` itself succeeds in the child (so
+/// `Command::spawn` returns `Ok`), and it is only the subsequent `execve`
+/// that fails.
+#[test]
+fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limit_fails() {
+    let fixture = find_cxx_fixture("member_calls");
+    let compile_commands = fixture.dir.join("compile_commands.json");
+    let main_file = fixture.dir.join("src/member_calls.cpp");
+
+    let generous_config = driver_config();
+    assert!(
+        generous_config.memory_limit_bytes.is_some(),
+        "DriverConfig::new must set a default memory limit"
+    );
+    assert!(
+        generous_config.cpu_time_limit_secs.is_some(),
+        "DriverConfig::new must set a default CPU time limit"
+    );
+    let extraction = run_driver(
+        &generous_config,
+        &compile_commands,
+        &main_file,
+        BuildContextId(0),
+    );
+    assert!(
+        extraction.is_ok(),
+        "the default resource limits must not break a normal extraction: {extraction:?}"
+    );
+
+    let tiny_limit_config = DriverConfig {
+        memory_limit_bytes: Some(1),
+        ..generous_config
+    };
+    let err = run_driver(
+        &tiny_limit_config,
+        &compile_commands,
+        &main_file,
+        BuildContextId(0),
+    )
+    .expect_err("a 1-byte RLIMIT_AS must prevent the driver from running to completion");
+    match err {
+        ExtractCxxError::DriverExit { status, .. } => {
+            assert!(
+                !status.success(),
+                "the driver must not exit successfully under a 1-byte memory limit"
+            );
+        }
+        other => panic!("expected DriverExit under a 1-byte memory limit, got {other:?}"),
+    }
 }

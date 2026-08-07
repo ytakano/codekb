@@ -2,16 +2,25 @@
 //! enforces a wall-clock timeout (plan/codekb.md Phase 4:
 //! "codekb-extract-rust lifecycle management"). Mirrors
 //! `codekb-extract-cxx`'s `run_driver` almost exactly: same timeout-without-
-//! unsound-cross-thread-signaling design, same concurrent stderr draining.
-//! See that module's doc comments for the full rationale; only the
-//! process's argument list and the target-selection type differ here.
+//! unsound-cross-thread-signaling design, same concurrent stderr draining,
+//! same [`RaWorkerConfig::memory_limit_bytes`]/
+//! [`RaWorkerConfig::cpu_time_limit_secs`] enforcement via a `pre_exec`
+//! `setrlimit` hook on Unix (plan/codekb.md Phase 15 security requirement:
+//! "Extractor CPU, memory, and time limits"; a child killed by a limit
+//! surfaces as [`ExtractRustError::WorkerExit`], the same path as any other
+//! worker crash). See that module's doc comments for the full rationale;
+//! only the process's argument list and the target-selection type differ
+//! here.
 
 use std::collections::VecDeque;
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 use codekb_schema::{
     BuildContextId, ExtractorDiagnostic, ExtractorOutputHeader, ExtractorSession, ExtractorSummary,
@@ -97,15 +106,15 @@ pub fn run_worker(
     if config.run_build_scripts {
         command.arg("--run-build-scripts");
     }
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|source| ExtractRustError::Spawn {
-            binary: config.binary.clone(),
-            source,
-        })?;
+        .stderr(Stdio::piped());
+    apply_resource_limits(&mut command, config);
+    let mut child = command.spawn().map_err(|source| ExtractRustError::Spawn {
+        binary: config.binary.clone(),
+        source,
+    })?;
 
     let stdout = child
         .stdout
@@ -182,6 +191,78 @@ pub fn run_worker(
                 "ra worker reader thread ended without a result".to_owned(),
             ))
         }
+    }
+}
+
+/// Applies `config`'s [`RaWorkerConfig::memory_limit_bytes`]/
+/// [`RaWorkerConfig::cpu_time_limit_secs`] to `command` before it is
+/// spawned, via a `pre_exec` hook (`plan/codekb.md` Phase 15 security
+/// requirement: "Extractor CPU, memory, and time limits"). Enforced only on
+/// Unix; on other platforms this is a documented no-op, since `setrlimit`
+/// has no portable equivalent there.
+#[cfg(unix)]
+fn apply_resource_limits(command: &mut Command, config: &RaWorkerConfig) {
+    let memory_limit_bytes = config.memory_limit_bytes;
+    let cpu_time_limit_secs = config.cpu_time_limit_secs;
+    if memory_limit_bytes.is_none() && cpu_time_limit_secs.is_none() {
+        return;
+    }
+    // SAFETY: `pre_exec`'s closure runs in the forked child, after `fork`
+    // and before `exec`, when only async-signal-safe operations are sound
+    // (the child shares the parent's address space copy-on-write but not
+    // its threads, so allocating, taking locks, or touching other Rust
+    // runtime state here can deadlock or corrupt state). This closure only
+    // calls `set_rlimit`, which itself only calls `libc::setrlimit` --
+    // async-signal-safe per POSIX -- and returns; it performs no
+    // allocation, locking, or other unsafe-in-a-forked-child operation.
+    #[allow(
+        unsafe_code,
+        reason = "pre_exec's contract requires unsafe; see SAFETY above"
+    )]
+    unsafe {
+        command.pre_exec(move || {
+            if let Some(bytes) = memory_limit_bytes {
+                set_rlimit(libc::RLIMIT_AS, bytes)?;
+            }
+            if let Some(secs) = cpu_time_limit_secs {
+                set_rlimit(libc::RLIMIT_CPU, secs)?;
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_resource_limits(_command: &mut Command, _config: &RaWorkerConfig) {
+    // `RaWorkerConfig::memory_limit_bytes`/`cpu_time_limit_secs` are not
+    // enforced on non-Unix platforms: `setrlimit` has no portable
+    // equivalent there. Documented limitation (`plan/codekb.md` Phase 15:
+    // sandboxing beyond rlimits, and rlimits themselves on non-Unix, are
+    // out of scope for this task).
+}
+
+/// Sets both the soft and hard limit of `resource` to `value`, for use from
+/// within a `pre_exec` closure (see [`apply_resource_limits`]'s `SAFETY`
+/// comment for why only this async-signal-safe call is made there).
+#[cfg(unix)]
+fn set_rlimit(resource: libc::__rlimit_resource_t, value: u64) -> io::Result<()> {
+    let rlim_value =
+        libc::rlim_t::try_from(value).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let limit = libc::rlimit {
+        rlim_cur: rlim_value,
+        rlim_max: rlim_value,
+    };
+    // SAFETY: `resource` is always one of the `libc::RLIMIT_*` constants
+    // passed by `apply_resource_limits`, and `limit` is a fully initialized
+    // `libc::rlimit` value; `setrlimit` only reads through the pointer it is
+    // given. Async-signal-safe per POSIX, so sound to call from a
+    // `pre_exec` closure running in the forked child before `exec`.
+    #[allow(unsafe_code, reason = "FFI call to libc::setrlimit; see SAFETY above")]
+    let rc = unsafe { libc::setrlimit(resource, &raw const limit) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 

@@ -291,8 +291,8 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
 fn locate_cxx_driver(repo: &RepoRoot) -> Option<DriverConfig> {
     let binary = codekb_extract_cxx::locate_driver(Some(repo.path()))?;
     Some(DriverConfig {
-        binary,
         timeout: CXX_DRIVER_TIMEOUT,
+        ..DriverConfig::new(binary)
     })
 }
 
