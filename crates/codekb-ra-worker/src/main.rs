@@ -1,5 +1,5 @@
 //! rust-analyzer HIR and semantic extraction worker (plan/codekb.md
-//! Phase 4).
+//! Phase 4; Remaining-work #12's `--batch` mode).
 //!
 //! Loads one Cargo package/target as a rust-analyzer crate instance and
 //! streams its semantic facts -- definitions, structural/type relations
@@ -8,7 +8,15 @@
 //! closure/foreign-function/macro-generated dispatch, `awaits`, and
 //! unresolved records; see `emit.rs` and `body.rs`) -- over stdout using
 //! the `codekb-schema` extractor wire protocol.
+//!
+//! With `--batch`, the workspace is loaded exactly once
+//! (`workspace::load_workspace`) and one such session is emitted per named
+//! crate instance, consecutively on the same stdout stream (`run_batch`):
+//! this is the "one process per (workspace, spec)" optimization plan/
+//! codekb.md Remaining-work #12 describes, replacing what would otherwise
+//! be one full rust-analyzer workspace load per build context.
 
+mod batch;
 mod body;
 mod cli;
 mod emit;
@@ -16,27 +24,43 @@ mod fingerprint;
 mod workspace;
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use clap::Parser as _;
 use codekb_schema::{
     BuildContextId, DiagnosticSeverity, ExtractorCapability, ExtractorDiagnostic,
-    ExtractorOutputHeader, ExtractorSummary, ExtractorWriter, Language, PROTOCOL_VERSION,
-    SCHEMA_VERSION,
+    ExtractorOutputHeader, ExtractorSummary, ExtractorWriter, FactBatch, Language,
+    PROTOCOL_VERSION, SCHEMA_VERSION,
 };
 use ra_ap_hir::CfgOptions;
 
+use batch::BatchEntry;
 use cli::TargetSelector;
 
 fn main() -> Result<()> {
     let args = cli::Args::parse();
-    let build_context = BuildContextId(args.build_context);
-    let is_lib_target = matches!(args.target, TargetSelector::Lib);
+    match &args.batch {
+        Some(batch_path) => run_batch(&args, batch_path),
+        None => run_single(&args),
+    }
+}
+
+/// Runs the non-batch (`--package`/`--target`/`--build-context`) path:
+/// behaves exactly as this worker did before it gained `--batch` support.
+/// A failure anywhere here -- workspace load, crate lookup, or extraction
+/// itself -- fails the whole process: there is only one crate instance in
+/// play, so there is no "rest of the batch" to keep going with.
+fn run_single(args: &cli::Args) -> Result<()> {
+    let build_context = BuildContextId(require(args.build_context, "build-context")?);
+    let package = require_ref(args.package.as_deref(), "package")?;
+    let target = require_ref(args.target.as_ref(), "target")?;
+    let is_lib_target = matches!(target, TargetSelector::Lib);
 
     let loaded = workspace::load(
         &args.workspace_root,
-        &args.package,
-        &args.target,
+        package,
+        target,
         args.run_build_scripts,
         &args.features,
         args.no_default_features,
@@ -54,11 +78,145 @@ fn main() -> Result<()> {
     )
     .context("failed to extract semantic facts")?;
 
-    let facts_sent = count_facts(&batch)?;
     let active_cfgs = render_active_cfgs(loaded.krate.cfg(&loaded.db));
-    let degraded_cfg = lacks_target_arch(&active_cfgs);
+    write_success_session(build_context, active_cfgs, batch)
+}
 
-    let header = ExtractorOutputHeader {
+/// Runs the `--batch` path (plan/codekb.md Remaining-work #12): loads the
+/// requested workspace exactly once, then emits one complete protocol
+/// session per batch entry, in file order (see [`emit_batch_entry`] for
+/// what "complete" means on a per-entry failure). Only a failure to load
+/// the workspace itself (shared by every entry, and read before any entry
+/// can be processed) fails the whole invocation.
+fn run_batch(args: &cli::Args, batch_path: &Path) -> Result<()> {
+    let entries = batch::parse_batch_file(batch_path)?;
+
+    let loaded = workspace::load_workspace(
+        &args.workspace_root,
+        args.run_build_scripts,
+        &args.features,
+        args.no_default_features,
+        args.target_triple.as_deref(),
+    )
+    .context("failed to load the workspace for batch extraction")?;
+
+    for entry in &entries {
+        emit_batch_entry(&loaded, entry)?;
+    }
+    Ok(())
+}
+
+/// Emits one complete protocol session for `entry` against the already
+/// loaded `loaded` workspace: a successful extraction, or -- if `entry`'s
+/// package/target cannot be found, or extraction itself fails -- a session
+/// whose `Done.failed` is `true` and whose diagnostic names the problem.
+/// Either way this writes exactly one well-formed session; only an I/O
+/// failure actually writing to stdout propagates as an error from this
+/// function, so one bad entry never aborts the rest of the batch.
+fn emit_batch_entry(loaded: &workspace::LoadedWorkspace, entry: &BatchEntry) -> Result<()> {
+    let build_context = BuildContextId(entry.build_context);
+    match workspace::find_crate_instance(loaded, &entry.package, &entry.target) {
+        Ok(krate) => {
+            let active_cfgs = render_active_cfgs(krate.cfg(&loaded.db));
+            let is_lib_target = matches!(entry.target, TargetSelector::Lib);
+            match emit::extract(
+                &loaded.db,
+                &loaded.vfs,
+                krate,
+                &loaded.workspace_root,
+                build_context,
+                is_lib_target,
+            ) {
+                Ok(batch) => write_success_session(build_context, active_cfgs, batch),
+                Err(err) => write_failed_session(
+                    build_context,
+                    active_cfgs,
+                    format!("extraction failed for package `{}`: {err:#}", entry.package),
+                ),
+            }
+        }
+        // No crate instance was found, so there is no `active_cfgs` to
+        // report for it: an empty list, not a guess.
+        Err(err) => write_failed_session(
+            build_context,
+            Vec::new(),
+            format!(
+                "failed to locate package `{}` target {:?}: {err:#}",
+                entry.package, entry.target
+            ),
+        ),
+    }
+}
+
+/// Writes one successful protocol session to stdout: header, the extracted
+/// `batch`, an optional degraded-cfg diagnostic, then
+/// `Done{failed: false}`.
+fn write_success_session(
+    build_context: BuildContextId,
+    active_cfgs: Vec<String>,
+    batch: FactBatch,
+) -> Result<()> {
+    let facts_sent = count_facts(&batch)?;
+    let degraded_cfg = lacks_target_arch(&active_cfgs);
+    let header = build_header(build_context, active_cfgs);
+
+    let stdout = std::io::stdout();
+    let mut writer = ExtractorWriter::new(stdout.lock(), header)
+        .context("failed to write the extractor protocol header")?;
+    writer
+        .send_facts(batch)
+        .context("failed to write the extractor fact batch")?;
+    if degraded_cfg {
+        writer
+            .send_diagnostic(degraded_cfg_diagnostic())
+            .context("failed to write the extractor degraded-cfg diagnostic")?;
+    }
+    writer
+        .finish(ExtractorSummary {
+            batches_sent: 1,
+            facts_sent,
+            failed: false,
+            failure_reason: None,
+        })
+        .context("failed to write the extractor protocol summary")?;
+    Ok(())
+}
+
+/// Writes one failed protocol session to stdout: header (with whatever
+/// `active_cfgs` is known, empty if none), an error diagnostic naming
+/// `reason`, then `Done{failed: true, failure_reason: Some(reason)}`.
+fn write_failed_session(
+    build_context: BuildContextId,
+    active_cfgs: Vec<String>,
+    reason: String,
+) -> Result<()> {
+    let header = build_header(build_context, active_cfgs);
+    let stdout = std::io::stdout();
+    let mut writer = ExtractorWriter::new(stdout.lock(), header)
+        .context("failed to write the extractor protocol header")?;
+    writer
+        .send_diagnostic(ExtractorDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            message: reason.clone(),
+            file: None,
+            line: None,
+        })
+        .context("failed to write the extractor failure diagnostic")?;
+    writer
+        .finish(ExtractorSummary {
+            batches_sent: 0,
+            facts_sent: 0,
+            failed: true,
+            failure_reason: Some(reason),
+        })
+        .context("failed to write the extractor protocol summary")?;
+    Ok(())
+}
+
+/// Builds the [`ExtractorOutputHeader`] shared by every session this
+/// worker emits, whether from [`run_single`] or one entry of [`run_batch`].
+fn build_header(build_context: BuildContextId, active_cfgs: Vec<String>) -> ExtractorOutputHeader {
+    ExtractorOutputHeader {
         protocol_version: PROTOCOL_VERSION,
         schema_version: SCHEMA_VERSION,
         extractor_name: "codekb-ra-worker".to_owned(),
@@ -73,45 +231,44 @@ fn main() -> Result<()> {
             ExtractorCapability::MacroProvenance,
         ],
         active_cfgs,
-    };
-
-    let stdout = std::io::stdout();
-    let mut writer = ExtractorWriter::new(stdout.lock(), header)
-        .context("failed to write the extractor protocol header")?;
-    writer
-        .send_facts(batch)
-        .context("failed to write the extractor fact batch")?;
-    if degraded_cfg {
-        writer
-            .send_diagnostic(ExtractorDiagnostic {
-                severity: DiagnosticSeverity::Warning,
-                message: "degraded cfg evaluation: active_cfgs has no target_arch atom; \
-                          rustc/cargo cfg probing likely failed for this crate instance's \
-                          target (a custom target-spec JSON needs cargo/rustc support this \
-                          worker's pinned toolchain may not provide -- see workspace::load's \
-                          CARGO_UNSTABLE_JSON_TARGET_SPEC handling), so facts below reflect an \
-                          impoverished cfg-empty skeleton rather than this crate instance's \
-                          real configuration"
-                    .to_owned(),
-                file: None,
-                line: None,
-            })
-            .context("failed to write the extractor degraded-cfg diagnostic")?;
     }
-    writer
-        .finish(ExtractorSummary {
-            batches_sent: 1,
-            facts_sent,
-            failed: false,
-            failure_reason: None,
-        })
-        .context("failed to write the extractor protocol summary")?;
+}
 
-    Ok(())
+/// The degraded-cfg-evaluation diagnostic emitted whenever
+/// [`lacks_target_arch`] flags a session's `active_cfgs` (see that
+/// function's doc comment for what triggers it).
+fn degraded_cfg_diagnostic() -> ExtractorDiagnostic {
+    ExtractorDiagnostic {
+        severity: DiagnosticSeverity::Warning,
+        message: "degraded cfg evaluation: active_cfgs has no target_arch atom; \
+                  rustc/cargo cfg probing likely failed for this crate instance's \
+                  target (a custom target-spec JSON needs cargo/rustc support this \
+                  worker's pinned toolchain may not provide -- see workspace::load's \
+                  CARGO_UNSTABLE_JSON_TARGET_SPEC handling), so facts below reflect an \
+                  impoverished cfg-empty skeleton rather than this crate instance's \
+                  real configuration"
+            .to_owned(),
+        file: None,
+        line: None,
+    }
+}
+
+/// Resolves a required single-mode argument. Clap's
+/// `required_unless_present = "batch"` already guarantees this is `Some`
+/// by the time `run_single` runs; still expressed as a propagated
+/// [`Result`] rather than an `unwrap`, per this worker's no-panics rule.
+fn require<T>(value: Option<T>, flag: &str) -> Result<T> {
+    value.ok_or_else(|| anyhow!("--{flag} is required when --batch is not given"))
+}
+
+/// Reference-taking counterpart of [`require`], for fields borrowed rather
+/// than moved out of `args`.
+fn require_ref<'a, T: ?Sized>(value: Option<&'a T>, flag: &str) -> Result<&'a T> {
+    value.ok_or_else(|| anyhow!("--{flag} is required when --batch is not given"))
 }
 
 /// Counts every fact record in `batch`, for [`ExtractorSummary::facts_sent`].
-fn count_facts(batch: &codekb_schema::FactBatch) -> Result<u64> {
+fn count_facts(batch: &FactBatch) -> Result<u64> {
     let counts = [
         batch.symbols.len(),
         batch.relations.len(),

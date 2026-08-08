@@ -919,10 +919,54 @@ fn summarize_error_diagnostics(
     reason.unwrap_or(fallback).to_owned()
 }
 
+/// Which `codekb-ra-worker` invocation (workspace, spec) a
+/// [`RustBuildContext`]'s shard must be extracted through (plan/codekb.md
+/// Remaining-work #12: "one process per (workspace, spec) emitting
+/// consecutive protocol sessions from a single rust-analyzer load").
+/// Contexts that share every field here differ only in which package/
+/// target they select within the SAME rust-analyzer workspace load (every
+/// field is copied verbatim from the originating `[[rust.contexts]]` spec
+/// by `codekb_build_rust::discover_contexts`, so every context produced
+/// from one spec shares one key by construction), and so can be extracted
+/// together via one [`codekb_extract_rust::run_worker_batch`] call instead
+/// of spawning one worker process -- and paying for one rust-analyzer
+/// workspace load -- per context.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RustBatchGroupKey {
+    context_spec_name: String,
+    spec_features: Vec<String>,
+    spec_no_default_features: bool,
+    explicit_target: Option<String>,
+    run_build_scripts: bool,
+}
+
+impl RustBatchGroupKey {
+    fn for_context(context: &RustBuildContext) -> Self {
+        Self {
+            context_spec_name: context.context_spec_name.clone(),
+            spec_features: context.spec_features.clone(),
+            spec_no_default_features: context.spec_no_default_features,
+            explicit_target: context.explicit_target.clone(),
+            run_build_scripts: context.run_build_scripts,
+        }
+    }
+}
+
+/// One [`RustBuildContext`] queued for extraction as part of a
+/// [`RustBatchGroupKey`] group, carrying the [`BuildContextId`] it was
+/// already interned under (assigned before grouping, in discovery order,
+/// exactly as it always was) alongside a reference to the context itself.
+struct PendingRustExtraction<'a> {
+    build_context: BuildContextId,
+    context: &'a RustBuildContext,
+}
+
 /// Probes the Rust toolchain, discovers this workspace's default build
 /// contexts, interns each, records its crate root's content hash, and --
-/// when `ra_worker` is `Some` -- runs `codekb-ra-worker` against it and
-/// ingests the resulting facts.
+/// when `ra_worker` is `Some` -- groups every context that needs fresh
+/// extraction by [`RustBatchGroupKey`] and runs one
+/// [`codekb_extract_rust::run_worker_batch`] call per group (plan/
+/// codekb.md Remaining-work #12), ingesting the resulting facts.
 ///
 /// A worker-level error ([`codekb_extract_rust::ExtractRustError`]: the
 /// worker could not be spawned, its output violated the wire protocol, or
@@ -981,6 +1025,15 @@ fn extract_rust(
         summary.rust_extraction_skipped = true;
     }
 
+    // Contexts needing fresh extraction are grouped by which
+    // `codekb-ra-worker` invocation their shard belongs to; only populated
+    // when `ra_worker` is `Some`, since nothing is queued to run through it
+    // otherwise. Iterated in key order below (a `BTreeMap`), which is
+    // simply *a* deterministic order -- not one this update's correctness
+    // depends on, since every context's `build_context` was already
+    // assigned above, before grouping.
+    let mut groups: BTreeMap<RustBatchGroupKey, Vec<PendingRustExtraction<'_>>> = BTreeMap::new();
+
     for context in &contexts {
         let identity_hash = context.identity_hash();
         let payload = context.payload_json()?;
@@ -1026,54 +1079,92 @@ fn extract_rust(
                 plan.invalidation_reasons.insert(build_context.0, reason);
                 record_main_file(repo, &context.crate_root, store, snapshot, summary)?;
 
-                if let Some(worker) = ra_worker {
-                    extract_rust_shard(
-                        repo,
-                        worker,
-                        &workspace_root,
-                        build_context,
-                        context,
-                        &mut IngestSink {
-                            store,
-                            snapshot,
-                            offsets,
-                            summary,
-                        },
-                    )?;
+                if ra_worker.is_some() {
+                    groups
+                        .entry(RustBatchGroupKey::for_context(context))
+                        .or_default()
+                        .push(PendingRustExtraction {
+                            build_context,
+                            context,
+                        });
                 }
             }
+        }
+    }
+
+    if let Some(worker) = ra_worker {
+        run_rust_batch_groups(
+            repo,
+            worker,
+            &workspace_root,
+            groups,
+            &mut IngestSink {
+                store,
+                snapshot,
+                offsets,
+                summary,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs one [`codekb_extract_rust::run_worker_batch`] call per entry of
+/// `groups` and ingests every resulting extraction, in group order.
+/// Factored out of [`extract_rust`] purely to keep that function under the
+/// workspace's function-length lint; carries no state of its own beyond
+/// what its caller already owns.
+fn run_rust_batch_groups(
+    repo: &RepoRoot,
+    worker: &RaWorkerConfig,
+    workspace_root: &Path,
+    groups: BTreeMap<RustBatchGroupKey, Vec<PendingRustExtraction<'_>>>,
+    sink: &mut IngestSink<'_>,
+) -> Result<(), CliError> {
+    for (key, pending) in groups {
+        let entries: Vec<codekb_extract_rust::BatchEntry> = pending
+            .iter()
+            .map(|entry| codekb_extract_rust::BatchEntry {
+                build_context: entry.build_context,
+                package: entry.context.package_name.clone(),
+                target: rust_target_for(entry.context),
+            })
+            .collect();
+        let extractions = codekb_extract_rust::run_worker_batch(
+            worker,
+            workspace_root,
+            &entries,
+            &key.spec_features,
+            key.spec_no_default_features,
+            key.explicit_target.as_deref(),
+            key.run_build_scripts,
+        )?;
+        for (extraction, entry) in extractions.into_iter().zip(pending.iter()) {
+            ingest_rust_extraction(repo, entry.build_context, extraction, sink)?;
         }
     }
     Ok(())
 }
 
-/// Runs `codekb-ra-worker` for `context` (interned as `build_context`),
-/// ingests every fact batch it streams back (after shifting its ids past
-/// `sink.offsets`, so it cannot collide with a batch already ingested into
-/// `sink.snapshot`), records every file the batch's extractor session
-/// referenced ([`record_shard_files`]), and records the run's outcome. See
+/// Ingests one already-obtained `codekb-ra-worker` extraction result for
+/// `build_context`: every fact batch it carries (after shifting its ids
+/// past `sink.offsets`, so it cannot collide with a batch already ingested
+/// into `sink.snapshot`), records every file its session referenced
+/// ([`record_shard_files`]), and records the run's outcome. See
 /// [`extract_rust`]'s doc comment for the worker-error-vs-failed-shard
 /// distinction.
-fn extract_rust_shard(
+///
+/// Factored out of what used to be one "run the worker, then ingest its
+/// result" function so the two can happen in separate passes: every
+/// context needing fresh extraction is grouped first, `run_worker_batch`
+/// runs once per group, and only then does each context's result get
+/// ingested here.
+fn ingest_rust_extraction(
     repo: &RepoRoot,
-    worker: &RaWorkerConfig,
-    workspace_root: &Path,
     build_context: BuildContextId,
-    context: &RustBuildContext,
+    mut extraction: codekb_extract_rust::RustExtraction,
     sink: &mut IngestSink<'_>,
 ) -> Result<(), CliError> {
-    let target = rust_target_for(context);
-    let mut extraction = codekb_extract_rust::run_worker(
-        worker,
-        workspace_root,
-        build_context,
-        &context.package_name,
-        &target,
-        &context.spec_features,
-        context.spec_no_default_features,
-        context.explicit_target.as_deref(),
-    )?;
-
     for batch in &mut extraction.batches {
         sink.offsets.shift(batch)?;
         let stats = sink.store.ingest_batch(sink.snapshot, batch)?;

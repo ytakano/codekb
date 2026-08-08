@@ -1,7 +1,9 @@
-//! Loading a Cargo project into rust-analyzer's HIR and locating the one
-//! crate instance a `codekb-ra-worker` invocation was asked to extract
+//! Loading a Cargo project into rust-analyzer's HIR and locating the crate
+//! instance(s) a `codekb-ra-worker` invocation was asked to extract
 //! (plan/codekb.md Phase 4: "Load the Cargo project model. Construct crate
-//! instances with their active cfg values.").
+//! instances with their active cfg values."; Remaining-work #12: batch
+//! extraction, one workspace load shared by any number of crate-instance
+//! lookups).
 //!
 //! This module deliberately does not call
 //! `ra_ap_load_cargo::load_workspace_at`: that convenience function
@@ -10,10 +12,20 @@
 //! internally and never hands it back. This worker needs the
 //! `ProjectWorkspace`'s `CargoWorkspace` (package/target metadata, in
 //! particular each target's main-source-file path) to identify *which* of
-//! the resulting `hir::Crate`s corresponds to `--package`/`--target`, so it
-//! inlines `load_workspace_at`'s three steps -- discover the manifest, load
-//! the workspace, load it into a database -- keeping its own reference to
-//! the workspace between the first two.
+//! the resulting `hir::Crate`s corresponds to a requested package/target,
+//! so it inlines `load_workspace_at`'s three steps -- discover the
+//! manifest, load the workspace, load it into a database -- keeping its
+//! own reference to the workspace between the first two, long enough to
+//! snapshot every local package/target's main source file
+//! ([`snapshot_targets`]) before the workspace is consumed loading the
+//! database.
+//!
+//! [`load_workspace`] loads the database once and returns a
+//! [`LoadedWorkspace`] against which [`find_crate_instance`] can be called
+//! any number of times, in any order, for any (package, target) pair --
+//! the entry point `main.rs`'s `--batch` mode uses. [`load`] (the single-
+//! crate-instance entry point used by non-batch invocations) is
+//! implemented in terms of both.
 
 use std::path::Path;
 
@@ -41,8 +53,40 @@ pub struct LoadedCrate {
     pub workspace_root: AbsPathBuf,
 }
 
-/// Loads `workspace_root` as a Cargo project and locates the `hir::Crate`
-/// for `package`'s `target`.
+/// One local Cargo package/target's main source file, snapshotted from a
+/// [`ProjectWorkspace`]'s Cargo metadata (see [`snapshot_targets`]'s doc
+/// comment for why this is captured up front rather than re-derived per
+/// lookup).
+struct CargoTargetEntry {
+    package: String,
+    kind: TargetKind,
+    name: String,
+    root: AbsPathBuf,
+}
+
+/// A loaded rust-analyzer database for a whole Cargo workspace, without any
+/// one crate instance yet selected -- the entry point [`find_crate_instance`]
+/// uses to look up any number of crate instances against a single
+/// workspace load (plan/codekb.md Remaining-work #12: "one process per
+/// (workspace, spec) emitting consecutive protocol sessions from a single
+/// rust-analyzer load"). [`load`] (the single-crate-instance entry point
+/// used by non-batch invocations) is implemented in terms of this plus one
+/// [`find_crate_instance`] call.
+pub struct LoadedWorkspace {
+    pub db: RootDatabase,
+    pub vfs: Vfs,
+    /// The absolute, canonicalized workspace root -- used to compute
+    /// repository-relative paths for the files table.
+    pub workspace_root: AbsPathBuf,
+    /// Every local Cargo package/target's main source file, snapshotted
+    /// once when the workspace was loaded.
+    targets: Vec<CargoTargetEntry>,
+}
+
+/// Loads `workspace_root` as a Cargo project, without yet selecting which
+/// crate instance to extract (see [`find_crate_instance`] for that) -- the
+/// entry point `main.rs`'s `--batch` mode uses so a whole batch shares one
+/// workspace load.
 ///
 /// `run_build_scripts` gates both build-script execution and proc-macro
 /// expansion together (plan/codekb.md Phase 4's build-script/proc-macro
@@ -67,8 +111,8 @@ pub struct LoadedCrate {
 /// `Some(host_triple)` for an ordinary, no-explicit-target extraction would
 /// therefore be a real behavior change, not a no-op; callers must forward
 /// `None` verbatim unless the caller actually asked for a specific triple
-/// (see `codekb-cli`'s `extract_rust_shard`, which forwards
-/// `RustBuildContext::explicit_target`, never the always-concrete
+/// (see `codekb-cli`'s per-spec-group `run_worker_batch` calls, which
+/// forward `RustBuildContext::explicit_target`, never the always-concrete
 /// `target_triple` field, for exactly this reason).
 ///
 /// A `target_triple` ending in `.json` names a custom target-spec file
@@ -87,19 +131,14 @@ pub struct LoadedCrate {
 /// # Errors
 ///
 /// Returns an error if `workspace_root` is not a valid absolute UTF-8
-/// path, if no Cargo project can be discovered there, if the workspace or
-/// its build scripts fail to load, if `package`/`target` does not name an
-/// existing Cargo target, or if no local crate instance's root file
-/// matches that target's main source file.
-pub fn load(
+/// path, or if the workspace or its build scripts fail to load.
+pub fn load_workspace(
     workspace_root: &Path,
-    package: &str,
-    target: &TargetSelector,
     run_build_scripts: bool,
     features: &[String],
     no_default_features: bool,
     target_triple: Option<&str>,
-) -> Result<LoadedCrate> {
+) -> Result<LoadedWorkspace> {
     let workspace_root = absolutize(workspace_root)?;
 
     let mut cargo_config = CargoConfig {
@@ -154,7 +193,7 @@ pub fn load(
     let mut project_workspace = ProjectWorkspace::load(manifest, &cargo_config, &|_| {})
         .context("failed to load the Cargo workspace")?;
 
-    let target_root = find_target_root(&project_workspace, package, target)?;
+    let targets = snapshot_targets(&project_workspace)?;
 
     if run_build_scripts {
         let build_scripts = project_workspace
@@ -179,18 +218,70 @@ pub fn load(
         ra_ap_load_cargo::load_workspace(project_workspace, &cargo_config.extra_env, &load_config)
             .context("failed to load the workspace into rust-analyzer")?;
 
-    let krate = find_crate(&db, &vfs, &target_root).ok_or_else(|| {
+    Ok(LoadedWorkspace {
+        db,
+        vfs,
+        workspace_root,
+        targets,
+    })
+}
+
+/// Finds the `hir::Crate` for `package`'s `target` within `loaded`.
+///
+/// # Errors
+///
+/// Returns an error if `package`/`target` does not name an existing Cargo
+/// target in `loaded`'s workspace, or if no local crate instance's root
+/// file matches that target's main source file.
+pub fn find_crate_instance(
+    loaded: &LoadedWorkspace,
+    package: &str,
+    target: &TargetSelector,
+) -> Result<hir::Crate> {
+    let target_root = find_target_root(&loaded.targets, package, target)?;
+    find_crate(&loaded.db, &loaded.vfs, &target_root).ok_or_else(|| {
         anyhow!(
             "no local crate instance found whose root file is {target_root} \
              (package `{package}`, target {target:?})"
         )
-    })?;
+    })
+}
 
-    Ok(LoadedCrate {
-        db,
-        vfs,
-        krate,
+/// Loads `workspace_root` as a Cargo project and locates the `hir::Crate`
+/// for `package`'s `target` -- the single-crate-instance entry point used
+/// by non-batch worker invocations. Implemented as [`load_workspace`] plus
+/// one [`find_crate_instance`] lookup; see both for the full parameter and
+/// error documentation.
+///
+/// # Errors
+///
+/// Returns an error if `workspace_root` is not a valid absolute UTF-8
+/// path, if no Cargo project can be discovered there, if the workspace or
+/// its build scripts fail to load, if `package`/`target` does not name an
+/// existing Cargo target, or if no local crate instance's root file
+/// matches that target's main source file.
+pub fn load(
+    workspace_root: &Path,
+    package: &str,
+    target: &TargetSelector,
+    run_build_scripts: bool,
+    features: &[String],
+    no_default_features: bool,
+    target_triple: Option<&str>,
+) -> Result<LoadedCrate> {
+    let loaded = load_workspace(
         workspace_root,
+        run_build_scripts,
+        features,
+        no_default_features,
+        target_triple,
+    )?;
+    let krate = find_crate_instance(&loaded, package, target)?;
+    Ok(LoadedCrate {
+        db: loaded.db,
+        vfs: loaded.vfs,
+        krate,
+        workspace_root: loaded.workspace_root,
     })
 }
 
@@ -232,13 +323,17 @@ fn absolutize(path: &Path) -> Result<AbsPathBuf> {
         .map_err(|p| anyhow!("workspace root did not resolve to an absolute path: {p}"))
 }
 
-/// Finds the main source file of `package`'s `target` in `workspace`'s
-/// Cargo metadata.
-fn find_target_root(
-    workspace: &ProjectWorkspace,
-    package: &str,
-    target: &TargetSelector,
-) -> Result<AbsPathBuf> {
+/// Snapshots every local Cargo package/target's main source file from
+/// `workspace`'s Cargo metadata.
+///
+/// This is captured once, up front, rather than re-derived per
+/// [`find_crate_instance`] lookup, because [`ra_ap_load_cargo::load_workspace`]
+/// consumes the `ProjectWorkspace` by value to build the database --
+/// `main.rs`'s `--batch` mode needs to look up any number of (package,
+/// target) pairs *after* that point, once per batch entry, so the metadata
+/// they need has to survive past the point the `ProjectWorkspace` itself no
+/// longer does.
+fn snapshot_targets(workspace: &ProjectWorkspace) -> Result<Vec<CargoTargetEntry>> {
     let ProjectWorkspaceKind::Cargo { cargo, .. } = &workspace.kind else {
         bail!(
             "only Cargo-based projects are supported (rust-project.json and \
@@ -247,19 +342,34 @@ fn find_target_root(
     };
     let cargo: &CargoWorkspace = cargo;
 
+    let mut entries = Vec::new();
     for pkg in cargo.packages() {
         let pkg_data = &cargo[pkg];
-        if pkg_data.name != package {
-            continue;
-        }
         for &pkg_target in &pkg_data.targets {
             let target_data = &cargo[pkg_target];
-            if target_matches(target, target_data.kind, &target_data.name) {
-                return Ok(target_data.root.clone());
-            }
+            entries.push(CargoTargetEntry {
+                package: pkg_data.name.clone(),
+                kind: target_data.kind,
+                name: target_data.name.clone(),
+                root: target_data.root.clone(),
+            });
         }
     }
-    bail!("package `{package}` has no target matching {target:?}")
+    Ok(entries)
+}
+
+/// Finds `package`'s `target`'s main source file among `targets` (see
+/// [`snapshot_targets`]).
+fn find_target_root(
+    targets: &[CargoTargetEntry],
+    package: &str,
+    target: &TargetSelector,
+) -> Result<AbsPathBuf> {
+    targets
+        .iter()
+        .find(|entry| entry.package == package && target_matches(target, entry.kind, &entry.name))
+        .map(|entry| entry.root.clone())
+        .ok_or_else(|| anyhow!("package `{package}` has no target matching {target:?}"))
 }
 
 /// Whether Cargo target `(kind, name)` is the one `selector` asks for.

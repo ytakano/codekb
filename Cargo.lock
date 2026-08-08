@@ -442,6 +442,7 @@ dependencies = [
  "codekb-fixtures",
  "codekb-schema",
  "libc",
+ "serde_json",
  "thiserror 2.0.19",
 ]
 
@@ -536,6 +537,8 @@ dependencies = [
  "ra_ap_project_model",
  "ra_ap_syntax",
  "ra_ap_vfs",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "text-size",
 ]

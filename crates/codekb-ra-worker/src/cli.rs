@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use clap::Parser;
 
 /// rust-analyzer HIR and semantic extraction worker (plan/codekb.md
-/// Phase 4).
+/// Phase 4; Remaining-work #12's `--batch` mode).
 ///
 /// Loads one Cargo package/target as a rust-analyzer crate instance and
 /// streams its semantic facts over stdout using the `codekb-schema`
-/// extractor wire protocol.
+/// extractor wire protocol -- or, with `--batch`, loads a workspace once
+/// and streams one such session per named crate instance, consecutively.
 #[derive(Debug, Parser)]
 #[command(name = "codekb-ra-worker")]
 pub struct Args {
@@ -20,19 +21,40 @@ pub struct Args {
 
     /// The `BuildContextId` this invocation's facts are recorded under.
     /// Opaque to this worker: it is echoed back verbatim on every emitted
-    /// fact and the protocol header.
-    #[arg(long)]
-    pub build_context: u32,
+    /// fact and the protocol header. Required unless `--batch` is given
+    /// (where each entry carries its own); mutually exclusive with
+    /// `--batch`.
+    #[arg(long, required_unless_present = "batch")]
+    pub build_context: Option<u32>,
 
     /// Cargo package name (as it appears in that package's `Cargo.toml`)
-    /// to extract.
-    #[arg(long)]
-    pub package: String,
+    /// to extract. Required unless `--batch` is given; mutually exclusive
+    /// with `--batch`.
+    #[arg(long, required_unless_present = "batch")]
+    pub package: Option<String>,
 
     /// Which target of `--package` to extract: `lib`, `bin:NAME`, or
-    /// `proc-macro`.
-    #[arg(long, value_parser = parse_target)]
-    pub target: TargetSelector,
+    /// `proc-macro`. Required unless `--batch` is given; mutually
+    /// exclusive with `--batch`.
+    #[arg(long, value_parser = parse_target, required_unless_present = "batch")]
+    pub target: Option<TargetSelector>,
+
+    /// Extract many crate instances from ONE rust-analyzer workspace load
+    /// (plan/codekb.md Remaining-work #12: "one process per (workspace,
+    /// spec) emitting consecutive protocol sessions from a single
+    /// rust-analyzer load"): a JSON-Lines file, one entry per crate,
+    /// `{"build_context": u32, "package": "name", "target":
+    /// "lib"|"bin:NAME"|"proc-macro"}`. Each entry produces one complete
+    /// protocol session (header/facts/done) on stdout, in file order.
+    /// Mutually exclusive with `--package`/`--target`/`--build-context`.
+    /// A per-entry failure (an unknown package/target, or an extraction
+    /// error) is reported as that entry's own failed session
+    /// (`Done.failed = true`, with a diagnostic naming the problem)
+    /// rather than aborting the rest of the batch; only a failure to load
+    /// the workspace itself (shared by every entry) fails the whole
+    /// invocation.
+    #[arg(long, conflicts_with_all = ["package", "target", "build_context"])]
+    pub batch: Option<PathBuf>,
 
     /// Run Cargo build scripts and enable proc-macro expansion for this
     /// invocation. Off by default because both execute arbitrary code from
@@ -80,11 +102,14 @@ pub enum TargetSelector {
 
 /// Parses `--target`'s value: `lib`, `bin:NAME`, or `proc-macro`.
 ///
+/// Also reused by `batch::parse_batch_file` to parse each JSON-Lines
+/// entry's `target` field, which uses this exact same string syntax.
+///
 /// # Errors
 ///
 /// Returns a human-readable message (clap renders it as a usage error) if
 /// `value` matches none of these forms.
-fn parse_target(value: &str) -> Result<TargetSelector, String> {
+pub(crate) fn parse_target(value: &str) -> Result<TargetSelector, String> {
     match value {
         "lib" => Ok(TargetSelector::Lib),
         "proc-macro" => Ok(TargetSelector::ProcMacro),

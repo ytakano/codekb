@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
-use codekb_schema::ProtocolError;
+use codekb_schema::{BuildContextId, ProtocolError};
 
 /// Errors produced by [`crate::run_worker`].
 ///
@@ -63,4 +63,23 @@ pub enum ExtractRustError {
     /// of aborting the process.
     #[error("internal error running the rust-analyzer worker: {0}")]
     Internal(String),
+
+    /// A [`crate::run_worker_batch`] session at position `index` reported a
+    /// different `header.build_context` than the [`crate::BatchEntry`]
+    /// requested there -- a protocol-level inconsistency between the
+    /// worker and its caller (mismatched batch file contents, or the
+    /// worker emitting sessions out of order), not a property of any one
+    /// crate instance.
+    #[error(
+        "ra worker batch entry {index} requested build_context {requested:?} but its session \
+         reported build_context {reported:?}"
+    )]
+    BatchHeaderMismatch {
+        /// The zero-based position of the mismatched entry/session.
+        index: usize,
+        /// The `build_context` the batch entry requested.
+        requested: BuildContextId,
+        /// The `build_context` the session's header actually reported.
+        reported: BuildContextId,
+    },
 }

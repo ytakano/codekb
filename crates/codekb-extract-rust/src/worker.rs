@@ -1,23 +1,32 @@
-//! Spawns `codekb-ra-worker`, decodes its extractor-protocol session, and
+//! Spawns `codekb-ra-worker`, decodes its extractor-protocol session(s), and
 //! enforces a wall-clock timeout (plan/codekb.md Phase 4:
-//! "codekb-extract-rust lifecycle management"). Mirrors
-//! `codekb-extract-cxx`'s `run_driver` almost exactly: same timeout-without-
-//! unsound-cross-thread-signaling design, same concurrent stderr draining,
-//! same [`RaWorkerConfig::memory_limit_bytes`]/
-//! [`RaWorkerConfig::cpu_time_limit_secs`] enforcement via a `pre_exec`
-//! `setrlimit` hook on Unix (plan/codekb.md Phase 15 security requirement:
-//! "Extractor CPU, memory, and time limits"; a child killed by a limit
-//! surfaces as [`ExtractRustError::WorkerExit`], the same path as any other
-//! worker crash). See that module's doc comments for the full rationale;
-//! only the process's argument list and the target-selection type differ
-//! here.
+//! "codekb-extract-rust lifecycle management"; Remaining-work #12: "one
+//! process per (workspace, spec) emitting consecutive protocol sessions
+//! from a single rust-analyzer load"). Mirrors `codekb-extract-cxx`'s
+//! `run_driver` almost exactly: same timeout-without-unsound-cross-thread-
+//! signaling design, same concurrent stderr draining, same
+//! [`RaWorkerConfig::memory_limit_bytes`]/[`RaWorkerConfig::cpu_time_limit_secs`]
+//! enforcement via a `pre_exec` `setrlimit` hook on Unix (plan/codekb.md
+//! Phase 15 security requirement: "Extractor CPU, memory, and time limits";
+//! a child killed by a limit surfaces as [`ExtractRustError::WorkerExit`],
+//! the same path as any other worker crash). See that module's doc comments
+//! for the full rationale; only the process's argument list and the
+//! target-selection type differ here.
+//!
+//! [`run_worker`] (one crate instance, one process) and [`run_worker_batch`]
+//! (many crate instances sharing one workspace load, one process) are both
+//! thin wrappers over [`run_and_collect`], which owns the spawn/timeout/
+//! reap machinery and reads however many consecutive protocol sessions the
+//! caller expects from the worker's stdout.
 
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
+use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -27,15 +36,30 @@ use codekb_schema::{
     FactBatch, ProtocolError, SessionEvent,
 };
 
-use crate::config::{RaWorkerConfig, RustTarget};
+use crate::config::{BatchEntry, RaWorkerConfig, RustTarget};
 use crate::error::ExtractRustError;
 
 /// Maximum number of trailing stderr bytes kept for
 /// [`ExtractRustError::WorkerExit`].
 const STDERR_TAIL_LEN: usize = 4096;
 
-/// The decoded result of one `codekb-ra-worker` run that completed a
-/// well-formed protocol session.
+/// The base of [`run_worker_batch`]'s scaled timeout, in seconds: rust-
+/// analyzer workspace loading dominates a batch's cost regardless of how
+/// many crate instances it then extracts, so every batch call gets at least
+/// this much (matching [`crate::config`]'s own `DEFAULT_TIMEOUT_SECS` for a
+/// single-crate [`run_worker`] call).
+const BATCH_BASE_TIMEOUT_SECS: u64 = 300;
+
+/// Additional seconds [`run_worker_batch`]'s scaled timeout grants per batch
+/// entry, on top of [`BATCH_BASE_TIMEOUT_SECS`].
+const BATCH_PER_ENTRY_TIMEOUT_SECS: u64 = 30;
+
+/// Upper bound on [`run_worker_batch`]'s scaled timeout, in seconds,
+/// regardless of how large `entries` is.
+const BATCH_MAX_TIMEOUT_SECS: u64 = 3600;
+
+/// The decoded result of one `codekb-ra-worker` protocol session that
+/// completed normally.
 ///
 /// "Completed" means the worker sent a `Header`, any number of
 /// `Facts`/`Diagnostic` messages, then `Done` -- `summary.failed` may still
@@ -50,24 +74,47 @@ pub struct RustExtraction {
     pub summary: ExtractorSummary,
 }
 
-/// What the reader thread sends back once the worker's stdout stream ends,
-/// one way or another.
-enum ReaderMessage {
-    /// A complete protocol session was decoded.
-    Session {
-        header: ExtractorOutputHeader,
-        batches: Vec<FactBatch>,
-        diagnostics: Vec<ExtractorDiagnostic>,
-        summary: ExtractorSummary,
-    },
-    /// The stream violated the protocol before a `Done` message was seen.
-    ProtocolFailure(ProtocolError),
+impl From<PumpedSession> for RustExtraction {
+    fn from(session: PumpedSession) -> Self {
+        Self {
+            header: session.header,
+            batches: session.batches,
+            diagnostics: session.diagnostics,
+            summary: session.summary,
+        }
+    }
+}
+
+/// One protocol session read to completion by [`pump_sessions`], before it
+/// is handed back to a caller as a [`RustExtraction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PumpedSession {
+    header: ExtractorOutputHeader,
+    batches: Vec<FactBatch>,
+    diagnostics: Vec<ExtractorDiagnostic>,
+    summary: ExtractorSummary,
+}
+
+/// What the reader thread sends back once it has read as many sessions as
+/// requested, or the worker's stdout stream ends first, one way or another.
+///
+/// Neither failure variant carries whichever sessions were completed before
+/// the failure: a batch's sessions are only meaningful together (mirroring
+/// `run_worker`'s single-session all-or-nothing contract), so a protocol
+/// violation partway through fails the whole call rather than handing back
+/// a partial `Vec`.
+enum ReaderOutcome {
+    /// Every requested session was decoded completely.
+    Sessions(Vec<PumpedSession>),
+    /// The stream violated the protocol before the requested number of
+    /// sessions could be decoded.
+    ProtocolFailure { source: ProtocolError },
     /// The stream ended cleanly (`ExtractorSession::next_event` returned
-    /// `Ok(None)`) without a `Done` ever being observed by this reader. Per
-    /// `ExtractorSession`'s own contract this cannot happen (see
-    /// `codekb-extract-cxx/src/driver.rs`'s identical variant for the full
-    /// argument); modeled as data rather than `unreachable!()` per the
-    /// no-panics hardening rule.
+    /// `Ok(None)`) without that session's `Done` ever being observed by
+    /// this reader. Per `ExtractorSession`'s own contract this cannot
+    /// happen (see `codekb-extract-cxx/src/driver.rs`'s identical variant
+    /// for the full argument); modeled as data rather than `unreachable!()`
+    /// per the no-panics hardening rule.
     ImpossibleCleanEndWithoutDone,
 }
 
@@ -108,17 +155,215 @@ pub fn run_worker(
     no_default_features: bool,
     target_triple: Option<&str>,
 ) -> Result<RustExtraction, ExtractRustError> {
-    let mut command = Command::new(&config.binary);
+    let mut command = base_command(
+        config,
+        workspace_root,
+        config.run_build_scripts,
+        features,
+        no_default_features,
+        target_triple,
+    );
     command
-        .arg("--workspace-root")
-        .arg(workspace_root)
         .arg("--build-context")
         .arg(build_context.0.to_string())
         .arg("--package")
         .arg(package)
         .arg("--target")
         .arg(target.to_cli_arg());
-    if config.run_build_scripts {
+
+    let sessions = run_and_collect(command, config.timeout, 1)?;
+    sessions.into_iter().next().ok_or_else(|| {
+        ExtractRustError::Internal(
+            "ra worker produced no session for a single-crate request".to_owned(),
+        )
+    })
+}
+
+/// Runs `codekb-ra-worker --batch` once against `workspace_root`, loading
+/// the workspace a single time and extracting every crate instance named by
+/// `entries` from that one load (plan/codekb.md Remaining-work #12): far
+/// cheaper than one [`run_worker`] call per entry when, as is always the
+/// case for one call here, every entry shares the same workspace, features,
+/// `no_default_features`, target triple, and `run_build_scripts` (a batch
+/// is built from crate instances that already share one
+/// `[[rust.contexts]]` spec by construction; see `codekb-cli`'s per-spec
+/// grouping).
+///
+/// The returned `Vec<RustExtraction>` has exactly `entries.len()` elements,
+/// one per entry, in `entries`' order, each verified to carry that entry's
+/// requested `build_context` in its header.
+///
+/// Ignores [`RaWorkerConfig::timeout`]: instead this scales with batch size
+/// (base 300s, `+` 30s per entry, capped at 3600s) since a large batch's
+/// wall-clock cost grows with how many crate instances it extracts, not
+/// just with the one shared workspace load a fixed timeout was sized for.
+///
+/// # Errors
+///
+/// Returns [`ExtractRustError::Spawn`] if the worker cannot be started,
+/// [`ExtractRustError::Timeout`] if it does not complete every requested
+/// session within the scaled timeout, [`ExtractRustError::Protocol`] if it
+/// exits cleanly but its output violates the wire protocol,
+/// [`ExtractRustError::WorkerExit`] if it exits (crashes) before completing
+/// every requested session, [`ExtractRustError::BatchHeaderMismatch`] if a
+/// returned session's header does not carry the `build_context` its entry
+/// requested, or [`ExtractRustError::Internal`] for any other violated
+/// invariant. A session that completes with `summary.failed = true` is
+/// still `Ok`: a per-entry failure (an unknown package/target, or an
+/// extraction error) is reported that way by the worker rather than
+/// aborting the rest of the batch, and is data about that crate instance,
+/// not a process error.
+pub fn run_worker_batch(
+    config: &RaWorkerConfig,
+    workspace_root: &Path,
+    entries: &[BatchEntry],
+    features: &[String],
+    no_default_features: bool,
+    target_triple: Option<&str>,
+    run_build_scripts: bool,
+) -> Result<Vec<RustExtraction>, ExtractRustError> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let spec_file = BatchSpecFile::write(entries)?;
+    let mut command = base_command(
+        config,
+        workspace_root,
+        run_build_scripts,
+        features,
+        no_default_features,
+        target_triple,
+    );
+    command.arg("--batch").arg(&spec_file.path);
+
+    let timeout = batch_timeout(entries.len())?;
+    let extractions = run_and_collect(command, timeout, entries.len())?;
+    verify_batch_headers(entries, &extractions)?;
+    Ok(extractions)
+}
+
+/// The scaled wall-clock budget [`run_worker_batch`] allows one batch
+/// invocation: [`BATCH_BASE_TIMEOUT_SECS`] plus [`BATCH_PER_ENTRY_TIMEOUT_SECS`]
+/// per entry, capped at [`BATCH_MAX_TIMEOUT_SECS`].
+fn batch_timeout(entry_count: usize) -> Result<Duration, ExtractRustError> {
+    let count = u64::try_from(entry_count).map_err(|_| {
+        ExtractRustError::Internal("batch entry count does not fit a u64".to_owned())
+    })?;
+    let extra = count
+        .checked_mul(BATCH_PER_ENTRY_TIMEOUT_SECS)
+        .ok_or_else(|| {
+            ExtractRustError::Internal("batch timeout calculation overflowed".to_owned())
+        })?;
+    let total = BATCH_BASE_TIMEOUT_SECS.checked_add(extra).ok_or_else(|| {
+        ExtractRustError::Internal("batch timeout calculation overflowed".to_owned())
+    })?;
+    Ok(Duration::from_secs(total.min(BATCH_MAX_TIMEOUT_SECS)))
+}
+
+/// Checks that `extractions` (as returned by [`run_worker_batch`]) carries,
+/// at each position, the `build_context` the matching entry of `entries`
+/// requested.
+///
+/// # Errors
+///
+/// Returns [`ExtractRustError::Internal`] if the two slices have different
+/// lengths (an invariant [`pump_sessions`] should already make impossible
+/// on the success path), or [`ExtractRustError::BatchHeaderMismatch`] at
+/// the first position whose header disagrees.
+fn verify_batch_headers(
+    entries: &[BatchEntry],
+    extractions: &[RustExtraction],
+) -> Result<(), ExtractRustError> {
+    if entries.len() != extractions.len() {
+        return Err(ExtractRustError::Internal(format!(
+            "ra worker batch returned {} sessions for {} requested entries",
+            extractions.len(),
+            entries.len()
+        )));
+    }
+    for (index, (entry, extraction)) in entries.iter().zip(extractions.iter()).enumerate() {
+        if extraction.header.build_context != entry.build_context {
+            return Err(ExtractRustError::BatchHeaderMismatch {
+                index,
+                requested: entry.build_context,
+                reported: extraction.header.build_context,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A `codekb-ra-worker --batch` input file written to a unique path under
+/// the system temp directory for one [`run_worker_batch`] call, removed
+/// (best-effort) when dropped.
+struct BatchSpecFile {
+    path: PathBuf,
+}
+
+impl BatchSpecFile {
+    /// Writes `entries` as the JSON-Lines format `codekb-ra-worker
+    /// --batch` expects: one `{"build_context": u32, "package": "name",
+    /// "target": "lib"|"bin:NAME"|"proc-macro"}` object per line, in
+    /// `entries`' order.
+    fn write(entries: &[BatchEntry]) -> Result<Self, ExtractRustError> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "codekb-ra-worker-batch-{}-{unique}.jsonl",
+            std::process::id()
+        ));
+
+        let mut contents = String::new();
+        for entry in entries {
+            let line = serde_json::json!({
+                "build_context": entry.build_context.0,
+                "package": entry.package,
+                "target": entry.target.to_cli_arg(),
+            })
+            .to_string();
+            contents.push_str(&line);
+            contents.push('\n');
+        }
+        std::fs::write(&path, contents).map_err(|source| {
+            ExtractRustError::Internal(format!(
+                "failed to write ra worker batch spec file {}: {source}",
+                path.display()
+            ))
+        })?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for BatchSpecFile {
+    fn drop(&mut self) {
+        if std::fs::remove_file(&self.path).is_err() {
+            // Best-effort cleanup of scratch data written by `Self::write`;
+            // there is nothing meaningful to propagate a failure to from
+            // within `Drop`, and a leftover temp file is not a correctness
+            // problem for any caller.
+        }
+    }
+}
+
+/// Builds the `codekb-ra-worker` [`Command`] shared by [`run_worker`] and
+/// [`run_worker_batch`]: `--workspace-root` plus every process-level flag
+/// (`--run-build-scripts`, `--features`, `--no-default-features`,
+/// `--target-triple`), stdio wiring, and resource limits. The caller adds
+/// whichever selection arguments distinguish the two modes (`--build-
+/// context`/`--package`/`--target` for one crate instance, or `--batch` for
+/// many).
+fn base_command(
+    config: &RaWorkerConfig,
+    workspace_root: &Path,
+    run_build_scripts: bool,
+    features: &[String],
+    no_default_features: bool,
+    target_triple: Option<&str>,
+) -> Command {
+    let mut command = Command::new(&config.binary);
+    command.arg("--workspace-root").arg(workspace_root);
+    if run_build_scripts {
         command.arg("--run-build-scripts");
     }
     for feature in features {
@@ -135,10 +380,26 @@ pub fn run_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_resource_limits(&mut command, config);
-    let mut child = command.spawn().map_err(|source| ExtractRustError::Spawn {
-        binary: config.binary.clone(),
-        source,
-    })?;
+    command
+}
+
+/// Spawns `command`, reads exactly `expected_sessions` consecutive
+/// extractor-protocol sessions from its stdout (via [`pump_sessions`]),
+/// and enforces `timeout` on the whole run.
+///
+/// # Errors
+///
+/// See [`run_worker`]/[`run_worker_batch`]'s doc comments; this function is
+/// the shared implementation behind both.
+fn run_and_collect(
+    mut command: Command,
+    timeout: Duration,
+    expected_sessions: usize,
+) -> Result<Vec<RustExtraction>, ExtractRustError> {
+    let binary = PathBuf::from(command.get_program());
+    let mut child = command
+        .spawn()
+        .map_err(|source| ExtractRustError::Spawn { binary, source })?;
 
     let stdout = child
         .stdout
@@ -149,10 +410,10 @@ pub fn run_worker(
         .take()
         .ok_or_else(|| ExtractRustError::Internal("ra worker stderr was not piped".to_owned()))?;
 
-    let (reader_tx, reader_rx) = mpsc::channel::<ReaderMessage>();
+    let (reader_tx, reader_rx) = mpsc::channel::<ReaderOutcome>();
     thread::spawn(move || {
-        let message = pump_session(BufReader::new(stdout));
-        if reader_tx.send(message).is_err() {
+        let outcome = pump_sessions(BufReader::new(stdout), expected_sessions);
+        if reader_tx.send(outcome).is_err() {
             // The caller already returned (most likely its timeout fired
             // first); there is no one left to deliver this result to.
         }
@@ -166,26 +427,16 @@ pub fn run_worker(
         }
     });
 
-    match reader_rx.recv_timeout(config.timeout) {
-        Ok(ReaderMessage::Session {
-            header,
-            batches,
-            diagnostics,
-            summary,
-        }) => {
+    match reader_rx.recv_timeout(timeout) {
+        Ok(ReaderOutcome::Sessions(sessions)) => {
             // Reap the child so it never becomes a zombie. Its exit status
             // is deliberately not consulted here: a completed protocol
             // session is success regardless of the process's own exit
             // code (see this function's doc comment).
             reap_child(&mut child)?;
-            Ok(RustExtraction {
-                header,
-                batches,
-                diagnostics,
-                summary,
-            })
+            Ok(sessions.into_iter().map(RustExtraction::from).collect())
         }
-        Ok(ReaderMessage::ProtocolFailure(source)) => {
+        Ok(ReaderOutcome::ProtocolFailure { source }) => {
             let status = reap_child(&mut child)?;
             if status.success() {
                 Err(ExtractRustError::Protocol { source })
@@ -196,7 +447,7 @@ pub fn run_worker(
                 })
             }
         }
-        Ok(ReaderMessage::ImpossibleCleanEndWithoutDone) => {
+        Ok(ReaderOutcome::ImpossibleCleanEndWithoutDone) => {
             reap_child(&mut child)?;
             Err(ExtractRustError::Internal(
                 "ra worker session ended cleanly without a Done message".to_owned(),
@@ -206,7 +457,7 @@ pub fn run_worker(
             kill_child(&mut child)?;
             reap_child(&mut child)?;
             Err(ExtractRustError::Timeout {
-                seconds: config.timeout.as_secs(),
+                seconds: timeout.as_secs(),
             })
         }
         Err(RecvTimeoutError::Disconnected) => {
@@ -290,33 +541,49 @@ fn set_rlimit(resource: libc::__rlimit_resource_t, value: u64) -> io::Result<()>
     }
 }
 
-/// Reads and decodes one extractor-protocol session from `reader` to
-/// completion (or to its first failure).
-fn pump_session<R: Read>(reader: R) -> ReaderMessage {
-    let mut session = ExtractorSession::new(reader);
-    let header = match session.header() {
-        Ok(header) => header.clone(),
-        Err(err) => return ReaderMessage::ProtocolFailure(err),
-    };
+/// Reads `expected` consecutive extractor-protocol sessions from `reader`
+/// to completion (or to the first failure), constructing a fresh
+/// [`ExtractorSession`] over `&mut reader` for each one.
+///
+/// This relies on [`ExtractorSession`]/[`codekb_schema::read_frame`] never
+/// reading past a frame's own boundary: each session reads exactly the
+/// bytes its own `Header`..`Done` messages occupy and no further, so the
+/// same underlying reader can be handed to a brand new `ExtractorSession`
+/// immediately afterward and pick up exactly where the previous one left
+/// off, with no buffered-but-unconsumed bytes lost between sessions. A
+/// clean end-of-stream before a later session's header (the worker exiting
+/// after fewer sessions than `expected`) surfaces as that session's
+/// `MissingHeader` protocol error, not as a silent short read.
+fn pump_sessions<R: Read>(mut reader: R, expected: usize) -> ReaderOutcome {
+    let mut completed = Vec::with_capacity(expected);
+    for _ in 0..expected {
+        let mut session = ExtractorSession::new(&mut reader);
+        let header = match session.header() {
+            Ok(header) => header.clone(),
+            Err(source) => return ReaderOutcome::ProtocolFailure { source },
+        };
 
-    let mut batches = Vec::new();
-    let mut diagnostics = Vec::new();
-    loop {
-        match session.next_event() {
-            Ok(Some(SessionEvent::Facts(batch))) => batches.push(batch),
-            Ok(Some(SessionEvent::Diagnostic(diagnostic))) => diagnostics.push(diagnostic),
-            Ok(Some(SessionEvent::Done(summary))) => {
-                return ReaderMessage::Session {
-                    header,
-                    batches,
-                    diagnostics,
-                    summary,
-                };
+        let mut batches = Vec::new();
+        let mut diagnostics = Vec::new();
+        loop {
+            match session.next_event() {
+                Ok(Some(SessionEvent::Facts(batch))) => batches.push(batch),
+                Ok(Some(SessionEvent::Diagnostic(diagnostic))) => diagnostics.push(diagnostic),
+                Ok(Some(SessionEvent::Done(summary))) => {
+                    completed.push(PumpedSession {
+                        header,
+                        batches,
+                        diagnostics,
+                        summary,
+                    });
+                    break;
+                }
+                Ok(None) => return ReaderOutcome::ImpossibleCleanEndWithoutDone,
+                Err(source) => return ReaderOutcome::ProtocolFailure { source },
             }
-            Ok(None) => return ReaderMessage::ImpossibleCleanEndWithoutDone,
-            Err(err) => return ReaderMessage::ProtocolFailure(err),
         }
     }
+    ReaderOutcome::Sessions(completed)
 }
 
 /// Waits for `child` to exit, so it never becomes a zombie.
@@ -377,4 +644,101 @@ fn recv_stderr_tail(rx: &mpsc::Receiver<String>) -> String {
     // this string is diagnostic context attached to a `WorkerExit`/
     // `Internal` error, not the error's identity.
     rx.recv().unwrap_or_default()
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test code"
+)]
+mod tests {
+    use codekb_schema::{
+        BuildContextId, ExtractorCapability, ExtractorOutputHeader, ExtractorSummary, Language,
+        PROTOCOL_VERSION,
+    };
+
+    use super::{ExtractRustError, RustExtraction, batch_timeout, verify_batch_headers};
+    use crate::config::{BatchEntry, RustTarget};
+
+    fn sample_header(build_context: u32) -> ExtractorOutputHeader {
+        ExtractorOutputHeader {
+            protocol_version: PROTOCOL_VERSION,
+            schema_version: codekb_schema::SCHEMA_VERSION,
+            extractor_name: "codekb-ra-worker".to_owned(),
+            extractor_version: "test".to_owned(),
+            language: Language::Rust,
+            build_context: BuildContextId(build_context),
+            capabilities: vec![ExtractorCapability::Symbols],
+            active_cfgs: vec![],
+        }
+    }
+
+    fn sample_extraction(build_context: u32) -> RustExtraction {
+        RustExtraction {
+            header: sample_header(build_context),
+            batches: vec![],
+            diagnostics: vec![],
+            summary: ExtractorSummary {
+                batches_sent: 0,
+                facts_sent: 0,
+                failed: false,
+                failure_reason: None,
+            },
+        }
+    }
+
+    fn sample_entry(build_context: u32, package: &str) -> BatchEntry {
+        BatchEntry {
+            build_context: BuildContextId(build_context),
+            package: package.to_owned(),
+            target: RustTarget::Lib,
+        }
+    }
+
+    #[test]
+    fn verify_batch_headers_accepts_matching_build_contexts_in_order() {
+        let entries = vec![sample_entry(0, "a"), sample_entry(1, "b")];
+        let extractions = vec![sample_extraction(0), sample_extraction(1)];
+        assert!(verify_batch_headers(&entries, &extractions).is_ok());
+    }
+
+    #[test]
+    fn verify_batch_headers_rejects_a_mismatched_build_context() {
+        let entries = vec![sample_entry(0, "a"), sample_entry(1, "b")];
+        // Session 1 reports build_context 2, not the requested 1.
+        let extractions = vec![sample_extraction(0), sample_extraction(2)];
+        let err = verify_batch_headers(&entries, &extractions).expect_err("must reject");
+        match err {
+            ExtractRustError::BatchHeaderMismatch {
+                index,
+                requested,
+                reported,
+            } => {
+                assert_eq!(index, 1);
+                assert_eq!(requested, BuildContextId(1));
+                assert_eq!(reported, BuildContextId(2));
+            }
+            other => panic!("expected BatchHeaderMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_batch_headers_rejects_a_session_count_mismatch() {
+        let entries = vec![sample_entry(0, "a"), sample_entry(1, "b")];
+        let extractions = vec![sample_extraction(0)];
+        assert!(verify_batch_headers(&entries, &extractions).is_err());
+    }
+
+    #[test]
+    fn batch_timeout_scales_with_entry_count() {
+        assert_eq!(batch_timeout(1).unwrap().as_secs(), 330);
+        assert_eq!(batch_timeout(10).unwrap().as_secs(), 600);
+    }
+
+    #[test]
+    fn batch_timeout_is_capped() {
+        assert_eq!(batch_timeout(1_000).unwrap().as_secs(), 3600);
+    }
 }

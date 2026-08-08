@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use codekb_schema::BuildContextId;
+
 /// The environment variable that, when set, names the `codekb-ra-worker`
 /// binary to use, taking precedence over the default sibling-of-current-exe
 /// location.
@@ -100,6 +102,30 @@ impl RustTarget {
             Self::ProcMacro => "proc-macro".to_owned(),
         }
     }
+}
+
+/// One requested crate instance within a [`crate::run_worker_batch`]
+/// invocation (plan/codekb.md Remaining-work #12: "one process per
+/// (workspace, spec) emitting consecutive protocol sessions from a single
+/// rust-analyzer load"): the [`BuildContextId`] this entry's session's
+/// facts belong to, and which Cargo package/target to extract for it.
+/// Every entry in one [`crate::run_worker_batch`] call shares the same
+/// workspace root, features, `no_default_features`, target triple, and
+/// `run_build_scripts` -- those are process-level flags for the whole
+/// invocation, not per-entry, since a batch is built from crate instances
+/// that already share one spec by construction (see
+/// `codekb-cli`'s per-spec grouping).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchEntry {
+    /// The `BuildContextId` this entry's session's facts are recorded
+    /// under. Opaque to the worker: echoed back verbatim on that session's
+    /// header and every fact it emits.
+    pub build_context: BuildContextId,
+    /// Cargo package name (as it appears in that package's `Cargo.toml`)
+    /// to extract.
+    pub package: String,
+    /// Which target of `package` to extract.
+    pub target: RustTarget,
 }
 
 /// Locates the `codekb-ra-worker` binary.
