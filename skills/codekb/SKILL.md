@@ -29,7 +29,13 @@ snapshot and answers bounded, evidence-carrying queries. Its defining property:
    - "stale contexts: N" → the index lags the working tree; run `codekb update`
      (incremental — cheap) before trusting answers.
 3. After you edit source files, the snapshot is stale until the next
-   `codekb update`. Re-run it before re-querying anything you changed.
+   `codekb update`. Re-run it before re-querying anything you changed
+   (incremental updates reuse unchanged shards and take seconds).
+4. Read the `codekb update` summary before trusting the index: "failed
+   shards", "degraded cfg shards" (the target configuration could not be
+   evaluated — facts exist but lack feature/target_arch gating), or a large
+   "missing files" count all mean answers over the affected crates are
+   incomplete. Say so when reporting.
 
 ## The contract you must respect
 
@@ -52,6 +58,34 @@ Every response carries `semantic_coverage {requested, indexed, failed}`, an
 - **Unresolved frontier entries** (function pointers, dlopen, unexpanded proc
   macros...) are the analysis boundary. When one sits near your query target,
   report it as a caveat.
+- An **empty candidate set** (a dyn/virtual call with zero visible targets) is
+  not `Unresolved`: with an open completeness class it means the implementors
+  live outside the indexed scope — say "no implementors visible in this
+  index", not "this call goes nowhere".
+
+## Build configurations (feature/target-switched projects)
+
+Facts are per build context: by default codekb indexes one configuration
+(default features + host triple for Rust; the compile_commands.json entries
+for C++). A project that switches architecture or platform via cargo features
+or custom targets (kernels, embedded, BSP variants) needs those configurations
+declared in `.codekb/config.toml` — otherwise the code behind the other
+configurations is **absent, not analyzed**:
+
+```toml
+[[rust.contexts]]
+name = "raspi5"
+features = ["raspi5"]
+no_default_features = true
+target = "targets/aarch64-kernel.json"   # triple or custom target-spec JSON
+```
+
+Each entry becomes its own set of build contexts; a non-empty list replaces
+the default. Shared symbols unify across configurations (stable keys), so
+`get_symbol` shows every configuration's view. Caveat: cargo feature
+unification can still blend features into shared dependency crates when other
+workspace members request them; the recorded per-context `active_cfgs`
+(extractor-run diagnostics) is the ground truth for what was actually applied.
 
 ## Recipes
 
@@ -72,6 +106,13 @@ budget?}` / `codekb query context <sym> --purpose modify` — a ranked,
 token-bounded snippet set where every snippet states its inclusion reason and
 omitted candidates are listed. Purposes: understand, modify, debug, review,
 test, refactor (they reorder callers/callees/implementations).
+
+**Delegating work to sub-agents**: build the delegation prompt's "files to
+touch / call sites to update" list from `find_callers` + `change_impact`
+output rather than from memory, and paste the query output into the prompt —
+the sub-agent then inherits verifiable evidence, and the call site you forgot
+shows up before the edit instead of after. Re-run `codekb update` once the
+sub-agent's edits land.
 
 **Reachability / layering questions**: `find_paths --from A --to B
 [--include-candidates] [--min-completeness ...]` — bounded (depth 12, 10 paths,
