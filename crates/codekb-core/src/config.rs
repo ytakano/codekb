@@ -73,6 +73,19 @@ pub struct RustSection {
     /// policy).
     #[serde(default)]
     pub run_build_scripts: bool,
+    /// Explicit, named Rust build-context configurations
+    /// (`docs/semantic-model.md` section 2.3's "explicit opt-in" mechanism
+    /// for "every additional feature set, target triple").
+    ///
+    /// **Replace, not merge**: when this is non-empty, it *replaces* the
+    /// implicit default context (host triple, default features) rather than
+    /// adding to it. A user who wants the default context indexed alongside
+    /// their custom ones must add an entry for it explicitly (e.g.
+    /// `features = []`, no `target`). An empty list -- the common case --
+    /// means "use the implicit default", unchanged from a repository with no
+    /// `[[rust.contexts]]` at all.
+    #[serde(default)]
+    pub contexts: Vec<RustContextSpec>,
 }
 
 impl Default for RustSection {
@@ -81,8 +94,33 @@ impl Default for RustSection {
             enabled: default_rust_enabled(),
             workspace_root: default_workspace_root(),
             run_build_scripts: false,
+            contexts: Vec::new(),
         }
     }
+}
+
+/// One `[[rust.contexts]]` entry: an explicit opt-in Rust build-context
+/// configuration (`docs/semantic-model.md` section 2.3's "explicit opt-in"
+/// mechanism). See [`RustSection::contexts`] for the replace-not-merge
+/// semantics of the list this belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustContextSpec {
+    /// This context's name, used to identify it in build-context payloads
+    /// and diagnostics. Must be non-empty, match `[a-z0-9_-]+`, and be
+    /// unique among a config's `[[rust.contexts]]` entries (enforced by
+    /// [`Config::load`]).
+    pub name: String,
+    /// Cargo features to activate for this context.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Whether to pass `--no-default-features` for this context.
+    #[serde(default)]
+    pub no_default_features: bool,
+    /// Cargo target triple to build this context for. `None` means the host
+    /// triple, resolved the same way the implicit default context is.
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 fn default_rust_enabled() -> bool {
@@ -134,6 +172,42 @@ struct ConfigMeta {
     version: u32,
 }
 
+/// Validates `contexts` (a `file.rust.contexts` list read by
+/// [`Config::load`]): every name is non-empty, matches `[a-z0-9_-]+`
+/// (checked byte-by-byte against the ASCII ranges, rather than pulling in a
+/// `regex` dependency for one small pattern), and is unique among the list.
+///
+/// Not part of [`Config`]'s general constructor path (mirroring how
+/// [`CoreError::UnsupportedConfigVersion`] is only checked in
+/// [`Config::load`], not enforced by the `Config` type itself): a `Config`
+/// built programmatically (e.g. in tests) is not required to go through this
+/// check.
+fn validate_rust_contexts(contexts: &[RustContextSpec]) -> Result<(), CoreError> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for context in contexts {
+        if !is_valid_rust_context_name(&context.name) {
+            return Err(CoreError::InvalidRustContextName {
+                name: context.name.clone(),
+            });
+        }
+        if !seen.insert(context.name.as_str()) {
+            return Err(CoreError::DuplicateRustContextName {
+                name: context.name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` is non-empty and every byte is an ASCII lowercase letter,
+/// digit, `_`, or `-` (i.e. matches `[a-z0-9_-]+`).
+fn is_valid_rust_context_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
 impl Config {
     /// Build the default configuration written by `codekb init` for a
     /// repository whose root directory is named `repo_name`.
@@ -173,6 +247,7 @@ impl Config {
                 supported: CONFIG_VERSION,
             });
         }
+        validate_rust_contexts(&file.rust.contexts)?;
         Ok(Self {
             version: file.config.version,
             repository: file.repository,
@@ -270,6 +345,7 @@ mod tests {
         assert!(config.rust.enabled);
         assert!(!config.rust.run_build_scripts);
         assert_eq!(config.rust.workspace_root, PathBuf::from("."));
+        assert_eq!(config.rust.contexts, Vec::<RustContextSpec>::new());
         assert_eq!(config.scip.indexes, Vec::<PathBuf>::new());
     }
 
@@ -336,6 +412,7 @@ mod tests {
                 enabled: true,
                 workspace_root: PathBuf::from("."),
                 run_build_scripts: true,
+                contexts: Vec::new(),
             },
             scip: ScipSection {
                 indexes: vec![PathBuf::from("index.scip")],
@@ -345,6 +422,73 @@ mod tests {
         config.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn rust_contexts_round_trip_through_save_and_load() {
+        let dir = temp_dir("rust-contexts-round-trip");
+        let path = dir.join("config.toml");
+        let config = Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection::default(),
+            rust: RustSection {
+                contexts: vec![
+                    RustContextSpec {
+                        name: "x86".to_string(),
+                        features: vec!["arch-x86".to_string()],
+                        no_default_features: true,
+                        target: Some("x86_64-unknown-linux-gnu".to_string()),
+                    },
+                    RustContextSpec {
+                        name: "aarch64".to_string(),
+                        features: vec!["arch-aarch64".to_string()],
+                        no_default_features: true,
+                        target: Some("aarch64-unknown-linux-gnu".to_string()),
+                    },
+                ],
+                ..RustSection::default()
+            },
+            scip: ScipSection::default(),
+        };
+
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn rejects_duplicate_rust_context_names() {
+        let dir = temp_dir("rust-contexts-duplicate");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[config]\nversion = 1\n\
+             [[rust.contexts]]\nname = \"x86\"\n\
+             [[rust.contexts]]\nname = \"x86\"\n",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            Config::load(&path),
+            Err(CoreError::DuplicateRustContextName { name }) if name == "x86"
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_rust_context_name() {
+        let dir = temp_dir("rust-contexts-invalid-name");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[config]\nversion = 1\n[[rust.contexts]]\nname = \"Bad.Name\"\n",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            Config::load(&path),
+            Err(CoreError::InvalidRustContextName { name }) if name == "Bad.Name"
+        ));
     }
 
     #[test]

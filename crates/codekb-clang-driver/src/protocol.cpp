@@ -230,7 +230,7 @@ void FrameWriter::emit_header(uint32_t build_context,
                                const std::vector<std::string> &capabilities) {
   std::vector<uint8_t> body;
   MsgpackWriter w(body);
-  w.write_map_header(7);
+  w.write_map_header(8);
   w.write_str("protocol_version");
   w.write_uint(kProtocolVersion);
   w.write_str("schema_version");
@@ -248,6 +248,11 @@ void FrameWriter::emit_header(uint32_t build_context,
   for (const std::string &capability : capabilities) {
     w.write_str(capability);
   }
+  // C++ has no cfg concept, so this is always empty -- encoded explicitly
+  // (rather than relying on the Rust side's `#[serde(default)]`) so there is
+  // one canonical encoder shape for every field of this message.
+  w.write_str("active_cfgs");
+  w.write_array_header(0);
   write_tagged_frame("header", body);
 }
 

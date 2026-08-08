@@ -95,6 +95,15 @@ pub enum CliError {
     #[error("failed to serialize a SCIP build context payload: {0}")]
     ScipContextPayload(serde_json::Error),
 
+    /// A Rust extractor shard's `active_cfgs`/failure diagnostics object
+    /// could not be serialized to JSON.
+    ///
+    /// A separate variant from [`CliError::RustContextPayload`] since both
+    /// wrap `serde_json::Error` and `#[from]` cannot be implemented twice
+    /// for the same source type.
+    #[error("failed to serialize a Rust extractor run's diagnostics: {0}")]
+    RustDiagnosticsPayload(serde_json::Error),
+
     /// `path` (given via `--dir`, or the current directory) could not be
     /// resolved to an absolute path.
     #[error("failed to resolve {path} to an absolute path")]

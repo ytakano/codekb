@@ -248,6 +248,35 @@ fn encode_evidence(id: EvidenceId, span: SourceSpan, build_context: BuildContext
 
 fn encode_header(build_context: BuildContextId) -> Vec<u8> {
     let mut b = Builder::new();
+    b.map(8)
+        .str("protocol_version")
+        .uint(u64::from(PROTOCOL_VERSION))
+        .str("schema_version")
+        .uint(u64::from(SCHEMA_VERSION))
+        .str("extractor_name")
+        .str("codekb-clang-driver")
+        .str("extractor_version")
+        .str("0.1.0-test")
+        .str("language")
+        .str("cxx")
+        .str("build_context")
+        .uint(u64::from(build_context.0))
+        .str("capabilities")
+        .array(2)
+        .str("symbols")
+        .str("calls")
+        .str("active_cfgs")
+        .array(1)
+        .str("target_os=\"linux\"");
+    b.buf
+}
+
+/// The old (pre-`active_cfgs`) header shape: `map(7)`, omitting the field
+/// entirely, proving [`codekb_schema::ExtractorOutputHeader::active_cfgs`]'s
+/// `#[serde(default)]` additive-field contract holds for a foreign encoder
+/// built before this field existed.
+fn encode_header_without_active_cfgs(build_context: BuildContextId) -> Vec<u8> {
+    let mut b = Builder::new();
     b.map(7)
         .str("protocol_version")
         .uint(u64::from(PROTOCOL_VERSION))
@@ -337,6 +366,7 @@ fn sample_header() -> ExtractorOutputHeader {
         language: Language::Cxx,
         build_context: BuildContextId(1),
         capabilities: vec![ExtractorCapability::Symbols, ExtractorCapability::Calls],
+        active_cfgs: vec!["target_os=\"linux\"".to_owned()],
     }
 }
 
@@ -435,5 +465,20 @@ fn hand_assembled_foreign_encoded_session_decodes_fully() {
         session.next_event().expect("clean end of stream"),
         None,
         "the stream must end cleanly right after Done"
+    );
+}
+
+#[test]
+fn header_without_active_cfgs_field_decodes_with_an_empty_default() {
+    let header_bytes = encode_header_without_active_cfgs(BuildContextId(1));
+    let stream = frame(&tagged("header", &header_bytes));
+
+    let mut session = ExtractorSession::new(Cursor::new(stream));
+    let header = session.header().expect("header decodes");
+    assert!(
+        header.active_cfgs.is_empty(),
+        "a header encoded before active_cfgs existed must decode with an empty default, \
+         got {:?}",
+        header.active_cfgs
     );
 }

@@ -86,6 +86,9 @@ When the user does not configure contexts explicitly:
 
 Every additional feature set, target triple, or C++ configuration is an explicit
 opt-in and produces its own contexts. Queries default to the default context set.
+For Rust, `[[rust.contexts]]` in `config.toml` is that opt-in mechanism: each entry
+names one feature/target configuration to index, and a non-empty list replaces
+(does not add to) the implicit default.
 
 ## 3. Resolution, completeness, and modality
 

@@ -142,6 +142,15 @@ pub struct ExtractorOutputHeader {
     pub language: Language,
     pub build_context: BuildContextId,
     pub capabilities: Vec<ExtractorCapability>,
+    /// The cfg atoms rust-analyzer actually applied to this crate instance
+    /// (`docs/semantic-model.md` section 2.2's "active cfg values"; Remaining-
+    /// work item 11), rendered as canonical strings (`feature="alt"`,
+    /// `target_arch="aarch64"`, bare flags like `unix` or `true`), sorted and
+    /// deduplicated. Always empty for `codekb-clang-driver` (C++ has no cfg
+    /// concept). `#[serde(default)]` so an older extractor build that predates
+    /// this field decodes as an empty list rather than failing.
+    #[serde(default)]
+    pub active_cfgs: Vec<String>,
 }
 
 /// A feature an extractor advertises support for in its
@@ -653,6 +662,7 @@ mod tests {
             language: Language::Cxx,
             build_context: BuildContextId(1),
             capabilities: vec![ExtractorCapability::Symbols, ExtractorCapability::Calls],
+            active_cfgs: vec![],
         }
     }
 

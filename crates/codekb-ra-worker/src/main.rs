@@ -15,12 +15,15 @@ mod emit;
 mod fingerprint;
 mod workspace;
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context as _, Result};
 use clap::Parser as _;
 use codekb_schema::{
     BuildContextId, ExtractorCapability, ExtractorOutputHeader, ExtractorSummary, ExtractorWriter,
     Language, PROTOCOL_VERSION, SCHEMA_VERSION,
 };
+use ra_ap_hir::CfgOptions;
 
 use cli::TargetSelector;
 
@@ -34,6 +37,9 @@ fn main() -> Result<()> {
         &args.package,
         &args.target,
         args.run_build_scripts,
+        &args.features,
+        args.no_default_features,
+        args.target_triple.as_deref(),
     )
     .context("failed to load the requested crate instance")?;
 
@@ -48,6 +54,7 @@ fn main() -> Result<()> {
     .context("failed to extract semantic facts")?;
 
     let facts_sent = count_facts(&batch)?;
+    let active_cfgs = render_active_cfgs(loaded.krate.cfg(&loaded.db));
 
     let header = ExtractorOutputHeader {
         protocol_version: PROTOCOL_VERSION,
@@ -63,6 +70,7 @@ fn main() -> Result<()> {
             ExtractorCapability::Overrides,
             ExtractorCapability::MacroProvenance,
         ],
+        active_cfgs,
     };
 
     let stdout = std::io::stdout();
@@ -99,4 +107,33 @@ fn count_facts(batch: &codekb_schema::FactBatch) -> Result<u64> {
             .context("fact count overflowed u64")?;
     }
     Ok(total)
+}
+
+/// Renders `cfg`'s active cfg atoms as canonical strings for
+/// [`ExtractorOutputHeader::active_cfgs`]: `key="value"` for a key/value
+/// atom (e.g. `feature="alt"`, `target_arch="aarch64"`), or the bare key for
+/// a flag atom (e.g. `unix`), sorted and deduplicated.
+///
+/// Deliberately keeps every atom, including the ever-present `true` flag
+/// [`CfgOptions`]'s default state always carries (`docs/semantic-model.md`
+/// section 2.2/Remaining-work item 11: this field reports what
+/// rust-analyzer actually applied, truth over tidiness, so nothing here is
+/// filtered out as noise).
+fn render_active_cfgs(cfg: &CfgOptions) -> Vec<String> {
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for key in cfg.get_cfg_keys() {
+        keys.insert(key.as_str().to_owned());
+    }
+    let mut rendered: BTreeSet<String> = BTreeSet::new();
+    for key in &keys {
+        let mut had_value = false;
+        for value in cfg.get_cfg_values(key) {
+            had_value = true;
+            rendered.insert(format!("{key}=\"{value}\""));
+        }
+        if !had_value {
+            rendered.insert(key.clone());
+        }
+    }
+    rendered.into_iter().collect()
 }

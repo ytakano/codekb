@@ -48,8 +48,17 @@ fn extract(
         run_build_scripts,
         ..RaWorkerConfig::new(worker_binary.into())
     };
-    run_worker(&config, &fixture.dir, BuildContextId(0), package, target)
-        .expect("run_worker completes a protocol session")
+    run_worker(
+        &config,
+        &fixture.dir,
+        BuildContextId(0),
+        package,
+        target,
+        &[],
+        false,
+        None,
+    )
+    .expect("run_worker completes a protocol session")
 }
 
 fn assert_checks(expected: &ExpectedFacts, extraction: &RustExtraction) {

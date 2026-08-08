@@ -57,4 +57,19 @@ pub enum CoreError {
         /// Highest version this crate knows how to read.
         supported: u32,
     },
+
+    /// A `[[rust.contexts]]` entry's `name` is empty or contains a byte
+    /// outside `[a-z0-9_-]`.
+    #[error("invalid [[rust.contexts]] name {name:?}: must be non-empty and match [a-z0-9_-]+")]
+    InvalidRustContextName {
+        /// The offending name.
+        name: String,
+    },
+
+    /// Two or more `[[rust.contexts]]` entries share the same `name`.
+    #[error("duplicate [[rust.contexts]] name {name:?}")]
+    DuplicateRustContextName {
+        /// The name that appeared more than once.
+        name: String,
+    },
 }

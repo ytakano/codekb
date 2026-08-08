@@ -932,10 +932,22 @@ fn extract_rust(
         return Ok(());
     }
     let toolchain = codekb_build_rust::probe_toolchain(&SystemRunner)?;
+    let specs: Vec<codekb_build_rust::RustContextSpec> = config
+        .rust
+        .contexts
+        .iter()
+        .map(|spec| codekb_build_rust::RustContextSpec {
+            name: spec.name.clone(),
+            features: spec.features.clone(),
+            no_default_features: spec.no_default_features,
+            target: spec.target.clone(),
+        })
+        .collect();
     let contexts = codekb_build_rust::discover_contexts(
         &workspace_root,
         &toolchain,
         config.rust.run_build_scripts,
+        &specs,
     )?;
 
     if ra_worker.is_none() {
@@ -1030,6 +1042,9 @@ fn extract_rust_shard(
         build_context,
         &context.package_name,
         &target,
+        &context.spec_features,
+        context.spec_no_default_features,
+        context.explicit_target.as_deref(),
     )?;
 
     for batch in &mut extraction.batches {
@@ -1054,13 +1069,23 @@ fn extract_rust_shard(
     } else {
         ExtractorRunStatus::Succeeded
     };
-    let diagnostics = extraction.summary.failed.then(|| {
-        summarize_error_diagnostics(
+    // Unlike the C++ side, a Rust shard's diagnostics are always recorded --
+    // even on success -- so `active_cfgs` (the cfg atoms rust-analyzer
+    // actually applied to this crate instance; Remaining-work item 11) is
+    // never lost, not just the failure detail `summarize_error_diagnostics`
+    // captures on the failure path.
+    let diagnostics_value = if extraction.summary.failed {
+        let failure = summarize_error_diagnostics(
             &extraction.diagnostics,
             extraction.summary.failure_reason.as_deref(),
             "crate instance failed with no diagnostic detail",
-        )
-    });
+        );
+        serde_json::json!({ "active_cfgs": extraction.header.active_cfgs, "failure": failure })
+    } else {
+        serde_json::json!({ "active_cfgs": extraction.header.active_cfgs })
+    };
+    let diagnostics =
+        serde_json::to_string(&diagnostics_value).map_err(CliError::RustDiagnosticsPayload)?;
 
     sink.store.record_extractor_run(
         sink.snapshot,
@@ -1069,7 +1094,7 @@ fn extract_rust_shard(
         &extraction.header.extractor_version,
         Some(extraction.header.protocol_version),
         status,
-        diagnostics.as_deref(),
+        Some(&diagnostics),
     )?;
     Ok(())
 }
@@ -1885,6 +1910,7 @@ mod tests {
                 enabled: true,
                 workspace_root: PathBuf::from("rustproj"),
                 run_build_scripts: false,
+                contexts: Vec::new(),
             },
             scip: ScipSection::default(),
         }
@@ -2018,7 +2044,17 @@ mod tests {
             runs[0].protocol_version,
             Some(codekb_schema::PROTOCOL_VERSION)
         );
-        assert!(runs[0].diagnostics.is_none());
+        // A Rust shard's diagnostics are always recorded now (even on
+        // success), so `active_cfgs` -- the cfg atoms rust-analyzer
+        // actually applied -- is never lost.
+        let diagnostics = runs[0]
+            .diagnostics
+            .as_deref()
+            .expect("a Rust extractor run always carries diagnostics now");
+        assert!(
+            diagnostics.contains("active_cfgs"),
+            "diagnostics: {diagnostics}"
+        );
     }
 
     #[test]

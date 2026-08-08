@@ -63,6 +63,28 @@ impl TargetKind {
     }
 }
 
+/// One `[[rust.contexts]]` entry: an explicit opt-in Rust build-context
+/// configuration (`docs/semantic-model.md` section 2.3's "explicit opt-in"
+/// mechanism).
+///
+/// Defined independently of `codekb_core::RustContextSpec` (rather than
+/// depending on `codekb-core` for it) because `codekb-build-rust` is a
+/// lower-layer crate: `codekb-core` sits above build discovery in the
+/// dependency order, so this crate cannot depend on it. `codekb-cli` maps
+/// one to the other field-by-field at the boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustContextSpec {
+    /// This context's name (see [`RustBuildContext::context_spec_name`]).
+    pub name: String,
+    /// Cargo features to activate for this context.
+    pub features: Vec<String>,
+    /// Whether to pass `--no-default-features` for this context.
+    pub no_default_features: bool,
+    /// Cargo target triple to build this context for. `None` means the host
+    /// triple.
+    pub target: Option<String>,
+}
+
 /// One Rust build context: one crate instance compiled with one
 /// configuration (`docs/semantic-model.md` section 2.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,10 +103,22 @@ pub struct RustBuildContext {
     pub crate_root: PathBuf,
     /// The Rust edition this target is compiled with.
     pub edition: String,
-    /// The features enabled by this target's package-local `default`
-    /// feature expansion (see [`resolve_default_features`]), sorted.
+    /// The features enabled for this context, sorted.
+    ///
+    /// For the **implicit default context** (`discover_contexts` was called
+    /// with no `[[rust.contexts]]` specs), this is this target's
+    /// package-local `default` feature expansion (see
+    /// [`resolve_default_features`]). For an **explicit, user-provided
+    /// spec**, this is that spec's `features` verbatim -- a documented
+    /// approximation: real per-spec feature unification across the whole
+    /// dependency graph is Cargo's job and out of scope here, mirroring
+    /// [`resolve_default_features`]'s own package-local-approximation
+    /// documentation.
     pub enabled_features: Vec<String>,
-    /// The target triple this context is compiled for.
+    /// The target triple this context is compiled for. Always a concrete
+    /// value (the host triple when neither the spec nor discovery names one
+    /// explicitly) -- see [`RustBuildContext::explicit_target`] for whether
+    /// a specific triple was actually requested.
     pub target_triple: String,
     /// The toolchain this context is compiled with.
     pub toolchain: ToolchainInfo,
@@ -94,14 +128,32 @@ pub struct RustBuildContext {
     pub dependency_fingerprint: String,
     /// Whether build scripts and proc macros are run for this context.
     pub run_build_scripts: bool,
+    /// The originating `[[rust.contexts]]` entry's name, or `"default"` for
+    /// the implicit context used when no `[[rust.contexts]]` are configured.
+    pub context_spec_name: String,
+    /// The originating spec's `features`, verbatim (see
+    /// [`RustBuildContext::enabled_features`]'s doc comment for how the two
+    /// differ for the implicit default spec).
+    pub spec_features: Vec<String>,
+    /// The originating spec's `no_default_features`.
+    pub spec_no_default_features: bool,
+    /// The originating spec's `target`, verbatim (`None` for the implicit
+    /// default spec, or for an explicit spec that did not set one). Kept
+    /// distinct from `target_triple` (which always has a concrete value) so
+    /// callers that invoke `codekb-ra-worker` can tell whether the user
+    /// actually asked for a specific triple -- see this field's use in
+    /// `codekb-cli` for why that distinction matters operationally.
+    pub explicit_target: Option<String>,
 }
 
 impl RustBuildContext {
     /// Computes this build context's identity hash
     /// (`docs/semantic-model.md` section 2.2): a SHA-256 digest over the
     /// package id, target name and kind, toolchain fields, target triple,
-    /// sorted enabled features, dependency-graph fingerprint, and the
-    /// `run_build_scripts` flag.
+    /// the originating context spec's name, sorted enabled features, the
+    /// dependency-graph fingerprint, the `run_build_scripts` flag, the
+    /// originating spec's sorted `features`, its `no_default_features`
+    /// flag, and its `target`.
     ///
     /// Edition is deliberately excluded: it is not part of the identity
     /// fields the semantic model lists, since two editions of the same
@@ -115,6 +167,8 @@ impl RustBuildContext {
     pub fn identity_hash(&self) -> String {
         let mut sorted_features = self.enabled_features.clone();
         sorted_features.sort();
+        let mut sorted_spec_features = self.spec_features.clone();
+        sorted_spec_features.sort();
 
         let mut hasher = Sha256::new();
         hash_field(&mut hasher, &self.package_id);
@@ -131,11 +185,24 @@ impl RustBuildContext {
             self.toolchain.release_channel.as_deref().unwrap_or(""),
         );
         hash_field(&mut hasher, &self.target_triple);
+        hash_field(&mut hasher, &self.context_spec_name);
         for feature in &sorted_features {
             hash_field(&mut hasher, feature);
         }
         hash_field(&mut hasher, &self.dependency_fingerprint);
         hash_field(&mut hasher, if self.run_build_scripts { "1" } else { "0" });
+        for feature in &sorted_spec_features {
+            hash_field(&mut hasher, feature);
+        }
+        hash_field(
+            &mut hasher,
+            if self.spec_no_default_features {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        hash_field(&mut hasher, self.explicit_target.as_deref().unwrap_or(""));
 
         to_hex(&hasher.finalize())
     }
@@ -209,12 +276,32 @@ pub fn resolve_default_features(features: &BTreeMap<String, Vec<String>>) -> Vec
     resolved.into_iter().collect()
 }
 
-/// Discovers the default Rust build contexts for the Cargo workspace rooted
-/// at `workspace_root` (`docs/semantic-model.md` section 2.3): the `lib`
-/// target of every workspace member (including `proc-macro` targets), plus
-/// the `bin` targets of the workspace's root package, if it has one. If the
-/// workspace has no root package, no `bin` targets are discovered for any
-/// member.
+/// The implicit default context's [`RustContextSpec::name`]
+/// ([`RustBuildContext::context_spec_name`] when `discover_contexts` is
+/// called with no explicit specs).
+const IMPLICIT_DEFAULT_CONTEXT_NAME: &str = "default";
+
+/// Discovers Rust build contexts for the Cargo workspace rooted at
+/// `workspace_root` (`docs/semantic-model.md` sections 2.2 and 2.3).
+///
+/// When `specs` is empty, reproduces exactly the implicit default selection:
+/// the `lib` target of every workspace member (including `proc-macro`
+/// targets), plus the `bin` targets of the workspace's root package, if it
+/// has one (if the workspace has no root package, no `bin` targets are
+/// discovered for any member), with `enabled_features` from
+/// [`resolve_default_features`] and `target_triple` set to
+/// `toolchain.host_triple`. This is implemented by running the member/target
+/// selection loop once against one synthetic implicit spec (name
+/// `"default"`, no features, no target).
+///
+/// When `specs` is non-empty, it *replaces* the implicit default (per
+/// `docs/semantic-model.md` section 2.3's "explicit opt-in" mechanism and
+/// `codekb_core::RustSection::contexts`'s replace-not-merge semantics): the
+/// same member/target selection loop runs once per spec, each producing its
+/// own [`RustBuildContext`] per (spec, package, target), with
+/// `enabled_features` set to that spec's `features` verbatim (see
+/// [`RustBuildContext::enabled_features`]'s doc comment) and `target_triple`
+/// set to that spec's `target`, defaulting to the host triple when unset.
 ///
 /// Runs `cargo metadata` with the full dependency graph (not `--no-deps`),
 /// since [`RustBuildContext::dependency_fingerprint`] needs the resolve
@@ -231,6 +318,7 @@ pub fn discover_contexts(
     workspace_root: &Path,
     toolchain: &ToolchainInfo,
     run_build_scripts: bool,
+    specs: &[RustContextSpec],
 ) -> Result<Vec<RustBuildContext>, RustDiscoveryError> {
     let metadata = MetadataCommand::new()
         .current_dir(workspace_root)
@@ -241,51 +329,86 @@ pub fn discover_contexts(
 
     let root_package_id = metadata.root_package().map(|package| package.id.clone());
 
+    let implicit_default = RustContextSpec {
+        name: IMPLICIT_DEFAULT_CONTEXT_NAME.to_string(),
+        features: Vec::new(),
+        no_default_features: false,
+        target: None,
+    };
+    let effective_specs: &[RustContextSpec] = if specs.is_empty() {
+        std::slice::from_ref(&implicit_default)
+    } else {
+        specs
+    };
+
     let mut contexts = Vec::new();
-    for member_id in &metadata.workspace_members {
-        let package = metadata
-            .packages
-            .iter()
-            .find(|package| &package.id == member_id)
-            .ok_or_else(|| RustDiscoveryError::MalformedOutput {
-                program: "cargo metadata".to_string(),
-                reason: format!("workspace member {member_id} is missing from the package list"),
-            })?;
+    // `effective_specs` holds exactly the one synthetic implicit spec when
+    // `specs` is empty (see above), so this is constant across the loop in
+    // that case; when `specs` is non-empty, every spec is explicit and
+    // user-provided regardless of what it happens to be named.
+    let is_implicit_default = specs.is_empty();
+    for spec in effective_specs {
+        let target_triple = spec
+            .target
+            .clone()
+            .unwrap_or_else(|| toolchain.host_triple.clone());
 
-        let enabled_features = resolve_default_features(&package.features);
-        let dependency_fingerprint = dependency_fingerprint(&metadata, &package.id);
+        for member_id in &metadata.workspace_members {
+            let package = metadata
+                .packages
+                .iter()
+                .find(|package| &package.id == member_id)
+                .ok_or_else(|| RustDiscoveryError::MalformedOutput {
+                    program: "cargo metadata".to_string(),
+                    reason: format!(
+                        "workspace member {member_id} is missing from the package list"
+                    ),
+                })?;
 
-        for target in &package.targets {
-            let Some(kind) = TargetKind::from_cargo_kinds(&target.kind) else {
-                continue;
+            let enabled_features = if is_implicit_default {
+                resolve_default_features(&package.features)
+            } else {
+                spec.features.clone()
             };
-            // Bin targets: in a workspace with a root package, only its bins
-            // are default contexts (docs/semantic-model.md section 2.3). In a
-            // VIRTUAL workspace there is no root package at all, and skipping
-            // every bin would leave bin-only members entirely unindexed
-            // (found by dogfooding: codekb-cli itself was invisible), so
-            // every member's bins are included instead.
-            if kind == TargetKind::Bin
-                && root_package_id.is_some()
-                && Some(&package.id) != root_package_id.as_ref()
-            {
-                continue;
-            }
+            let dependency_fingerprint = dependency_fingerprint(&metadata, &package.id);
 
-            contexts.push(RustBuildContext {
-                package_id: package.id.repr.clone(),
-                package_name: package.name.to_string(),
-                package_version: package.version.to_string(),
-                target_name: target.name.clone(),
-                target_kind: kind,
-                crate_root: target.src_path.clone().into_std_path_buf(),
-                edition: target.edition.as_str().to_string(),
-                enabled_features: enabled_features.clone(),
-                target_triple: toolchain.host_triple.clone(),
-                toolchain: toolchain.clone(),
-                dependency_fingerprint: dependency_fingerprint.clone(),
-                run_build_scripts,
-            });
+            for target in &package.targets {
+                let Some(kind) = TargetKind::from_cargo_kinds(&target.kind) else {
+                    continue;
+                };
+                // Bin targets: in a workspace with a root package, only its
+                // bins are default contexts (docs/semantic-model.md section
+                // 2.3). In a VIRTUAL workspace there is no root package at
+                // all, and skipping every bin would leave bin-only members
+                // entirely unindexed (found by dogfooding: codekb-cli itself
+                // was invisible), so every member's bins are included
+                // instead.
+                if kind == TargetKind::Bin
+                    && root_package_id.is_some()
+                    && Some(&package.id) != root_package_id.as_ref()
+                {
+                    continue;
+                }
+
+                contexts.push(RustBuildContext {
+                    package_id: package.id.repr.clone(),
+                    package_name: package.name.to_string(),
+                    package_version: package.version.to_string(),
+                    target_name: target.name.clone(),
+                    target_kind: kind,
+                    crate_root: target.src_path.clone().into_std_path_buf(),
+                    edition: target.edition.as_str().to_string(),
+                    enabled_features: enabled_features.clone(),
+                    target_triple: target_triple.clone(),
+                    toolchain: toolchain.clone(),
+                    dependency_fingerprint: dependency_fingerprint.clone(),
+                    run_build_scripts,
+                    context_spec_name: spec.name.clone(),
+                    spec_features: spec.features.clone(),
+                    spec_no_default_features: spec.no_default_features,
+                    explicit_target: spec.target.clone(),
+                });
+            }
         }
     }
 
@@ -363,7 +486,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use super::{RustBuildContext, TargetKind, discover_contexts, resolve_default_features};
+    use super::{
+        RustBuildContext, RustContextSpec, TargetKind, discover_contexts, resolve_default_features,
+    };
     use crate::toolchain::ToolchainInfo;
 
     fn features(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
@@ -436,6 +561,10 @@ mod tests {
             dependency_fingerprint:
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd".to_string(),
             run_build_scripts: false,
+            context_spec_name: "default".to_string(),
+            spec_features: vec![],
+            spec_no_default_features: false,
+            explicit_target: None,
         }
     }
 
@@ -444,7 +573,7 @@ mod tests {
         let context = sample_context();
         assert_eq!(
             context.identity_hash(),
-            "592d5e7eb561dd0bca7fda3984b18aa2035c41d71829f2263374e8102059265d"
+            "1a7a56f717c1be0e438bb9eb9070ddf63a2e3b7f52bf02b8d773cc0b297cf9fb"
         );
     }
 
@@ -491,7 +620,7 @@ mod tests {
     fn discover_contexts_procedural_macros_fixture() {
         let workspace_root = fixture_path("procedural_macros");
         let toolchain = manual_toolchain();
-        let contexts = discover_contexts(&workspace_root, &toolchain, false).unwrap();
+        let contexts = discover_contexts(&workspace_root, &toolchain, false, &[]).unwrap();
 
         assert_eq!(contexts.len(), 2, "contexts: {contexts:#?}");
 
@@ -533,7 +662,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("tool/src/main.rs"), "fn main() {}\n").unwrap();
 
-        let contexts = discover_contexts(&root, &manual_toolchain(), false).unwrap();
+        let contexts = discover_contexts(&root, &manual_toolchain(), false, &[]).unwrap();
         assert_eq!(contexts.len(), 1, "contexts: {contexts:#?}");
         let first = contexts.first().unwrap();
         assert_eq!(first.package_name, "tool");
@@ -544,7 +673,7 @@ mod tests {
     fn discover_contexts_trait_objects_fixture() {
         let workspace_root = fixture_path("trait_objects");
         let toolchain = manual_toolchain();
-        let contexts = discover_contexts(&workspace_root, &toolchain, false).unwrap();
+        let contexts = discover_contexts(&workspace_root, &toolchain, false, &[]).unwrap();
 
         assert_eq!(contexts.len(), 2, "contexts: {contexts:#?}");
         assert!(
@@ -559,6 +688,65 @@ mod tests {
         );
         for context in &contexts {
             assert_eq!(context.package_name, "fixture_trait_objects");
+        }
+    }
+
+    #[test]
+    fn discover_contexts_with_explicit_specs_produces_one_set_per_spec() {
+        // `procedural_macros` has one selected target per member (both
+        // `Lib`/`ProcMacro`, no `Bin`), so two specs must produce exactly
+        // twice as many contexts, each spec's contexts identifiable by
+        // `context_spec_name` and distinct in identity from the other
+        // spec's, even for the same underlying (package, target).
+        let workspace_root = fixture_path("procedural_macros");
+        let toolchain = manual_toolchain();
+        let specs = vec![
+            RustContextSpec {
+                name: "spec-a".to_string(),
+                features: vec![],
+                no_default_features: false,
+                target: None,
+            },
+            RustContextSpec {
+                name: "spec-b".to_string(),
+                features: vec!["some-feature".to_string()],
+                no_default_features: false,
+                target: None,
+            },
+        ];
+
+        let with_no_specs = discover_contexts(&workspace_root, &toolchain, false, &[]).unwrap();
+        let with_specs = discover_contexts(&workspace_root, &toolchain, false, &specs).unwrap();
+
+        assert_eq!(
+            with_specs.len(),
+            with_no_specs.len().checked_mul(2).unwrap(),
+            "contexts: {with_specs:#?}"
+        );
+
+        let spec_a: Vec<_> = with_specs
+            .iter()
+            .filter(|context| context.context_spec_name == "spec-a")
+            .collect();
+        let spec_b: Vec<_> = with_specs
+            .iter()
+            .filter(|context| context.context_spec_name == "spec-b")
+            .collect();
+        assert_eq!(spec_a.len(), with_no_specs.len());
+        assert_eq!(spec_b.len(), with_no_specs.len());
+
+        for a in &spec_a {
+            let b = spec_b
+                .iter()
+                .find(|context| {
+                    context.package_name == a.package_name && context.target_kind == a.target_kind
+                })
+                .expect("matching spec-b context for the same package/target");
+            assert_ne!(
+                a.identity_hash(),
+                b.identity_hash(),
+                "same target under two different specs must hash differently: {a:#?} vs {b:#?}"
+            );
         }
     }
 }

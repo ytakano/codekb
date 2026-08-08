@@ -23,8 +23,8 @@ use ra_ap_ide_db::RootDatabase;
 use ra_ap_load_cargo::{LoadCargoConfig, ProcMacroServerChoice};
 use ra_ap_paths::{AbsPath, AbsPathBuf, Utf8PathBuf};
 use ra_ap_project_model::{
-    CargoConfig, CargoWorkspace, ProjectManifest, ProjectWorkspace, ProjectWorkspaceKind,
-    RustLibSource, TargetKind,
+    CargoConfig, CargoFeatures, CargoWorkspace, ProjectManifest, ProjectWorkspace,
+    ProjectWorkspaceKind, RustLibSource, TargetKind,
 };
 use ra_ap_vfs::Vfs;
 
@@ -50,6 +50,27 @@ pub struct LoadedCrate {
 /// and build-script-output-dependent facts simply are not produced by this
 /// worker run.
 ///
+/// `features`/`no_default_features` select this crate instance's Cargo
+/// feature set (`docs/semantic-model.md` section 2.2's "enabled features");
+/// an empty `features` with `no_default_features: false` reproduces
+/// rust-analyzer's own default feature resolution, unchanged from a worker
+/// invocation with neither flag set.
+///
+/// `target_triple` selects the Cargo target triple this crate instance is
+/// loaded for. **`None` is not the same as `Some(host_triple)`, even when
+/// the string values are equal**: `ra_ap_project_model`'s
+/// `toolchain_info::target_tuple::get` short-circuits to the single
+/// requested triple when `target_triple` is `Some`, but queries `rustc -vV`/
+/// cargo config for the *full* list of target triples when it is `None` --
+/// and that list feeds `cargo metadata --filter-platform <target>`, which
+/// changes which platform-conditional dependencies get resolved. Passing
+/// `Some(host_triple)` for an ordinary, no-explicit-target extraction would
+/// therefore be a real behavior change, not a no-op; callers must forward
+/// `None` verbatim unless the caller actually asked for a specific triple
+/// (see `codekb-cli`'s `extract_rust_shard`, which forwards
+/// `RustBuildContext::explicit_target`, never the always-concrete
+/// `target_triple` field, for exactly this reason).
+///
 /// # Errors
 ///
 /// Returns an error if `workspace_root` is not a valid absolute UTF-8
@@ -62,11 +83,19 @@ pub fn load(
     package: &str,
     target: &TargetSelector,
     run_build_scripts: bool,
+    features: &[String],
+    no_default_features: bool,
+    target_triple: Option<&str>,
 ) -> Result<LoadedCrate> {
     let workspace_root = absolutize(workspace_root)?;
 
     let cargo_config = CargoConfig {
         sysroot: Some(RustLibSource::Discover),
+        features: CargoFeatures::Selected {
+            features: features.to_vec(),
+            no_default_features,
+        },
+        target: target_triple.map(str::to_owned),
         ..CargoConfig::default()
     };
 

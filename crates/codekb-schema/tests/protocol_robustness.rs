@@ -96,6 +96,7 @@ fn build_valid_stream() -> Vec<u8> {
         language: Language::Cxx,
         build_context: BuildContextId(1),
         capabilities: vec![ExtractorCapability::Symbols, ExtractorCapability::Calls],
+        active_cfgs: vec![],
     };
     let mut writer = ExtractorWriter::new(&mut buf, header).expect("valid header");
     writer

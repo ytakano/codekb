@@ -75,6 +75,13 @@ enum ReaderMessage {
 /// `target` under `build_context`, and decodes its extractor-protocol
 /// session.
 ///
+/// `features`/`no_default_features`/`target_triple` are forwarded verbatim
+/// as `--features`/`--no-default-features`/`--target-triple` (see
+/// `codekb-ra-worker`'s `cli::Args` and `workspace::load`'s doc comments for
+/// their exact semantics -- in particular, `target_triple: None` must reach
+/// the worker as the absence of `--target-triple`, never as the resolved
+/// host triple, since the two are not equivalent there).
+///
 /// # Errors
 ///
 /// Returns [`ExtractRustError::Spawn`] if the worker cannot be started,
@@ -86,12 +93,20 @@ enum ReaderMessage {
 /// invariant around process/thread lifecycle is violated. A worker that
 /// completes a protocol session with `summary.failed = true` is `Ok`: that
 /// failure is data about the crate instance, not a process error.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads per-context feature/target-triple configuration through the one call \
+              that spawns the worker; mirrors codekb-cli's extract_cxx/extract_rust shape"
+)]
 pub fn run_worker(
     config: &RaWorkerConfig,
     workspace_root: &Path,
     build_context: BuildContextId,
     package: &str,
     target: &RustTarget,
+    features: &[String],
+    no_default_features: bool,
+    target_triple: Option<&str>,
 ) -> Result<RustExtraction, ExtractRustError> {
     let mut command = Command::new(&config.binary);
     command
@@ -105,6 +120,15 @@ pub fn run_worker(
         .arg(target.to_cli_arg());
     if config.run_build_scripts {
         command.arg("--run-build-scripts");
+    }
+    for feature in features {
+        command.arg("--features").arg(feature);
+    }
+    if no_default_features {
+        command.arg("--no-default-features");
+    }
+    if let Some(triple) = target_triple {
+        command.arg("--target-triple").arg(triple);
     }
     command
         .stdin(Stdio::null())

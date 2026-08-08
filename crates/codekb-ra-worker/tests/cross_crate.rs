@@ -157,6 +157,9 @@ fn extract(dir: &std::path::Path, build_context: u32, package: &str) -> RustExtr
         BuildContextId(build_context),
         package,
         &RustTarget::Lib,
+        &[],
+        false,
+        None,
     )
     .expect("run_worker completes a protocol session")
 }

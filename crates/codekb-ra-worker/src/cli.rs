@@ -43,6 +43,23 @@ pub struct Args {
     /// pipeline, once resolution lands) rather than silently guessed at.
     #[arg(long)]
     pub run_build_scripts: bool,
+
+    /// Cargo features to activate for this crate instance (`--features a
+    /// --features b`, or `--features a,b`; both compose).
+    #[arg(long, value_delimiter = ',')]
+    pub features: Vec<String>,
+
+    /// Do not activate this crate's `default` feature.
+    #[arg(long)]
+    pub no_default_features: bool,
+
+    /// Cargo target triple to load this crate instance for. Omitted means
+    /// "the host triple, resolved by rust-analyzer the same way it always
+    /// has" -- passing the host triple here explicitly is NOT equivalent
+    /// (see `workspace::load`'s doc comment), so leave this `None` unless
+    /// the caller actually wants cross-target loading.
+    #[arg(long)]
+    pub target_triple: Option<String>,
 }
 
 /// Which Cargo target of `--package` to load, mirroring

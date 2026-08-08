@@ -98,6 +98,9 @@ fn extract_scratch_project(dir: &std::path::Path) -> RustExtraction {
         BuildContextId(0),
         "fixture_effects_phase13a",
         &RustTarget::Lib,
+        &[],
+        false,
+        None,
     )
     .expect("run_worker completes a protocol session")
 }
