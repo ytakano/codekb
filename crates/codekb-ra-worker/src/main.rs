@@ -20,8 +20,9 @@ use std::collections::BTreeSet;
 use anyhow::{Context as _, Result};
 use clap::Parser as _;
 use codekb_schema::{
-    BuildContextId, ExtractorCapability, ExtractorOutputHeader, ExtractorSummary, ExtractorWriter,
-    Language, PROTOCOL_VERSION, SCHEMA_VERSION,
+    BuildContextId, DiagnosticSeverity, ExtractorCapability, ExtractorDiagnostic,
+    ExtractorOutputHeader, ExtractorSummary, ExtractorWriter, Language, PROTOCOL_VERSION,
+    SCHEMA_VERSION,
 };
 use ra_ap_hir::CfgOptions;
 
@@ -55,6 +56,7 @@ fn main() -> Result<()> {
 
     let facts_sent = count_facts(&batch)?;
     let active_cfgs = render_active_cfgs(loaded.krate.cfg(&loaded.db));
+    let degraded_cfg = lacks_target_arch(&active_cfgs);
 
     let header = ExtractorOutputHeader {
         protocol_version: PROTOCOL_VERSION,
@@ -79,6 +81,23 @@ fn main() -> Result<()> {
     writer
         .send_facts(batch)
         .context("failed to write the extractor fact batch")?;
+    if degraded_cfg {
+        writer
+            .send_diagnostic(ExtractorDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                message: "degraded cfg evaluation: active_cfgs has no target_arch atom; \
+                          rustc/cargo cfg probing likely failed for this crate instance's \
+                          target (a custom target-spec JSON needs cargo/rustc support this \
+                          worker's pinned toolchain may not provide -- see workspace::load's \
+                          CARGO_UNSTABLE_JSON_TARGET_SPEC handling), so facts below reflect an \
+                          impoverished cfg-empty skeleton rather than this crate instance's \
+                          real configuration"
+                    .to_owned(),
+                file: None,
+                line: None,
+            })
+            .context("failed to write the extractor degraded-cfg diagnostic")?;
+    }
     writer
         .finish(ExtractorSummary {
             batches_sent: 1,
@@ -136,4 +155,47 @@ fn render_active_cfgs(cfg: &CfgOptions) -> Vec<String> {
         }
     }
     rendered.into_iter().collect()
+}
+
+/// True when `active_cfgs` (as [`render_active_cfgs`] renders it) carries no
+/// `target_arch="..."` atom.
+///
+/// Every crate instance this worker loads has a target architecture, so a
+/// complete cfg evaluation always contributes exactly one `target_arch`
+/// atom; its total absence is the signature of the cfg-probe collapse a
+/// custom target-spec JSON can trigger against this worker's pinned
+/// toolchain (`workspace::load`'s `CARGO_UNSTABLE_JSON_TARGET_SPEC`
+/// handling exists to prevent it, but this check stays as a guardrail for
+/// any other way the same collapse could occur).
+fn lacks_target_arch(active_cfgs: &[String]) -> bool {
+    !active_cfgs
+        .iter()
+        .any(|cfg| cfg.starts_with("target_arch="))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+mod tests {
+    use super::lacks_target_arch;
+
+    #[test]
+    fn detects_absence_of_target_arch() {
+        let degraded = vec!["rust_analyzer".to_owned(), "true".to_owned()];
+        assert!(lacks_target_arch(&degraded));
+    }
+
+    #[test]
+    fn recognizes_presence_of_target_arch() {
+        let healthy = vec![
+            "rust_analyzer".to_owned(),
+            "target_arch=\"aarch64\"".to_owned(),
+            "true".to_owned(),
+        ];
+        assert!(!lacks_target_arch(&healthy));
+    }
+
+    #[test]
+    fn empty_cfgs_are_degraded() {
+        assert!(lacks_target_arch(&[]));
+    }
 }

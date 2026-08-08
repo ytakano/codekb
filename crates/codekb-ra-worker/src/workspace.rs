@@ -71,6 +71,19 @@ pub struct LoadedCrate {
 /// `RustBuildContext::explicit_target`, never the always-concrete
 /// `target_triple` field, for exactly this reason).
 ///
+/// A `target_triple` ending in `.json` names a custom target-spec file
+/// rather than a builtin triple. Such a value is resolved against
+/// `workspace_root` before it reaches `CargoConfig` (mirroring Cargo's own
+/// handling of a `.json` `build.target` entry read from
+/// `.cargo/config.toml`, which `ra_ap_project_model` joins against that
+/// config file's directory): a relative path is therefore always read
+/// relative to the crate instance's own workspace, regardless of this
+/// process's current directory, and this worker also unlocks the cargo/
+/// rustc behavior a `.json` target spec needs to probe cfgs and resolve
+/// metadata under the pinned toolchain (see the `CARGO_UNSTABLE_JSON_TARGET_SPEC`
+/// comment in this function's body for why, and for the failure this
+/// fixes).
+///
 /// # Errors
 ///
 /// Returns an error if `workspace_root` is not a valid absolute UTF-8
@@ -89,15 +102,52 @@ pub fn load(
 ) -> Result<LoadedCrate> {
     let workspace_root = absolutize(workspace_root)?;
 
-    let cargo_config = CargoConfig {
+    let mut cargo_config = CargoConfig {
         sysroot: Some(RustLibSource::Discover),
         features: CargoFeatures::Selected {
             features: features.to_vec(),
             no_default_features,
         },
-        target: target_triple.map(str::to_owned),
+        target: target_triple.map(|triple| resolve_target_triple(&workspace_root, triple)),
         ..CargoConfig::default()
     };
+    if target_triple.is_some_and(is_custom_target_spec) {
+        // A `.json` `--target-triple` names a custom target spec (plan/
+        // codekb.md Phase 4 cross-target loading). `ra_ap_project_model`
+        // 0.0.345's cfg/metadata probes for such a target
+        // (`toolchain_info::rustc_cfg::get`'s `cargo rustc --print cfg
+        // --target <path>` and `cargo_workspace::FetchMetadata`'s `cargo
+        // metadata --filter-platform <path>`) both hard-fail with `` `.json`
+        // target specs require -Zjson-target-spec to be added to the cargo
+        // invocation `` on the pinned nightly used here (verified
+        // empirically against this worker's actual toolchain: neither call
+        // site threads a caller-supplied `-Z` flag through to the `cargo`
+        // subprocess it spawns, so this cannot be fixed by
+        // `CargoConfig::extra_args`). `rustc_cfg::get` swallows that failure
+        // silently (`tracing::warn!` and `return vec![]`), and
+        // `FetchMetadata::exec`'s failure surfaces indirectly as a
+        // `filter-platform`-less metadata result -- the net effect,
+        // observed end to end through this worker, is `active_cfgs`
+        // collapsing to just `["rust_analyzer", "true"]` with *no*
+        // `target_arch`/`target_os`/feature atoms at all, for every crate,
+        // silently (worker exit code 0, `summary.failed` unset).
+        //
+        // `CARGO_UNSTABLE_JSON_TARGET_SPEC=true` unlocks the same cargo
+        // behavior `-Zjson-target-spec` does, verified empirically to fix
+        // both the `cargo rustc --print cfg` probe and `cargo metadata
+        // --filter-platform` (this crate's own `--features`/`--no-default-
+        // features` resolution runs through the same `cargo metadata` call,
+        // so this one variable also restores feature-cfg atoms, not just
+        // target ones). It is passed as `CargoConfig::extra_env` rather than
+        // `extra_args` because the `cargo rustc`/rustc-direct probe path
+        // never forwards `extra_args` at all -- only the environment
+        // reaches every subprocess `ra_ap_project_model` spawns for this
+        // workspace load.
+        cargo_config.extra_env.insert(
+            "CARGO_UNSTABLE_JSON_TARGET_SPEC".to_owned(),
+            Some("true".to_owned()),
+        );
+    }
 
     let manifest = ProjectManifest::discover_single(&workspace_root)
         .with_context(|| format!("failed to discover a Cargo project at {workspace_root}"))?;
@@ -142,6 +192,33 @@ pub fn load(
         krate,
         workspace_root,
     })
+}
+
+/// Whether `target_triple` names a custom target-spec JSON file (as opposed
+/// to a builtin triple like `aarch64-unknown-none`), by the same convention
+/// Cargo itself uses for `--target`/`build.target`: it ends in `.json`.
+fn is_custom_target_spec(target_triple: &str) -> bool {
+    Path::new(target_triple)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+}
+
+/// Resolves a `--target-triple` value for [`CargoConfig::target`].
+///
+/// A plain triple (no `.json` suffix) is not a path and is forwarded
+/// unchanged. A custom target-spec path is joined against `workspace_root`
+/// -- absolute inputs are returned unchanged by [`AbsPathBuf::join`], since
+/// joining an absolute path onto another simply replaces it -- so a
+/// relative path is always resolved against the crate instance's own
+/// workspace rather than this process's current directory (which
+/// `codekb-extract-rust::run_worker` never pins to `workspace_root` before
+/// spawning this worker).
+fn resolve_target_triple(workspace_root: &AbsPathBuf, target_triple: &str) -> String {
+    if is_custom_target_spec(target_triple) {
+        workspace_root.join(target_triple).to_string()
+    } else {
+        target_triple.to_owned()
+    }
 }
 
 /// Resolves `path` to an absolute, UTF-8 [`AbsPathBuf`], joining it against

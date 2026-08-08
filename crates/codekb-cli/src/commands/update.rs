@@ -116,6 +116,15 @@ pub struct UpdateSummary {
     /// `[scip]`/build-context discovery itself produced). Extraction is
     /// optional until the worker is packaged with the `codekb` binary.
     pub rust_extraction_skipped: bool,
+    /// Number of Rust crate-instance shards whose extractor-run header
+    /// reported `active_cfgs` with no `target_arch` atom -- the signature of
+    /// the cargo/rustc cfg-probe collapse a custom target-spec JSON
+    /// `--target-triple` can trigger (see `codekb-ra-worker`'s
+    /// `workspace::load` and its `lacks_target_arch` guardrail diagnostic).
+    /// Facts from a shard counted here come from an impoverished cfg-empty
+    /// skeleton rather than that crate instance's real configuration; `0`
+    /// means every Rust shard's cfg evaluation looked complete.
+    pub degraded_cfg_shards: usize,
     /// Number of session-local symbols Phase 5 normalization read from the
     /// snapshot's fact tables, before grouping
     /// (`codekb_normalize::NormalizeStats::session_symbols`;
@@ -259,6 +268,32 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
             summary.scip_skipped_documents
         );
     }
+    print_extraction_summary(&config, &summary);
+    println!(
+        "  Normalized: {} session symbols -> {} identities, {} cross-context, \
+         files matched {}/{}",
+        summary.norm_session_symbols,
+        summary.norm_symbols,
+        summary.norm_cross_context_groups,
+        summary.norm_files_matched,
+        summary.norm_files_unmatched
+    );
+    println!(
+        "  Validation: {} violations; exact={} candidate={} unresolved={}",
+        summary.validation_violations,
+        summary.validation_exact,
+        summary.validation_candidate_set,
+        summary.validation_unresolved
+    );
+    Ok(())
+}
+
+/// Prints [`run`]'s C++/Rust extraction sub-sections: fact/failed-shard
+/// counts, whether extraction was skipped for lack of a driver/worker
+/// binary, and (Rust only) how many shards reported
+/// [`UpdateSummary::degraded_cfg_shards`]. Factored out of `run` to keep it
+/// under the workspace's function-length lint.
+fn print_extraction_summary(config: &Config, summary: &UpdateSummary) {
     if config.cxx.compile_commands.is_some() {
         println!("  C++ facts ingested: {}", summary.cxx_facts);
         println!("  C++ failed shards: {}", summary.cxx_failed_shards);
@@ -278,24 +313,15 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
                  (extraction is optional until the worker is packaged)"
             );
         }
+        if summary.degraded_cfg_shards > 0 {
+            println!(
+                "  Degraded cfg evaluation: {} shard(s) reported no target_arch atom \
+                 (facts from these shards come from a cfg-empty skeleton, not this \
+                 crate instance's real configuration)",
+                summary.degraded_cfg_shards
+            );
+        }
     }
-    println!(
-        "  Normalized: {} session symbols -> {} identities, {} cross-context, \
-         files matched {}/{}",
-        summary.norm_session_symbols,
-        summary.norm_symbols,
-        summary.norm_cross_context_groups,
-        summary.norm_files_matched,
-        summary.norm_files_unmatched
-    );
-    println!(
-        "  Validation: {} violations; exact={} candidate={} unresolved={}",
-        summary.validation_violations,
-        summary.validation_exact,
-        summary.validation_candidate_set,
-        summary.validation_unresolved
-    );
-    Ok(())
 }
 
 /// Resolves the [`DriverConfig`] `run` passes to [`run_update`], honoring
@@ -550,6 +576,7 @@ fn extract_into_snapshot(
         rust_facts: 0,
         rust_failed_shards: 0,
         rust_extraction_skipped: false,
+        degraded_cfg_shards: 0,
         norm_session_symbols: 0,
         norm_symbols: 0,
         norm_cross_context_groups: 0,
@@ -1069,6 +1096,9 @@ fn extract_rust_shard(
     } else {
         ExtractorRunStatus::Succeeded
     };
+    if lacks_target_arch(&extraction.header.active_cfgs) {
+        increment(&mut sink.summary.degraded_cfg_shards)?;
+    }
     // Unlike the C++ side, a Rust shard's diagnostics are always recorded --
     // even on success -- so `active_cfgs` (the cfg atoms rust-analyzer
     // actually applied to this crate instance; Remaining-work item 11) is
@@ -1345,6 +1375,19 @@ fn repo_relative_string(repo: &RepoRoot, path: &Path) -> String {
         Ok(relative) => relative.to_string_lossy().into_owned(),
         Err(_) => path.to_string_lossy().into_owned(),
     }
+}
+
+/// True when `active_cfgs` (a [`codekb_extract_rust::RustExtraction`]
+/// header's `active_cfgs`) carries no `target_arch="..."` atom -- the
+/// signature of the cargo/rustc cfg-probe collapse a custom target-spec
+/// JSON `--target-triple` can trigger in `codekb-ra-worker` (see that
+/// crate's `workspace::load` and its own copy of this predicate, guarding
+/// its `ExtractorDiagnostic` warning). Every crate instance has a target
+/// architecture, so a complete cfg evaluation always contributes one.
+fn lacks_target_arch(active_cfgs: &[String]) -> bool {
+    !active_cfgs
+        .iter()
+        .any(|cfg| cfg.starts_with("target_arch="))
 }
 
 /// Increments `*counter` by one, propagating a [`CliError::CountOverflow`]
@@ -2625,5 +2668,22 @@ mod tests {
             detail: "detail a".to_owned(),
         }];
         assert_eq!(summarize_violations(&violations), "rule_a: detail a");
+    }
+
+    #[test]
+    fn lacks_target_arch_flags_the_cfg_empty_skeleton() {
+        let degraded = vec!["rust_analyzer".to_owned(), "true".to_owned()];
+        assert!(lacks_target_arch(&degraded));
+        assert!(lacks_target_arch(&[]));
+    }
+
+    #[test]
+    fn lacks_target_arch_is_false_once_the_atom_is_present() {
+        let healthy = vec![
+            "rust_analyzer".to_owned(),
+            "target_arch=\"aarch64\"".to_owned(),
+            "true".to_owned(),
+        ];
+        assert!(!lacks_target_arch(&healthy));
     }
 }
