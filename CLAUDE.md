@@ -36,6 +36,27 @@ cargo fmt
 Before declaring any Rust change done: build, test, and clippy must all pass, and the code
 must be rustfmt-formatted.
 
+## Benchmarks
+
+Benchmarks are a completion gate alongside build/test/clippy for any change touching a
+performance-relevant path: codekb-store, codekb-normalize, codekb-validate, codekb-graph,
+codekb-logic, codekb-query, the extract crates, codekb-clang-driver, or codekb-ra-worker.
+
+```
+cargo run -p codekb-bench --release -- micro --save-baseline   # BEFORE starting such work
+cargo run -p codekb-bench --release -- micro --check           # AFTER; exit 1 = regression
+```
+
+- A regression beyond the tolerance (default 30%) must be fixed — or explicitly justified
+  in the commit message — before committing. Never commit a knowingly regressed change
+  silently.
+- Improvements: include the numbers in the commit message (e.g. "store_ingest -54%").
+- Changes affecting extractors or the end-to-end pipeline additionally run
+  `cargo run -p codekb-bench --release -- full` (needs the built clang driver).
+- Baselines live in `target/bench-baseline.json`: machine-local, never committed. After an
+  intentional performance change, re-run `--save-baseline` so the next comparison starts
+  from the new reality.
+
 ## Rust code rules
 
 All Rust code follows the `rust-hardening` skill (`.claude/skills/rust-hardening/SKILL.md`) —
