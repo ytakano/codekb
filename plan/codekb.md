@@ -56,6 +56,8 @@ Remaining work (explicitly deferred, in rough priority order):
 5. Profiling-driven optimizations in plan order (adjacency materialization, covering-index review, bidirectional path search, parallel extraction/Ascent, memory-mapped snapshots) — deliberately not built ahead of profiling need (Phase 15).
 6. Packaging/release: distributing codekb with the clang driver and ra-worker binaries; namespace/seccomp extractor sandboxing beyond rlimits; codekb query impact --diff (git-diff-driven impact using cross-snapshot identity).
 7. C++20 modules support; richer C++ signature fingerprints (currently USR-based); header-fact dedup at extraction (currently deduped at normalization identity level only).
+8. (dogfooding 2026-08-08) Merge-time candidate-set widening: trait-object/virtual candidate sets are per-context today; a cross-context pass should widen them repository-wide (unioning impls across crates/TUs via stable keys) and degrade completeness to partial when a contributing context failed — the partial_candidates fixture's expectation is only checked at driver level until this lands.
+9. (dogfooding 2026-08-08) Surface empty candidate sets in query responses: a dyn-dispatch site with zero visible candidates currently contributes no edge and no frontier entry, so neighborhood/path answers cannot distinguish "no dispatch" from "dispatch with no visible candidates"; queries should report such sites as a diagnostic alongside the unresolved frontier.
 
 ⸻
 
