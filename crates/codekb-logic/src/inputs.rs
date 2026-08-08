@@ -22,12 +22,13 @@
 //! copy); only this derived-inference input layer merges them, and pairs
 //! are deduplicated and sorted for determinism.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use codekb_graph::{callees_of, load_call_graph};
 use codekb_schema::{EdgeModality, RelationKind, SnapshotId, SymbolId, Visibility};
 use codekb_store::Store;
 
+use crate::effects::EffectKind;
 use crate::error::LogicError;
 
 /// Seeded, norm-id, deduplicated relation slices for one snapshot (plan
@@ -61,6 +62,13 @@ pub struct LogicInputs {
     pub tests: Vec<u32>,
     /// Norm ids whose canonical symbol has [`Visibility::Public`].
     pub public_api: Vec<u32>,
+    /// Norm ids of the *direct* (base-fact) subjects of each Phase 13a
+    /// effect relation kind (docs/semantic-model.md section 5.7), keyed by
+    /// [`EffectKind`] rather than [`RelationKind`] so
+    /// [`crate::effect_reachability`] never has to re-derive which
+    /// relation kinds count as effects. Sorted and deduplicated per key;
+    /// a key with no emitted facts is simply absent (not an empty `Vec`).
+    pub effect_sources: BTreeMap<EffectKind, Vec<u32>>,
 }
 
 /// Extracts [`LogicInputs`] for `snapshot` from `store`.
@@ -71,7 +79,10 @@ pub struct LogicInputs {
 /// relation is read via [`codekb_store::Store::all_relations`] and
 /// translated through the norm map directly. `public_api` cross-references
 /// [`codekb_store::Store::norm_symbols`]' canonical symbol against
-/// [`codekb_store::Store::all_symbols`]' visibility.
+/// [`codekb_store::Store::all_symbols`]' visibility. `effect_sources` groups
+/// every relation whose kind is one of [`EffectKind::ALL`]'s eight relation
+/// kinds by [`EffectKind::from_relation_kind`], collecting each relation's
+/// subject.
 ///
 /// # Errors
 ///
@@ -90,8 +101,16 @@ pub fn load_inputs(store: &Store, snapshot: SnapshotId) -> Result<LogicInputs, L
     let mut contains = BTreeSet::new();
     let mut overrides = BTreeSet::new();
     let mut tests = BTreeSet::new();
+    let mut effect_sources: BTreeMap<EffectKind, BTreeSet<u32>> = BTreeMap::new();
 
     for relation in store.all_relations(snapshot)? {
+        if let Some(effect) = EffectKind::from_relation_kind(relation.kind) {
+            effect_sources
+                .entry(effect)
+                .or_default()
+                .insert(norm_of(relation.subject)?);
+            continue;
+        }
         match relation.kind {
             RelationKind::Inherits => {
                 inherits.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
@@ -155,6 +174,10 @@ pub fn load_inputs(store: &Store, snapshot: SnapshotId) -> Result<LogicInputs, L
         overrides: overrides.into_iter().collect(),
         tests: tests.into_iter().collect(),
         public_api: public_api.into_iter().collect(),
+        effect_sources: effect_sources
+            .into_iter()
+            .map(|(effect, sources)| (effect, sources.into_iter().collect()))
+            .collect(),
     })
 }
 

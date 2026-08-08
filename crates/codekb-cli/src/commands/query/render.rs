@@ -16,8 +16,8 @@
 
 use codekb_context::{ContextBundle, OmittedCandidate, Snippet};
 use codekb_query::{
-    CallRef, Derivation, ImpactPair, ImpactResponse, Overrides, Path, Response, SourceLocation,
-    SymbolDetails, SymbolRef,
+    CallRef, Derivation, EffectReport, ImpactPair, ImpactResponse, Overrides, Path, Response,
+    SourceLocation, SymbolDetails, SymbolRef,
 };
 use codekb_schema::{
     CandidateCompleteness, DispatchKind, EdgeModality, Language, SymbolKind, Visibility,
@@ -281,8 +281,24 @@ fn print_impact_section(label: &str, pairs: &[ImpactPair]) {
     }
 }
 
-/// `codekb query explain`: one derivation step per line (relation, from ->
-/// to, source, reason, completeness, context).
+/// `codekb query effects`: direct / definitely / possibly, each capped list
+/// labeled with its size (mirrors `codekb query impact`'s rendering).
+pub(super) fn print_effects(report: &EffectReport) {
+    println!("effect: {}", report.effect);
+    print_symbol_section("direct", &report.direct);
+    print_symbol_section("definitely", &report.definitely);
+    print_symbol_section("possibly", &report.possibly);
+}
+
+fn print_symbol_section(label: &str, symbols: &[SymbolRef]) {
+    println!("{label} ({}):", symbols.len());
+    for symbol in symbols {
+        println!("  {}", symbol.qualified_name);
+    }
+}
+
+/// `codekb query explain`/`codekb query explain-effect`: one derivation step
+/// per line (relation, from -> to, source, reason, completeness, context).
 pub(super) fn print_derivation(derivation: &Derivation) {
     println!(
         "{}: {} => {} [{}]",

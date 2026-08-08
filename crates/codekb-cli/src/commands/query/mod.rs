@@ -178,6 +178,29 @@ pub enum QueryCommand {
         #[command(flatten)]
         args: QueryArgs,
     },
+    /// List every symbol that definitely/possibly has a derived transitive
+    /// effect (`plan/codekb.md` Phase 13b).
+    Effects {
+        /// The effect name, `snake_case` (e.g. `panics`, `allocates`,
+        /// `contains_unsafe_operation`).
+        effect: String,
+        #[command(flatten)]
+        args: QueryArgs,
+    },
+    /// Explain why a symbol (definitely or possibly) has a derived
+    /// transitive effect.
+    ExplainEffect {
+        /// The effect name, `snake_case` (e.g. `panics`, `allocates`,
+        /// `contains_unsafe_operation`).
+        #[arg(long)]
+        effect: String,
+        /// Symbol to explain: a numeric norm id, or a search pattern naming
+        /// exactly one symbol.
+        #[arg(long)]
+        symbol: String,
+        #[command(flatten)]
+        args: QueryArgs,
+    },
     /// Plan a ranked, token-bounded context bundle for a symbol
     /// (`plan/codekb.md` Phase 12: "Context Bundle Planner").
     Context {
@@ -248,6 +271,12 @@ pub fn run(command: QueryCommand) -> Result<(), CliError> {
             affected,
             args,
         } => run_explain(&root, &affected, &args),
+        QueryCommand::Effects { effect, args } => run_effects(&effect, &args),
+        QueryCommand::ExplainEffect {
+            effect,
+            symbol,
+            args,
+        } => run_explain_effect(&effect, &symbol, &args),
         QueryCommand::Context {
             symbol,
             purpose,
@@ -443,6 +472,21 @@ fn run_explain(root: &str, affected: &str, args: &QueryArgs) -> Result<(), CliEr
     })
 }
 
+fn run_effects(effect: &str, args: &QueryArgs) -> Result<(), CliError> {
+    with_service(args, |service, limits| {
+        let response = service.effects(effect, &limits)?;
+        render::emit(&response, args.json, render::print_effects)
+    })
+}
+
+fn run_explain_effect(effect: &str, symbol: &str, args: &QueryArgs) -> Result<(), CliError> {
+    with_service(args, |service, limits| {
+        let symbol_id = resolve_arg(service, &limits, symbol)?;
+        let response = service.explain_effect(effect, symbol_id)?;
+        render::emit(&response, args.json, render::print_derivation)
+    })
+}
+
 fn run_context(
     symbol: &str,
     purpose: ContextPurpose,
@@ -458,4 +502,220 @@ fn run_context(
         let bundle = plan_bundle(service, repo, &request)?;
         render::emit_context_bundle(&bundle, args.json)
     })
+}
+
+/// Store-backed test for `codekb query effects`/`explain-effect`
+/// (plan/codekb.md Phase 13b OBJECTIVE E): invokes the real `run_effects`/
+/// `run_explain_effect` command functions against a repository whose store
+/// was built directly (bypassing `codekb update`'s real extraction
+/// toolchains, exactly like `codekb-query`'s own store-backed effect tests)
+/// -- a minimal, self-contained fixture rather than the heavier
+/// subprocess-driven `fixtures/cxx/virtual_override` pattern
+/// `tests/cli.rs` uses for other `codekb query` subcommands, since that
+/// fixture has no effect facts at all.
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::items_after_statements,
+    reason = "test code"
+)]
+mod tests {
+    use std::path::PathBuf;
+
+    use codekb_core::{Config, init_repository};
+    use codekb_normalize::normalize_snapshot;
+    use codekb_schema::{
+        BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, DispatchKind, EdgeModality,
+        Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language, RelationFact,
+        RelationKind, Resolution, SemanticAuthority, SnapshotState, SourceSpan, StableSymbolKey,
+        SymbolFact, SymbolId, SymbolKind, Visibility,
+    };
+    use codekb_store::Store;
+
+    use super::{QueryArgs, run_effects, run_explain_effect};
+    use crate::error::CliError;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "codekb-cli-query-effects-test-{tag}-{}",
+            std::process::id()
+        ));
+        if std::fs::remove_dir_all(&dir).is_err() {
+            // first run: nothing to clean up
+        }
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn span(file: FileId, line: u32) -> SourceSpan {
+        SourceSpan {
+            file,
+            start_line: line,
+            start_col: 1,
+            end_line: line,
+            end_col: 2,
+        }
+    }
+
+    fn key(path: &str) -> StableSymbolKey {
+        StableSymbolKey {
+            schema_version: 1,
+            language: Language::Rust,
+            package_or_crate: "app".to_owned(),
+            semantic_path: path.to_owned(),
+            kind: SymbolKind::Function,
+            signature_fingerprint: u128::try_from(path.len()).unwrap_or(0),
+        }
+    }
+
+    fn symbol(
+        id: u32,
+        path: &str,
+        visibility: Visibility,
+        build_context: BuildContextId,
+        evidence_id: u64,
+    ) -> SymbolFact {
+        let stable_key = key(path);
+        SymbolFact {
+            id: SymbolId(id),
+            stable_key: stable_key.clone(),
+            language: stable_key.language,
+            kind: stable_key.kind,
+            display_name: path.to_owned(),
+            qualified_name: path.to_owned(),
+            definition: None,
+            build_context,
+            visibility,
+            evidence: EvidenceId(evidence_id),
+        }
+    }
+
+    fn relation(
+        subject: u32,
+        kind: RelationKind,
+        object: u32,
+        build_context: BuildContextId,
+        evidence_id: u64,
+    ) -> RelationFact {
+        RelationFact {
+            subject: SymbolId(subject),
+            kind,
+            object: SymbolId(object),
+            build_context,
+            evidence: EvidenceId(evidence_id),
+        }
+    }
+
+    fn evidence(id: u64, build_context: BuildContextId, file: FileId) -> Evidence {
+        Evidence {
+            id: EvidenceId(id),
+            source_span: Some(span(file, 1)),
+            expansion_span: None,
+            origin: FactOrigin::RustAnalyzer,
+            extractor_version: "1.0.0".to_owned(),
+            build_context,
+            semantic_authority: SemanticAuthority::CompilerResolved,
+        }
+    }
+
+    /// Builds a fresh repository at a temp directory with an already-active
+    /// snapshot: `app::helper` exactly calls `app::panicker`, a direct
+    /// `panics` source -- just enough for `codekb query effects panics` and
+    /// `codekb query explain-effect --effect panics --symbol app::helper`
+    /// to both have a real, non-trivial answer.
+    fn prepared_repo(tag: &str) -> PathBuf {
+        let dir = temp_dir(tag);
+        let config = Config::default_for(tag);
+        let repo = init_repository(&dir, &config).expect("init repository");
+
+        let store = Store::open(&repo.db_path()).expect("open store");
+        let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+        store
+            .advance_snapshot(snapshot, SnapshotState::Extracting)
+            .expect("creating -> extracting");
+        let bc0 = store
+            .intern_build_context(snapshot, Language::Rust, "hash-a", "{}")
+            .expect("intern build context");
+        let file0 = FileId(0);
+
+        const HELPER: u32 = 0;
+        const PANICKER: u32 = 1;
+
+        let batch = FactBatch {
+            files: vec![FileFact {
+                id: file0,
+                relative_path: "src/lib.rs".to_owned(),
+            }],
+            types: Vec::new(),
+            symbols: vec![
+                symbol(HELPER, "app::helper", Visibility::Public, bc0, 0),
+                symbol(PANICKER, "app::panicker", Visibility::Private, bc0, 1),
+            ],
+            relations: vec![relation(PANICKER, RelationKind::Panics, PANICKER, bc0, 2)],
+            call_sites: vec![CallSiteFact {
+                id: CallSiteId(0),
+                caller: SymbolId(HELPER),
+                span: span(file0, 5),
+                dispatch: DispatchKind::Direct,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::Exact,
+                build_context: bc0,
+                evidence: EvidenceId(3),
+            }],
+            call_targets: vec![CallTargetFact {
+                call_site: CallSiteId(0),
+                target: SymbolId(PANICKER),
+                modality: EdgeModality::Must,
+                evidence: EvidenceId(4),
+            }],
+            evidence: (0..=4).map(|id| evidence(id, bc0, file0)).collect(),
+        };
+        store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+        store
+            .advance_snapshot(snapshot, SnapshotState::Normalizing)
+            .expect("extracting -> normalizing");
+        normalize_snapshot(&store, snapshot).expect("normalize snapshot");
+        store
+            .advance_snapshot(snapshot, SnapshotState::Validating)
+            .expect("normalizing -> validating");
+        store
+            .advance_snapshot(snapshot, SnapshotState::Ready)
+            .expect("validating -> ready");
+        store.activate_snapshot(snapshot).expect("activate");
+
+        dir
+    }
+
+    fn args(dir: &std::path::Path) -> QueryArgs {
+        QueryArgs {
+            dir: Some(dir.to_path_buf()),
+            json: true,
+            limit: None,
+            timeout_secs: None,
+        }
+    }
+
+    #[test]
+    fn run_effects_answers_against_a_real_store() {
+        let dir = prepared_repo("run-effects");
+        run_effects("panics", &args(&dir)).expect("run_effects");
+    }
+
+    #[test]
+    fn run_explain_effect_answers_against_a_real_store() {
+        let dir = prepared_repo("run-explain-effect");
+        run_explain_effect("panics", "app::helper", &args(&dir)).expect("run_explain_effect");
+    }
+
+    #[test]
+    fn run_effects_unknown_effect_name_is_an_error() {
+        let dir = prepared_repo("run-effects-unknown");
+        let err = run_effects("not_a_real_effect", &args(&dir))
+            .expect_err("unknown effect name must be rejected");
+        assert!(matches!(err, CliError::Query(_)));
+    }
 }

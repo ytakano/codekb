@@ -35,9 +35,9 @@ pub(crate) use overview::{
     tool_semantic_coverage,
 };
 pub(crate) use query::{
-    tool_change_impact, tool_explain_relation, tool_find_callees, tool_find_callers,
-    tool_find_implementations, tool_find_overrides, tool_find_paths, tool_find_references,
-    tool_get_symbol, tool_search_symbols,
+    tool_change_impact, tool_explain_effect, tool_explain_relation, tool_find_callees,
+    tool_find_callers, tool_find_effects, tool_find_implementations, tool_find_overrides,
+    tool_find_paths, tool_find_references, tool_get_symbol, tool_search_symbols,
 };
 
 use codekb_core::RepoRoot;

@@ -26,9 +26,9 @@ use serde_json::Value;
 
 use crate::error::McpError;
 use crate::params::{
-    ChangeImpactParams, ExplainRelationParams, FindCallsParams, FindPathsParams,
-    FindReferencesParams, FindRelationParams, GetContextBundleParams, GetSymbolParams,
-    SearchSymbolsParams,
+    ChangeImpactParams, ExplainEffectParams, ExplainRelationParams, FindCallsParams,
+    FindEffectsParams, FindPathsParams, FindReferencesParams, FindRelationParams,
+    GetContextBundleParams, GetSymbolParams, SearchSymbolsParams,
 };
 use crate::tools;
 
@@ -167,6 +167,23 @@ impl CodekbServer {
         Parameters(params): Parameters<ExplainRelationParams>,
     ) -> CallToolResult {
         respond(tools::tool_explain_relation(&self.repo, &params))
+    }
+
+    /// Every symbol that definitely/possibly has a derived transitive
+    /// effect (`plan/codekb.md` Phase 13b).
+    #[tool]
+    fn find_effects(&self, Parameters(params): Parameters<FindEffectsParams>) -> CallToolResult {
+        respond(tools::tool_find_effects(&self.repo, &params))
+    }
+
+    /// Explain why a symbol (definitely or possibly) has a derived
+    /// transitive effect.
+    #[tool]
+    fn explain_effect(
+        &self,
+        Parameters(params): Parameters<ExplainEffectParams>,
+    ) -> CallToolResult {
+        respond(tools::tool_explain_effect(&self.repo, &params))
     }
 
     /// Ranked, token-bounded context bundle for one symbol and purpose

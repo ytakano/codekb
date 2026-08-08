@@ -17,8 +17,9 @@ use super::{default_limits, open_active_store, parse_candidate_completeness};
 use crate::error::McpError;
 use crate::limits::clamp;
 use crate::params::{
-    ChangeImpactParams, ExplainRelationParams, FindCallsParams, FindPathsParams,
-    FindReferencesParams, FindRelationParams, GetSymbolParams, SearchSymbolsParams,
+    ChangeImpactParams, ExplainEffectParams, ExplainRelationParams, FindCallsParams,
+    FindEffectsParams, FindPathsParams, FindReferencesParams, FindRelationParams, GetSymbolParams,
+    SearchSymbolsParams,
 };
 
 pub(crate) fn tool_search_symbols(
@@ -152,5 +153,28 @@ pub(crate) fn tool_explain_relation(
     let root_id = service.resolve_symbol(&params.root, &limits)?;
     let affected_id = service.resolve_symbol(&params.affected, &limits)?;
     let response = service.explain_impact(root_id, affected_id)?;
+    Ok(serde_json::to_value(response)?)
+}
+
+pub(crate) fn tool_find_effects(
+    repo: &RepoRoot,
+    params: &FindEffectsParams,
+) -> Result<Value, McpError> {
+    let (store, snapshot) = open_active_store(repo)?;
+    let service = QueryService::open(&store, snapshot)?;
+    let limits = clamp(params.limit, None, None);
+    let response = service.effects(&params.effect, &limits)?;
+    Ok(serde_json::to_value(response)?)
+}
+
+pub(crate) fn tool_explain_effect(
+    repo: &RepoRoot,
+    params: &ExplainEffectParams,
+) -> Result<Value, McpError> {
+    let (store, snapshot) = open_active_store(repo)?;
+    let service = QueryService::open(&store, snapshot)?;
+    let limits = default_limits();
+    let symbol_id = service.resolve_symbol(&params.symbol, &limits)?;
+    let response = service.explain_effect(&params.effect, symbol_id)?;
     Ok(serde_json::to_value(response)?)
 }

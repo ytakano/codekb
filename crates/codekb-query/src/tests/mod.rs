@@ -14,6 +14,7 @@
     reason = "test code"
 )]
 
+mod effects;
 mod fixture;
 mod impact;
 mod queries;

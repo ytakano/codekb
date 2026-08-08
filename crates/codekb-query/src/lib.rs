@@ -28,6 +28,7 @@
 //! explicit [`QueryError::NotDerivable`], never a fabricated explanation.
 
 mod calls;
+mod effects;
 mod error;
 mod explain;
 mod get_symbol;
@@ -47,6 +48,7 @@ mod symbol;
 mod tests;
 
 pub use calls::{CallRef, Path};
+pub use effects::EffectReport;
 pub use error::QueryError;
 pub use explain::{Derivation, DerivationStep, MAX_DERIVATION_STEPS};
 pub use impact::{ImpactPair, ImpactResponse};

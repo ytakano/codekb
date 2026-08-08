@@ -28,6 +28,7 @@
 //! this crate.
 
 mod dependency;
+mod effects;
 mod error;
 mod hierarchy;
 mod impact;
@@ -35,6 +36,10 @@ mod inputs;
 mod witness;
 
 pub use dependency::{ReachResult, reaches_from, transitive_contains};
+pub use effects::{
+    EffectKind, EffectResult, effect_reachability, effect_witness, public_api_effect,
+    unsafe_reachable,
+};
 pub use error::LogicError;
 pub use hierarchy::{HierarchyResult, compute_hierarchy};
 pub use impact::{ImpactResult, change_impact};

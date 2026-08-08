@@ -91,10 +91,12 @@ Completed:
 
 * Phase 13 (base facts) complete for the emitted subset: RelationKind gained the Phase 13 effect vocabulary; the C++ driver emits throws (thrown type or documented self-edge fallback), allocates (new expressions), and accesses_global_state (mutable namespace-scope globals), and the Rust worker emits contains_unsafe_operation (self-edge), spawns (std::thread::spawn with closure targets), panics (panic-family macros and Option/Result unwrap/expect), and accesses_global_state (statics); reads/writes/borrows/moves/blocks/locks/performs_io/calls_external_symbol are schema-reserved and documented as unemitted. docs/semantic-model.md section 5.7 records direction, contract, extraction method, and limits for each emitted kind. The Rust worker also gained relation dedup mirroring the driver's.
 
+* Phase 13 complete (within the emitted subset): codekb-logic derives effect reachability per EffectKind by reversing the call relation through the seeded reachability program — direct sources ⊆ definitely (must-only chains), possibly kept disjoint by presentation subtraction, overrides deliberately excluded from propagation; unsafe_reachable and public_api_effect are projections, test_reaches_symbol documented as skipped until test facts exist. effect_witness reconstructs a must-preferred chain from a symbol to an effect source with tier-matching modality. Surfaced as codekb query effects / explain-effect and the find_effects / explain_effect MCP tools, with reference cross-checks on seeded random graphs and store-backed tier tests.
+
 Next up (in order):
 
-1. Phase 13 (derived): transitive effect reachability (definite/possible), unsafe_reachable, public_api_effect in codekb-logic, surfaced through query/CLI/MCP with witnesses.
-2. Phase 14: visualization; Phase 15 remainder: differential tests, profiling-driven optimizations, packaging.
+1. Phase 14: visualization — query-driven views over the query service.
+2. Phase 15 remainder: differential tests, profiling-driven optimizations, packaging/release.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

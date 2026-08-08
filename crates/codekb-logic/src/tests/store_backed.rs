@@ -25,7 +25,7 @@ use codekb_schema::{
 };
 use codekb_store::Store;
 
-use crate::{change_impact, load_inputs};
+use crate::{EffectKind, change_impact, effect_reachability, load_inputs};
 
 fn temp_store(tag: &str) -> (Store, PathBuf) {
     let path = std::env::temp_dir().join(format!(
@@ -276,5 +276,173 @@ fn end_to_end_snapshot_to_change_impact() {
             (norm_base_method, norm_base_method, EdgeModality::Must),
             (norm_base_method, norm_caller, EdgeModality::May),
         ]
+    );
+}
+
+/// End-to-end test for `effect_sources` (plan/codekb.md Phase 13b): a
+/// `panics` self-edge relation (docs/semantic-model.md section 5.7's
+/// documented shape) makes [`load_inputs`] populate
+/// [`crate::LogicInputs::effect_sources`], and [`effect_reachability`]
+/// propagates it through a real store-backed call graph.
+///
+/// Scenario: `main` exactly calls `helper`, which exactly calls `panicker`
+/// (a direct `panics` source); `main` also candidate-calls
+/// `another_panicker` (a second direct `panics` source) via a `May` edge.
+/// `helper` and `main` must both be *definitely* panicking (an all-`Must`
+/// chain to `panicker` exists for both), even though the `May` edge from
+/// `main` to `another_panicker` on its own would only make `main` possibly
+/// affected -- the `May` contribution is entirely subsumed once `main` is
+/// already definite via the `Must` chain.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "test code: one end-to-end fixture covering ingest, normalize, load_inputs, and effect_reachability"
+)]
+fn end_to_end_snapshot_to_effect_reachability() {
+    let (store, _path) = temp_store("effect-reachability");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc0 = store
+        .intern_build_context(snapshot, Language::Rust, "hash-a", "{}")
+        .expect("intern build context");
+    let file0 = FileId(0);
+
+    const MAIN: u32 = 0;
+    const HELPER: u32 = 1;
+    const PANICKER: u32 = 2;
+    const ANOTHER_PANICKER: u32 = 3;
+
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/lib.rs".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            symbol(MAIN, "app::main", Visibility::Public, bc0, 0),
+            symbol(HELPER, "app::helper", Visibility::Private, bc0, 1),
+            symbol(PANICKER, "app::panicker", Visibility::Private, bc0, 2),
+            symbol(
+                ANOTHER_PANICKER,
+                "app::another_panicker",
+                Visibility::Private,
+                bc0,
+                3,
+            ),
+        ],
+        relations: vec![
+            // `panics` is a self-edge (docs/semantic-model.md section 5.7).
+            relation(PANICKER, RelationKind::Panics, PANICKER, bc0, 4),
+            relation(
+                ANOTHER_PANICKER,
+                RelationKind::Panics,
+                ANOTHER_PANICKER,
+                bc0,
+                5,
+            ),
+        ],
+        call_sites: vec![
+            CallSiteFact {
+                id: CallSiteId(0),
+                caller: SymbolId(MAIN),
+                span: span(file0, 10),
+                dispatch: DispatchKind::Direct,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::Exact,
+                build_context: bc0,
+                evidence: EvidenceId(10),
+            },
+            CallSiteFact {
+                id: CallSiteId(1),
+                caller: SymbolId(HELPER),
+                span: span(file0, 11),
+                dispatch: DispatchKind::Direct,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::Exact,
+                build_context: bc0,
+                evidence: EvidenceId(11),
+            },
+            CallSiteFact {
+                id: CallSiteId(2),
+                caller: SymbolId(MAIN),
+                span: span(file0, 12),
+                dispatch: DispatchKind::RustTraitObject,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::CandidateSet(
+                    codekb_schema::CandidateCompleteness::RepositoryLocal,
+                ),
+                build_context: bc0,
+                evidence: EvidenceId(12),
+            },
+        ],
+        call_targets: vec![
+            // main -> helper (must).
+            CallTargetFact {
+                call_site: CallSiteId(0),
+                target: SymbolId(HELPER),
+                modality: EdgeModality::Must,
+                evidence: EvidenceId(13),
+            },
+            // helper -> panicker (must).
+            CallTargetFact {
+                call_site: CallSiteId(1),
+                target: SymbolId(PANICKER),
+                modality: EdgeModality::Must,
+                evidence: EvidenceId(14),
+            },
+            // main -> another_panicker (may).
+            CallTargetFact {
+                call_site: CallSiteId(2),
+                target: SymbolId(ANOTHER_PANICKER),
+                modality: EdgeModality::May,
+                evidence: EvidenceId(15),
+            },
+        ],
+        evidence: (0..=15).map(|id| evidence(id, bc0, file0)).collect(),
+    };
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    normalize_snapshot(&store, snapshot).expect("normalize snapshot");
+
+    let norm_of = |id: u32| {
+        store
+            .norm_id_of(snapshot, SymbolId(id))
+            .expect("norm_id_of")
+            .unwrap_or_else(|| panic!("symbol {id} must be mapped"))
+    };
+    let norm_main = norm_of(MAIN);
+    let norm_helper = norm_of(HELPER);
+    let norm_panicker = norm_of(PANICKER);
+    let norm_another_panicker = norm_of(ANOTHER_PANICKER);
+
+    let inputs = load_inputs(&store, snapshot).expect("load logic inputs");
+
+    let mut direct_panics = inputs
+        .effect_sources
+        .get(&EffectKind::Panics)
+        .cloned()
+        .unwrap_or_default();
+    direct_panics.sort_unstable();
+    let mut expected_direct = vec![norm_panicker, norm_another_panicker];
+    expected_direct.sort_unstable();
+    assert_eq!(direct_panics, expected_direct);
+
+    let result = effect_reachability(&inputs, EffectKind::Panics);
+    let mut expected_definitely =
+        vec![norm_main, norm_helper, norm_panicker, norm_another_panicker];
+    expected_definitely.sort_unstable();
+    assert_eq!(result.definitely, expected_definitely);
+    assert!(
+        result.possibly.is_empty(),
+        "the May edge to another_panicker adds nothing once main is already definite: {:?}",
+        result.possibly
     );
 }

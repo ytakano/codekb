@@ -157,6 +157,8 @@ const EXPECTED_TOOL_NAMES: &[&str] = &[
     "find_paths",
     "change_impact",
     "explain_relation",
+    "find_effects",
+    "explain_effect",
     "get_context_bundle",
 ];
 

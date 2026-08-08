@@ -61,7 +61,25 @@ pub fn witness_chain(
     affected: u32,
 ) -> Vec<(u32, u32, EdgeModality)> {
     let predecessors = combined_predecessors(inputs);
+    chain_from_predecessors(&predecessors, root, affected)
+}
 
+/// The two-phase BFS body [`witness_chain`] runs, factored out so
+/// [`crate::effects::effect_witness`] can reuse the exact same
+/// reconstruction algorithm over a different predecessor map (one without
+/// the `overrides`-mediated extension [`combined_predecessors`] adds --
+/// see that function's docs and [`crate::effects::effect_reachability`]'s
+/// for why effect propagation excludes it).
+///
+/// `predecessors` must map each node to its "who calls this node" list,
+/// sorted `Must` before `May` (see [`modality_rank`]) then by ascending
+/// caller id, exactly as [`combined_predecessors`] produces -- the tie-
+/// breaking order is what makes the reconstructed chain deterministic.
+pub(crate) fn chain_from_predecessors(
+    predecessors: &HashMap<u32, Vec<(u32, EdgeModality)>>,
+    root: u32,
+    affected: u32,
+) -> Vec<(u32, u32, EdgeModality)> {
     // Phase 1: `Must`-only BFS from `root`, giving every definitely-affected
     // node an all-`Must` predecessor chain.
     let mut visited: HashMap<u32, Option<(u32, EdgeModality)>> = HashMap::new();
@@ -163,7 +181,7 @@ fn combined_predecessors(inputs: &LogicInputs) -> HashMap<u32, Vec<(u32, EdgeMod
 
 /// Sort key so `Must` edges are tried before `May` edges when a BFS phase
 /// expands a node's predecessors.
-fn modality_rank(modality: EdgeModality) -> u8 {
+pub(crate) fn modality_rank(modality: EdgeModality) -> u8 {
     match modality {
         EdgeModality::Must => 0,
         EdgeModality::May => 1,

@@ -113,6 +113,29 @@ pub struct ExplainRelationParams {
     pub affected: String,
 }
 
+/// Parameters for `find_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindEffectsParams {
+    /// The effect name, `snake_case` (e.g. `"panics"`, `"allocates"`,
+    /// `"contains_unsafe_operation"`).
+    pub effect: String,
+    /// Maximum number of items in each of the response's three result
+    /// lists. Capped at the query service's documented default (100) even
+    /// if a larger value is given.
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `explain_effect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExplainEffectParams {
+    /// The effect name, `snake_case` (e.g. `"panics"`, `"allocates"`,
+    /// `"contains_unsafe_operation"`).
+    pub effect: String,
+    /// Symbol to explain: a numeric norm id, or a search pattern naming
+    /// exactly one symbol.
+    pub symbol: String,
+}
+
 /// Parameters for `get_context_bundle` (plan/codekb.md Phase 12).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GetContextBundleParams {
@@ -135,9 +158,9 @@ mod tests {
     //! input deserialization (serde round-trip of each params struct)").
 
     use super::{
-        ChangeImpactParams, ExplainRelationParams, FindCallsParams, FindPathsParams,
-        FindReferencesParams, FindRelationParams, GetContextBundleParams, GetSymbolParams,
-        SearchSymbolsParams,
+        ChangeImpactParams, ExplainEffectParams, ExplainRelationParams, FindCallsParams,
+        FindEffectsParams, FindPathsParams, FindReferencesParams, FindRelationParams,
+        GetContextBundleParams, GetSymbolParams, SearchSymbolsParams,
     };
 
     fn round_trip<T>(value: &T)
@@ -230,6 +253,32 @@ mod tests {
         round_trip(&ExplainRelationParams {
             root: "1".to_owned(),
             affected: "2".to_owned(),
+        });
+    }
+
+    #[test]
+    fn find_effects_params_round_trips() {
+        round_trip(&FindEffectsParams {
+            effect: "panics".to_owned(),
+            limit: Some(10),
+        });
+        round_trip(&FindEffectsParams {
+            effect: "allocates".to_owned(),
+            limit: None,
+        });
+    }
+
+    #[test]
+    fn find_effects_params_deserializes_with_omitted_limit() {
+        let params: FindEffectsParams = serde_json::from_str(r#"{"effect":"panics"}"#).unwrap();
+        assert_eq!(params.limit, None);
+    }
+
+    #[test]
+    fn explain_effect_params_round_trips() {
+        round_trip(&ExplainEffectParams {
+            effect: "panics".to_owned(),
+            symbol: "app::Base::run".to_owned(),
         });
     }
 

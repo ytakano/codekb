@@ -80,6 +80,32 @@ pub enum QueryError {
     /// query inputs.
     #[error("internal invariant violated: {0}")]
     Internal(String),
+
+    /// [`crate::QueryService::effects`]/[`crate::QueryService::explain_effect`]
+    /// were given a name that is not one of
+    /// [`codekb_logic::EffectKind::as_str`]'s eight documented names.
+    #[error("unknown effect '{name}'; expected one of: {valid}")]
+    UnknownEffect {
+        /// The unrecognized effect name.
+        name: String,
+        /// Every valid effect name, comma-joined, for the error message.
+        valid: String,
+    },
+
+    /// [`crate::QueryService::explain_effect`] was asked to explain a
+    /// symbol that [`codekb_logic::effect_reachability`] does not derive
+    /// any tier membership for: the plan's Phase 9 "explicit explanation
+    /// limitation" applied to effects, rather than a best-effort guess.
+    #[error(
+        "no derivation exists for (effect={effect}, symbol={symbol}) in this snapshot's \
+         effect-reachability results"
+    )]
+    EffectNotDerivable {
+        /// The requested effect name.
+        effect: String,
+        /// The requested symbol norm id.
+        symbol: u32,
+    },
 }
 
 impl QueryError {
