@@ -71,6 +71,13 @@ honestly in anything you tell the user.
 - Symbol arguments accept a norm id or an unambiguous name
   (`codekb_store::Store::ingest_batch` style paths); ambiguity errors list
   candidates.
+- **Preparing a sub-agent delegation**: build the task prompt's "files to
+  touch / call sites to update" list from `query callers` + `query impact`
+  output, not from memory — the query result is verifiable and catches the
+  call site you forgot. Paste the relevant query output into the prompt so
+  the sub-agent inherits evidence, not assertions. After the sub-agent's
+  edits land, re-run `update` (incremental, seconds) before the next
+  semantic query.
 
 ## The dogfooding rule: friction is a work item
 

@@ -128,10 +128,15 @@ instructed to stop and report rather than guess. The intended workflow is:
 
 1. Resolve the design in the main conversation against `plan/codekb.md` (use the `Plan` agent
    for larger implementation strategies).
-2. Hand the implementer a self-contained task: which crate/files, the exact plan section it
+2. Compute the blast radius with codekb, not from memory: when changing an existing symbol,
+   run `./target/release/codekb query callers <symbol> --include-candidates` and
+   `codekb query impact --changed <symbol>`, and build the prompt's file/impact list from
+   that output (see "Dogfooding codekb" below). A hand-written file list is unverifiable;
+   the query result is.
+3. Hand the implementer a self-contained task: which crate/files, the exact plan section it
    implements, and acceptance criteria. It cannot see the conversation, so the prompt must
    carry all context.
-3. Review its report; it reports build/test/clippy results honestly, including failures.
+4. Review its report; it reports build/test/clippy results honestly, including failures.
 
 ### Explore
 
@@ -141,3 +146,18 @@ first for architecture, schema, phase, and milestone questions. Use it for fan-o
 where only the conclusion matters ("where is X handled", "which crates reference Y"), to keep
 file dumps out of the main context. For a single lookup where the location is already known,
 search directly instead.
+
+## Dogfooding codekb
+
+This repository indexes itself; the `codekb` skill (`.claude/skills/codekb/SKILL.md`) is the
+full guide. The short version:
+
+- Setup once per session: `cargo build --release -p codekb-cli -p codekb-ra-worker`, then
+  `CODEKB_RA_WORKER=$PWD/target/release/codekb-ra-worker ./target/release/codekb update`
+  (incremental — seconds since batch extraction).
+- Prefer `codekb query callers/impact/paths/effects` over grep for any semantic question
+  (who calls X, what breaks if Y changes, can Z panic). Use its output — not memory — to
+  write sub-agent task prompts, and re-run `update` after edits so the snapshot stays fresh.
+- **Friction is a work item**: a wrong answer, missing capability, or awkward output found
+  while using codekb is codekb feedback — fix defects immediately with a regression test,
+  record gaps in `plan/codekb.md`'s remaining-work list. Never silently fall back to grep.
