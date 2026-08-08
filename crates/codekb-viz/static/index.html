@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>codekb visualization</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #16a34a;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header.banner {
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 2px solid var(--border);
+    font-size: 14px;
+  }
+  header.banner.complete { border-bottom-color: var(--ok); }
+  header.banner.partial { border-bottom-color: var(--warn); }
+  header.banner .badge {
+    display: inline-block;
+    margin-left: 10px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--warn);
+    color: #1c1917;
+    font-weight: bold;
+    font-size: 12px;
+    letter-spacing: 0.03em;
+  }
+  nav.tabs {
+    display: flex;
+    gap: 4px;
+    padding: 8px 16px 0 16px;
+    background: var(--bg);
+  }
+  nav.tabs button {
+    background: var(--panel);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-bottom: none;
+    padding: 8px 16px;
+    border-radius: 6px 6px 0 0;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  nav.tabs button.active {
+    background: var(--bg);
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+  main {
+    padding: 16px;
+  }
+  section.tab { display: none; }
+  section.tab.active { display: block; }
+  .row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
+  input[type="text"], input:not([type]) {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 6px 10px;
+    font-size: 13px;
+    min-width: 220px;
+  }
+  button.action {
+    background: var(--accent);
+    color: #08202b;
+    border: none;
+    border-radius: 4px;
+    padding: 7px 14px;
+    font-size: 13px;
+    cursor: pointer;
+    font-weight: 600;
+  }
+  label.toggle { font-size: 12px; color: var(--muted); }
+  ul#search-results {
+    list-style: none;
+    margin: 0 0 12px 0;
+    padding: 0;
+    max-height: 160px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+  }
+  ul#search-results li {
+    padding: 6px 10px;
+    cursor: pointer;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+  ul#search-results li:hover { background: var(--panel); }
+  #graph-container {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel);
+    margin-bottom: 12px;
+  }
+  svg#graph { display: block; width: 100%; }
+  .node circle { fill: var(--accent); stroke: #08202b; stroke-width: 1; cursor: pointer; }
+  .node.center circle { fill: #f472b6; r: 10; }
+  .node.caller circle { fill: #38bdf8; }
+  .node.callee circle { fill: #a3e635; }
+  .node.warning circle { stroke: var(--danger); stroke-width: 2; }
+  .node text.label { fill: var(--text); font-size: 11px; }
+  .node text.warning-marker { fill: var(--danger); font-size: 13px; }
+  line.edge { stroke: var(--muted); stroke-width: 1.5; cursor: pointer; }
+  line.edge.must { stroke: var(--accent); }
+  line.edge.may { stroke: var(--warn); stroke-dasharray: 6,4; }
+  line.edge:hover { stroke-width: 3; }
+  .panel {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 14px;
+    background: var(--panel);
+    font-size: 13px;
+    margin-bottom: 12px;
+  }
+  .panel.hidden { display: none; }
+  .panel h3, main h3 { margin: 0 0 8px 0; font-size: 13px; color: var(--accent); }
+  .unresolved-site { color: var(--warn); font-size: 12px; margin-bottom: 2px; }
+  .empty { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+  main ul { margin: 0 0 14px 0; padding-left: 18px; font-size: 13px; }
+  .modality { padding: 1px 6px; border-radius: 3px; font-size: 11px; margin-left: 6px; }
+  .modality.must { background: var(--accent); color: #08202b; }
+  .modality.may { background: var(--warn); color: #1c1917; }
+  code { background: var(--panel); padding: 1px 5px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<header id="banner" class="banner">Loading status&hellip;</header>
+<nav class="tabs">
+  <button data-tab="search" class="active">Search &amp; Neighborhood</button>
+  <button data-tab="impact">Impact</button>
+  <button data-tab="diff">Diff</button>
+</nav>
+<main>
+  <section id="tab-search" class="tab active">
+    <div class="row">
+      <input type="text" id="search-input" placeholder="Search symbols by qualified name or path&hellip;">
+      <button class="action" id="search-btn">Search</button>
+      <label class="toggle"><input type="checkbox" id="candidates-toggle"> include candidate (May) edges</label>
+    </div>
+    <ul id="search-results"></ul>
+    <div id="graph-container">
+      <svg id="graph" viewBox="0 0 800 460" height="460"></svg>
+    </div>
+    <div id="evidence-panel" class="panel hidden"></div>
+    <div id="unresolved-panel"></div>
+  </section>
+
+  <section id="tab-impact" class="tab">
+    <div class="row">
+      <input type="text" id="impact-input" placeholder="Changed symbol norm id(s), comma-separated">
+      <button class="action" id="impact-btn">Compute impact</button>
+    </div>
+    <div id="impact-results"></div>
+  </section>
+
+  <section id="tab-diff" class="tab">
+    <div class="row">
+      <input type="text" id="diff-from" placeholder="from snapshot id">
+      <input type="text" id="diff-to" placeholder="to snapshot id">
+      <button class="action" id="diff-btn">Diff</button>
+    </div>
+    <div id="diff-results"></div>
+  </section>
+</main>
+<script>
+"use strict";
+const SVG_NS = "http://www.w3.org/2000/svg";
+const state = { candidates: false };
+
+async function fetchJson(url) {
+  const res = await fetch(url);
+  let body;
+  try {
+    body = await res.json();
+  } catch (err) {
+    throw new Error("invalid JSON response from " + url);
+  }
+  if (!res.ok) {
+    throw new Error((body && body.error) ? body.error : ("HTTP " + res.status));
+  }
+  return body;
+}
+
+function setBanner(text, cls) {
+  const banner = document.getElementById("banner");
+  banner.className = "banner" + (cls ? " " + cls : "");
+  banner.innerHTML = text;
+}
+
+function renderCoverageBanner(snapshotId, coverage, frontierCount, truncated) {
+  const partial = coverage.indexed_contexts < coverage.requested_contexts || frontierCount > 0 || truncated;
+  let text = "Snapshot " + snapshotId + " &mdash; requested " + coverage.requested_contexts +
+    ", indexed " + coverage.indexed_contexts + ", failed " + coverage.failed_contexts;
+  if (frontierCount > 0) {
+    text += " &mdash; " + frontierCount + " unresolved site(s) in this view";
+  }
+  if (partial) {
+    text += ' <span class="badge">PARTIAL COVERAGE</span>';
+  }
+  setBanner(text, partial ? "partial" : "complete");
+}
+
+function updateBannerFromResponse(resp) {
+  renderCoverageBanner(
+    resp.snapshot_id,
+    resp.semantic_coverage,
+    (resp.unresolved_frontier || []).length,
+    resp.truncated
+  );
+}
+
+async function loadStatus() {
+  try {
+    const status = await fetchJson("/api/status");
+    if (status.active_snapshot === null || status.active_snapshot === undefined) {
+      setBanner("No active snapshot. Run <code>codekb update</code> first.", "partial");
+      return;
+    }
+    renderCoverageBanner(status.active_snapshot, status.coverage, 0, false);
+  } catch (err) {
+    setBanner("status error: " + escapeHtml(err.message), "partial");
+  }
+}
+
+function escapeHtml(text) {
+  const div = document.createElement("div");
+  div.textContent = String(text);
+  return div.innerHTML;
+}
+
+// ---- tabs ----
+document.querySelectorAll("nav.tabs button").forEach(function (btn) {
+  btn.addEventListener("click", function () {
+    document.querySelectorAll("nav.tabs button").forEach(function (b) { b.classList.remove("active"); });
+    btn.classList.add("active");
+    document.querySelectorAll("section.tab").forEach(function (s) { s.classList.remove("active"); });
+    const target = document.getElementById("tab-" + btn.dataset.tab);
+    if (target) { target.classList.add("active"); }
+  });
+});
+
+// ---- search ----
+document.getElementById("search-btn").addEventListener("click", doSearch);
+document.getElementById("search-input").addEventListener("keydown", function (event) {
+  if (event.key === "Enter") { doSearch(); }
+});
+document.getElementById("candidates-toggle").addEventListener("change", function (event) {
+  state.candidates = event.target.checked;
+});
+
+async function doSearch() {
+  const q = document.getElementById("search-input").value.trim();
+  if (!q) { return; }
+  try {
+    const resp = await fetchJson("/api/search?q=" + encodeURIComponent(q));
+    updateBannerFromResponse(resp);
+    renderSearchResults(resp.results);
+  } catch (err) {
+    setBanner("search error: " + escapeHtml(err.message), "partial");
+  }
+}
+
+function renderSearchResults(results) {
+  const list = document.getElementById("search-results");
+  list.innerHTML = "";
+  results.forEach(function (sym) {
+    const li = document.createElement("li");
+    li.textContent = sym.qualified_name + "  [" + sym.kind + ", norm " + sym.norm_id + "]";
+    li.addEventListener("click", function () { loadNeighborhood(sym.norm_id); });
+    list.appendChild(li);
+  });
+  if (results.length === 0) {
+    const li = document.createElement("li");
+    li.textContent = "no matches";
+    list.appendChild(li);
+  }
+}
+
+// ---- neighborhood graph ----
+async function loadNeighborhood(normId) {
+  try {
+    const resp = await fetchJson("/api/neighborhood/" + normId + "?candidates=" + state.candidates);
+    updateBannerFromResponse(resp);
+    renderGraph(resp.results);
+    document.getElementById("evidence-panel").classList.add("hidden");
+  } catch (err) {
+    setBanner("neighborhood error: " + escapeHtml(err.message), "partial");
+  }
+}
+
+function renderGraph(payload) {
+  const svg = document.getElementById("graph");
+  while (svg.firstChild) { svg.removeChild(svg.firstChild); }
+
+  const width = 800;
+  const height = 460;
+  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+
+  const callers = payload.nodes.filter(function (n) { return n.role === "caller"; });
+  const callees = payload.nodes.filter(function (n) { return n.role === "callee"; });
+  const center = payload.nodes.filter(function (n) { return n.role === "center"; });
+
+  const positions = {};
+  function layoutRow(nodes, y) {
+    const count = nodes.length || 1;
+    nodes.forEach(function (node, index) {
+      positions[node.norm_id] = { x: (width * (index + 1)) / (count + 1), y: y };
+    });
+  }
+  layoutRow(callers, 60);
+  layoutRow(center, height / 2);
+  layoutRow(callees, height - 60);
+
+  // Edges first, so node circles draw on top of the lines meeting them.
+  payload.edges.forEach(function (edge) {
+    const from = positions[edge.from];
+    const to = positions[edge.to];
+    if (!from || !to) { return; }
+    const line = document.createElementNS(SVG_NS, "line");
+    line.setAttribute("x1", from.x);
+    line.setAttribute("y1", from.y);
+    line.setAttribute("x2", to.x);
+    line.setAttribute("y2", to.y);
+    line.setAttribute("class", "edge " + edge.modality);
+    line.addEventListener("click", function () { showEvidence(edge); });
+    svg.appendChild(line);
+  });
+
+  payload.nodes.forEach(function (node) {
+    const pos = positions[node.norm_id];
+    if (!pos) { return; }
+    const g = document.createElementNS(SVG_NS, "g");
+    g.setAttribute("class", "node " + node.role + (node.has_unresolved ? " warning" : ""));
+    g.setAttribute("transform", "translate(" + pos.x + "," + pos.y + ")");
+    g.style.cursor = "pointer";
+
+    const circle = document.createElementNS(SVG_NS, "circle");
+    circle.setAttribute("r", node.role === "center" ? 10 : 7);
+    g.appendChild(circle);
+
+    if (node.has_unresolved) {
+      const marker = document.createElementNS(SVG_NS, "text");
+      marker.setAttribute("class", "warning-marker");
+      marker.setAttribute("x", "10");
+      marker.setAttribute("y", "-8");
+      marker.textContent = "⚠";
+      g.appendChild(marker);
+    }
+
+    const label = document.createElementNS(SVG_NS, "text");
+    label.setAttribute("class", "label");
+    label.setAttribute("x", "12");
+    label.setAttribute("y", "4");
+    label.textContent = node.qualified_name;
+    g.appendChild(label);
+
+    g.addEventListener("click", function () { loadNeighborhood(node.norm_id); });
+    svg.appendChild(g);
+  });
+
+  renderUnresolvedPanel(payload.unresolved);
+}
+
+function showEvidence(edge) {
+  const panel = document.getElementById("evidence-panel");
+  panel.classList.remove("hidden");
+  panel.innerHTML =
+    "<h3>Edge evidence</h3>" +
+    "<div>Dispatch: <code>" + escapeHtml(edge.dispatch) + "</code></div>" +
+    "<div>Modality: <code>" + escapeHtml(edge.modality) + "</code></div>" +
+    "<div>Candidate completeness: <code>" + escapeHtml(edge.completeness || "n/a (must edge)") + "</code></div>" +
+    "<div>Call site: <code>" + escapeHtml(edge.file) + ":" + edge.line + "</code></div>" +
+    "<div>Build context id: <code>" + edge.build_context + "</code></div>" +
+    "<div>Evidence id: <code>" + (edge.evidence_id === null || edge.evidence_id === undefined ? "unknown" : edge.evidence_id) + "</code></div>";
+}
+
+function renderUnresolvedPanel(sites) {
+  const panel = document.getElementById("unresolved-panel");
+  if (!sites || sites.length === 0) {
+    panel.innerHTML = "";
+    return;
+  }
+  panel.innerHTML = "<h3>Unresolved call sites in this view</h3>" + sites.map(function (site) {
+    return '<div class="unresolved-site">&#9888; ' + escapeHtml(site.caller) + " at " +
+      escapeHtml(site.file) + ":" + site.line + " (" + escapeHtml(site.reason) + ")</div>";
+  }).join("");
+}
+
+// ---- impact tab ----
+document.getElementById("impact-btn").addEventListener("click", async function () {
+  const raw = document.getElementById("impact-input").value.trim();
+  if (!raw) { return; }
+  try {
+    const resp = await fetchJson("/api/impact?changed=" + encodeURIComponent(raw));
+    updateBannerFromResponse(resp);
+    renderImpact(resp.results);
+  } catch (err) {
+    setBanner("impact error: " + escapeHtml(err.message), "partial");
+  }
+});
+
+function renderImpact(results) {
+  const el = document.getElementById("impact-results");
+  el.innerHTML =
+    renderPairList("Definitely affected", results.definitely) +
+    renderPairList("Possibly affected", results.possibly) +
+    renderPairList("Affected public API", results.affected_public_api) +
+    renderPairList("Affected tests", results.affected_tests);
+}
+
+function renderPairList(title, pairs) {
+  if (!pairs || pairs.length === 0) {
+    return "<h3>" + title + "</h3><div class=\"empty\">none</div>";
+  }
+  const items = pairs.map(function (pair) {
+    return "<li>" + escapeHtml(pair.root.qualified_name) + " &rarr; " + escapeHtml(pair.affected.qualified_name) +
+      '<span class="modality ' + pair.modality + '">' + pair.modality + "</span></li>";
+  }).join("");
+  return "<h3>" + title + "</h3><ul>" + items + "</ul>";
+}
+
+// ---- diff tab ----
+document.getElementById("diff-btn").addEventListener("click", async function () {
+  const from = document.getElementById("diff-from").value.trim();
+  const to = document.getElementById("diff-to").value.trim();
+  if (!from || !to) { return; }
+  try {
+    const payload = await fetchJson("/api/diff?from=" + encodeURIComponent(from) + "&to=" + encodeURIComponent(to));
+    renderDiff(payload);
+  } catch (err) {
+    setBanner("diff error: " + escapeHtml(err.message), "partial");
+  }
+});
+
+function renderDiff(payload) {
+  const el = document.getElementById("diff-results");
+  el.innerHTML =
+    renderKeyList("Added symbols", payload.added_symbols) +
+    renderKeyList("Removed symbols", payload.removed_symbols) +
+    renderDefinitionList(payload.changed_definitions) +
+    renderCallTargetList(payload.changed_exact_call_targets) +
+    renderUnresolvedSiteList("New unresolved sites", payload.new_unresolved_sites) +
+    renderKeyList("Resolved former unknowns", payload.resolved_former_unknowns);
+}
+
+function renderKeyList(title, items) {
+  if (!items || items.length === 0) {
+    return "<h3>" + title + "</h3><div class=\"empty\">none</div>";
+  }
+  return "<h3>" + title + "</h3><ul>" + items.map(function (item) {
+    return "<li>" + escapeHtml(item.qualified_name) + "</li>";
+  }).join("") + "</ul>";
+}
+
+function fmtLocation(loc) {
+  return loc ? (escapeHtml(loc.file) + ":" + loc.line) : "(none)";
+}
+
+function renderDefinitionList(items) {
+  if (!items || items.length === 0) {
+    return "<h3>Changed definitions</h3><div class=\"empty\">none</div>";
+  }
+  return "<h3>Changed definitions</h3><ul>" + items.map(function (item) {
+    return "<li>" + escapeHtml(item.symbol.qualified_name) + ": " + fmtLocation(item.from_definition) +
+      " &rarr; " + fmtLocation(item.to_definition) + "</li>";
+  }).join("") + "</ul>";
+}
+
+function renderCallTargetList(items) {
+  if (!items || items.length === 0) {
+    return "<h3>Changed exact call targets</h3><div class=\"empty\">none</div>";
+  }
+  return "<h3>Changed exact call targets</h3><ul>" + items.map(function (item) {
+    const from = item.from_targets.map(function (t) { return t.qualified_name; }).join(", ") || "(none)";
+    const to = item.to_targets.map(function (t) { return t.qualified_name; }).join(", ") || "(none)";
+    return "<li>" + escapeHtml(item.caller.qualified_name) + ": [" + escapeHtml(from) + "] &rarr; [" + escapeHtml(to) + "]</li>";
+  }).join("") + "</ul>";
+}
+
+function renderUnresolvedSiteList(title, items) {
+  if (!items || items.length === 0) {
+    return "<h3>" + title + "</h3><div class=\"empty\">none</div>";
+  }
+  return "<h3>" + title + "</h3><ul>" + items.map(function (item) {
+    return "<li>" + escapeHtml(item.caller.qualified_name) + " at " + escapeHtml(item.file) + ":" + item.line + "</li>";
+  }).join("") + "</ul>";
+}
+
+loadStatus();
+</script>
+</body>
+</html>

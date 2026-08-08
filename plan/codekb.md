@@ -93,10 +93,11 @@ Completed:
 
 * Phase 13 complete (within the emitted subset): codekb-logic derives effect reachability per EffectKind by reversing the call relation through the seeded reachability program — direct sources ⊆ definitely (must-only chains), possibly kept disjoint by presentation subtraction, overrides deliberately excluded from propagation; unsafe_reachable and public_api_effect are projections, test_reaches_symbol documented as skipped until test facts exist. effect_witness reconstructs a must-preferred chain from a symbol to an effect source with tier-matching modality. Surfaced as codekb query effects / explain-effect and the find_effects / explain_effect MCP tools, with reference cross-checks on seeded random graphs and store-backed tier tests.
 
+* Phase 14 complete (MVP scope): codekb-viz serves a localhost-only (127.0.0.1) JSON API over the query service (status, search, symbol, layered call neighborhood with per-edge evidence IDs and build contexts, impact, effects, explain, snapshot diff) plus a self-contained embedded frontend (vanilla JS + inline SVG, no external assets): solid must / dashed may edges per the plan's visual-semantics table, warning markers on nodes with unresolved sites, an evidence panel per edge, a persistent coverage banner that shows PARTIAL COVERAGE whenever indexed < requested or a frontier exists, and impact/diff tabs. The diff endpoint compares snapshots by stable keys across six of the plan's ten categories (added/removed symbols, changed definitions, changed exact call targets, new unresolved sites, resolved former unknowns); override/trait/public-API/FFI diff categories are documented future work. Wired as codekb serve --viz [--port], mutually exclusive with --mcp.
+
 Next up (in order):
 
-1. Phase 14: visualization — query-driven views over the query service.
-2. Phase 15 remainder: differential tests, profiling-driven optimizations, packaging/release.
+1. Phase 15 remainder: differential tests, profiling-driven optimizations, packaging/release notes.
 
 Everything below this section describes the design and the remaining work; phase sections are annotated when partially complete.
 

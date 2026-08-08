@@ -85,17 +85,25 @@ enum Command {
         #[command(subcommand)]
         query: commands::query::QueryCommand,
     },
-    /// Serve semantic queries to coding agents (`plan/codekb.md` Phase 10:
-    /// "the MCP server").
+    /// Serve semantic queries to coding agents or human viewers
+    /// (`plan/codekb.md` Phase 10: "the MCP server"; Phase 14:
+    /// "Visualization").
     Serve {
         /// Repository root to serve. Defaults to the current directory.
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Serve the read-only MCP tool set over stdio. Currently the only
-        /// supported serving mode; required explicitly so a bare
-        /// `codekb serve` is never mistaken for a no-op.
+        /// Serve the read-only MCP tool set over stdio. Mutually exclusive
+        /// with `--viz`; exactly one of the two is required explicitly, so
+        /// a bare `codekb serve` is never mistaken for a no-op.
         #[arg(long)]
         mcp: bool,
+        /// Serve the Phase 14 visualization HTTP API and frontend on
+        /// `127.0.0.1`. Mutually exclusive with `--mcp`.
+        #[arg(long)]
+        viz: bool,
+        /// Port `--viz` binds on `127.0.0.1`. Ignored without `--viz`.
+        #[arg(long, default_value_t = codekb_viz::DEFAULT_PORT)]
+        port: u16,
     },
 }
 
@@ -133,7 +141,12 @@ fn main() -> ExitCode {
             }
         }
         Command::Query { query } => finish(commands::query::run(query)),
-        Command::Serve { dir, mcp } => finish(commands::serve::run(dir.as_deref(), mcp)),
+        Command::Serve {
+            dir,
+            mcp,
+            viz,
+            port,
+        } => finish(commands::serve::run(dir.as_deref(), mcp, viz, port)),
     }
 }
 

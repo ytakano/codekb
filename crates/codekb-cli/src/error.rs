@@ -195,10 +195,16 @@ pub enum CliError {
     #[error("{0}")]
     SymbolResolution(String),
 
-    /// `codekb serve` was run without `--mcp` (the only supported serving
-    /// mode today).
-    #[error("only --mcp is supported")]
+    /// `codekb serve` was run with neither `--mcp` nor `--viz` (one of the
+    /// two is required, so a bare `codekb serve` is never mistaken for a
+    /// no-op).
+    #[error("exactly one of --mcp or --viz is required")]
     ServeModeRequired,
+
+    /// `codekb serve` was run with both `--mcp` and `--viz`: they start two
+    /// different servers, and this command never runs more than one.
+    #[error("--mcp and --viz are mutually exclusive")]
+    ServeModeExclusive,
 
     /// The current-thread Tokio runtime `codekb serve --mcp` drives
     /// [`codekb_mcp::serve_stdio`] on could not be built.
@@ -209,6 +215,10 @@ pub enum CliError {
     /// background task driving it).
     #[error(transparent)]
     Mcp(#[from] codekb_mcp::McpError),
+
+    /// `codekb serve --viz` failed to bind its port.
+    #[error(transparent)]
+    Viz(#[from] codekb_viz::VizError),
 
     /// [`codekb_context::plan_bundle`] failed (an unknown norm id, a store
     /// failure reading definition spans, or no active snapshot).
