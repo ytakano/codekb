@@ -282,13 +282,16 @@ fn time_query(
 
 /// The minimum and median of `durations` (which is sorted in place).
 ///
+/// `pub(crate)`: also used by [`crate::micro`]'s metric suite, which times
+/// its own, differently-sized iteration samples the same way.
+///
 /// # Errors
 ///
 /// Returns [`BenchError::Internal`] if `durations` is empty -- every caller
 /// in this module passes a fixed, non-empty [`QUERY_SAMPLES`]-length
 /// sample, so this documents a defensive check rather than a case expected
 /// to occur.
-fn min_and_median(mut durations: Vec<Duration>) -> Result<Timing, BenchError> {
+pub(crate) fn min_and_median(mut durations: Vec<Duration>) -> Result<Timing, BenchError> {
     let min = durations
         .iter()
         .min()

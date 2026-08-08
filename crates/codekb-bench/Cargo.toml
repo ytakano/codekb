@@ -9,7 +9,13 @@ description = "Accuracy and performance evaluation."
 codekb-build-cxx = { version = "0.1.0", path = "../codekb-build-cxx" }
 codekb-extract-cxx = { version = "0.1.0", path = "../codekb-extract-cxx" }
 codekb-fixtures = { version = "0.1.0", path = "../codekb-fixtures" }
+codekb-graph = { version = "0.1.0", path = "../codekb-graph" }
+codekb-logic = { version = "0.1.0", path = "../codekb-logic" }
+codekb-normalize = { version = "0.1.0", path = "../codekb-normalize" }
+codekb-query = { version = "0.1.0", path = "../codekb-query" }
 codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
+codekb-store = { version = "0.1.0", path = "../codekb-store" }
+codekb-validate = { version = "0.1.0", path = "../codekb-validate" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror = "2.0.19"

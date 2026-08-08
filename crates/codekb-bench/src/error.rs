@@ -79,4 +79,45 @@ pub enum BenchError {
     /// Loading a fixture's own `compile_commands.json` failed.
     #[error(transparent)]
     CompileCommands(#[from] codekb_build_cxx::CompileCommandsError),
+
+    /// A `codekb-store` operation failed while building or reading a
+    /// synthetic corpus ([`crate::synthetic`]) or one of the micro metrics.
+    #[error(transparent)]
+    Store(#[from] codekb_store::StoreError),
+
+    /// Normalizing a synthetic snapshot failed.
+    #[error(transparent)]
+    Normalize(#[from] codekb_normalize::NormalizeError),
+
+    /// Validating a synthetic snapshot failed.
+    #[error(transparent)]
+    Validate(#[from] codekb_validate::ValidateError),
+
+    /// Loading or querying a synthetic snapshot's call graph failed.
+    #[error(transparent)]
+    Graph(#[from] codekb_graph::GraphError),
+
+    /// Extracting or evaluating Ascent logic inputs failed.
+    #[error(transparent)]
+    Logic(#[from] codekb_logic::LogicError),
+
+    /// A `codekb-query` service call failed.
+    #[error(transparent)]
+    Query(#[from] codekb_query::QueryError),
+
+    /// A baseline file ([`crate::baseline`]) could not be read or written.
+    #[error("baseline I/O error at {path:?}")]
+    BaselineIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A baseline file's contents were not valid JSON in the expected shape.
+    #[error("invalid baseline JSON at {path:?}")]
+    BaselineJson {
+        path: PathBuf,
+        #[source]
+        source: Box<serde_json::Error>,
+    },
 }

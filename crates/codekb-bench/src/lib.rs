@@ -41,19 +41,42 @@
 //! * `codekb-mcp`'s "Standard MCP query" and `codekb-context`'s
 //!   "Context-bundle generation" plan targets are not timed here: this
 //!   harness only drives the `codekb` CLI binary.
+//!
+//! # The micro tier
+//!
+//! The measurements above (the `full` tier, also the default when the
+//! `codekb-bench` binary is run with no subcommand, for backward
+//! compatibility) drive real subprocesses over the C++ fixture matrix, which
+//! makes them slow and gives them limited resolution on any one library
+//! call. The `micro` tier ([`micro`]) instead calls
+//! `codekb-store`/`codekb-normalize`/`codekb-validate`/`codekb-graph`/
+//! `codekb-logic`/`codekb-query` directly, in-process, against deterministic
+//! synthetic corpora ([`synthetic`]) sized for repository-scale realism
+//! within a tight wall-clock budget. [`baseline`] saves/loads a
+//! machine-local record of each metric's median time and flags a regression
+//! beyond a documented tolerance -- see the `codekb-bench` binary's
+//! `--help` for `micro`'s `--save-baseline`/`--check`/`--tolerance`/`--out`
+//! flags.
 
 mod accuracy;
+mod baseline;
 mod error;
 mod locate;
 mod merge;
+mod micro;
 mod report;
+mod synthetic;
 mod timing;
 
 pub use accuracy::{AccuracyReport, FixtureOutcome, check_cxx_fixture, run_accuracy_bench};
+pub use baseline::{BASELINE_SCHEMA, BaselineFile, Delta, compare};
 pub use error::BenchError;
 pub use locate::{CODEKB_BIN_ENV_VAR, locate_codekb_binary};
 pub use merge::build_merged_cxx_repo;
+pub use micro::{MicroReport, run_micro_bench};
 pub use report::{
-    BenchReport, PLAN_TARGETS, Verdict, plan_target, render_report, verdict_for, write_json_report,
+    BenchReport, MicroBenchReport, PLAN_TARGETS, Verdict, plan_target, render_micro_report,
+    render_report, verdict_for, write_json_report,
 };
+pub use synthetic::{SyntheticCorpus, build_synthetic_snapshot, synthetic_edges};
 pub use timing::{TimedOperation, Timing, TimingReport, run_timing_bench};
