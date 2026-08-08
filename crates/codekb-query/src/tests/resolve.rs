@@ -28,6 +28,19 @@ fn unique_name_match_resolves() {
 }
 
 #[test]
+fn exact_match_wins_over_substring_ambiguity() {
+    // Dogfooding finding 2026-08-09: "app::Base" is a substring of
+    // "app::Base::method", so pre-fix the resolver reported Ambiguous even
+    // though an exact qualified-name match existed.
+    let fx = build_fixture("resolve-exact-wins");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let resolved = service
+        .resolve_symbol("app::Base", &QueryLimits::default())
+        .expect("exact match must win over substring matches");
+    assert_eq!(resolved, fx.base);
+}
+
+#[test]
 fn no_match_is_not_found() {
     let fx = build_fixture("resolve-not-found");
     let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");

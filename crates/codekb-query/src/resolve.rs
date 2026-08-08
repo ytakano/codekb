@@ -59,6 +59,20 @@ impl QueryService<'_> {
             return Ok(norm_id);
         }
         let response = self.search_symbols(arg, limits)?;
+        // An exact qualified-name match wins over substring ambiguity:
+        // "path::to::f" must resolve to that function even though the
+        // substring search also matches "path::to::f::{closure#0}" or
+        // "path::to::f_helper" (dogfooding finding 2026-08-09). Only a
+        // UNIQUE exact match short-circuits; several symbols sharing one
+        // qualified name (overloads) stay ambiguous.
+        let exact: Vec<_> = response
+            .results
+            .iter()
+            .filter(|symbol| symbol.qualified_name == arg)
+            .collect();
+        if let [symbol] = exact.as_slice() {
+            return Ok(symbol.norm_id);
+        }
         match response.results.as_slice() {
             [] => Err(ResolveError::NotFound {
                 pattern: arg.to_owned(),
