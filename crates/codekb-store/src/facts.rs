@@ -44,6 +44,33 @@
 //! `TEXT` enum tag, so [`resolution_to_sql`]/[`resolution_from_sql`] persist
 //! the full `serde_json` encoding of the failure (a JSON string for the fixed
 //! reasons, a JSON object for `Other`) in the `failure` column instead.
+//!
+//! # Prepared-statement caching
+//!
+//! The seven per-row `insert_*` helpers below (plus the three per-file
+//! statements in `contexts.rs`'s `record_file`) each call
+//! [`rusqlite::Connection::prepare_cached`] instead of
+//! [`rusqlite::Connection::execute`], so a large [`FactBatch`] does not
+//! re-parse and re-plan the same `INSERT` SQL text on every row: the first
+//! call per statement per connection prepares it, and every later call
+//! (including across separate [`Store::ingest_batch`] calls, since the
+//! cache lives on the `Connection` behind [`Store`]'s mutex, not on the
+//! transaction) reuses the cached `rusqlite_bind`-ready statement. This is a
+//! pure performance change: the `INSERT` text, parameter order, and the
+//! [`map_duplicate`] error mapping applied to the result are unchanged, so
+//! `ingest_batch`'s atomicity and duplicate-detection behavior are identical
+//! to the uncached form.
+//!
+//! `rusqlite`'s statement cache defaults to 16 entries
+//! (`STATEMENT_CACHE_DEFAULT_CAPACITY`) per `Connection`. This module and
+//! `record_file` together use 10 distinct cached SQL strings (7 fact-table
+//! inserts here, plus `record_file`'s existing-row lookup, next-ID query,
+//! and insert), all comfortably under that default, so the capacity is left
+//! at its default rather than raised via
+//! [`rusqlite::Connection::set_prepared_statement_cache_capacity`]. If a
+//! future change adds enough additional hot-path statements sharing this
+//! connection to approach 16 distinct entries, that capacity should be
+//! raised explicitly rather than silently evicting and re-preparing.
 
 use codekb_schema::{
     CallSiteFact, CallSiteId, CallTargetFact, Evidence, EvidenceId, FactBatch, FileId,
@@ -612,11 +639,11 @@ fn insert_fact_file(
     file: &codekb_schema::FileFact,
 ) -> Result<(), StoreError> {
     let id = file_id_to_sql(file.id);
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO fact_files (snapshot_id, id, relative_path) VALUES (?1, ?2, ?3)",
+    )?;
     map_duplicate(
-        tx.execute(
-            "INSERT INTO fact_files (snapshot_id, id, relative_path) VALUES (?1, ?2, ?3)",
-            params![snapshot_sql, id, file.relative_path],
-        ),
+        stmt.execute(params![snapshot_sql, id, file.relative_path]),
         "fact_files",
         snapshot,
     )
@@ -630,11 +657,11 @@ fn insert_fact_type(
 ) -> Result<(), StoreError> {
     let id = i64::from(ty.id.0);
     let symbol_sql = ty.symbol.map(|s| i64::from(s.0));
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO fact_types (snapshot_id, id, name, symbol_id) VALUES (?1, ?2, ?3, ?4)",
+    )?;
     map_duplicate(
-        tx.execute(
-            "INSERT INTO fact_types (snapshot_id, id, name, symbol_id) VALUES (?1, ?2, ?3, ?4)",
-            params![snapshot_sql, id, ty.name, symbol_sql],
-        ),
+        stmt.execute(params![snapshot_sql, id, ty.name, symbol_sql]),
         "fact_types",
         snapshot,
     )
@@ -653,33 +680,33 @@ fn insert_evidence(
     let build_context_sql = build_context_id_to_sql(evidence.build_context);
     let semantic_authority = enum_to_text(&evidence.semantic_authority)?;
 
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO evidence (
+            snapshot_id, id,
+            source_file_id, source_start_line, source_start_col, source_end_line, source_end_col,
+            expansion_file_id, expansion_start_line, expansion_start_col, expansion_end_line, expansion_end_col,
+            origin, extractor_version, build_context_id, semantic_authority
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+    )?;
     map_duplicate(
-        tx.execute(
-            "INSERT INTO evidence (
-                snapshot_id, id,
-                source_file_id, source_start_line, source_start_col, source_end_line, source_end_col,
-                expansion_file_id, expansion_start_line, expansion_start_col, expansion_end_line, expansion_end_col,
-                origin, extractor_version, build_context_id, semantic_authority
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                snapshot_sql,
-                id,
-                source.0,
-                source.1,
-                source.2,
-                source.3,
-                source.4,
-                expansion.0,
-                expansion.1,
-                expansion.2,
-                expansion.3,
-                expansion.4,
-                origin,
-                evidence.extractor_version,
-                build_context_sql,
-                semantic_authority,
-            ],
-        ),
+        stmt.execute(params![
+            snapshot_sql,
+            id,
+            source.0,
+            source.1,
+            source.2,
+            source.3,
+            source.4,
+            expansion.0,
+            expansion.1,
+            expansion.2,
+            expansion.3,
+            expansion.4,
+            origin,
+            evidence.extractor_version,
+            build_context_sql,
+            semantic_authority,
+        ]),
         "evidence",
         snapshot,
     )
@@ -704,39 +731,39 @@ fn insert_symbol(
     let visibility = enum_to_text(&symbol.visibility)?;
     let evidence_sql = evidence_id_to_sql(symbol.evidence)?;
 
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO symbols (
+            snapshot_id, id,
+            stable_schema_version, stable_language, stable_package, stable_semantic_path,
+            stable_kind, stable_fingerprint,
+            language, kind, display_name, qualified_name,
+            def_file_id, def_start_line, def_start_col, def_end_line, def_end_col,
+            build_context_id, visibility, evidence_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+    )?;
     map_duplicate(
-        tx.execute(
-            "INSERT INTO symbols (
-                snapshot_id, id,
-                stable_schema_version, stable_language, stable_package, stable_semantic_path,
-                stable_kind, stable_fingerprint,
-                language, kind, display_name, qualified_name,
-                def_file_id, def_start_line, def_start_col, def_end_line, def_end_col,
-                build_context_id, visibility, evidence_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
-            params![
-                snapshot_sql,
-                id,
-                stable_schema_version,
-                stable_language,
-                stable.package_or_crate,
-                stable.semantic_path,
-                stable_kind,
-                stable_fingerprint,
-                language,
-                kind,
-                symbol.display_name,
-                symbol.qualified_name,
-                definition.0,
-                definition.1,
-                definition.2,
-                definition.3,
-                definition.4,
-                build_context_sql,
-                visibility,
-                evidence_sql,
-            ],
-        ),
+        stmt.execute(params![
+            snapshot_sql,
+            id,
+            stable_schema_version,
+            stable_language,
+            stable.package_or_crate,
+            stable.semantic_path,
+            stable_kind,
+            stable_fingerprint,
+            language,
+            kind,
+            symbol.display_name,
+            symbol.qualified_name,
+            definition.0,
+            definition.1,
+            definition.2,
+            definition.3,
+            definition.4,
+            build_context_sql,
+            visibility,
+            evidence_sql,
+        ]),
         "symbols",
         snapshot,
     )
@@ -754,12 +781,19 @@ fn insert_relation(
     let build_context_sql = build_context_id_to_sql(relation.build_context);
     let evidence_sql = evidence_id_to_sql(relation.evidence)?;
 
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO relations (snapshot_id, subject_id, kind, object_id, build_context_id, evidence_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
     map_duplicate(
-        tx.execute(
-            "INSERT INTO relations (snapshot_id, subject_id, kind, object_id, build_context_id, evidence_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![snapshot_sql, subject, kind, object, build_context_sql, evidence_sql],
-        ),
+        stmt.execute(params![
+            snapshot_sql,
+            subject,
+            kind,
+            object,
+            build_context_sql,
+            evidence_sql
+        ]),
         "relations",
         snapshot,
     )
@@ -781,34 +815,34 @@ fn insert_call_site(
     let build_context_sql = build_context_id_to_sql(call_site.build_context);
     let evidence_sql = evidence_id_to_sql(call_site.evidence)?;
 
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO call_sites (
+            snapshot_id, id, caller_id,
+            span_file_id, span_start_line, span_start_col, span_end_line, span_end_col,
+            dispatch, declared_target_id, receiver_type_id,
+            resolution_state, completeness, failure,
+            build_context_id, evidence_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+    )?;
     map_duplicate(
-        tx.execute(
-            "INSERT INTO call_sites (
-                snapshot_id, id, caller_id,
-                span_file_id, span_start_line, span_start_col, span_end_line, span_end_col,
-                dispatch, declared_target_id, receiver_type_id,
-                resolution_state, completeness, failure,
-                build_context_id, evidence_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                snapshot_sql,
-                id,
-                caller,
-                span.0,
-                span.1,
-                span.2,
-                span.3,
-                span.4,
-                dispatch,
-                declared_target,
-                receiver_type,
-                resolution_state,
-                completeness,
-                failure,
-                build_context_sql,
-                evidence_sql,
-            ],
-        ),
+        stmt.execute(params![
+            snapshot_sql,
+            id,
+            caller,
+            span.0,
+            span.1,
+            span.2,
+            span.3,
+            span.4,
+            dispatch,
+            declared_target,
+            receiver_type,
+            resolution_state,
+            completeness,
+            failure,
+            build_context_sql,
+            evidence_sql,
+        ]),
         "call_sites",
         snapshot,
     )
@@ -825,12 +859,18 @@ fn insert_call_target(
     let modality = enum_to_text(&call_target.modality)?;
     let evidence_sql = evidence_id_to_sql(call_target.evidence)?;
 
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO call_targets (snapshot_id, call_site_id, target_id, modality, evidence_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
     map_duplicate(
-        tx.execute(
-            "INSERT INTO call_targets (snapshot_id, call_site_id, target_id, modality, evidence_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![snapshot_sql, call_site, target, modality, evidence_sql],
-        ),
+        stmt.execute(params![
+            snapshot_sql,
+            call_site,
+            target,
+            modality,
+            evidence_sql
+        ]),
         "call_targets",
         snapshot,
     )

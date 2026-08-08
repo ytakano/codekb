@@ -195,13 +195,15 @@ impl Store {
         ensure_mutable(&tx, snapshot)?;
         let snapshot_sql = snapshot_id_to_sql(snapshot)?;
 
-        let existing: Option<(i64, String)> = tx
-            .query_row(
+        let existing: Option<(i64, String)> = {
+            let mut stmt = tx.prepare_cached(
                 "SELECT id, content_hash FROM files WHERE snapshot_id = ?1 AND path = ?2",
-                params![snapshot_sql, path],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+            )?;
+            stmt.query_row(params![snapshot_sql, path], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?
+        };
 
         if let Some((existing_id, existing_hash)) = existing {
             return if existing_hash == content_hash {
@@ -214,15 +216,18 @@ impl Store {
             };
         }
 
-        let next_id: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(id), -1) + 1 FROM files WHERE snapshot_id = ?1",
-            params![snapshot_sql],
-            |row| row.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO files (snapshot_id, id, path, content_hash) VALUES (?1, ?2, ?3, ?4)",
-            params![snapshot_sql, next_id, path, content_hash],
-        )?;
+        let next_id: i64 = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT COALESCE(MAX(id), -1) + 1 FROM files WHERE snapshot_id = ?1",
+            )?;
+            stmt.query_row(params![snapshot_sql], |row| row.get(0))?
+        };
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO files (snapshot_id, id, path, content_hash) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            stmt.execute(params![snapshot_sql, next_id, path, content_hash])?;
+        }
         tx.commit()?;
         sql_to_file_id(next_id)
     }
