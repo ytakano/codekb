@@ -82,6 +82,16 @@ pub struct Args {
     /// the caller actually wants cross-target loading.
     #[arg(long)]
     pub target_triple: Option<String>,
+
+    /// Cargo package selection to defeat whole-workspace feature
+    /// unification for (`--select a --select b`, or `--select a,b`; both
+    /// compose), mirroring `cargo build -p`'s selected-package semantics
+    /// (plan/codekb.md Remaining-work #11). Empty (the default) leaves
+    /// cargo's ordinary whole-workspace unification in effect, unchanged
+    /// from a worker invocation with no `--select` at all. See
+    /// `resolve::compute_overrides`'s module doc comment for the mechanism.
+    #[arg(long, value_delimiter = ',')]
+    pub select: Vec<String>,
 }
 
 /// Which Cargo target of `--package` to load, mirroring

@@ -121,6 +121,31 @@ pub struct RustContextSpec {
     /// triple, resolved the same way the implicit default context is.
     #[serde(default)]
     pub target: Option<String>,
+    /// Cargo package selection for this context, like `cargo -p`/`cargo
+    /// build -p`.
+    ///
+    /// Empty (the default) means this context is discovered and resolved
+    /// across the **whole workspace**: cargo's resolver unifies every
+    /// workspace member's feature requirements into one graph, so a
+    /// dependency shared by two members with mutually exclusive features
+    /// (e.g. two mutually exclusive architecture features) ends up built
+    /// with the union of both -- whole-workspace unification is simply this
+    /// context's truth, unchanged from a repository with no `packages` set
+    /// at all.
+    ///
+    /// Non-empty restricts this context to the **selected-package
+    /// closure**: exactly the packages reachable from the named packages
+    /// under cargo's resolver-v2 selected-package semantics, the same
+    /// narrower resolution `cargo build -p <pkg>` performs. This defeats
+    /// whole-workspace feature unification for members outside that
+    /// closure (`docs/semantic-model.md` section 2.3;
+    /// `codekb_build_rust::discover_contexts` restricts the discovered
+    /// `lib`/`proc-macro` targets to closure members and `bin` targets to
+    /// the named packages, and `codekb-ra-worker`'s `--select` flag
+    /// forwards this same set to defeat the identical unification inside
+    /// rust-analyzer's own crate graph).
+    #[serde(default)]
+    pub packages: Vec<String>,
 }
 
 fn default_rust_enabled() -> bool {
@@ -439,12 +464,14 @@ mod tests {
                         features: vec!["arch-x86".to_string()],
                         no_default_features: true,
                         target: Some("x86_64-unknown-linux-gnu".to_string()),
+                        packages: vec!["awkernel".to_string()],
                     },
                     RustContextSpec {
                         name: "aarch64".to_string(),
                         features: vec!["arch-aarch64".to_string()],
                         no_default_features: true,
                         target: Some("aarch64-unknown-linux-gnu".to_string()),
+                        packages: Vec::new(),
                     },
                 ],
                 ..RustSection::default()
@@ -489,6 +516,48 @@ mod tests {
             Config::load(&path),
             Err(CoreError::InvalidRustContextName { name }) if name == "Bad.Name"
         ));
+    }
+
+    #[test]
+    fn rust_context_packages_defaults_to_empty_when_absent() {
+        let dir = temp_dir("rust-contexts-packages-default");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[config]\nversion = 1\n[[rust.contexts]]\nname = \"default-ish\"\n",
+        )
+        .unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.rust.contexts.len(), 1);
+        assert_eq!(config.rust.contexts[0].packages, Vec::<String>::new());
+    }
+
+    #[test]
+    fn rust_context_packages_round_trip_through_save_and_load() {
+        let dir = temp_dir("rust-contexts-packages-round-trip");
+        let path = dir.join("config.toml");
+        let config = Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection::default(),
+            rust: RustSection {
+                contexts: vec![RustContextSpec {
+                    name: "x86".to_string(),
+                    features: vec!["x86".to_string()],
+                    no_default_features: true,
+                    target: Some("targets/x86_64-kernel.json".to_string()),
+                    packages: vec!["awkernel".to_string()],
+                }],
+                ..RustSection::default()
+            },
+            scip: ScipSection::default(),
+        };
+
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.rust.contexts[0].packages, vec!["awkernel"]);
     }
 
     #[test]

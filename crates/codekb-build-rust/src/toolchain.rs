@@ -15,8 +15,9 @@ const RUSTC_VV: &str = "rustc -vV";
 
 /// Runs external commands.
 ///
-/// Injected into [`probe_toolchain`] so tests can supply canned output
-/// instead of depending on a real `rustc` being on `PATH`.
+/// Injected into [`probe_toolchain`] (and [`crate::discover_contexts`]'s
+/// `cargo tree` selection-closure probe) so tests can supply canned output
+/// instead of depending on a real `rustc`/`cargo` being on `PATH`.
 pub trait CommandRunner {
     /// Runs `program` with `args` and returns its captured output.
     ///
@@ -25,6 +26,34 @@ pub trait CommandRunner {
     /// Returns the I/O error produced while spawning or waiting for the
     /// process (for example, `program` not found).
     fn run(&self, program: &str, args: &[&str]) -> Result<Output, std::io::Error>;
+
+    /// Runs `program` with `args`, merging `envs` into the child's
+    /// environment, and returns its captured output.
+    ///
+    /// The default implementation ignores `envs` and delegates to
+    /// [`CommandRunner::run`], so every existing implementor and caller that
+    /// never needs a custom environment (in particular [`probe_toolchain`]'s
+    /// plain `rustc -vV`) keeps working unchanged. [`SystemRunner`] overrides
+    /// this to actually set the child's environment; [`discover_contexts`]'s
+    /// `cargo tree` selection-closure probe uses it to set
+    /// `CARGO_UNSTABLE_JSON_TARGET_SPEC` for a `.json` custom target spec
+    /// (mirroring `codekb-ra-worker::workspace::load_workspace`'s identical
+    /// need for that variable).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`CommandRunner::run`].
+    ///
+    /// [`discover_contexts`]: crate::discover_contexts
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> Result<Output, std::io::Error> {
+        let _ = envs;
+        self.run(program, args)
+    }
 }
 
 /// A [`CommandRunner`] that spawns real processes via
@@ -35,6 +64,18 @@ pub struct SystemRunner;
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<Output, std::io::Error> {
         Command::new(program).args(args).output()
+    }
+
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> Result<Output, std::io::Error> {
+        Command::new(program)
+            .args(args)
+            .envs(envs.iter().copied())
+            .output()
     }
 }
 

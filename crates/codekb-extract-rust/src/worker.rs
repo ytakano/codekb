@@ -127,7 +127,10 @@ enum ReaderOutcome {
 /// `codekb-ra-worker`'s `cli::Args` and `workspace::load`'s doc comments for
 /// their exact semantics -- in particular, `target_triple: None` must reach
 /// the worker as the absence of `--target-triple`, never as the resolved
-/// host triple, since the two are not equivalent there).
+/// host triple, since the two are not equivalent there). `selections` is
+/// forwarded verbatim as repeated `--select` flags (empty forwards none);
+/// see `codekb_build_rust::RustBuildContext::spec_packages`'s doc comment
+/// for what a non-empty selection does.
 ///
 /// # Errors
 ///
@@ -154,6 +157,7 @@ pub fn run_worker(
     features: &[String],
     no_default_features: bool,
     target_triple: Option<&str>,
+    selections: &[String],
 ) -> Result<RustExtraction, ExtractRustError> {
     let mut command = base_command(
         config,
@@ -162,6 +166,7 @@ pub fn run_worker(
         features,
         no_default_features,
         target_triple,
+        selections,
     );
     command
         .arg("--build-context")
@@ -213,6 +218,11 @@ pub fn run_worker(
 /// extraction error) is reported that way by the worker rather than
 /// aborting the rest of the batch, and is data about that crate instance,
 /// not a process error.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads per-context feature/target-triple/selection configuration through the \
+              one call that spawns the worker; mirrors run_worker's own shape"
+)]
 pub fn run_worker_batch(
     config: &RaWorkerConfig,
     workspace_root: &Path,
@@ -221,6 +231,7 @@ pub fn run_worker_batch(
     no_default_features: bool,
     target_triple: Option<&str>,
     run_build_scripts: bool,
+    selections: &[String],
 ) -> Result<Vec<RustExtraction>, ExtractRustError> {
     if entries.is_empty() {
         return Ok(Vec::new());
@@ -234,6 +245,7 @@ pub fn run_worker_batch(
         features,
         no_default_features,
         target_triple,
+        selections,
     );
     command.arg("--batch").arg(&spec_file.path);
 
@@ -349,10 +361,10 @@ impl Drop for BatchSpecFile {
 /// Builds the `codekb-ra-worker` [`Command`] shared by [`run_worker`] and
 /// [`run_worker_batch`]: `--workspace-root` plus every process-level flag
 /// (`--run-build-scripts`, `--features`, `--no-default-features`,
-/// `--target-triple`), stdio wiring, and resource limits. The caller adds
-/// whichever selection arguments distinguish the two modes (`--build-
-/// context`/`--package`/`--target` for one crate instance, or `--batch` for
-/// many).
+/// `--target-triple`, `--select`), stdio wiring, and resource limits. The
+/// caller adds whichever selection arguments distinguish the two modes
+/// (`--build-context`/`--package`/`--target` for one crate instance, or
+/// `--batch` for many).
 fn base_command(
     config: &RaWorkerConfig,
     workspace_root: &Path,
@@ -360,6 +372,7 @@ fn base_command(
     features: &[String],
     no_default_features: bool,
     target_triple: Option<&str>,
+    selections: &[String],
 ) -> Command {
     let mut command = Command::new(&config.binary);
     command.arg("--workspace-root").arg(workspace_root);
@@ -374,6 +387,9 @@ fn base_command(
     }
     if let Some(triple) = target_triple {
         command.arg("--target-triple").arg(triple);
+    }
+    for package in selections {
+        command.arg("--select").arg(package);
     }
     command
         .stdin(Stdio::null())

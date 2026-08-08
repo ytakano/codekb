@@ -21,6 +21,7 @@ mod body;
 mod cli;
 mod emit;
 mod fingerprint;
+mod resolve;
 mod workspace;
 
 use std::collections::BTreeSet;
@@ -65,6 +66,7 @@ fn run_single(args: &cli::Args) -> Result<()> {
         &args.features,
         args.no_default_features,
         args.target_triple.as_deref(),
+        &args.select,
     )
     .context("failed to load the requested crate instance")?;
 
@@ -79,7 +81,7 @@ fn run_single(args: &cli::Args) -> Result<()> {
     .context("failed to extract semantic facts")?;
 
     let active_cfgs = render_active_cfgs(loaded.krate.cfg(&loaded.db));
-    write_success_session(build_context, active_cfgs, batch)
+    write_success_session(build_context, active_cfgs, batch, &loaded.excess_features)
 }
 
 /// Runs the `--batch` path (plan/codekb.md Remaining-work #12): loads the
@@ -97,6 +99,7 @@ fn run_batch(args: &cli::Args, batch_path: &Path) -> Result<()> {
         &args.features,
         args.no_default_features,
         args.target_triple.as_deref(),
+        &args.select,
     )
     .context("failed to load the workspace for batch extraction")?;
 
@@ -118,6 +121,7 @@ fn emit_batch_entry(loaded: &workspace::LoadedWorkspace, entry: &BatchEntry) -> 
     match workspace::find_crate_instance(loaded, &entry.package, &entry.target) {
         Ok(krate) => {
             let active_cfgs = render_active_cfgs(krate.cfg(&loaded.db));
+            let excess_features = loaded.excess_features_for(&entry.package);
             let is_lib_target = matches!(entry.target, TargetSelector::Lib);
             match emit::extract(
                 &loaded.db,
@@ -127,7 +131,9 @@ fn emit_batch_entry(loaded: &workspace::LoadedWorkspace, entry: &BatchEntry) -> 
                 build_context,
                 is_lib_target,
             ) {
-                Ok(batch) => write_success_session(build_context, active_cfgs, batch),
+                Ok(batch) => {
+                    write_success_session(build_context, active_cfgs, batch, &excess_features)
+                }
                 Err(err) => write_failed_session(
                     build_context,
                     active_cfgs,
@@ -149,15 +155,18 @@ fn emit_batch_entry(loaded: &workspace::LoadedWorkspace, entry: &BatchEntry) -> 
 }
 
 /// Writes one successful protocol session to stdout: header, the extracted
-/// `batch`, an optional degraded-cfg diagnostic, then
+/// `batch`, an optional degraded-cfg diagnostic, an optional package-
+/// selection guardrail diagnostic (see [`survived_excess_features`]), then
 /// `Done{failed: false}`.
 fn write_success_session(
     build_context: BuildContextId,
     active_cfgs: Vec<String>,
     batch: FactBatch,
+    excess_features: &BTreeSet<String>,
 ) -> Result<()> {
     let facts_sent = count_facts(&batch)?;
     let degraded_cfg = lacks_target_arch(&active_cfgs);
+    let survived = survived_excess_features(&active_cfgs, excess_features);
     let header = build_header(build_context, active_cfgs);
 
     let stdout = std::io::stdout();
@@ -170,6 +179,11 @@ fn write_success_session(
         writer
             .send_diagnostic(degraded_cfg_diagnostic())
             .context("failed to write the extractor degraded-cfg diagnostic")?;
+    }
+    if !survived.is_empty() {
+        writer
+            .send_diagnostic(selection_guardrail_diagnostic(&survived))
+            .context("failed to write the extractor selection-guardrail diagnostic")?;
     }
     writer
         .finish(ExtractorSummary {
@@ -328,6 +342,45 @@ fn lacks_target_arch(active_cfgs: &[String]) -> bool {
     !active_cfgs
         .iter()
         .any(|cfg| cfg.starts_with("target_arch="))
+}
+
+/// Which of `excess_features` (see [`workspace::LoadedCrate::excess_features`]/
+/// [`workspace::LoadedWorkspace::excess_features_for`]) still show up in
+/// `active_cfgs` as a `feature="..."` atom, despite `--select`'s
+/// `cfg_overrides` having been set up specifically to disable them
+/// (`resolve::compute_overrides`'s module doc comment has the full
+/// mechanism). A non-empty result means that guardrail failed for this
+/// crate instance -- surfaced as a warning diagnostic rather than silently
+/// trusted, mirroring [`lacks_target_arch`]'s existing degraded-cfg
+/// guardrail.
+fn survived_excess_features(
+    active_cfgs: &[String],
+    excess_features: &BTreeSet<String>,
+) -> Vec<String> {
+    excess_features
+        .iter()
+        .filter(|feature| {
+            let atom = format!("feature=\"{feature}\"");
+            active_cfgs.contains(&atom)
+        })
+        .cloned()
+        .collect()
+}
+
+/// The package-selection guardrail diagnostic emitted whenever
+/// [`survived_excess_features`] finds a session's `active_cfgs` still
+/// carrying an atom `--select`'s `cfg_overrides` should have disabled.
+fn selection_guardrail_diagnostic(survived: &[String]) -> ExtractorDiagnostic {
+    ExtractorDiagnostic {
+        severity: DiagnosticSeverity::Warning,
+        message: format!(
+            "package selection guardrail: cfg_overrides did not remove excess feature \
+             atom(s) after defeating whole-workspace unification via --select; still present \
+             in active_cfgs: {survived:?} (see codekb-ra-worker::resolve::compute_overrides)"
+        ),
+        file: None,
+        line: None,
+    }
 }
 
 #[cfg(test)]

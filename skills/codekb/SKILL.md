@@ -78,14 +78,23 @@ name = "raspi5"
 features = ["raspi5"]
 no_default_features = true
 target = "targets/aarch64-kernel.json"   # triple or custom target-spec JSON
+packages = ["my-kernel"]                 # cargo -p selection; restricts which packages become contexts here (see caveat below)
 ```
 
 Each entry becomes its own set of build contexts; a non-empty list replaces
 the default. Shared symbols unify across configurations (stable keys), so
-`get_symbol` shows every configuration's view. Caveat: cargo feature
-unification can still blend features into shared dependency crates when other
-workspace members request them; the recorded per-context `active_cfgs`
-(extractor-run diagnostics) is the ground truth for what was actually applied.
+`get_symbol` shows every configuration's view. `packages` (empty by default)
+restricts discovery to the `cargo build -p`-style selected-package closure, so
+a workspace member outside that closure (e.g. an alternate-architecture
+sibling) never contributes contexts here. Caveat: cargo feature unification
+can still blend features into a *shared* dependency crate's own recorded
+features when other workspace members request them — `codekb-ra-worker`'s
+`--select` is meant to correct that inside rust-analyzer's crate graph too,
+but this is currently a known limitation against the pinned rust-analyzer
+release (see `codekb-ra-worker::resolve`'s module doc comment); the recorded
+per-context `active_cfgs` (extractor-run diagnostics) is the ground truth for
+what was actually applied, and a survived-unification case surfaces as a
+`Warning` diagnostic there rather than silently.
 
 ## Recipes
 

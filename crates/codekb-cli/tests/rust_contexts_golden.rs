@@ -162,12 +162,14 @@ fn two_rust_contexts_produce_distinguishable_feature_gated_facts() {
             features: vec![],
             no_default_features: false,
             target: None,
+            packages: vec![],
         },
         RustContextSpec {
             name: "alt".to_string(),
             features: vec!["alt".to_string()],
             no_default_features: false,
             target: None,
+            packages: vec![],
         },
     ];
     config.save(&repo.config_path()).expect("save config");

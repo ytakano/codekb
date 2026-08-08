@@ -101,6 +101,7 @@ fn extract_scratch_project(dir: &std::path::Path) -> RustExtraction {
         &[],
         false,
         None,
+        &[],
     )
     .expect("run_worker completes a protocol session")
 }

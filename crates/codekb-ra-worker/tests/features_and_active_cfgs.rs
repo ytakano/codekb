@@ -96,6 +96,7 @@ fn extract(dir: &std::path::Path, features: &[String]) -> RustExtraction {
         features,
         false,
         None,
+        &[],
     )
     .expect("run_worker completes a protocol session")
 }
@@ -207,6 +208,7 @@ fn extract_with_target_json(dir: &std::path::Path, features: &[String]) -> RustE
         features,
         false,
         Some(TARGET_JSON_NAME),
+        &[],
     )
     .expect("run_worker completes a protocol session")
 }

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::RustDiscoveryError;
-use crate::toolchain::ToolchainInfo;
+use crate::toolchain::{CommandRunner, ToolchainInfo};
 
 /// A byte that separates hashed identity fields from one another, so that
 /// `("ab", "c")` and `("a", "bc")` never produce the same digest.
@@ -83,6 +83,12 @@ pub struct RustContextSpec {
     /// Cargo target triple to build this context for. `None` means the host
     /// triple.
     pub target: Option<String>,
+    /// Cargo package selection for this context (`codekb_core::config::
+    /// RustContextSpec::packages`'s doc comment has the full semantics).
+    /// Empty means whole-workspace unification, unrestricted; non-empty
+    /// restricts [`discover_contexts`] to the selected-package closure
+    /// [`selection_closure`] computes via `cargo tree`.
+    pub packages: Vec<String>,
 }
 
 /// One Rust build context: one crate instance compiled with one
@@ -144,6 +150,13 @@ pub struct RustBuildContext {
     /// actually asked for a specific triple -- see this field's use in
     /// `codekb-cli` for why that distinction matters operationally.
     pub explicit_target: Option<String>,
+    /// The originating spec's `packages`, verbatim (empty for the implicit
+    /// default spec, or for an explicit spec that did not set one). Forwarded
+    /// by `codekb-cli` to `codekb-ra-worker`'s `--select` flag so the worker
+    /// can defeat the identical whole-workspace feature unification inside
+    /// rust-analyzer's own crate graph (see
+    /// `codekb_ra_worker::resolve::compute_overrides`).
+    pub spec_packages: Vec<String>,
 }
 
 impl RustBuildContext {
@@ -153,7 +166,7 @@ impl RustBuildContext {
     /// the originating context spec's name, sorted enabled features, the
     /// dependency-graph fingerprint, the `run_build_scripts` flag, the
     /// originating spec's sorted `features`, its `no_default_features`
-    /// flag, and its `target`.
+    /// flag, its `target`, and its sorted `packages`.
     ///
     /// Edition is deliberately excluded: it is not part of the identity
     /// fields the semantic model lists, since two editions of the same
@@ -169,6 +182,8 @@ impl RustBuildContext {
         sorted_features.sort();
         let mut sorted_spec_features = self.spec_features.clone();
         sorted_spec_features.sort();
+        let mut sorted_spec_packages = self.spec_packages.clone();
+        sorted_spec_packages.sort();
 
         let mut hasher = Sha256::new();
         hash_field(&mut hasher, &self.package_id);
@@ -203,6 +218,9 @@ impl RustBuildContext {
             },
         );
         hash_field(&mut hasher, self.explicit_target.as_deref().unwrap_or(""));
+        for package in &sorted_spec_packages {
+            hash_field(&mut hasher, package);
+        }
 
         to_hex(&hasher.finalize())
     }
@@ -308,17 +326,31 @@ const IMPLICIT_DEFAULT_CONTEXT_NAME: &str = "default";
 /// graph. This may update the workspace's `Cargo.lock` if it does not
 /// already satisfy the manifests, exactly as a plain `cargo build` would.
 ///
+/// When a spec's `packages` is non-empty, `runner` is used to run `cargo
+/// tree` once for that spec (see [`selection_closure`]) to compute the
+/// selected-package closure cargo's resolver-v2 would build for `cargo
+/// build -p <packages...>`: this context's discovered targets are then
+/// restricted to that closure's `lib`/`proc-macro` targets plus the `bin`
+/// targets of the packages named in `packages` directly, in place of the
+/// ordinary root-package/virtual-workspace bin rule. `runner` is never
+/// invoked for a spec whose `packages` is empty (including the implicit
+/// default spec used when `specs` itself is empty), so a caller that never
+/// configures package selection pays no extra `cargo tree` cost.
+///
 /// # Errors
 ///
 /// Returns [`RustDiscoveryError::CargoMetadata`] if `cargo metadata` fails
-/// to run or its output cannot be parsed, and
-/// [`RustDiscoveryError::MalformedOutput`] if a workspace member `cargo
-/// metadata` names is missing from its own package list.
+/// to run or its output cannot be parsed, [`RustDiscoveryError::MalformedOutput`]
+/// if a workspace member `cargo metadata` names is missing from its own
+/// package list, and, when a spec's `packages` is non-empty,
+/// [`RustDiscoveryError::Io`] or [`RustDiscoveryError::CommandFailed`] if
+/// that spec's `cargo tree` invocation cannot be run or fails.
 pub fn discover_contexts(
     workspace_root: &Path,
     toolchain: &ToolchainInfo,
     run_build_scripts: bool,
     specs: &[RustContextSpec],
+    runner: &dyn CommandRunner,
 ) -> Result<Vec<RustBuildContext>, RustDiscoveryError> {
     let metadata = MetadataCommand::new()
         .current_dir(workspace_root)
@@ -334,6 +366,7 @@ pub fn discover_contexts(
         features: Vec::new(),
         no_default_features: false,
         target: None,
+        packages: Vec::new(),
     };
     let effective_specs: &[RustContextSpec] = if specs.is_empty() {
         std::slice::from_ref(&implicit_default)
@@ -352,6 +385,11 @@ pub fn discover_contexts(
             .target
             .clone()
             .unwrap_or_else(|| toolchain.host_triple.clone());
+        let closure = if spec.packages.is_empty() {
+            None
+        } else {
+            Some(selection_closure(runner, workspace_root, spec)?)
+        };
 
         for member_id in &metadata.workspace_members {
             let package = metadata
@@ -364,6 +402,7 @@ pub fn discover_contexts(
                         "workspace member {member_id} is missing from the package list"
                     ),
                 })?;
+            let package_name = package.name.to_string();
 
             let enabled_features = if is_implicit_default {
                 resolve_default_features(&package.features)
@@ -376,23 +415,43 @@ pub fn discover_contexts(
                 let Some(kind) = TargetKind::from_cargo_kinds(&target.kind) else {
                     continue;
                 };
-                // Bin targets: in a workspace with a root package, only its
-                // bins are default contexts (docs/semantic-model.md section
-                // 2.3). In a VIRTUAL workspace there is no root package at
-                // all, and skipping every bin would leave bin-only members
-                // entirely unindexed (found by dogfooding: codekb-cli itself
-                // was invisible), so every member's bins are included
-                // instead.
-                if kind == TargetKind::Bin
-                    && root_package_id.is_some()
-                    && Some(&package.id) != root_package_id.as_ref()
-                {
-                    continue;
+                if kind == TargetKind::Bin {
+                    // Bin targets: with an active package selection, only
+                    // the packages named directly in `packages` contribute
+                    // bin targets -- a package pulled in merely as a
+                    // dependency of the selection is not itself something
+                    // the caller asked to build a binary for. Without a
+                    // selection, the ordinary rule applies: in a workspace
+                    // with a root package, only its bins are default
+                    // contexts (docs/semantic-model.md section 2.3); in a
+                    // VIRTUAL workspace there is no root package at all, and
+                    // skipping every bin would leave bin-only members
+                    // entirely unindexed (found by dogfooding: codekb-cli
+                    // itself was invisible), so every member's bins are
+                    // included instead.
+                    let bin_allowed = if closure.is_some() {
+                        spec.packages.contains(&package_name)
+                    } else {
+                        root_package_id.is_none() || Some(&package.id) == root_package_id.as_ref()
+                    };
+                    if !bin_allowed {
+                        continue;
+                    }
+                } else if let Some(closure) = &closure {
+                    // Lib/proc-macro targets: with an active package
+                    // selection, restricted to the closure `cargo tree`
+                    // reported reachable from `packages` -- a workspace
+                    // member outside that closure (e.g. an
+                    // alternate-architecture sibling of the selected
+                    // package) is not part of this context at all.
+                    if !closure.contains(&package_name) {
+                        continue;
+                    }
                 }
 
                 contexts.push(RustBuildContext {
                     package_id: package.id.repr.clone(),
-                    package_name: package.name.to_string(),
+                    package_name: package_name.clone(),
                     package_version: package.version.to_string(),
                     target_name: target.name.clone(),
                     target_kind: kind,
@@ -407,12 +466,152 @@ pub fn discover_contexts(
                     spec_features: spec.features.clone(),
                     spec_no_default_features: spec.no_default_features,
                     explicit_target: spec.target.clone(),
+                    spec_packages: spec.packages.clone(),
                 });
             }
         }
     }
 
     Ok(contexts)
+}
+
+/// Computes `spec`'s selected-package closure by running `cargo tree
+/// --manifest-path <workspace_root>/Cargo.toml -p <packages...> [--features
+/// ...] [--no-default-features] [--target ...] -e features --prefix none -f
+/// '{p}|{f}'` through `runner`: the set of package names resolver-v2 builds
+/// when `packages` is selected as `cargo build -p` would (`plan/codekb.md`
+/// Remaining-work #11's verified precondition) -- excluding, in particular,
+/// any workspace member that is reachable only through a *different*
+/// package's mutually exclusive feature/target requirements.
+///
+/// Only called when `spec.packages` is non-empty (see [`discover_contexts`]).
+///
+/// A `spec.target` ending in `.json` names a custom target-spec file rather
+/// than a builtin triple (mirroring `codekb-ra-worker::workspace::load`'s
+/// identical convention): it is resolved against `workspace_root` before
+/// being passed to `--target`, and `CARGO_UNSTABLE_JSON_TARGET_SPEC=true` is
+/// set for the subprocess, matching that worker's own handling of the same
+/// cargo/rustc limitation.
+///
+/// # Errors
+///
+/// Returns [`RustDiscoveryError::Io`] if `cargo` cannot be spawned, and
+/// [`RustDiscoveryError::CommandFailed`] if it exits with a non-zero status.
+fn selection_closure(
+    runner: &dyn CommandRunner,
+    workspace_root: &Path,
+    spec: &RustContextSpec,
+) -> Result<BTreeSet<String>, RustDiscoveryError> {
+    let manifest_path = workspace_root.join("Cargo.toml");
+    let manifest_path = manifest_path.to_string_lossy().into_owned();
+
+    let mut args: Vec<String> = vec![
+        "tree".to_owned(),
+        "--manifest-path".to_owned(),
+        manifest_path,
+    ];
+    for package in &spec.packages {
+        args.push("-p".to_owned());
+        args.push(package.clone());
+    }
+    if !spec.features.is_empty() {
+        args.push("--features".to_owned());
+        args.push(spec.features.join(","));
+    }
+    if spec.no_default_features {
+        args.push("--no-default-features".to_owned());
+    }
+    let mut envs: Vec<(String, String)> = Vec::new();
+    if let Some(target) = &spec.target {
+        args.push("--target".to_owned());
+        args.push(resolve_target_arg(workspace_root, target));
+        if is_custom_target_spec(target) {
+            envs.push((
+                "CARGO_UNSTABLE_JSON_TARGET_SPEC".to_owned(),
+                "true".to_owned(),
+            ));
+        }
+    }
+    args.extend(
+        ["-e", "features", "--prefix", "none", "-f", "{p}|{f}"]
+            .iter()
+            .map(|arg| (*arg).to_owned()),
+    );
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let env_refs: Vec<(&str, &str)> = envs
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+
+    let output = runner
+        .run_with_env("cargo", &arg_refs, &env_refs)
+        .map_err(|source| RustDiscoveryError::Io {
+            path: PathBuf::from("cargo"),
+            source,
+        })?;
+    if !output.status.success() {
+        return Err(RustDiscoveryError::CommandFailed {
+            program: "cargo tree".to_owned(),
+            status: output.status.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+
+    Ok(parse_cargo_tree_package_names(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Parses `cargo tree -e features --prefix none -f '{p}|{f}'`'s output into
+/// the set of package names it reported.
+///
+/// `-e features` interleaves synthetic `PKG feature "NAME"` edge-annotation
+/// lines (no `|`, since the custom `-f` format is not applied to them)
+/// between the actual `{p}|{f}` package lines this function reads; only the
+/// latter are parsed. `{p}` renders as `name version (path)`; a node already
+/// printed elsewhere in the tree gets a trailing ` (*)` de-duplication
+/// marker appended after the whole `{p}|{f}` formatted line (not inside
+/// `{p}` itself), which never reaches this function since it only looks at
+/// the first whitespace-delimited token of the text before `|`.
+fn parse_cargo_tree_package_names(output: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in output.lines() {
+        let Some((package_field, _features_field)) = line.split_once('|') else {
+            continue;
+        };
+        if let Some(name) = package_field.split_whitespace().next() {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
+/// Whether `target` names a custom target-spec JSON file (as opposed to a
+/// builtin triple like `aarch64-unknown-none`), by the same convention
+/// Cargo itself uses for `--target`/`build.target`: it ends in `.json`.
+///
+/// Duplicated from `codekb-ra-worker::workspace`'s identical helper: the two
+/// crates sit in different layers (build discovery vs. extraction) with no
+/// shared dependency between them, and the check is a one-line string
+/// comparison, so a shared dependency would cost more than the duplication.
+fn is_custom_target_spec(target: &str) -> bool {
+    Path::new(target)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+}
+
+/// Resolves `spec.target` for [`selection_closure`]'s `--target` argument: a
+/// plain triple is forwarded unchanged; a custom target-spec path is joined
+/// against `workspace_root` (absolute inputs are returned unchanged by
+/// [`Path::join`]), so a relative path is always resolved against the
+/// workspace rather than this process's current directory.
+fn resolve_target_arg(workspace_root: &Path, target: &str) -> String {
+    if is_custom_target_spec(target) {
+        workspace_root.join(target).to_string_lossy().into_owned()
+    } else {
+        target.to_owned()
+    }
 }
 
 /// Computes the dependency-graph fingerprint for `package_id`
@@ -480,16 +679,19 @@ fn reachable_package_ids(metadata: &Metadata, package_id: &PackageId) -> BTreeSe
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
+    clippy::panic,
     reason = "test code"
 )]
 mod tests {
     use std::collections::BTreeMap;
+    use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
+    use std::process::{ExitStatus, Output};
 
     use super::{
         RustBuildContext, RustContextSpec, TargetKind, discover_contexts, resolve_default_features,
     };
-    use crate::toolchain::ToolchainInfo;
+    use crate::toolchain::{CommandRunner, SystemRunner, ToolchainInfo};
 
     fn features(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
         pairs
@@ -565,6 +767,7 @@ mod tests {
             spec_features: vec![],
             spec_no_default_features: false,
             explicit_target: None,
+            spec_packages: vec![],
         }
     }
 
@@ -590,6 +793,14 @@ mod tests {
         let base = sample_context();
         let mut changed = sample_context();
         changed.run_build_scripts = true;
+        assert_ne!(base.identity_hash(), changed.identity_hash());
+    }
+
+    #[test]
+    fn identity_hash_changes_when_spec_packages_change() {
+        let base = sample_context();
+        let mut changed = sample_context();
+        changed.spec_packages = vec!["awkernel".to_string()];
         assert_ne!(base.identity_hash(), changed.identity_hash());
     }
 
@@ -620,7 +831,8 @@ mod tests {
     fn discover_contexts_procedural_macros_fixture() {
         let workspace_root = fixture_path("procedural_macros");
         let toolchain = manual_toolchain();
-        let contexts = discover_contexts(&workspace_root, &toolchain, false, &[]).unwrap();
+        let contexts =
+            discover_contexts(&workspace_root, &toolchain, false, &[], &SystemRunner).unwrap();
 
         assert_eq!(contexts.len(), 2, "contexts: {contexts:#?}");
 
@@ -662,7 +874,8 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("tool/src/main.rs"), "fn main() {}\n").unwrap();
 
-        let contexts = discover_contexts(&root, &manual_toolchain(), false, &[]).unwrap();
+        let contexts =
+            discover_contexts(&root, &manual_toolchain(), false, &[], &SystemRunner).unwrap();
         assert_eq!(contexts.len(), 1, "contexts: {contexts:#?}");
         let first = contexts.first().unwrap();
         assert_eq!(first.package_name, "tool");
@@ -673,7 +886,8 @@ mod tests {
     fn discover_contexts_trait_objects_fixture() {
         let workspace_root = fixture_path("trait_objects");
         let toolchain = manual_toolchain();
-        let contexts = discover_contexts(&workspace_root, &toolchain, false, &[]).unwrap();
+        let contexts =
+            discover_contexts(&workspace_root, &toolchain, false, &[], &SystemRunner).unwrap();
 
         assert_eq!(contexts.len(), 2, "contexts: {contexts:#?}");
         assert!(
@@ -706,17 +920,21 @@ mod tests {
                 features: vec![],
                 no_default_features: false,
                 target: None,
+                packages: vec![],
             },
             RustContextSpec {
                 name: "spec-b".to_string(),
                 features: vec!["some-feature".to_string()],
                 no_default_features: false,
                 target: None,
+                packages: vec![],
             },
         ];
 
-        let with_no_specs = discover_contexts(&workspace_root, &toolchain, false, &[]).unwrap();
-        let with_specs = discover_contexts(&workspace_root, &toolchain, false, &specs).unwrap();
+        let with_no_specs =
+            discover_contexts(&workspace_root, &toolchain, false, &[], &SystemRunner).unwrap();
+        let with_specs =
+            discover_contexts(&workspace_root, &toolchain, false, &specs, &SystemRunner).unwrap();
 
         assert_eq!(
             with_specs.len(),
@@ -746,6 +964,134 @@ mod tests {
                 a.identity_hash(),
                 b.identity_hash(),
                 "same target under two different specs must hash differently: {a:#?} vs {b:#?}"
+            );
+        }
+    }
+
+    /// A [`CommandRunner`] whose `run`/`run_with_env` return a canned
+    /// `cargo tree` stdout regardless of the program or arguments given, so
+    /// [`selection_closure`] tests never depend on real `cargo` output.
+    ///
+    /// [`selection_closure`]: super::selection_closure
+    struct FakeTreeRunner {
+        stdout: &'static str,
+    }
+
+    impl CommandRunner for FakeTreeRunner {
+        fn run(&self, _program: &str, _args: &[&str]) -> Result<Output, std::io::Error> {
+            Ok(canned_output(self.stdout))
+        }
+
+        fn run_with_env(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _envs: &[(&str, &str)],
+        ) -> Result<Output, std::io::Error> {
+            Ok(canned_output(self.stdout))
+        }
+    }
+
+    /// A [`CommandRunner`] that panics if invoked at all, proving
+    /// `discover_contexts` never runs `cargo tree` for a spec whose
+    /// `packages` is empty (`selection_closure` is documented to only run
+    /// when `packages` is non-empty).
+    struct PanicRunner;
+
+    impl CommandRunner for PanicRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<Output, std::io::Error> {
+            panic!(
+                "must not run `{program} {args:?}`: no [[rust.contexts]] spec here selects \
+                 packages"
+            );
+        }
+    }
+
+    fn canned_output(stdout: &str) -> Output {
+        Output {
+            status: ExitStatus::from_raw(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn discover_contexts_without_packages_never_invokes_the_runner() {
+        let workspace_root = fixture_path("procedural_macros");
+        let toolchain = manual_toolchain();
+        let contexts =
+            discover_contexts(&workspace_root, &toolchain, false, &[], &PanicRunner).unwrap();
+        assert_eq!(contexts.len(), 2, "contexts: {contexts:#?}");
+    }
+
+    #[test]
+    fn discover_contexts_with_packages_restricts_to_the_selection_closure() {
+        // `fixture_procedural_macros` depends on `fixture_derive`, never the
+        // other way around, so selecting `fixture_derive` alone must exclude
+        // `fixture_procedural_macros` (and its `Lib` target) from this
+        // context entirely -- exactly the awkernel-shaped bug this feature
+        // exists to fix, restated at fixture scale.
+        let workspace_root = fixture_path("procedural_macros");
+        let toolchain = manual_toolchain();
+        let spec = RustContextSpec {
+            name: "derive-only".to_string(),
+            features: vec![],
+            no_default_features: false,
+            target: None,
+            packages: vec!["fixture_derive".to_string()],
+        };
+        let runner = FakeTreeRunner {
+            stdout: "fixture_derive v0.1.0 (path)|\n",
+        };
+
+        let contexts =
+            discover_contexts(&workspace_root, &toolchain, false, &[spec], &runner).unwrap();
+
+        assert_eq!(contexts.len(), 1, "contexts: {contexts:#?}");
+        assert_eq!(contexts[0].package_name, "fixture_derive");
+        assert_eq!(contexts[0].target_kind, TargetKind::ProcMacro);
+    }
+
+    #[test]
+    fn discover_contexts_packages_participate_in_identity_hash() {
+        // A closure that (unlike the test above) covers every member
+        // restricts nothing, so the same (package, target) pairs are
+        // discovered either way -- isolating `packages` itself as the only
+        // difference between the two runs' identity hashes.
+        let workspace_root = fixture_path("procedural_macros");
+        let toolchain = manual_toolchain();
+        let spec = RustContextSpec {
+            name: "select-all".to_string(),
+            features: vec![],
+            no_default_features: false,
+            target: None,
+            packages: vec![
+                "fixture_procedural_macros".to_string(),
+                "fixture_derive".to_string(),
+            ],
+        };
+        let runner = FakeTreeRunner {
+            stdout: "fixture_procedural_macros v0.1.0 (path)|\nfixture_derive v0.1.0 (path)|\n",
+        };
+
+        let without_packages =
+            discover_contexts(&workspace_root, &toolchain, false, &[], &PanicRunner).unwrap();
+        let with_packages =
+            discover_contexts(&workspace_root, &toolchain, false, &[spec], &runner).unwrap();
+
+        assert_eq!(without_packages.len(), with_packages.len());
+        for plain in &without_packages {
+            let selected = with_packages
+                .iter()
+                .find(|context| {
+                    context.package_name == plain.package_name
+                        && context.target_kind == plain.target_kind
+                })
+                .expect("matching context under the package-selecting spec");
+            assert_ne!(
+                plain.identity_hash(),
+                selected.identity_hash(),
+                "packages must participate in identity_hash: {plain:#?} vs {selected:#?}"
             );
         }
     }

@@ -160,6 +160,7 @@ fn extract(dir: &std::path::Path, build_context: u32, package: &str) -> RustExtr
         &[],
         false,
         None,
+        &[],
     )
     .expect("run_worker completes a protocol session")
 }

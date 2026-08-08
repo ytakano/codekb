@@ -938,6 +938,7 @@ struct RustBatchGroupKey {
     spec_no_default_features: bool,
     explicit_target: Option<String>,
     run_build_scripts: bool,
+    spec_packages: Vec<String>,
 }
 
 impl RustBatchGroupKey {
@@ -948,6 +949,7 @@ impl RustBatchGroupKey {
             spec_no_default_features: context.spec_no_default_features,
             explicit_target: context.explicit_target.clone(),
             run_build_scripts: context.run_build_scripts,
+            spec_packages: context.spec_packages.clone(),
         }
     }
 }
@@ -1012,6 +1014,7 @@ fn extract_rust(
             features: spec.features.clone(),
             no_default_features: spec.no_default_features,
             target: spec.target.clone(),
+            packages: spec.packages.clone(),
         })
         .collect();
     let contexts = codekb_build_rust::discover_contexts(
@@ -1019,6 +1022,7 @@ fn extract_rust(
         &toolchain,
         config.rust.run_build_scripts,
         &specs,
+        &SystemRunner,
     )?;
 
     if ra_worker.is_none() {
@@ -1138,6 +1142,7 @@ fn run_rust_batch_groups(
             key.spec_no_default_features,
             key.explicit_target.as_deref(),
             key.run_build_scripts,
+            &key.spec_packages,
         )?;
         for (extraction, entry) in extractions.into_iter().zip(pending.iter()) {
             ingest_rust_extraction(repo, entry.build_context, extraction, sink)?;

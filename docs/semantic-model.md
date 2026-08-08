@@ -90,6 +90,35 @@ For Rust, `[[rust.contexts]]` in `config.toml` is that opt-in mechanism: each en
 names one feature/target configuration to index, and a non-empty list replaces
 (does not add to) the implicit default.
 
+A `[[rust.contexts]]` entry's `packages` field additionally selects which Cargo
+packages that context builds, like `cargo build -p`. Cargo resolves an entire
+workspace as one feature-unification unit unless a build is scoped to a package
+selection, so two workspace members with mutually exclusive feature requirements
+(e.g. two architecture-specific members of an embedded-kernel workspace) end up
+built with the *union* of both members' features on a dependency they share —
+`packages` defeats that on the discovery side by restricting which packages/
+targets become contexts to the selected packages' closure
+(`codekb_build_rust::context::discover_contexts`) — this restriction is fully
+effective. Empty (the default) means whole-workspace unification is this
+context's truth, unchanged from a repository with no `packages` configured at
+all.
+
+`codekb-ra-worker`'s `--select` flag *attempts* the same correction one layer
+deeper, inside rust-analyzer's own crate graph, for a shared dependency that a
+non-selected workspace member also reaches (the awkernel case: a package
+outside the selection still contributes its feature requirements to a
+dependency the selection *does* reach). **This currently does not work**
+against the pinned `ra_ap_project_model` 0.0.345: the `cfg_overrides` diff
+computed to disable the excess `feature="..."` atom is applied before that
+atom is (re-)inserted from cargo's own unified resolution, so it never
+survives crate-graph construction — see `codekb-ra-worker::resolve`'s module
+doc comment ("Known limitation") for the exact call sites, and
+`codekb-ra-worker/tests/selection_overrides.rs` for the hermetic regression
+test that pins this actual (not intended) behavior. The worker degrades
+safely rather than silently: a survived atom surfaces as a `Warning`
+diagnostic on the affected extractor run rather than a silently wrong fact
+set.
+
 ## 3. Resolution, completeness, and modality
 
 ### 3.1 Resolution

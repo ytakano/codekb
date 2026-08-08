@@ -134,7 +134,7 @@ fn batch_of_two_crates_matches_two_separate_single_runs() {
             target: RustTarget::Lib,
         },
     ];
-    let batched = run_worker_batch(&config, &dir, &entries, &[], false, None, false)
+    let batched = run_worker_batch(&config, &dir, &entries, &[], false, None, false, &[])
         .expect("run_worker_batch completes both sessions through one process");
     assert_eq!(batched.len(), 2, "one session per batch entry");
 
@@ -160,6 +160,7 @@ fn batch_of_two_crates_matches_two_separate_single_runs() {
         &[],
         false,
         None,
+        &[],
     )
     .expect("run_worker completes for the dep crate on its own");
     let single_root = run_worker(
@@ -171,6 +172,7 @@ fn batch_of_two_crates_matches_two_separate_single_runs() {
         &[],
         false,
         None,
+        &[],
     )
     .expect("run_worker completes for the root crate on its own");
 
@@ -203,7 +205,7 @@ fn a_bad_entry_fails_its_own_session_without_sinking_the_batch() {
             target: RustTarget::Lib,
         },
     ];
-    let extractions = run_worker_batch(&config, &dir, &entries, &[], false, None, false)
+    let extractions = run_worker_batch(&config, &dir, &entries, &[], false, None, false, &[])
         .expect("run_worker_batch completes both sessions even though the first entry fails");
     assert_eq!(extractions.len(), 2);
 

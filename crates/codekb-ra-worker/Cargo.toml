@@ -23,6 +23,16 @@ ra_ap_load-cargo = "=0.0.345"
 ra_ap_paths = "=0.0.345"
 ra_ap_project_model = "=0.0.345"
 ra_ap_vfs = "=0.0.345"
+# `ra_ap_hir` re-exports `CfgAtom`/`CfgOptions` but not `CfgDiff` (the type
+# `ra_ap_project_model::CargoConfig::cfg_overrides` needs to disable a
+# specific `feature="..."` atom per crate); `ra_ap_cfg` is the small crate
+# both come from, pinned to the same release train as every other `ra_ap_*`
+# dependency here.
+ra_ap_cfg = "=0.0.345"
+# `ra_ap_cfg::CfgAtom` is keyed by `Symbol`, rust-analyzer's interned-string
+# type; `ra_ap_intern` (published name for the internal `intern` crate) is
+# where it lives, again pinned to the same release train.
+ra_ap_intern = "=0.0.345"
 # `ra_ap_hir` deliberately does not re-export `ra_ap_syntax` (see its lib.rs
 # comment: "Be careful with these re-exports ... hir is the boundary between
 # the compiler and the ide"), but the body-walking pass in `body.rs` needs
@@ -40,8 +50,15 @@ ra_ap_syntax = "=0.0.345"
 # internal module layout.
 text-size = "1.1.1"
 anyhow = "1.0.104"
+# Same version codekb-build-rust pins, for `resolve.rs`'s "unified per-
+# package feature resolution" `cargo metadata` call (plan/codekb.md
+# Remaining-work #11).
+cargo_metadata = "0.23"
 clap = { version = "4.6.6", features = ["derive"] }
 codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
+# `ra_ap_project_model::CfgOverrides::selective`'s map type; pinned to the
+# same version that crate itself depends on.
+rustc-hash = "2.1.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"

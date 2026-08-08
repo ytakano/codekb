@@ -27,6 +27,7 @@
 //! crate-instance entry point used by non-batch invocations) is
 //! implemented in terms of both.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -41,6 +42,7 @@ use ra_ap_project_model::{
 use ra_ap_vfs::Vfs;
 
 use crate::cli::TargetSelector;
+use crate::resolve;
 
 /// A loaded rust-analyzer database together with the specific crate
 /// instance a worker invocation targets.
@@ -51,6 +53,12 @@ pub struct LoadedCrate {
     /// The absolute, canonicalized workspace root -- used to compute
     /// repository-relative paths for the files table.
     pub workspace_root: AbsPathBuf,
+    /// The `feature="..."` atoms `--select`'s `cfg_overrides` were supposed
+    /// to disable for this crate's package (empty when `--select` was not
+    /// given, or this package had no excess features) -- `main.rs`'s
+    /// post-load guardrail checks these never survived into `active_cfgs`.
+    /// See [`resolve::SelectionOverrides::expected_absent`].
+    pub excess_features: BTreeSet<String>,
 }
 
 /// One local Cargo package/target's main source file, snapshotted from a
@@ -81,6 +89,23 @@ pub struct LoadedWorkspace {
     /// Every local Cargo package/target's main source file, snapshotted
     /// once when the workspace was loaded.
     targets: Vec<CargoTargetEntry>,
+    /// Per package name, the `feature="..."` atoms `--select`'s
+    /// `cfg_overrides` were supposed to disable for it (empty map when
+    /// `--select` was not given). See
+    /// [`resolve::SelectionOverrides::expected_absent`].
+    expected_absent_features: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl LoadedWorkspace {
+    /// The `feature="..."` atoms expected to have been disabled for
+    /// `package` (empty when `--select` was not given, or `package` had no
+    /// excess features) -- see [`LoadedCrate::excess_features`].
+    pub fn excess_features_for(&self, package: &str) -> BTreeSet<String> {
+        self.expected_absent_features
+            .get(package)
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 /// Loads `workspace_root` as a Cargo project, without yet selecting which
@@ -128,18 +153,37 @@ pub struct LoadedWorkspace {
 /// comment in this function's body for why, and for the failure this
 /// fixes).
 ///
+/// `selections` names a Cargo package selection to defeat whole-workspace
+/// feature unification for (plan/codekb.md Remaining-work #11): when
+/// non-empty, [`resolve::compute_overrides`] computes the `cfg_overrides`
+/// that make the selected packages' crates resolve their features as `cargo
+/// build -p <selections...>` would, rather than picking up features only a
+/// *different*, unselected workspace member needed. Empty leaves cargo's
+/// ordinary whole-workspace unification in effect, unchanged from a caller
+/// that never uses this mechanism.
+///
 /// # Errors
 ///
 /// Returns an error if `workspace_root` is not a valid absolute UTF-8
-/// path, or if the workspace or its build scripts fail to load.
+/// path, if `selections` is non-empty and computing its overrides fails, or
+/// if the workspace or its build scripts fail to load.
 pub fn load_workspace(
     workspace_root: &Path,
     run_build_scripts: bool,
     features: &[String],
     no_default_features: bool,
     target_triple: Option<&str>,
+    selections: &[String],
 ) -> Result<LoadedWorkspace> {
     let workspace_root = absolutize(workspace_root)?;
+
+    let overrides = resolve::compute_overrides(
+        workspace_root.as_ref(),
+        selections,
+        features,
+        no_default_features,
+        target_triple,
+    )?;
 
     let mut cargo_config = CargoConfig {
         sysroot: Some(RustLibSource::Discover),
@@ -148,6 +192,7 @@ pub fn load_workspace(
             no_default_features,
         },
         target: target_triple.map(|triple| resolve_target_triple(&workspace_root, triple)),
+        cfg_overrides: overrides.cfg_overrides,
         ..CargoConfig::default()
     };
     if target_triple.is_some_and(is_custom_target_spec) {
@@ -223,6 +268,7 @@ pub fn load_workspace(
         vfs,
         workspace_root,
         targets,
+        expected_absent_features: overrides.expected_absent,
     })
 }
 
@@ -256,10 +302,16 @@ pub fn find_crate_instance(
 /// # Errors
 ///
 /// Returns an error if `workspace_root` is not a valid absolute UTF-8
-/// path, if no Cargo project can be discovered there, if the workspace or
-/// its build scripts fail to load, if `package`/`target` does not name an
-/// existing Cargo target, or if no local crate instance's root file
-/// matches that target's main source file.
+/// path, if `selections` is non-empty and computing its overrides fails, if
+/// no Cargo project can be discovered there, if the workspace or its build
+/// scripts fail to load, if `package`/`target` does not name an existing
+/// Cargo target, or if no local crate instance's root file matches that
+/// target's main source file.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads per-context feature/target-triple/selection configuration through the \
+              one call that loads a single crate instance; mirrors codekb-extract-rust::run_worker"
+)]
 pub fn load(
     workspace_root: &Path,
     package: &str,
@@ -268,6 +320,7 @@ pub fn load(
     features: &[String],
     no_default_features: bool,
     target_triple: Option<&str>,
+    selections: &[String],
 ) -> Result<LoadedCrate> {
     let loaded = load_workspace(
         workspace_root,
@@ -275,13 +328,16 @@ pub fn load(
         features,
         no_default_features,
         target_triple,
+        selections,
     )?;
     let krate = find_crate_instance(&loaded, package, target)?;
+    let excess_features = loaded.excess_features_for(package);
     Ok(LoadedCrate {
         db: loaded.db,
         vfs: loaded.vfs,
         krate,
         workspace_root: loaded.workspace_root,
+        excess_features,
     })
 }
 

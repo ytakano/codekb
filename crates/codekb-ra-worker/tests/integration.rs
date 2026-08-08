@@ -57,6 +57,7 @@ fn extract(
         &[],
         false,
         None,
+        &[],
     )
     .expect("run_worker completes a protocol session")
 }
