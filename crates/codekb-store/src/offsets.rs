@@ -31,19 +31,18 @@
 //! [`FactOffsets::shift`]'s bookkeeping, so the pure id-rewrite is directly
 //! unit-testable without needing a live [`Store`].
 //!
-//! # Why this assumes dense, batch-summable ids
+//! # Offsets advance past the highest id, never by row count
 //!
-//! Advancing an offset by *how many* new ids of a family a batch introduces
-//! (rather than by the largest id it contains) relies on both extractors'
-//! actual allocation pattern: each family's counter starts at zero and
-//! every allocated id is immediately pushed into that family's batch vector
-//! (`codekb-clang-driver`'s emitter and `codekb-ra-worker`'s `Emitter` both
-//! follow this "allocate one id, emit exactly one fact" discipline), so the
-//! count of items of a family summed across every batch of one session
-//! equals that family's highest allocated id, plus one. If a future
-//! extractor ever allocated an id without emitting a corresponding fact
-//! (a gap), this scheme would still avoid collisions -- it only overshoots
-//! (leaving unused ids in the merged space), never undershoots.
+//! [`FactOffsets::shift`] advances each family's offset to one past the
+//! LARGEST id the just-shifted batch uses. Advancing by row count is only
+//! equivalent for dense, 0-based batches (what a fresh extractor session
+//! emits); the incremental-update reuse path re-ingests shard batches
+//! reconstructed from a previous snapshot, whose ids are sparse and far
+//! from 0-based, and count-based advancement let a later batch's shifted
+//! range overlap an earlier one's (found by dogfooding on 2026-08-09 as a
+//! duplicate-fact ingestion failure during incremental self-update).
+//! Max-based advancement is monotone and correct for both shapes; sparse
+//! batches merely leave unused ids in the merged space.
 
 use codekb_schema::{
     CallSiteFact, CallSiteId, CallTargetFact, Evidence, EvidenceId, FactBatch, FileId,
@@ -81,11 +80,30 @@ impl FactOffsets {
     /// an offset, would not fit its storage width.
     pub fn shift(&mut self, batch: &mut FactBatch) -> Result<(), StoreError> {
         offset_batch(batch, self)?;
-        self.files = add_u32(self.files, count_u32(batch.files.len())?)?;
-        self.types = add_u32(self.types, count_u32(batch.types.len())?)?;
-        self.symbols = add_u32(self.symbols, count_u32(batch.symbols.len())?)?;
-        self.call_sites = add_u32(self.call_sites, count_u32(batch.call_sites.len())?)?;
-        self.evidence = add_u64(self.evidence, count_u64(batch.evidence.len())?)?;
+        // Advance each family's offset PAST the highest id the shifted batch
+        // actually uses — never by the batch's row count. A freshly extracted
+        // session is dense and 0-based, where count and max+1 coincide, but a
+        // REUSED shard batch (commands::update::incremental) carries sparse,
+        // non-0-based ids from the previous snapshot; advancing by count
+        // there left later batches overlapping this one's id range and
+        // failing ingestion with duplicate-fact conflicts (dogfooding
+        // regression, 2026-08-09: incremental self-update of this repository
+        // collided on fact_types).
+        if let Some(max) = batch.files.iter().map(|file| file.id.0).max() {
+            self.files = add_u32(max, 1)?;
+        }
+        if let Some(max) = batch.types.iter().map(|ty| ty.id.0).max() {
+            self.types = add_u32(max, 1)?;
+        }
+        if let Some(max) = batch.symbols.iter().map(|symbol| symbol.id.0).max() {
+            self.symbols = add_u32(max, 1)?;
+        }
+        if let Some(max) = batch.call_sites.iter().map(|site| site.id.0).max() {
+            self.call_sites = add_u32(max, 1)?;
+        }
+        if let Some(max) = batch.evidence.iter().map(|evidence| evidence.id.0).max() {
+            self.evidence = add_u64(max, 1)?;
+        }
         Ok(())
     }
 }
@@ -220,14 +238,6 @@ fn add_u32(base: u32, offset: u32) -> Result<u32, StoreError> {
 
 fn add_u64(base: u64, offset: u64) -> Result<u64, StoreError> {
     base.checked_add(offset).ok_or(StoreError::IdOverflow)
-}
-
-fn count_u32(count: usize) -> Result<u32, StoreError> {
-    u32::try_from(count).map_err(|_| StoreError::IdOverflow)
-}
-
-fn count_u64(count: usize) -> Result<u64, StoreError> {
-    u64::try_from(count).map_err(|_| StoreError::IdOverflow)
 }
 
 #[cfg(test)]
@@ -378,6 +388,58 @@ mod tests {
         assert_eq!(evidence.expansion_span.unwrap().file, FileId(10));
         // Build context ids are store-assigned, never rewritten.
         assert_eq!(evidence.build_context, BuildContextId(0));
+    }
+
+    #[test]
+    fn sparse_non_zero_based_batches_do_not_collide() {
+        // Regression (dogfooding 2026-08-09): reused shard batches carry
+        // previous-snapshot ids. With count-based offset advancement, batch
+        // A {10, 11} advanced the offset to 2, and batch B {9} shifted to
+        // 11 — colliding with A. Max-based advancement keeps them disjoint.
+        let mut offsets = FactOffsets::default();
+
+        let mut batch_a = FactBatch {
+            files: vec![
+                FileFact {
+                    id: FileId(10),
+                    relative_path: "a0".to_owned(),
+                },
+                FileFact {
+                    id: FileId(11),
+                    relative_path: "a1".to_owned(),
+                },
+            ],
+            types: Vec::new(),
+            symbols: Vec::new(),
+            relations: Vec::new(),
+            call_sites: Vec::new(),
+            call_targets: Vec::new(),
+            evidence: Vec::new(),
+        };
+        offsets.shift(&mut batch_a).expect("shift batch a");
+
+        let mut batch_b = FactBatch {
+            files: vec![FileFact {
+                id: FileId(9),
+                relative_path: "b0".to_owned(),
+            }],
+            types: Vec::new(),
+            symbols: Vec::new(),
+            relations: Vec::new(),
+            call_sites: Vec::new(),
+            call_targets: Vec::new(),
+            evidence: Vec::new(),
+        };
+        offsets.shift(&mut batch_b).expect("shift batch b");
+
+        let mut seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for file in batch_a.files.iter().chain(batch_b.files.iter()) {
+            assert!(
+                seen.insert(file.id.0),
+                "file id {} assigned twice across batches",
+                file.id.0
+            );
+        }
     }
 
     #[test]
