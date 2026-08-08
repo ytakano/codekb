@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result, anyhow};
 use ra_ap_hir::{
-    self as hir, Adt, AssocItem, DisplayTarget, HasSource, HasVisibility, HirDisplay, HirFileId,
-    Module, ModuleDef, Visibility as HirVisibility,
+    self as hir, Adt, AsAssocItem as _, AssocItem, AssocItemContainer, DisplayTarget, HasSource,
+    HasVisibility, HirDisplay, HirFileId, Module, ModuleDef, Visibility as HirVisibility,
 };
 use ra_ap_ide_db::RootDatabase;
 use ra_ap_paths::{AbsPath, Utf8Path};
@@ -115,6 +115,7 @@ pub fn extract(
         crate_symbol: SymbolId(0),
         relations_seen: HashSet::new(),
         external_stub_symbols: HashMap::new(),
+        foreign_function_stubs: HashMap::new(),
     };
 
     // `Type`-related HIR operations (`Type::display`, `Type::as_adt`, used
@@ -272,6 +273,13 @@ pub(crate) struct Emitter<'a> {
     /// `panics`'s `Option`/`Result::{unwrap,expect}`), keyed by
     /// fully-qualified path -- see [`Emitter::push_external_function_stub`].
     external_stub_symbols: HashMap<String, SymbolId>,
+    /// Stub symbols already interned for a cross-crate resolved call target
+    /// reached from [`crate::body`]'s general call-resolution paths (a
+    /// workspace crate or external dependency, `std`/`core` included),
+    /// keyed by the resolved [`hir::Function`] itself so a callee reached
+    /// from more than one call site in this session gets exactly one stub
+    /// -- see [`Emitter::foreign_function_stub`].
+    foreign_function_stubs: HashMap<hir::Function, SymbolId>,
 }
 
 impl Emitter<'_> {
@@ -639,6 +647,208 @@ impl Emitter<'_> {
         self.external_stub_symbols.insert(qualified_path, id);
         Ok(id)
     }
+
+    /// Returns the [`SymbolId`] this session already has for `function`:
+    /// its own definitional-pass entry in [`Emitter::functions_by_def`] when
+    /// `function` is one of this crate's own items, or a cached/freshly
+    /// interned declaration-only stub (`definition: None`) when it is not.
+    ///
+    /// Before this method existed, [`crate::body`]'s call-resolution
+    /// helpers looked up a resolved callee in `functions_by_def` alone and
+    /// silently produced no call-target fact at all when that lookup
+    /// missed -- correct for a target this worker genuinely could not
+    /// resolve, but wrong for a call this pass *did* resolve exactly, to a
+    /// function this session simply never walked a definition for (another
+    /// workspace crate, an external dependency, or the standard library).
+    /// That is exactly the "unknowns stay visible" violation this method
+    /// closes: the call is real and resolved, so it gets a real call-target
+    /// edge, to a stub symbol standing in for the callee's own identity.
+    ///
+    /// That stub's [`StableSymbolKey`] is built by [`foreign_function_identity`],
+    /// which reconstructs -- from hir queries alone, without needing to
+    /// have walked the defining crate at all -- the *exact* `package_or_crate`/
+    /// `semantic_path` the defining crate's own extraction session would
+    /// assign the same item, and [`coarse_signature`]'s fingerprint input is
+    /// likewise computed from the callee's own owning crate rather than
+    /// this session's, so the two sessions hash identical bytes. Normalization's
+    /// stable-key grouping (docs/semantic-model.md 4.3) therefore unifies
+    /// this stub with the defining session's own symbol into one identity,
+    /// and that symbol -- carrying a real `definition` -- wins as canonical
+    /// (docs/semantic-model.md section 8: at equal authority, a symbol with
+    /// a definition outranks one without).
+    ///
+    /// Returns `Ok(None)` when `function`'s own crate has no display name,
+    /// or when [`foreign_function_identity`] cannot reconstruct its defining
+    /// path deterministically from the call site alone -- see that
+    /// function's doc comment for the one shape this covers (a blanket or
+    /// foreign-type trait impl, whose subject symbol the defining session
+    /// names through a per-session anonymous-impl counter this
+    /// reconstruction has no way to replay). Callers treat `None` exactly as
+    /// they treated a missing `functions_by_def` entry before this method
+    /// existed: the call site is left unresolved.
+    pub(crate) fn foreign_function_stub(
+        &mut self,
+        function: hir::Function,
+    ) -> Result<Option<SymbolId>> {
+        if let Some(&(id, _)) = self.functions_by_def.get(&function) {
+            return Ok(Some(id));
+        }
+        if let Some(&id) = self.foreign_function_stubs.get(&function) {
+            return Ok(Some(id));
+        }
+        let Some((package_or_crate, semantic_path, kind)) =
+            foreign_function_identity(self.db, function)?
+        else {
+            return Ok(None);
+        };
+        let display_name = function.name(self.db).as_str().to_owned();
+        let visibility = map_visibility(function.visibility(self.db));
+        let coarse_sig = coarse_signature(self.db, function);
+        let signature_fingerprint = fingerprint(&semantic_path, &coarse_sig)?;
+        let id = self.alloc_symbol()?;
+        let evidence = self.push_evidence(None)?;
+        self.symbols.push(SymbolFact {
+            id,
+            stable_key: StableSymbolKey {
+                schema_version: SCHEMA_VERSION,
+                language: Language::Rust,
+                package_or_crate,
+                semantic_path: semantic_path.clone(),
+                kind,
+                signature_fingerprint,
+            },
+            language: Language::Rust,
+            kind,
+            display_name,
+            qualified_name: semantic_path,
+            definition: None,
+            build_context: self.build_context,
+            visibility,
+            evidence,
+        });
+        self.foreign_function_stubs.insert(function, id);
+        Ok(Some(id))
+    }
+}
+
+/// The crate-rooted semantic path [`walk_module`]'s definitional pass would
+/// assign to `module`: the owning crate's display name, followed by each
+/// enclosing module's own name in root-to-leaf order. [`Module::path_segments`]
+/// already drops the unnamed crate root and any block-expression scope,
+/// exactly matching `walk_module`'s own recursive `"{parent}::{name}"`
+/// construction, so this reproduces the same string for a module in *any*
+/// crate -- not only the one currently being extracted -- from hir queries
+/// alone. Used to reconstruct a foreign (out-of-crate) item's defining-
+/// session path from the call-resolution pass; see
+/// [`Emitter::foreign_function_stub`].
+fn module_semantic_path(db: &RootDatabase, module: Module) -> Result<String> {
+    let mut path = module
+        .krate(db)
+        .display_name(db)
+        .map(|name| name.to_string())
+        .ok_or_else(|| anyhow!("crate instance has no display name"))?;
+    for segment in module.path_segments(db) {
+        path.push_str("::");
+        path.push_str(segment.as_str());
+    }
+    Ok(path)
+}
+
+/// Mirrors [`emit_struct`]/[`emit_enum`]/[`emit_union`]'s own
+/// `"{module_path}::{name}"` convention for an ADT that may belong to a
+/// crate other than the one currently being extracted.
+fn adt_semantic_path(db: &RootDatabase, adt: Adt) -> Result<String> {
+    let module_path = module_semantic_path(db, adt.module(db))?;
+    Ok(format!("{module_path}::{}", adt.name(db).as_str()))
+}
+
+/// Mirrors [`emit_trait`]'s own `"{module_path}::{name}"` convention for a
+/// trait that may belong to a crate other than the one currently being
+/// extracted.
+fn trait_semantic_path(db: &RootDatabase, trait_: hir::Trait) -> Result<String> {
+    let module_path = module_semantic_path(db, trait_.module(db))?;
+    Ok(format!("{module_path}::{}", trait_.name(db).as_str()))
+}
+
+/// Reconstructs the `(package_or_crate, semantic_path, kind)` triple the
+/// *defining* crate's own extraction session would assign to `function`,
+/// entirely from hir queries available to any session that merely resolved
+/// a call to it -- the mechanism [`Emitter::foreign_function_stub`] relies
+/// on for cross-session [`StableSymbolKey`] unification. Mirrors
+/// [`emit_free_function`]/[`emit_trait_items`]/[`emit_impl_function`]'s own
+/// per-kind path conventions exactly:
+///
+/// * a free function: `"{module_path}::{name}"` ([`emit_free_function`]);
+/// * a trait's own directly-called method (an `AssocItemContainer::Trait`
+///   container -- rust-analyzer's method resolution already picked the
+///   concrete impl for a resolved call wherever one exists, so this is only
+///   reached for a call that genuinely targets the trait's own item):
+///   `"{trait_path}::{name}"` ([`emit_trait_items`]);
+/// * an inherent or trait-impl method on a locally-nameable `Adt`:
+///   `"{adt_path}::{name}"` ([`emit_impl_function`] via [`impl_subject`]'s
+///   first branch);
+/// * an inherent impl on a foreign/generic self type (no trait): the self
+///   type's own rendered text as the path prefix ([`impl_subject`]'s second
+///   branch) -- reproducible cross-session because `Type::display`'s
+///   default `DisplayKind::Diagnostics` renders an ADT by its bare name
+///   alone, never krate-qualified, so it does not depend on which crate's
+///   [`DisplayTarget`] computed it.
+///
+/// Returns `Ok(None)` when `function` is an associated item of a trait impl
+/// whose self type is *not* a locally-nameable `Adt` (a blanket impl, or an
+/// impl of a trait for a foreign/generic type): [`impl_subject`]'s third
+/// branch names that impl's subject through a per-session `{impl#N}`
+/// counter ([`Emitter::next_anonymous_impl_name`]), which this
+/// reconstruction has no way to replay from the call site alone. This is a
+/// narrower, deliberately scoped gap: every other call-target shape this
+/// worker resolves exactly is reconstructed exactly.
+fn foreign_function_identity(
+    db: &RootDatabase,
+    function: hir::Function,
+) -> Result<Option<(String, String, SymbolKind)>> {
+    let package_or_crate = function
+        .module(db)
+        .krate(db)
+        .display_name(db)
+        .map(|name| name.to_string())
+        .ok_or_else(|| anyhow!("crate instance has no display name"))?;
+    let method_name = function.name(db);
+
+    match function.as_assoc_item(db).map(|item| item.container(db)) {
+        None => {
+            let semantic_path = format!(
+                "{}::{}",
+                module_semantic_path(db, function.module(db))?,
+                method_name.as_str()
+            );
+            Ok(Some((
+                package_or_crate,
+                semantic_path,
+                SymbolKind::Function,
+            )))
+        }
+        Some(AssocItemContainer::Trait(trait_)) => {
+            let semantic_path = format!(
+                "{}::{}",
+                trait_semantic_path(db, trait_)?,
+                method_name.as_str()
+            );
+            Ok(Some((package_or_crate, semantic_path, SymbolKind::Method)))
+        }
+        Some(AssocItemContainer::Impl(imp)) => {
+            let self_ty = imp.self_ty(db);
+            let subject_path = if let Some(adt) = self_ty.as_adt() {
+                adt_semantic_path(db, adt)?
+            } else if imp.trait_(db).is_none() {
+                let display_target = imp.module(db).krate(db).to_display_target(db);
+                self_ty.display(db, display_target).to_string()
+            } else {
+                return Ok(None);
+            };
+            let semantic_path = format!("{subject_path}::{}", method_name.as_str());
+            Ok(Some((package_or_crate, semantic_path, SymbolKind::Method)))
+        }
+    }
 }
 
 /// Hashes the bootstrap fingerprint input for a symbol at `semantic_path`
@@ -760,17 +970,26 @@ pub(crate) fn span_for_file_range(
 /// distinct fingerprints. Non-function symbols use an empty signature
 /// (documented on [`EXTRACTOR_VERSION`]'s sibling module doc comment in
 /// `crate::fingerprint`).
-fn coarse_signature(emitter: &Emitter<'_>, function: hir::Function) -> String {
-    let params = function.params_without_self(emitter.db);
+///
+/// The [`DisplayTarget`] used to render each parameter type is computed
+/// from `function`'s *own* owning crate, not the crate currently being
+/// extracted (which is the same crate for every symbol this pass emits for
+/// itself, but not for a cross-crate stub built by
+/// [`Emitter::foreign_function_stub`], from a session that never walked
+/// `function`'s defining crate at all). This makes the string identical
+/// regardless of which session computes it: `Type::display`'s default
+/// `DisplayKind::Diagnostics` renders every ADT by its bare name alone
+/// (never krate-qualified), so in practice the only [`DisplayTarget`] field
+/// that could vary the rendered text is `edition` -- and using the callee's
+/// own crate's edition, rather than the caller's, is what keeps that fixed
+/// too.
+fn coarse_signature(db: &RootDatabase, function: hir::Function) -> String {
+    let display_target = function.module(db).krate(db).to_display_target(db);
+    let params = function.params_without_self(db);
     let mut signature = params.len().to_string();
     for param in &params {
         signature.push(':');
-        signature.push_str(
-            &param
-                .ty()
-                .display(emitter.db, emitter.display_target)
-                .to_string(),
-        );
+        signature.push_str(&param.ty().display(db, display_target).to_string());
     }
     signature
 }
@@ -886,7 +1105,7 @@ fn emit_free_function(
         Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
         None => None,
     };
-    let coarse_signature = coarse_signature(emitter, function);
+    let coarse_signature = coarse_signature(db, function);
     let id = emitter.push_symbol(NewSymbol {
         semantic_path: semantic_path.clone(),
         display_name: name.as_str().to_owned(),
@@ -1245,7 +1464,7 @@ fn emit_trait_items(emitter: &mut Emitter<'_>, trait_: hir::Trait) -> Result<()>
                     Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
                     None => None,
                 };
-                let coarse_signature = coarse_signature(emitter, function);
+                let coarse_signature = coarse_signature(db, function);
                 let id = emitter.push_symbol(NewSymbol {
                     semantic_path: semantic_path.clone(),
                     display_name: name.as_str().to_owned(),
@@ -1426,7 +1645,7 @@ fn emit_impl_function(
     };
     let definition =
         own_definition.or_else(|| subject_symbol.and_then(|s| emitter.symbol_definition(s)));
-    let coarse_signature = coarse_signature(emitter, function);
+    let coarse_signature = coarse_signature(db, function);
     let id = emitter.push_symbol(NewSymbol {
         semantic_path: semantic_path.clone(),
         display_name: name.as_str().to_owned(),

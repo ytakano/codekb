@@ -570,10 +570,9 @@ fn handle_method_call(
         return Ok(None);
     };
 
-    if let Some(stub_path) = option_or_result_unwrap_stub_path(w.emitter.db, resolved) {
-        let stub_symbol = w
-            .emitter
-            .push_external_function_stub("core".to_owned(), stub_path)?;
+    if is_option_or_result_unwrap_or_expect(w.emitter.db, resolved)
+        && let Some(stub_symbol) = w.emitter.foreign_function_stub(resolved)?
+    {
         w.emitter
             .push_relation(caller_symbol, RelationKind::Panics, stub_symbol, Some(span))?;
     }
@@ -588,12 +587,12 @@ fn handle_method_call(
         .map(|item| item.container(w.emitter.db))
     {
         Some(AssocItemContainer::Impl(imp)) => {
-            let Some(&(target_symbol, _)) = w.emitter.functions_by_def.get(&resolved) else {
+            let Some(target_symbol) = w.emitter.foreign_function_stub(resolved)? else {
                 return Ok(None);
             };
             if let Some(trait_) = imp.trait_(w.emitter.db) {
                 let name = resolved.name(w.emitter.db);
-                let declared = trait_method_symbol(w.emitter, trait_, &name);
+                let declared = trait_method_symbol(w.emitter, trait_, &name)?;
                 let receiver_type = match &receiver_ty {
                     Some(ty) => Some(intern_receiver_type(w.emitter, ty)?),
                     None => None,
@@ -648,43 +647,53 @@ fn handle_method_call(
     }
 }
 
-/// Looks up the [`SymbolId`] of `trait_`'s own declared method named
-/// `name`.
+/// Looks up (or, when `trait_` is not one of this crate's own definitions,
+/// stubs -- see [`Emitter::foreign_function_stub`]) the [`SymbolId`] of
+/// `trait_`'s own declared method named `name`.
 fn trait_method_symbol(
-    emitter: &Emitter<'_>,
+    emitter: &mut Emitter<'_>,
     trait_: hir::Trait,
     name: &hir::Name,
-) -> Option<SymbolId> {
-    let f = trait_.function(emitter.db, name.clone())?;
-    emitter.functions_by_def.get(&f).map(|(id, _)| *id)
+) -> Result<Option<SymbolId>> {
+    let Some(f) = trait_.function(emitter.db, name.clone()) else {
+        return Ok(None);
+    };
+    emitter.foreign_function_stub(f)
 }
 
-/// Returns the fully-qualified stub path (`"core::option::Option::unwrap"`,
-/// `"core::result::Result::expect"`, ...) when `resolved` is exactly
-/// `Option`/`Result`'s own inherent `unwrap`/`expect` method, else `None`
-/// (docs/semantic-model.md Phase 13a `panics`: index-out-of-bounds and
-/// arithmetic-overflow panics have no method call at their site at all and
-/// are not detected this way).
-fn option_or_result_unwrap_stub_path(db: &RootDatabase, resolved: hir::Function) -> Option<String> {
+/// Whether `resolved` is exactly `Option`/`Result`'s own inherent
+/// `unwrap`/`expect` method (docs/semantic-model.md Phase 13a `panics`:
+/// index-out-of-bounds and arithmetic-overflow panics have no method call
+/// at their site at all and are not detected this way). The stub symbol
+/// itself is built generically by [`Emitter::foreign_function_stub`] --
+/// same as any other cross-crate resolved call target -- which reproduces
+/// the identical `"core::option::Option::{unwrap,expect}"`/
+/// `"core::result::Result::{unwrap,expect}"` path this predicate used to
+/// build by hand, since `Option`/`Result::unwrap`/`expect` are ordinary
+/// inherent impl methods from that mechanism's point of view.
+fn is_option_or_result_unwrap_or_expect(db: &RootDatabase, resolved: hir::Function) -> bool {
     let method_name = resolved.name(db);
-    let method_name = method_name.as_str();
-    if !matches!(method_name, "unwrap" | "expect") {
-        return None;
+    if !matches!(method_name.as_str(), "unwrap" | "expect") {
+        return false;
     }
-    let AssocItemContainer::Impl(imp) = resolved.as_assoc_item(db)?.container(db) else {
-        return None;
+    let Some(AssocItemContainer::Impl(imp)) =
+        resolved.as_assoc_item(db).map(|item| item.container(db))
+    else {
+        return false;
     };
-    let hir::Adt::Enum(en) = imp.self_ty(db).as_adt()? else {
-        return None;
+    let Some(hir::Adt::Enum(en)) = imp.self_ty(db).as_adt() else {
+        return false;
     };
-    if en.module(db).krate(db).display_name(db)?.to_string() != "core" {
-        return None;
+    if en
+        .module(db)
+        .krate(db)
+        .display_name(db)
+        .map(|n| n.to_string())
+        != Some("core".to_owned())
+    {
+        return false;
     }
-    match en.name(db).as_str() {
-        "Option" => Some(format!("core::option::Option::{method_name}")),
-        "Result" => Some(format!("core::result::Result::{method_name}")),
-        _ => None,
-    }
+    matches!(en.name(db).as_str(), "Option" | "Result")
 }
 
 /// Interns `ty` as a receiver type, preferring the crate-rooted semantic
@@ -719,7 +728,7 @@ fn emit_trait_object_call(
     dyn_trait: hir::Trait,
     method_name: &hir::Name,
 ) -> Result<()> {
-    let declared = trait_method_symbol(w.emitter, dyn_trait, method_name);
+    let declared = trait_method_symbol(w.emitter, dyn_trait, method_name)?;
     let trait_path = w
         .emitter
         .trait_paths
@@ -1126,7 +1135,7 @@ fn handle_free_function_call(
     caller_symbol: SymbolId,
     f: hir::Function,
 ) -> Result<Option<SymbolId>> {
-    let Some(&(target_symbol, _)) = w.emitter.functions_by_def.get(&f) else {
+    let Some(target_symbol) = w.emitter.foreign_function_stub(f)? else {
         return Ok(None);
     };
     w.emitter.emit_call(
@@ -1149,12 +1158,12 @@ fn handle_impl_method_call(
     imp: hir::Impl,
     f: hir::Function,
 ) -> Result<Option<SymbolId>> {
-    let Some(&(target_symbol, _)) = w.emitter.functions_by_def.get(&f) else {
+    let Some(target_symbol) = w.emitter.foreign_function_stub(f)? else {
         return Ok(None);
     };
     if let Some(trait_) = imp.trait_(w.emitter.db) {
         let name = f.name(w.emitter.db);
-        let declared = trait_method_symbol(w.emitter, trait_, &name);
+        let declared = trait_method_symbol(w.emitter, trait_, &name)?;
         w.emitter.emit_call(
             caller_symbol,
             span,
@@ -1195,8 +1204,8 @@ fn handle_ufcs_trait_call(
     f: hir::Function,
 ) -> Result<Option<SymbolId>> {
     let name = f.name(w.emitter.db);
-    let declared = trait_method_symbol(w.emitter, trait_, &name);
-    if let Some(target_symbol) = resolve_ufcs_trait_impl(w, path, trait_, &name) {
+    let declared = trait_method_symbol(w.emitter, trait_, &name)?;
+    if let Some(target_symbol) = resolve_ufcs_trait_impl(w, path, trait_, &name)? {
         w.emitter.emit_call(
             caller_symbol,
             span,
@@ -1224,33 +1233,57 @@ fn handle_ufcs_trait_call(
 }
 
 /// Resolves a UFCS trait-qualified call (`<Type as Trait>::method(...)`) to
-/// the concrete impl method selected for `Type`, when one exists in this
-/// crate.
+/// the concrete impl method selected for `Type`: first among impls declared
+/// in this crate, then -- when `Type` itself belongs to a different crate --
+/// among that crate's own impls too (the orphan rules place a trait impl in
+/// either the trait's crate or the type's crate; this worker does not also
+/// walk the trait's own crate's impls when neither this crate nor the
+/// type's owns it, a narrower gap than what this task requires). A
+/// cross-crate hit is routed through [`Emitter::foreign_function_stub`]
+/// exactly like every other resolved call target.
 fn resolve_ufcs_trait_impl(
-    w: &Walker<'_, '_>,
+    w: &mut Walker<'_, '_>,
     path: &ast::Path,
     trait_: hir::Trait,
     method_name: &hir::Name,
-) -> Option<SymbolId> {
-    let qualifier_ty_node = ufcs_qualifier_type(path)?;
-    let resolved_ty = w.sema.resolve_type(&qualifier_ty_node)?;
-    let adt = resolved_ty.as_adt()?;
-    hir::Impl::all_in_crate(w.emitter.db, w.emitter.krate)
-        .into_iter()
-        .find(|imp| {
-            imp.trait_(w.emitter.db) == Some(trait_)
-                && imp.self_ty(w.emitter.db).as_adt() == Some(adt)
-        })
-        .and_then(|imp| {
-            imp.items(w.emitter.db)
-                .into_iter()
-                .find_map(|item| match item {
-                    AssocItem::Function(f) if f.name(w.emitter.db) == *method_name => {
-                        w.emitter.functions_by_def.get(&f).map(|(id, _)| *id)
-                    }
-                    _ => None,
-                })
-        })
+) -> Result<Option<SymbolId>> {
+    let Some(qualifier_ty_node) = ufcs_qualifier_type(path) else {
+        return Ok(None);
+    };
+    let Some(resolved_ty) = w.sema.resolve_type(&qualifier_ty_node) else {
+        return Ok(None);
+    };
+    let Some(adt) = resolved_ty.as_adt() else {
+        return Ok(None);
+    };
+
+    let local_krate = w.emitter.krate;
+    let adt_krate = adt.module(w.emitter.db).krate(w.emitter.db);
+    let mut krates = vec![local_krate];
+    if adt_krate != local_krate {
+        krates.push(adt_krate);
+    }
+
+    for krate in krates {
+        let found = hir::Impl::all_in_crate(w.emitter.db, krate)
+            .into_iter()
+            .find(|imp| {
+                imp.trait_(w.emitter.db) == Some(trait_)
+                    && imp.self_ty(w.emitter.db).as_adt() == Some(adt)
+            })
+            .and_then(|imp| {
+                imp.items(w.emitter.db)
+                    .into_iter()
+                    .find_map(|item| match item {
+                        AssocItem::Function(f) if f.name(w.emitter.db) == *method_name => Some(f),
+                        _ => None,
+                    })
+            });
+        if let Some(f) = found {
+            return w.emitter.foreign_function_stub(f);
+        }
+    }
+    Ok(None)
 }
 
 /// Extracts the `Type` node out of a UFCS path's leading `<Type as
