@@ -75,14 +75,15 @@ pub enum CliError {
     /// criterion, restated as a Phase 6 release gate), enforced here by
     /// failing the update outright instead of activating an
     /// internally-inconsistent snapshot.
-    #[error("semantic validation found {count} violation(s): {rules_summary}")]
+    #[error("semantic validation found {count} violation(s): {details}")]
     ValidationFailed {
         /// Total number of violations found.
         count: usize,
-        /// A short, human-readable summary naming the first few distinct
-        /// rule ids that failed (see
-        /// `commands::update::summarize_violation_rules`).
-        rules_summary: String,
+        /// The rule id and detail string of up to the first few violations
+        /// found, so the failure is diagnosable from the error message alone
+        /// rather than requiring a re-run with a debugger attached (see
+        /// `commands::update::summarize_violations`).
+        details: String,
     },
 
     /// A SCIP build context's identity payload could not be serialized to

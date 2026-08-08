@@ -33,8 +33,13 @@
 //!    endpoints must themselves exist).
 //! 4. `exact_has_one_must_target` -- `Resolution::Exact` implies exactly one
 //!    [`codekb_schema::CallTargetFact`] with [`EdgeModality::Must`].
-//! 5. `candidate_set_targets_are_may` -- `Resolution::CandidateSet` implies
-//!    at least one target, and every target is [`EdgeModality::May`].
+//! 5. `candidate_set_targets_are_may` -- every [`codekb_schema::CallTargetFact`]
+//!    attached to a `Resolution::CandidateSet` call site is
+//!    [`EdgeModality::May`]. Zero targets is legal (docs/semantic-model.md
+//!    section 3.1/3.2): an empty candidate set records a dynamic-dispatch
+//!    site whose visible candidate set is empty, which is distinct from
+//!    `Resolution::Unresolved` (rule 6), whose payload carries an explicit
+//!    failure reason instead.
 //! 6. `unresolved_has_no_targets` -- `Resolution::Unresolved` implies zero
 //!    targets (docs/semantic-model.md section 3.1: "an unresolved site
 //!    produces no target edges").
@@ -487,21 +492,24 @@ fn check_exact_target_shape(
 }
 
 /// Rule 5: `candidate_set_targets_are_may`.
+///
+/// Every target attached to a candidate-set call site must carry
+/// [`EdgeModality::May`] -- but the set itself may legitimately be
+/// *empty*. docs/semantic-model.md section 3.1/3.2: `CandidateSet` is the
+/// dynamic-dispatch shape (virtual calls, Rust trait objects); an empty
+/// one records a dispatch site whose visible candidate set has no
+/// members. For an open completeness class (`RepositoryLocal`/`Partial`/
+/// `Unknown`) that is a legitimate outcome -- candidates may exist outside
+/// the analyzed scope -- and even for a closed class it is representable
+/// (provably dead dispatch). This must not be conflated with
+/// `Resolution::Unresolved`, which carries an explicit `ResolutionFailure`
+/// reason instead of an empty set (rule 6).
 fn check_candidate_set_target_shape(
     call_site: &CallSiteFact,
     targets: &[&CallTargetFact],
     violations: &mut Vec<Violation>,
 ) {
     const RULE: &str = "candidate_set_targets_are_may";
-    if targets.is_empty() {
-        violations.push(Violation::new(
-            RULE,
-            format!(
-                "call site {} is a candidate set but has zero targets",
-                call_site.id.0
-            ),
-        ));
-    }
     for target in targets {
         if target.modality != EdgeModality::May {
             violations.push(Violation::new(

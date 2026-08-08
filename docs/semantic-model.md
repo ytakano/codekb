@@ -105,6 +105,11 @@ pub enum Resolution {
   template argument deduction, method probing, and trait selection are already done.
 * **CandidateSet** — several targets are semantically possible (dynamic dispatch,
   incomplete devirtualization). The payload classifies how complete the set is.
+  An empty candidate set is valid: it records a dynamic-dispatch site whose visible
+  candidate set is empty. With an open completeness class (`RepositoryLocal`,
+  `Partial`, `Unknown`) this means candidates may exist outside the analyzed scope;
+  consumers must not conflate an empty `CandidateSet` with `Unresolved`, which
+  carries an explicit failure reason.
 * **Unresolved** — no supported target set could be produced. The payload records
   why. An unresolved site produces **no** target edges; it appears in unresolved
   frontiers instead.

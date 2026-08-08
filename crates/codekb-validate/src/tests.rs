@@ -521,6 +521,89 @@ fn rule_candidate_set_targets_are_may_flags_a_must_target() {
 }
 
 #[test]
+fn rule_candidate_set_targets_are_may_allows_zero_targets() {
+    // docs/semantic-model.md section 3.1/3.2: an empty candidate set is a
+    // legitimate outcome for an open completeness class -- e.g. a Rust
+    // trait-object call site whose trait has no impl visible in this
+    // build context (mirrors the `rust_trait_object` call site codekb's
+    // own dogfooding update found in `codekb_scip::import::resolve_documents`).
+    // Zero targets must not be flagged as a violation.
+    let (store, _path) = temp_store("candidate-empty");
+    let caller_key = key("app::main", SymbolKind::Function, 0x1);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![symbol(0, &caller_key, BuildContextId(0), 0, None)],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(FileId(0), 1),
+            dispatch: DispatchKind::RustTraitObject,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(1),
+        }],
+        evidence: (0..=1)
+            .map(|id| evidence(id, BuildContextId(0), FileId(0)))
+            .collect(),
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        report.violations.is_empty(),
+        "an empty candidate set must not be a violation: {:#?}",
+        report.violations
+    );
+    assert_eq!(report.metrics.call_sites.candidate_set, 1);
+}
+
+#[test]
+fn rule_exact_has_one_must_target_flags_zero_targets_on_an_exact_call() {
+    // "already covered -- verify": `check_exact_target_shape` matches on
+    // `[target]` and treats every other slice length (including empty) as
+    // a violation, so `Resolution::Exact` with zero targets must still be
+    // rejected even though `CandidateSet` with zero targets is now legal.
+    let (store, _path) = temp_store("exact-zero-targets");
+    let caller_key = key("app::main", SymbolKind::Function, 0x1);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![symbol(0, &caller_key, BuildContextId(0), 0, None)],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(FileId(0), 1),
+            dispatch: DispatchKind::Direct,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::Exact,
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(1),
+        }],
+        evidence: (0..=1)
+            .map(|id| evidence(id, BuildContextId(0), FileId(0)))
+            .collect(),
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        only_rule(&report, "exact_has_one_must_target"),
+        "{report:#?}"
+    );
+    assert_eq!(report.violations.len(), 1);
+}
+
+#[test]
 fn rule_unresolved_has_no_targets_flags_a_target_on_an_unresolved_call() {
     let (store, _path) = temp_store("unresolved-no-targets");
     let caller_key = key("app::main", SymbolKind::Function, 0x1);

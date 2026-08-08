@@ -59,6 +59,17 @@ pub struct UpdateSummary {
     /// Number of previously superseded snapshots removed by the
     /// post-activation garbage collection pass.
     pub gc_removed: usize,
+    /// Number of snapshots found in a mutable ("building") lifecycle state
+    /// -- `Creating`/`Extracting`/`Normalizing`/`Validating` -- before this
+    /// update began, and demoted to `Failed`.
+    ///
+    /// codekb is single-writer per repository, so a snapshot in one of
+    /// those states when a new `codekb update` starts cannot belong to a
+    /// concurrently running update: it can only be a leftover from a
+    /// process that was killed before it could reach `Ready`/`Failed`
+    /// itself (see [`demote_orphaned_snapshots`]). Always `0` in the
+    /// common case where the previous update ran to completion.
+    pub orphaned_snapshots: usize,
     /// True when Rust discovery was enabled by configuration default but
     /// skipped because `rust.workspace_root` contains no `Cargo.toml`.
     ///
@@ -200,6 +211,12 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
     )?;
 
     println!("Snapshot {} activated", summary.snapshot.0);
+    if summary.orphaned_snapshots > 0 {
+        println!(
+            "  Orphaned snapshots demoted to failed: {}",
+            summary.orphaned_snapshots
+        );
+    }
     println!("  C++ build contexts interned: {}", summary.cxx_contexts);
     println!("  Rust build contexts interned: {}", summary.rust_contexts);
     println!("  Files recorded: {}", summary.files_recorded);
@@ -382,11 +399,14 @@ pub fn run_update(
     ra_worker: Option<&RaWorkerConfig>,
     full: bool,
 ) -> Result<UpdateSummary, CliError> {
+    let orphaned_snapshots = demote_orphaned_snapshots(store)?;
     let snapshot =
         store.create_snapshot(codekb_schema::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"))?;
 
     match extract_into_snapshot(repo, config, store, snapshot, cxx_driver, ra_worker, full) {
         Ok(mut summary) => {
+            summary.orphaned_snapshots = orphaned_snapshots;
+            promote_stale_snapshots_to_gc(store)?;
             let removed = store.collect_garbage()?;
             summary.gc_removed = removed.len();
             Ok(summary)
@@ -396,6 +416,79 @@ pub fn run_update(
             Err(err)
         }
     }
+}
+
+/// Demotes to `Failed` every snapshot found in a mutable ("building")
+/// lifecycle state -- `Creating`/`Extracting`/`Normalizing`/`Validating` --
+/// before a new update begins, and returns how many were demoted.
+///
+/// **Single-writer assumption**: codekb allows only one `codekb update`
+/// process to operate on a given repository's `.codekb` store at a time
+/// (there is no cross-process lock enforcing this; it is a documented
+/// operational invariant). Under that assumption, a snapshot found in one
+/// of the four mutable states when this function runs cannot belong to a
+/// concurrently running update -- it can only be a leftover from a
+/// previous process that was killed (SIGKILL, OOM, power loss) before it
+/// could either demote its own snapshot to `Failed` on error
+/// ([`demote_failed_snapshot`]) or advance it to `Ready`/`Active` on
+/// success. Left alone, such a snapshot would stay stuck in a mutable
+/// state forever: [`Store::collect_garbage`] only removes
+/// `GarbageCollectable` snapshots, and `Ready -> GarbageCollectable`/
+/// `Failed -> GarbageCollectable` are the only paths that feed it, so a
+/// snapshot wedged in `Extracting` (for example) would neither be queried
+/// nor ever be cleaned up.
+///
+/// # Errors
+///
+/// Propagates any [`CliError::Store`] failure. Unlike
+/// [`demote_failed_snapshot`] (whose own failure is deliberately
+/// swallowed, since it runs on an already-failing path), a failure here
+/// happens before this update has done anything else, so it is surfaced
+/// rather than silently ignored: it indicates database trouble, not an
+/// orphan-shaped condition to recover from.
+fn demote_orphaned_snapshots(store: &Store) -> Result<usize, CliError> {
+    let mut orphaned = 0usize;
+    for (id, state) in store.list_snapshots()? {
+        if matches!(
+            state,
+            SnapshotState::Creating
+                | SnapshotState::Extracting
+                | SnapshotState::Normalizing
+                | SnapshotState::Validating
+        ) {
+            store.advance_snapshot(id, SnapshotState::Failed)?;
+            orphaned = orphaned.checked_add(1).ok_or(CliError::CountOverflow)?;
+        }
+    }
+    Ok(orphaned)
+}
+
+/// Promotes every `Failed` snapshot and every `Ready` snapshot to
+/// `GarbageCollectable`, so the [`Store::collect_garbage`] pass that
+/// follows removes them along with whatever snapshot `activate_snapshot`
+/// itself already demoted.
+///
+/// A `Failed` snapshot is a previous failed update (including one just
+/// demoted by [`demote_orphaned_snapshots`]). A `Ready` snapshot found
+/// here is never the one this update just activated -- activation moves
+/// it to `Active`, not `Ready` -- so it can only be a leftover from a
+/// process that reached `Ready` but was killed before calling
+/// [`Store::activate_snapshot`] (the same single-writer assumption
+/// [`demote_orphaned_snapshots`] documents). Both `Failed ->
+/// GarbageCollectable` and `Ready -> GarbageCollectable` are already legal
+/// transitions ([`codekb_store`]'s `LEGAL_TRANSITIONS`), so nothing in the
+/// store itself needs to change to allow this.
+///
+/// # Errors
+///
+/// Propagates any [`CliError::Store`] failure.
+fn promote_stale_snapshots_to_gc(store: &Store) -> Result<(), CliError> {
+    for (id, state) in store.list_snapshots()? {
+        if matches!(state, SnapshotState::Failed | SnapshotState::Ready) {
+            store.advance_snapshot(id, SnapshotState::GarbageCollectable)?;
+        }
+    }
+    Ok(())
 }
 
 /// Best-effort demotion of `snapshot` after a failed update; see
@@ -446,6 +539,7 @@ fn extract_into_snapshot(
         files_recorded: 0,
         missing_files: 0,
         gc_removed: 0,
+        orphaned_snapshots: 0,
         rust_skipped_no_manifest: false,
         scip_symbols: 0,
         scip_relations: 0,
@@ -555,7 +649,7 @@ fn extract_into_snapshot(
     if !validation.violations.is_empty() {
         return Err(CliError::ValidationFailed {
             count: validation.violations.len(),
-            rules_summary: summarize_violation_rules(&validation.violations),
+            details: summarize_violations(&validation.violations),
         });
     }
 
@@ -565,33 +659,27 @@ fn extract_into_snapshot(
     Ok(summary)
 }
 
-/// Maximum number of distinct rule ids named in
-/// [`CliError::ValidationFailed`]'s `rules_summary`.
-const MAX_VIOLATION_RULES_IN_SUMMARY: usize = 3;
+/// Maximum number of violations rendered in
+/// [`CliError::ValidationFailed`]'s `details`.
+const MAX_VIOLATIONS_IN_SUMMARY: usize = 3;
 
-/// Summarizes `violations` for [`CliError::ValidationFailed`]: up to the
-/// first [`MAX_VIOLATION_RULES_IN_SUMMARY`] distinct rule ids, in the order
-/// they were found, joined by `", "`, with a trailing `", ..."` when more
-/// distinct rules were found than fit.
-fn summarize_violation_rules(violations: &[codekb_validate::Violation]) -> String {
-    let mut distinct = Vec::new();
-    for violation in violations {
-        if !distinct.contains(&violation.rule) {
-            distinct.push(violation.rule);
-        }
-        if distinct.len() >= MAX_VIOLATION_RULES_IN_SUMMARY {
-            break;
-        }
-    }
-    let total_distinct = violations
+/// Summarizes `violations` for [`CliError::ValidationFailed`]: the rule id
+/// *and* detail string of up to the first [`MAX_VIOLATIONS_IN_SUMMARY`]
+/// violations, in the order they were found, each rendered as
+/// `"<rule>: <detail>"` and joined by `"; "`, with a trailing `"; ..."` when
+/// more violations were found than fit. Unlike the rule-id-only summary
+/// this replaces, every rendered entry names the specific offending fact,
+/// so the update's error message alone is enough to start debugging.
+fn summarize_violations(violations: &[codekb_validate::Violation]) -> String {
+    let rendered: Vec<String> = violations
         .iter()
-        .map(|violation| violation.rule)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
-    if total_distinct > distinct.len() {
-        format!("{}, ...", distinct.join(", "))
+        .take(MAX_VIOLATIONS_IN_SUMMARY)
+        .map(|violation| format!("{}: {}", violation.rule, violation.detail))
+        .collect();
+    if violations.len() > rendered.len() {
+        format!("{}; ...", rendered.join("; "))
     } else {
-        distinct.join(", ")
+        rendered.join("; ")
     }
 }
 
@@ -2326,5 +2414,180 @@ mod tests {
                 panic!("this snapshot's file count must be well under the bound")
             }
         }
+    }
+
+    // --- Dogfooding fixes: orphaned building snapshots, stale-snapshot GC,
+    // and the validation-failure error message (this file's four defects
+    // found by running `codekb update` on this repository) ---
+
+    #[test]
+    fn demote_orphaned_snapshots_demotes_every_building_state() {
+        let repo = temp_repo("orphan-demote-unit");
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let creating = store.create_snapshot(1, "test").unwrap();
+        let extracting = store.create_snapshot(1, "test").unwrap();
+        store
+            .advance_snapshot(extracting, SnapshotState::Extracting)
+            .unwrap();
+        let normalizing = store.create_snapshot(1, "test").unwrap();
+        store
+            .advance_snapshot(normalizing, SnapshotState::Extracting)
+            .unwrap();
+        store
+            .advance_snapshot(normalizing, SnapshotState::Normalizing)
+            .unwrap();
+        let validating = store.create_snapshot(1, "test").unwrap();
+        store
+            .advance_snapshot(validating, SnapshotState::Extracting)
+            .unwrap();
+        store
+            .advance_snapshot(validating, SnapshotState::Normalizing)
+            .unwrap();
+        store
+            .advance_snapshot(validating, SnapshotState::Validating)
+            .unwrap();
+
+        let orphaned = demote_orphaned_snapshots(&store).unwrap();
+        assert_eq!(orphaned, 4);
+        for id in [creating, extracting, normalizing, validating] {
+            assert_eq!(store.snapshot_state(id).unwrap(), SnapshotState::Failed);
+        }
+    }
+
+    #[test]
+    fn promote_stale_snapshots_to_gc_promotes_failed_and_ready_only() {
+        let repo = temp_repo("promote-stale-unit");
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let failed = store.create_snapshot(1, "test").unwrap();
+        store
+            .advance_snapshot(failed, SnapshotState::Failed)
+            .unwrap();
+
+        let ready = store.create_snapshot(1, "test").unwrap();
+        store
+            .advance_snapshot(ready, SnapshotState::Extracting)
+            .unwrap();
+        store
+            .advance_snapshot(ready, SnapshotState::Normalizing)
+            .unwrap();
+        store
+            .advance_snapshot(ready, SnapshotState::Validating)
+            .unwrap();
+        store.advance_snapshot(ready, SnapshotState::Ready).unwrap();
+
+        // Left untouched: not `Failed` or `Ready`.
+        let creating = store.create_snapshot(1, "test").unwrap();
+
+        promote_stale_snapshots_to_gc(&store).unwrap();
+
+        assert_eq!(
+            store.snapshot_state(failed).unwrap(),
+            SnapshotState::GarbageCollectable
+        );
+        assert_eq!(
+            store.snapshot_state(ready).unwrap(),
+            SnapshotState::GarbageCollectable
+        );
+        assert_eq!(
+            store.snapshot_state(creating).unwrap(),
+            SnapshotState::Creating
+        );
+    }
+
+    #[test]
+    fn orphaned_building_snapshot_is_demoted_and_gc_d_by_the_next_update() {
+        // Simulates a `codekb update` process killed mid-extraction: a
+        // snapshot is left behind in `Extracting`, with nothing left to
+        // ever advance it. A fresh `run_update` call must notice it, demote
+        // it to `Failed`, succeed on its own snapshot, and garbage-collect
+        // the orphan away -- leaving exactly one snapshot behind: the newly
+        // active one.
+        let repo = temp_repo("orphan-flow");
+        let config = config_with_cxx_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let orphan = store
+            .create_snapshot(codekb_schema::SCHEMA_VERSION, "test")
+            .unwrap();
+        store
+            .advance_snapshot(orphan, SnapshotState::Extracting)
+            .unwrap();
+
+        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        assert_eq!(summary.orphaned_snapshots, 1);
+        assert_eq!(
+            summary.gc_removed, 1,
+            "the demoted orphan must be gc'd away"
+        );
+
+        let snapshots = store.list_snapshots().unwrap();
+        assert_eq!(
+            snapshots,
+            vec![(summary.snapshot, SnapshotState::Active)],
+            "only the newly activated snapshot should remain"
+        );
+    }
+
+    #[test]
+    fn failed_update_then_successful_update_leaves_only_the_active_snapshot() {
+        let repo = temp_repo("gc-failed-then-success");
+        let good_config = config_with_cxx_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let mut bad_config = good_config.clone();
+        bad_config.cxx.compile_commands = Some(PathBuf::from("does/not/exist.json"));
+        let err = run_update(&repo, &bad_config, &store, None, None, false).unwrap_err();
+        assert!(matches!(err, CliError::CxxDiscovery(_)));
+
+        let after_failure = store.list_snapshots().unwrap();
+        assert_eq!(after_failure.len(), 1);
+        assert_eq!(after_failure[0].1, SnapshotState::Failed);
+
+        let summary = run_update(&repo, &good_config, &store, None, None, false).unwrap();
+        let snapshots = store.list_snapshots().unwrap();
+        assert_eq!(
+            snapshots,
+            vec![(summary.snapshot, SnapshotState::Active)],
+            "the earlier Failed snapshot must be gc'd away by the successful update"
+        );
+    }
+
+    #[test]
+    fn summarize_violations_includes_rule_and_detail_and_caps_at_three() {
+        let violations = vec![
+            codekb_validate::Violation {
+                rule: "rule_a",
+                detail: "detail a".to_owned(),
+            },
+            codekb_validate::Violation {
+                rule: "rule_b",
+                detail: "detail b".to_owned(),
+            },
+            codekb_validate::Violation {
+                rule: "rule_c",
+                detail: "detail c".to_owned(),
+            },
+            codekb_validate::Violation {
+                rule: "rule_d",
+                detail: "detail d".to_owned(),
+            },
+        ];
+
+        let summary = summarize_violations(&violations);
+        assert_eq!(
+            summary,
+            "rule_a: detail a; rule_b: detail b; rule_c: detail c; ..."
+        );
+    }
+
+    #[test]
+    fn summarize_violations_does_not_append_ellipsis_when_everything_fits() {
+        let violations = vec![codekb_validate::Violation {
+            rule: "rule_a",
+            detail: "detail a".to_owned(),
+        }];
+        assert_eq!(summarize_violations(&violations), "rule_a: detail a");
     }
 }
