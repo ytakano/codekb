@@ -80,8 +80,9 @@ When the user does not configure contexts explicitly:
   its own context but `codekb init` requires the user to designate one default
   context set for queries.
 * **Rust**: default features, host target triple, the checked-in `Cargo.lock`, and
-  the `lib` target of each workspace member (plus `bin` targets of the top-level
-  package).
+  the `lib` target of each workspace member, plus `bin` targets of the top-level
+  package — or, in a virtual workspace (no root package), `bin` targets of every
+  workspace member, since otherwise bin-only members would never be indexed.
 
 Every additional feature set, target triple, or C++ configuration is an explicit
 opt-in and produces its own contexts. Queries default to the default context set.

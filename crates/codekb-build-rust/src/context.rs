@@ -259,7 +259,16 @@ pub fn discover_contexts(
             let Some(kind) = TargetKind::from_cargo_kinds(&target.kind) else {
                 continue;
             };
-            if kind == TargetKind::Bin && Some(&package.id) != root_package_id.as_ref() {
+            // Bin targets: in a workspace with a root package, only its bins
+            // are default contexts (docs/semantic-model.md section 2.3). In a
+            // VIRTUAL workspace there is no root package at all, and skipping
+            // every bin would leave bin-only members entirely unindexed
+            // (found by dogfooding: codekb-cli itself was invisible), so
+            // every member's bins are included instead.
+            if kind == TargetKind::Bin
+                && root_package_id.is_some()
+                && Some(&package.id) != root_package_id.as_ref()
+            {
                 continue;
             }
 
@@ -497,6 +506,38 @@ mod tests {
             .find(|context| context.package_name == "fixture_derive")
             .expect("fixture_derive context");
         assert_eq!(derive.target_kind, TargetKind::ProcMacro);
+    }
+
+    #[test]
+    fn discover_contexts_virtual_workspace_includes_member_bins() {
+        // A virtual workspace has no root package; bin-only members must
+        // still be discovered (dogfooding finding: codekb-cli was invisible
+        // when indexing the codekb workspace itself).
+        let root = std::env::temp_dir().join(format!(
+            "codekb-build-rust-virtual-ws-{}",
+            std::process::id()
+        ));
+        if std::fs::remove_dir_all(&root).is_err() {
+            // first run: nothing to clean up
+        }
+        std::fs::create_dir_all(root.join("tool/src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"tool\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tool/Cargo.toml"),
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("tool/src/main.rs"), "fn main() {}\n").unwrap();
+
+        let contexts = discover_contexts(&root, &manual_toolchain(), false).unwrap();
+        assert_eq!(contexts.len(), 1, "contexts: {contexts:#?}");
+        let first = contexts.first().unwrap();
+        assert_eq!(first.package_name, "tool");
+        assert_eq!(first.target_kind, TargetKind::Bin);
     }
 
     #[test]
