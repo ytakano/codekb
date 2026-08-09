@@ -288,6 +288,13 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 10,
             ),
             relation(CALLER, RelationKind::References, SHARED_UTIL_A, bc0, 11),
+            // `find_references` widens to `references` ∪ `constructs`
+            // (docs/semantic-model.md 5.1): `Derived` is named here by both
+            // a plain `references` edge (`Caller`) and a `constructs` edge
+            // (`PrivateHelper`), so a test can prove the union rather than
+            // either relation alone.
+            relation(CALLER, RelationKind::References, DERIVED, bc0, 22),
+            relation(PRIVATE_HELPER, RelationKind::Constructs, DERIVED, bc0, 23),
         ],
         call_sites: vec![
             CallSiteFact {
@@ -390,7 +397,7 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 evidence: EvidenceId(20),
             },
         ],
-        evidence: (0..=21)
+        evidence: (0..=23)
             .map(|id| {
                 if id == 8 {
                     evidence(id, bc1, file1)

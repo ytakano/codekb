@@ -55,6 +55,11 @@ pub struct QueryService<'a> {
     /// graph edges.
     effective_completeness: HashMap<CallSiteId, CandidateCompleteness>,
     fact_files: HashMap<FileId, String>,
+    /// Every direct "use" of a norm symbol, keyed by that symbol's norm id:
+    /// the union of `references` and `constructs` relations naming it as
+    /// their object (docs/semantic-model.md 5.1's "references" contract,
+    /// widened by dogfooding item 15 -- see [`QueryService::find_references`]'s
+    /// own doc comment for why `constructs` belongs here too).
     pub(crate) references_by_object: HashMap<u32, BTreeSet<u32>>,
     pub(crate) implements_by_object: HashMap<u32, BTreeSet<u32>>,
     pub(crate) overriders_by_object: HashMap<u32, BTreeSet<u32>>,
@@ -127,7 +132,7 @@ impl<'a> QueryService<'a> {
         let mut overridden_by_subject: HashMap<u32, BTreeSet<u32>> = HashMap::new();
         for relation in store.all_relations(snapshot)? {
             match relation.kind {
-                RelationKind::References => {
+                RelationKind::References | RelationKind::Constructs => {
                     let subject = norm_of(relation.subject)?;
                     let object = norm_of(relation.object)?;
                     references_by_object

@@ -8,12 +8,18 @@ use crate::service::QueryService;
 use crate::symbol::SymbolRef;
 
 impl QueryService<'_> {
-    /// Every symbol with a `references` relation to `norm_id`, i.e. every
-    /// direct referrer.
+    /// Every symbol with a `references` **or** `constructs` relation to
+    /// `norm_id`, i.e. every direct user of it: "uses" is `references` ∪
+    /// `constructs` (docs/semantic-model.md 5.1), since a struct literal
+    /// (Rust) or constructor call (C++) is a "use" of the constructed type
+    /// just as much as naming it in a signature or expression is, and a
+    /// caller asking "who uses this type" should not have to also query
+    /// `constructs` separately to see its constructor call sites.
     ///
-    /// Grouped and deduplicated by subject (a symbol referencing `norm_id`
-    /// from several build contexts, or several times in one, appears once),
-    /// sorted by norm id, and capped at `limits.max_results`.
+    /// Grouped and deduplicated by subject (a symbol referencing or
+    /// constructing `norm_id` from several build contexts, or several times
+    /// in one, appears once), sorted by norm id, and capped at
+    /// `limits.max_results`.
     ///
     /// # Errors
     ///

@@ -129,6 +129,8 @@ pub(crate) fn walk_crate_bodies(emitter: &mut Emitter<'_>) -> Result<()> {
             emit_declares_test(&mut walker, *function, caller_symbol, *vfs_file_id, fn_node)?;
         }
 
+        emit_signature_references(&mut walker, *function, caller_symbol, *vfs_file_id, fn_node)?;
+
         let Some(body) = fn_node.body() else {
             continue;
         };
@@ -437,6 +439,168 @@ fn maybe_emit_type_mismatch_fallback(
 }
 
 // ---------------------------------------------------------------------
+// Type-position references (docs/semantic-model.md 5.1's widened
+// "references" contract, dogfooding item 15): a function's own signature
+// (this section) and, inside a walked body, every `ast::PathType` the walk
+// visits (`walk_node`'s own `ast::PathType` arm, since a let-statement type
+// ascription, a turbofish generic argument, and a UFCS/`dyn Trait` bound's
+// type are all ordinary descendants of the body's syntax tree once it is
+// parsed -- no separate traversal is needed for those shapes).
+// ---------------------------------------------------------------------
+
+/// The ADT `function`'s own enclosing impl is implemented for, i.e. what
+/// `Self` resolves to inside `function`'s signature and body -- `None` for a
+/// free function, a trait's own default-bodied method, or an impl whose
+/// self type is not a locally-nameable `Adt` (blanket/foreign-type impls).
+/// Used by [`emit_path_type_reference`] to drop a signature/body type
+/// reference that merely names the method's own type (see that function's
+/// doc comment for why).
+fn enclosing_self_adt(db: &RootDatabase, function: hir::Function) -> Option<hir::Adt> {
+    match function.as_assoc_item(db)?.container(db) {
+        AssocItemContainer::Impl(imp) => imp.self_ty(db).as_adt(),
+        AssocItemContainer::Trait(_) => None,
+    }
+}
+
+/// Emits `references` relations for every ADT/trait/type-alias path found
+/// anywhere in `function`'s own parameter types and return type (`self`'s
+/// type is never visited: `ast::ParamList::params` already excludes it).
+/// Descends each type's full syntax subtree via [`ra_ap_syntax::SyntaxNode::descendants`]
+/// rather than only its top-level shape, so a nested occurrence -- a generic
+/// argument (`Vec<Widget>`), a `dyn Trait`/`impl Trait` bound's own trait
+/// path, a reference/pointer's pointee -- is covered by the same single
+/// [`ast::PathType`] match [`emit_path_type_reference`] already implements
+/// for body positions, rather than needing a second, parallel walk.
+fn emit_signature_references(
+    w: &mut Walker<'_, '_>,
+    function: hir::Function,
+    caller_symbol: SymbolId,
+    vfs_file_id: VfsFileId,
+    fn_node: &ast::Fn,
+) -> Result<()> {
+    let self_adt = enclosing_self_adt(w.emitter.db, function);
+
+    let param_types = fn_node
+        .param_list()
+        .into_iter()
+        .flat_map(|params| params.params())
+        .filter_map(|param| param.ty());
+    let ret_type = fn_node.ret_type().and_then(|ret| ret.ty());
+
+    for ty in param_types.chain(ret_type) {
+        for path_type in ty.syntax().descendants().filter_map(ast::PathType::cast) {
+            emit_path_type_reference(w, vfs_file_id, caller_symbol, self_adt, &path_type)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `path_type`'s own path and, when it names an ADT, trait, or
+/// type alias, emits a `references` relation from `caller_symbol` to that
+/// item's symbol -- interned locally when this crate owns it, else stubbed
+/// cross-crate via [`Emitter::adt_symbol_or_stub`]/[`Emitter::trait_symbol_or_stub`]/
+/// [`Emitter::type_alias_symbol_or_stub`] (each of which also silently skips
+/// a sysroot-defined target, this task's documented pragmatic volume
+/// bound). Resolving through [`hir::Semantics::resolve_path`] rather than
+/// [`hir::Semantics::resolve_type`] is what lets a type alias surface as
+/// its own `TypeAlias`-kind target instead of being silently expanded to
+/// whatever concrete type it names -- `resolve_type` would erase that
+/// distinction, since a `hir::Type` has no alias identity of its own.
+///
+/// `self_adt` is `Some` when `caller_symbol`'s own enclosing impl is a
+/// locally-nameable ADT (see [`enclosing_self_adt`]); a path resolving to
+/// that exact ADT -- however it is spelled, `Self` or the type's own name --
+/// is dropped rather than recorded. Every method signature and most method
+/// bodies otherwise re-mention their own type at least once (`&self`'s type
+/// aside, which is never visited at all -- see [`emit_signature_references`]),
+/// so recording it here would dominate `references` volume for a fact any
+/// consumer can already derive from the method's own `contains` parent.
+/// This is a deliberate scope decision for this task, not a general
+/// self-reference suppression: an *unrelated* function that happens to
+/// mention the same ADT by name still gets a normal edge.
+fn emit_path_type_reference(
+    w: &mut Walker<'_, '_>,
+    vfs_file_id: VfsFileId,
+    caller_symbol: SymbolId,
+    self_adt: Option<hir::Adt>,
+    path_type: &ast::PathType,
+) -> Result<()> {
+    let Some(path) = path_type.path() else {
+        return Ok(());
+    };
+    let Some(resolution) = w.sema.resolve_path(&path) else {
+        return Ok(());
+    };
+    let target = match resolution {
+        PathResolution::Def(hir::ModuleDef::Adt(adt)) if Some(adt) == self_adt => None,
+        PathResolution::Def(hir::ModuleDef::Adt(adt)) => w.emitter.adt_symbol_or_stub(adt)?,
+        PathResolution::Def(hir::ModuleDef::Trait(trait_)) => {
+            w.emitter.trait_symbol_or_stub(trait_)?
+        }
+        PathResolution::Def(hir::ModuleDef::TypeAlias(type_alias)) => {
+            w.emitter.type_alias_symbol_or_stub(type_alias)?
+        }
+        _ => None,
+    };
+    let Some(target) = target else {
+        return Ok(());
+    };
+    let span = span_for_file_range(w.emitter, vfs_file_id, path_type.syntax().text_range())?;
+    w.emitter
+        .push_relation(caller_symbol, RelationKind::References, target, span)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Construction: `constructs`
+// ---------------------------------------------------------------------
+
+/// Resolves `record_expr`'s own path and, when it names a struct/union
+/// literal, a record-variant literal (target = the variant's *parent enum*,
+/// per this task's design: `docs/semantic-model.md` 5.3's `constructs`
+/// contract names the type being constructed, and a variant is not itself
+/// addressable as a distinct constructible type), or a `Self { .. }`
+/// literal inside an impl whose self type is a locally-nameable ADT, emits
+/// a `constructs` relation from `caller_symbol` to that ADT's symbol
+/// (interned locally or stubbed cross-crate exactly like
+/// [`emit_path_type_reference`]'s ADT case -- sysroot ADTs skipped for the
+/// same pragmatic-volume reason). Unlike the `references` self-drop above,
+/// a `Self { .. }` construction is *not* dropped: constructing one's own
+/// type (the common `Self::new() -> Self { Self { .. } }` shape) is exactly
+/// what `constructs` exists to record, not noise.
+fn handle_record_expr(
+    w: &mut Walker<'_, '_>,
+    vfs_file_id: VfsFileId,
+    caller_symbol: SymbolId,
+    record_expr: &ast::RecordExpr,
+) -> Result<()> {
+    let Some(path) = record_expr.path() else {
+        return Ok(());
+    };
+    let Some(resolution) = w.sema.resolve_path(&path) else {
+        return Ok(());
+    };
+    let adt = match resolution {
+        PathResolution::Def(hir::ModuleDef::Adt(adt)) => adt,
+        PathResolution::Def(hir::ModuleDef::EnumVariant(variant)) => {
+            hir::Adt::Enum(variant.parent_enum(w.emitter.db))
+        }
+        PathResolution::SelfType(imp) => match imp.self_ty(w.emitter.db).as_adt() {
+            Some(adt) => adt,
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let Some(target_symbol) = w.emitter.adt_symbol_or_stub(adt)? else {
+        return Ok(());
+    };
+    let span = span_for_file_range(w.emitter, vfs_file_id, record_expr.syntax().text_range())?;
+    w.emitter
+        .push_relation(caller_symbol, RelationKind::Constructs, target_symbol, span)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
 // Body walk
 // ---------------------------------------------------------------------
 
@@ -526,6 +690,15 @@ fn walk_node(
 
     if let Some(path_expr) = ast::PathExpr::cast(node.clone()) {
         handle_static_access(w, vfs_file_id, caller_symbol, &path_expr)?;
+    }
+
+    if let Some(record_expr) = ast::RecordExpr::cast(node.clone()) {
+        handle_record_expr(w, vfs_file_id, caller_symbol, &record_expr)?;
+    }
+
+    if let Some(path_type) = ast::PathType::cast(node.clone()) {
+        let self_adt = enclosing_self_adt(w.emitter.db, enclosing_function);
+        emit_path_type_reference(w, vfs_file_id, caller_symbol, self_adt, &path_type)?;
     }
 
     if let Some(expr) = ast::Expr::cast(node.clone())

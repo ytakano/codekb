@@ -119,6 +119,9 @@ pub fn extract(
         relations_seen: HashSet::new(),
         external_stub_symbols: HashMap::new(),
         foreign_function_stubs: HashMap::new(),
+        foreign_adt_stubs: HashMap::new(),
+        foreign_trait_stubs: HashMap::new(),
+        foreign_type_alias_stubs: HashMap::new(),
     };
 
     // `Type`-related HIR operations (`Type::display`, `Type::as_adt`, used
@@ -283,6 +286,16 @@ pub(crate) struct Emitter<'a> {
     /// from more than one call site in this session gets exactly one stub
     /// -- see [`Emitter::foreign_function_stub`].
     foreign_function_stubs: HashMap<hir::Function, SymbolId>,
+    /// Stub symbols already interned for a cross-crate ADT reached as a
+    /// `constructs`/`references` target -- see [`Emitter::adt_symbol_or_stub`].
+    foreign_adt_stubs: HashMap<Adt, SymbolId>,
+    /// Stub symbols already interned for a cross-crate trait reached as a
+    /// `references` target (a `dyn Trait`/bound in type position) -- see
+    /// [`Emitter::trait_symbol_or_stub`].
+    foreign_trait_stubs: HashMap<hir::Trait, SymbolId>,
+    /// Stub symbols already interned for a cross-crate type alias reached
+    /// as a `references` target -- see [`Emitter::type_alias_symbol_or_stub`].
+    foreign_type_alias_stubs: HashMap<hir::TypeAlias, SymbolId>,
 }
 
 impl Emitter<'_> {
@@ -732,6 +745,184 @@ impl Emitter<'_> {
         self.foreign_function_stubs.insert(function, id);
         Ok(Some(id))
     }
+
+    /// Returns the [`SymbolId`] this session already has for `adt`: its own
+    /// definitional-pass entry in [`Emitter::adt_paths`] when `adt` is one
+    /// of this crate's own items, else a cached/freshly interned
+    /// declaration-only stub -- mirroring [`Emitter::foreign_function_stub`]
+    /// byte-identically in how the stub's [`StableSymbolKey`] is built
+    /// (`package_or_crate`/`semantic_path` reconstructed from the *defining*
+    /// crate via [`adt_semantic_path`], `signature_fingerprint` hashed with
+    /// the same empty coarse signature [`emit_struct`]/[`emit_enum`]/
+    /// [`emit_union`] use for their own symbols), so normalization's
+    /// stable-key grouping unifies this stub with the defining session's own
+    /// symbol exactly as it does for a cross-crate call target.
+    ///
+    /// Returns `Ok(None)` when `adt`'s defining crate is a sysroot crate
+    /// (`core`/`alloc`/`std`/...): every function body in an indexed
+    /// repository incidentally constructs and type-references dozens of
+    /// standard-library types (`String`, `Vec`, `Option`, ...), and a stub
+    /// per such type would dominate `constructs`/`references` volume with
+    /// facts no query in this task needs -- a deliberate, documented
+    /// pragmatic bound, not a resolution failure (the site is simply not
+    /// recorded, the same way an unresolved macro expansion's absence does
+    /// not populate `unresolved_frontier` for a construct this worker
+    /// intentionally does not model).
+    pub(crate) fn adt_symbol_or_stub(&mut self, adt: Adt) -> Result<Option<SymbolId>> {
+        if let Some(&(id, _)) = self.adt_paths.get(&adt) {
+            return Ok(Some(id));
+        }
+        if adt.module(self.db).krate(self.db).is_builtin(self.db) {
+            return Ok(None);
+        }
+        if let Some(&id) = self.foreign_adt_stubs.get(&adt) {
+            return Ok(Some(id));
+        }
+        let semantic_path = adt_semantic_path(self.db, adt)?;
+        let package_or_crate = adt
+            .module(self.db)
+            .krate(self.db)
+            .display_name(self.db)
+            .map(|name| name.to_string())
+            .ok_or_else(|| anyhow!("crate instance has no display name"))?;
+        let display_name = adt.name(self.db).as_str().to_owned();
+        let visibility = map_visibility(adt.visibility(self.db));
+        let kind = match adt {
+            Adt::Struct(_) => SymbolKind::Struct,
+            Adt::Union(_) => SymbolKind::Union,
+            Adt::Enum(_) => SymbolKind::Enum,
+        };
+        let signature_fingerprint = fingerprint(&semantic_path, "")?;
+        let id = self.alloc_symbol()?;
+        let evidence = self.push_evidence(None)?;
+        self.symbols.push(SymbolFact {
+            id,
+            stable_key: StableSymbolKey {
+                schema_version: SCHEMA_VERSION,
+                language: Language::Rust,
+                package_or_crate,
+                semantic_path: semantic_path.clone(),
+                kind,
+                signature_fingerprint,
+            },
+            language: Language::Rust,
+            kind,
+            display_name,
+            qualified_name: semantic_path,
+            definition: None,
+            build_context: self.build_context,
+            visibility,
+            evidence,
+        });
+        self.foreign_adt_stubs.insert(adt, id);
+        Ok(Some(id))
+    }
+
+    /// The trait analogue of [`Emitter::adt_symbol_or_stub`]: looks up
+    /// [`Emitter::trait_paths`] first, else builds/caches a declaration-only
+    /// stub via [`trait_semantic_path`], skipping (returning `Ok(None)`) a
+    /// sysroot-defined trait for the same pragmatic-volume reason.
+    pub(crate) fn trait_symbol_or_stub(&mut self, trait_: hir::Trait) -> Result<Option<SymbolId>> {
+        if let Some(&(id, _)) = self.trait_paths.get(&trait_) {
+            return Ok(Some(id));
+        }
+        if trait_.module(self.db).krate(self.db).is_builtin(self.db) {
+            return Ok(None);
+        }
+        if let Some(&id) = self.foreign_trait_stubs.get(&trait_) {
+            return Ok(Some(id));
+        }
+        let semantic_path = trait_semantic_path(self.db, trait_)?;
+        let package_or_crate = trait_
+            .module(self.db)
+            .krate(self.db)
+            .display_name(self.db)
+            .map(|name| name.to_string())
+            .ok_or_else(|| anyhow!("crate instance has no display name"))?;
+        let display_name = trait_.name(self.db).as_str().to_owned();
+        let visibility = map_visibility(trait_.visibility(self.db));
+        let signature_fingerprint = fingerprint(&semantic_path, "")?;
+        let id = self.alloc_symbol()?;
+        let evidence = self.push_evidence(None)?;
+        self.symbols.push(SymbolFact {
+            id,
+            stable_key: StableSymbolKey {
+                schema_version: SCHEMA_VERSION,
+                language: Language::Rust,
+                package_or_crate,
+                semantic_path: semantic_path.clone(),
+                kind: SymbolKind::Trait,
+                signature_fingerprint,
+            },
+            language: Language::Rust,
+            kind: SymbolKind::Trait,
+            display_name,
+            qualified_name: semantic_path,
+            definition: None,
+            build_context: self.build_context,
+            visibility,
+            evidence,
+        });
+        self.foreign_trait_stubs.insert(trait_, id);
+        Ok(Some(id))
+    }
+
+    /// The type-alias analogue of [`Emitter::adt_symbol_or_stub`]: looks up
+    /// [`Emitter::type_aliases_by_def`] first, else builds/caches a
+    /// declaration-only stub via [`type_alias_semantic_path`], skipping
+    /// (returning `Ok(None)`) a sysroot-defined alias for the same
+    /// pragmatic-volume reason.
+    pub(crate) fn type_alias_symbol_or_stub(
+        &mut self,
+        type_alias: hir::TypeAlias,
+    ) -> Result<Option<SymbolId>> {
+        if let Some(&(id, _)) = self.type_aliases_by_def.get(&type_alias) {
+            return Ok(Some(id));
+        }
+        if type_alias
+            .module(self.db)
+            .krate(self.db)
+            .is_builtin(self.db)
+        {
+            return Ok(None);
+        }
+        if let Some(&id) = self.foreign_type_alias_stubs.get(&type_alias) {
+            return Ok(Some(id));
+        }
+        let semantic_path = type_alias_semantic_path(self.db, type_alias)?;
+        let package_or_crate = type_alias
+            .module(self.db)
+            .krate(self.db)
+            .display_name(self.db)
+            .map(|name| name.to_string())
+            .ok_or_else(|| anyhow!("crate instance has no display name"))?;
+        let display_name = type_alias.name(self.db).as_str().to_owned();
+        let visibility = map_visibility(type_alias.visibility(self.db));
+        let signature_fingerprint = fingerprint(&semantic_path, "")?;
+        let id = self.alloc_symbol()?;
+        let evidence = self.push_evidence(None)?;
+        self.symbols.push(SymbolFact {
+            id,
+            stable_key: StableSymbolKey {
+                schema_version: SCHEMA_VERSION,
+                language: Language::Rust,
+                package_or_crate,
+                semantic_path: semantic_path.clone(),
+                kind: SymbolKind::TypeAlias,
+                signature_fingerprint,
+            },
+            language: Language::Rust,
+            kind: SymbolKind::TypeAlias,
+            display_name,
+            qualified_name: semantic_path,
+            definition: None,
+            build_context: self.build_context,
+            visibility,
+            evidence,
+        });
+        self.foreign_type_alias_stubs.insert(type_alias, id);
+        Ok(Some(id))
+    }
 }
 
 /// The crate-rooted semantic path [`walk_module`]'s definitional pass would
@@ -771,6 +962,14 @@ fn adt_semantic_path(db: &RootDatabase, adt: Adt) -> Result<String> {
 fn trait_semantic_path(db: &RootDatabase, trait_: hir::Trait) -> Result<String> {
     let module_path = module_semantic_path(db, trait_.module(db))?;
     Ok(format!("{module_path}::{}", trait_.name(db).as_str()))
+}
+
+/// Mirrors [`emit_type_alias`]'s own `"{module_path}::{name}"` convention
+/// for a type alias that may belong to a crate other than the one currently
+/// being extracted.
+fn type_alias_semantic_path(db: &RootDatabase, type_alias: hir::TypeAlias) -> Result<String> {
+    let module_path = module_semantic_path(db, type_alias.module(db))?;
+    Ok(format!("{module_path}::{}", type_alias.name(db).as_str()))
 }
 
 /// Reconstructs the `(package_or_crate, semantic_path, kind)` triple the

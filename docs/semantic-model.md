@@ -361,7 +361,7 @@ compiler-resolved authority required for `Must`.
 | `contains` | container → member | lexical/semantic ownership: namespace→type, module→item, type→member, file→top-level item. Acyclic. |
 | `declares` | declaring file/scope → symbol | a declaration (not necessarily definition) of the symbol appears here. |
 | `defines` | defining file/scope → symbol | the definition appears here. A symbol has ≤1 definition per build context (C++ ODR; Rust single definition). Multiple *facts* may exist across contexts. |
-| `references` | referencing symbol/file → referenced symbol | any resolved use not covered by a more specific relation. CR. |
+| `references` | referencing symbol/file → referenced symbol | any resolved use not covered by a more specific relation. CR. Includes type-position uses (a function's own parameter/return types, and a body's let-statement type ascriptions, turbofish generic arguments, and UFCS/`dyn Trait` bound paths) naming an ADT, trait, or type alias; the query surface's `find_references` additionally folds in `constructs` (5.3), since "who uses this type" should surface its constructor call sites too, without weakening either relation's own base-fact contract. |
 | `imports` | importer → imported symbol/module | C++ `using` declarations/directives, Rust `use`. |
 | `includes` | includer file → included file | C++ preprocessor include, after header resolution in this context. |
 | `reexports` | re-exporting module → symbol | Rust `pub use`. Stores both the semantic target and the new source-facing path. |

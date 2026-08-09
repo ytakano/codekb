@@ -104,6 +104,25 @@ fn find_references_groups_and_dedups_by_subject() {
 }
 
 #[test]
+fn find_references_unions_references_and_constructs_subjects() {
+    // docs/semantic-model.md 5.1: `find_references` is `references` ∪
+    // `constructs`. The fixture names `Derived` from both a `references`
+    // edge (`Caller`) and a `constructs` edge (`PrivateHelper`); both
+    // subjects must come back from one `find_references(Derived)` call.
+    let fx = build_fixture("references-union-constructs");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .find_references(fx.derived, &limits())
+        .expect("find_references");
+    let subjects: std::collections::BTreeSet<u32> =
+        response.results.iter().map(|r| r.norm_id).collect();
+    assert_eq!(
+        subjects,
+        std::collections::BTreeSet::from([fx.caller, fx.private_helper])
+    );
+}
+
+#[test]
 fn find_implementations_returns_implementing_types() {
     let fx = build_fixture("implementations");
     let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
