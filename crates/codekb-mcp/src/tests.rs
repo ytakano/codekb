@@ -158,6 +158,7 @@ fn search_symbols_smoke_test_returns_the_full_response_envelope() {
         "semantic_coverage",
         "results",
         "unresolved_frontier",
+        "empty_candidates",
         "truncated",
         "diagnostics",
     ] {
@@ -203,6 +204,7 @@ fn get_context_bundle_smoke_test_returns_the_wrapped_envelope() {
         "semantic_coverage",
         "results",
         "unresolved_frontier",
+        "empty_candidates",
         "truncated",
         "diagnostics",
     ] {

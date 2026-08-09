@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 
-use codekb_query::{CallRef, FrontierSite, QueryLimits, Response, SymbolRef};
+use codekb_query::{CallRef, EmptyCandidateSite, FrontierSite, QueryLimits, Response, SymbolRef};
 use codekb_schema::{CandidateCompleteness, DispatchKind, EdgeModality};
 use codekb_store::Store;
 use serde::Serialize;
@@ -168,6 +168,24 @@ fn merge_unresolved(incoming: Vec<FrontierSite>, outgoing: Vec<FrontierSite>) ->
     unresolved
 }
 
+/// Merges and deduplicates `find_callers`/`find_callees`'s two
+/// `empty_candidates` lists, mirroring [`merge_unresolved`] (empty
+/// candidate-set call sites are a distinct, non-failure signal --
+/// docs/semantic-model.md section 3.1 -- so they get the same
+/// merge-and-dedup treatment, not folded into `unresolved`).
+fn merge_empty_candidates(
+    incoming: Vec<EmptyCandidateSite>,
+    outgoing: Vec<EmptyCandidateSite>,
+) -> Vec<EmptyCandidateSite> {
+    let mut empty_candidates = incoming;
+    for site in outgoing {
+        if !empty_candidates.contains(&site) {
+            empty_candidates.push(site);
+        }
+    }
+    empty_candidates
+}
+
 /// Handles `GET /api/neighborhood/<id_text>?candidates=bool`.
 pub(crate) fn handle(store: &Store, id_text: &str, pairs: &[(String, String)]) -> (u16, String) {
     let Ok(norm_id) = id_text.parse::<u32>() else {
@@ -211,6 +229,8 @@ pub(crate) fn handle(store: &Store, id_text: &str, pairs: &[(String, String)]) -
     let nodes = build_nodes(center, &incoming.results, &outgoing.results, &evidence);
     let edges = build_edges(&incoming.results, &outgoing.results, &evidence);
     let unresolved = merge_unresolved(incoming.unresolved_frontier, outgoing.unresolved_frontier);
+    let empty_candidates =
+        merge_empty_candidates(incoming.empty_candidates, outgoing.empty_candidates);
     let truncated = incoming.truncated || outgoing.truncated;
 
     let response = Response {
@@ -223,6 +243,7 @@ pub(crate) fn handle(store: &Store, id_text: &str, pairs: &[(String, String)]) -
             unresolved: unresolved.clone(),
         },
         unresolved_frontier: unresolved,
+        empty_candidates,
         truncated,
         diagnostics: Vec::new(),
     };

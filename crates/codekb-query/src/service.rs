@@ -10,7 +10,7 @@
 //! and [`codekb_logic::LogicInputs`]) are built lazily instead, at most once
 //! per `QueryService`, the first time a query actually needs them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use codekb_graph::{CallEdge, CallGraph, load_call_graph};
 use codekb_logic::{LogicInputs, load_inputs};
@@ -23,7 +23,7 @@ use once_cell::sync::OnceCell;
 
 use crate::calls::CallRef;
 use crate::error::QueryError;
-use crate::response::{Coverage, FrontierSite, Response};
+use crate::response::{Coverage, EmptyCandidateSite, FrontierSite, Response};
 use crate::symbol::{SourceLocation, SymbolRef, resolution_failure_text};
 
 /// The typed semantic query service (plan/codekb.md Phase 10).
@@ -44,6 +44,7 @@ pub struct QueryService<'a> {
     pub(crate) symbols_by_id: HashMap<SymbolId, SymbolFact>,
     pub(crate) call_sites_by_id: HashMap<CallSiteId, CallSiteFact>,
     unresolved_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
+    empty_candidates_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
     fact_files: HashMap<FileId, String>,
     pub(crate) references_by_object: HashMap<u32, BTreeSet<u32>>,
     pub(crate) implements_by_object: HashMap<u32, BTreeSet<u32>>,
@@ -92,18 +93,8 @@ impl<'a> QueryService<'a> {
             .map(|symbol| (symbol.id, symbol))
             .collect();
 
-        let mut call_sites_by_id: HashMap<CallSiteId, CallSiteFact> = HashMap::new();
-        let mut unresolved_by_caller_norm: HashMap<u32, Vec<CallSiteId>> = HashMap::new();
-        for site in store.all_call_sites(snapshot)? {
-            if matches!(site.resolution, Resolution::Unresolved(_)) {
-                let caller_norm = norm_of(site.caller)?;
-                unresolved_by_caller_norm
-                    .entry(caller_norm)
-                    .or_default()
-                    .push(site.id);
-            }
-            call_sites_by_id.insert(site.id, site);
-        }
+        let (call_sites_by_id, unresolved_by_caller_norm, empty_candidates_by_caller_norm) =
+            scan_call_sites(store, snapshot, norm_of)?;
 
         let fact_files: HashMap<FileId, String> = store
             .fact_files(snapshot)?
@@ -162,6 +153,7 @@ impl<'a> QueryService<'a> {
             symbols_by_id,
             call_sites_by_id,
             unresolved_by_caller_norm,
+            empty_candidates_by_caller_norm,
             fact_files,
             references_by_object,
             implements_by_object,
@@ -303,11 +295,36 @@ impl<'a> QueryService<'a> {
             .map_err(QueryError::from)
     }
 
-    /// Wraps `results` in this service's [`Response`] envelope.
+    /// Wraps `results` in this service's [`Response`] envelope, with an
+    /// empty [`Response::empty_candidates`] -- every query except
+    /// [`QueryService::find_callers`], [`QueryService::find_callees`], and
+    /// [`QueryService::find_paths`] answers from an index lookup or a
+    /// derived-relation check rather than a graph traversal, so there are
+    /// none to report (see [`QueryService::wrap_with_empty_candidates`] for
+    /// the three that do traverse the graph).
     pub(crate) fn wrap<T>(
         &self,
         results: T,
         unresolved_frontier: Vec<FrontierSite>,
+        truncated: bool,
+        diagnostics: Vec<String>,
+    ) -> Response<T> {
+        self.wrap_with_empty_candidates(
+            results,
+            unresolved_frontier,
+            Vec::new(),
+            truncated,
+            diagnostics,
+        )
+    }
+
+    /// Wraps `results` in this service's [`Response`] envelope, including
+    /// empty-candidate sites attached to the traversed region.
+    pub(crate) fn wrap_with_empty_candidates<T>(
+        &self,
+        results: T,
+        unresolved_frontier: Vec<FrontierSite>,
+        empty_candidates: Vec<EmptyCandidateSite>,
         truncated: bool,
         diagnostics: Vec<String>,
     ) -> Response<T> {
@@ -316,6 +333,7 @@ impl<'a> QueryService<'a> {
             semantic_coverage: self.coverage,
             results,
             unresolved_frontier,
+            empty_candidates,
             truncated,
             diagnostics,
         }
@@ -406,6 +424,153 @@ impl<'a> QueryService<'a> {
         let ids: BTreeSet<CallSiteId> = sites.iter().map(|site| site.call_site).collect();
         self.render_frontier(ids.into_iter())
     }
+
+    /// Renders a set of call-site ids known to be empty candidate sets into
+    /// [`EmptyCandidateSite`]s, sorted by call site id (mirrors
+    /// [`QueryService::render_frontier`], but reads `dispatch` and the
+    /// candidate completeness from the call site's own
+    /// [`codekb_schema::Resolution::CandidateSet`] payload instead of a
+    /// failure reason).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::Internal`] if a call site id has no entry in
+    /// this snapshot's call-site index, or is not actually a `CandidateSet`
+    /// resolution (both would indicate a bug in this crate's callers, which
+    /// only ever pass call sites drawn from `codekb-graph`'s empty-candidate
+    /// side table or this service's own index of it).
+    pub(crate) fn render_empty_candidates(
+        &self,
+        ids: impl Iterator<Item = CallSiteId>,
+    ) -> Result<Vec<EmptyCandidateSite>, QueryError> {
+        let mut sites = Vec::new();
+        for id in ids {
+            let fact = self
+                .call_sites_by_id
+                .get(&id)
+                .ok_or_else(|| QueryError::missing_call_site(id))?;
+            let completeness = match fact.resolution {
+                Resolution::CandidateSet(completeness) => completeness,
+                Resolution::Exact | Resolution::Unresolved(_) => {
+                    return Err(QueryError::Internal(format!(
+                        "call site {id:?} in the empty-candidate set is not a candidate set"
+                    )));
+                }
+            };
+            let caller_norm = self.symbol_to_norm.get(&fact.caller).copied().ok_or(
+                QueryError::UnmappedSymbol {
+                    symbol: fact.caller,
+                },
+            )?;
+            let caller = self.symbol_ref(caller_norm)?.qualified_name;
+            sites.push(EmptyCandidateSite {
+                file: self.file_path(fact.span.file),
+                line: fact.span.start_line,
+                caller,
+                dispatch: fact.dispatch,
+                completeness,
+            });
+        }
+        Ok(sites)
+    }
+
+    /// The empty-candidate sites for a caller/callee neighborhood query
+    /// (OBJECTIVE D, mirrors [`QueryService::frontier_for_nodes`]): empty
+    /// candidate-set call sites attached to any of `nodes` (the queried
+    /// node plus every returned neighbor).
+    ///
+    /// # Errors
+    ///
+    /// See [`QueryService::render_empty_candidates`].
+    pub(crate) fn empty_candidates_for_nodes(
+        &self,
+        nodes: impl Iterator<Item = u32>,
+    ) -> Result<Vec<EmptyCandidateSite>, QueryError> {
+        let mut ids: BTreeSet<CallSiteId> = BTreeSet::new();
+        for node in nodes {
+            if let Some(sites) = self.empty_candidates_by_caller_norm.get(&node) {
+                ids.extend(sites.iter().copied());
+            }
+        }
+        self.render_empty_candidates(ids.into_iter())
+    }
+
+    /// The empty-candidate sites for a [`codekb_graph::find_paths`] result.
+    ///
+    /// # Errors
+    ///
+    /// See [`QueryService::render_empty_candidates`].
+    pub(crate) fn empty_candidates_from_graph_sites(
+        &self,
+        sites: &[codekb_graph::EmptyCandidateSite],
+    ) -> Result<Vec<EmptyCandidateSite>, QueryError> {
+        let ids: BTreeSet<CallSiteId> = sites.iter().map(|site| site.call_site).collect();
+        self.render_empty_candidates(ids.into_iter())
+    }
+}
+
+/// The three call-site-keyed structures [`QueryService::open`] builds in one
+/// pass over `snapshot`'s call sites: the call-site-by-id index, and the
+/// unresolved / empty-candidate side indexes (both keyed by caller norm id)
+/// that [`QueryService::frontier_for_nodes`]/
+/// [`QueryService::empty_candidates_for_nodes`] read from.
+type CallSiteIndexes = (
+    HashMap<CallSiteId, CallSiteFact>,
+    HashMap<u32, Vec<CallSiteId>>,
+    HashMap<u32, Vec<CallSiteId>>,
+);
+
+/// Scans `snapshot`'s call sites once, building [`CallSiteIndexes`]:
+/// resolution `Unresolved` sites go to the unresolved index, and
+/// `CandidateSet` sites with no matching `call_target` row (a legitimate
+/// empty candidate set, docs/semantic-model.md section 3.1) go to the
+/// empty-candidate index. `norm_of` resolves a call site's caller
+/// [`SymbolId`] to its norm id.
+///
+/// # Errors
+///
+/// Returns [`QueryError::Store`] on any store failure, and propagates
+/// `norm_of`'s error if a call site's caller has no norm-id mapping.
+fn scan_call_sites(
+    store: &Store,
+    snapshot: SnapshotId,
+    norm_of: impl Fn(SymbolId) -> Result<u32, QueryError>,
+) -> Result<CallSiteIndexes, QueryError> {
+    let sites_with_targets: HashSet<CallSiteId> = store
+        .all_call_targets(snapshot)?
+        .into_iter()
+        .map(|target| target.call_site)
+        .collect();
+
+    let mut call_sites_by_id: HashMap<CallSiteId, CallSiteFact> = HashMap::new();
+    let mut unresolved_by_caller_norm: HashMap<u32, Vec<CallSiteId>> = HashMap::new();
+    let mut empty_candidates_by_caller_norm: HashMap<u32, Vec<CallSiteId>> = HashMap::new();
+    for site in store.all_call_sites(snapshot)? {
+        match &site.resolution {
+            Resolution::Unresolved(_) => {
+                let caller_norm = norm_of(site.caller)?;
+                unresolved_by_caller_norm
+                    .entry(caller_norm)
+                    .or_default()
+                    .push(site.id);
+            }
+            Resolution::CandidateSet(_) if !sites_with_targets.contains(&site.id) => {
+                let caller_norm = norm_of(site.caller)?;
+                empty_candidates_by_caller_norm
+                    .entry(caller_norm)
+                    .or_default()
+                    .push(site.id);
+            }
+            Resolution::CandidateSet(_) | Resolution::Exact => {}
+        }
+        call_sites_by_id.insert(site.id, site);
+    }
+
+    Ok((
+        call_sites_by_id,
+        unresolved_by_caller_norm,
+        empty_candidates_by_caller_norm,
+    ))
 }
 
 /// Computes [`Coverage`] for `snapshot` the same way `codekb status

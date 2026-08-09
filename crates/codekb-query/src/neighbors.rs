@@ -16,7 +16,9 @@ impl QueryService<'_> {
     /// returned. Results are sorted by `(caller, call_site)` and capped at
     /// `limits.max_results`. [`Response::unresolved_frontier`] covers
     /// unresolved call sites attached to `norm_id` itself and to every
-    /// returned caller (OBJECTIVE D).
+    /// returned caller, and [`Response::empty_candidates`] covers empty
+    /// candidate-set call sites under the same attachment rule (OBJECTIVE
+    /// D).
     ///
     /// # Errors
     ///
@@ -36,13 +38,20 @@ impl QueryService<'_> {
 
         let mut nodes: BTreeSet<u32> = edges.iter().map(|edge| edge.caller).collect();
         nodes.insert(norm_id);
-        let frontier = self.frontier_for_nodes(nodes.into_iter())?;
+        let frontier = self.frontier_for_nodes(nodes.iter().copied())?;
+        let empty_candidates = self.empty_candidates_for_nodes(nodes.into_iter())?;
 
         let results = edges
             .into_iter()
             .map(|edge| self.call_ref(edge))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(self.wrap(results, frontier, truncated, Vec::new()))
+        Ok(self.wrap_with_empty_candidates(
+            results,
+            frontier,
+            empty_candidates,
+            truncated,
+            Vec::new(),
+        ))
     }
 
     /// Every direct callee of `norm_id`.
@@ -51,7 +60,9 @@ impl QueryService<'_> {
     /// returned. Results are sorted by `(target, call_site)` and capped at
     /// `limits.max_results`. [`Response::unresolved_frontier`] covers
     /// unresolved call sites attached to `norm_id` itself and to every
-    /// returned callee (OBJECTIVE D).
+    /// returned callee, and [`Response::empty_candidates`] covers empty
+    /// candidate-set call sites under the same attachment rule (OBJECTIVE
+    /// D).
     ///
     /// # Errors
     ///
@@ -71,12 +82,19 @@ impl QueryService<'_> {
 
         let mut nodes: BTreeSet<u32> = edges.iter().map(|edge| edge.target).collect();
         nodes.insert(norm_id);
-        let frontier = self.frontier_for_nodes(nodes.into_iter())?;
+        let frontier = self.frontier_for_nodes(nodes.iter().copied())?;
+        let empty_candidates = self.empty_candidates_for_nodes(nodes.into_iter())?;
 
         let results = edges
             .into_iter()
             .map(|edge| self.call_ref(edge))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(self.wrap(results, frontier, truncated, Vec::new()))
+        Ok(self.wrap_with_empty_candidates(
+            results,
+            frontier,
+            empty_candidates,
+            truncated,
+            Vec::new(),
+        ))
     }
 }

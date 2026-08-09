@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use codekb_schema::{CallSiteId, CallTargetFact, Resolution, SnapshotId, SymbolId};
 use codekb_store::Store;
 
-use crate::edge::{CallEdge, UnresolvedSite};
+use crate::edge::{CallEdge, EmptyCandidateSite, UnresolvedSite};
 use crate::error::GraphError;
 
 /// A bounded semantic call graph over one snapshot's norm-id symbol space.
@@ -26,6 +26,7 @@ pub struct CallGraph {
     forward: HashMap<u32, Vec<CallEdge>>,
     reverse: HashMap<u32, Vec<CallEdge>>,
     unresolved: HashMap<u32, Vec<UnresolvedSite>>,
+    empty_candidates: HashMap<u32, Vec<EmptyCandidateSite>>,
 }
 
 impl CallGraph {
@@ -36,18 +37,33 @@ impl CallGraph {
     /// against small, hand-built synthetic graphs rather than a real
     /// snapshot. `nodes` seeds the node set (so isolated nodes with no edges
     /// can be represented); every edge endpoint and every unresolved site's
-    /// caller is also inserted into the node set automatically.
+    /// caller is also inserted into the node set automatically. Carries no
+    /// empty-candidate sites -- see [`CallGraph::from_parts_with_empty_candidates`]
+    /// for tests that need them.
     #[cfg(test)]
     pub(crate) fn from_parts(
         nodes: impl IntoIterator<Item = u32>,
         edges: impl IntoIterator<Item = CallEdge>,
         unresolved: impl IntoIterator<Item = (u32, UnresolvedSite)>,
     ) -> Self {
+        Self::from_parts_with_empty_candidates(nodes, edges, unresolved, [])
+    }
+
+    /// Like [`CallGraph::from_parts`], but also seeds the empty-candidate
+    /// side table (keyed by caller norm id, same shape as `unresolved`).
+    #[cfg(test)]
+    pub(crate) fn from_parts_with_empty_candidates(
+        nodes: impl IntoIterator<Item = u32>,
+        edges: impl IntoIterator<Item = CallEdge>,
+        unresolved: impl IntoIterator<Item = (u32, UnresolvedSite)>,
+        empty_candidates: impl IntoIterator<Item = (u32, EmptyCandidateSite)>,
+    ) -> Self {
         let mut graph = Self {
             nodes: nodes.into_iter().collect(),
             forward: HashMap::new(),
             reverse: HashMap::new(),
             unresolved: HashMap::new(),
+            empty_candidates: HashMap::new(),
         };
         for edge in edges {
             graph.nodes.insert(edge.caller);
@@ -58,6 +74,10 @@ impl CallGraph {
         for (caller, site) in unresolved {
             graph.nodes.insert(caller);
             graph.unresolved.entry(caller).or_default().push(site);
+        }
+        for (caller, site) in empty_candidates {
+            graph.nodes.insert(caller);
+            graph.empty_candidates.entry(caller).or_default().push(site);
         }
         graph
     }
@@ -90,6 +110,12 @@ impl CallGraph {
     pub(crate) fn unresolved_at(&self, node: u32) -> &[UnresolvedSite] {
         self.unresolved.get(&node).map_or(&[], Vec::as_slice)
     }
+
+    /// Empty candidate-set call sites recorded for `node` as their caller
+    /// (docs/semantic-model.md section 3.1).
+    pub(crate) fn empty_candidates_at(&self, node: u32) -> &[EmptyCandidateSite] {
+        self.empty_candidates.get(&node).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Loads the `calls`-only [`CallGraph`] for `snapshot` from `store`.
@@ -99,7 +125,12 @@ impl CallGraph {
 /// `snapshot`'s `norm_symbol_map`. Every call site whose resolution is
 /// [`Resolution::Unresolved`] contributes no edge, but is recorded in the
 /// unresolved side table keyed by its caller's norm id, for frontier
-/// reporting by [`crate::find_paths`].
+/// reporting by [`crate::find_paths`]. Every call site whose resolution is
+/// [`Resolution::CandidateSet`] but which has zero call targets (a
+/// legitimate empty candidate set, docs/semantic-model.md section 3.1)
+/// likewise contributes no edge, but is recorded in the
+/// [`CallGraph::empty_candidates_at`] side table, keyed the same way, so it
+/// stays visible and distinguishable from the unresolved frontier.
 ///
 /// # Errors
 ///
@@ -129,6 +160,7 @@ pub fn load_call_graph(store: &Store, snapshot: SnapshotId) -> Result<CallGraph,
     let mut forward: HashMap<u32, Vec<CallEdge>> = HashMap::new();
     let mut reverse: HashMap<u32, Vec<CallEdge>> = HashMap::new();
     let mut unresolved: HashMap<u32, Vec<UnresolvedSite>> = HashMap::new();
+    let mut empty_candidates: HashMap<u32, Vec<EmptyCandidateSite>> = HashMap::new();
 
     for call_site in &call_sites {
         let caller_norm =
@@ -158,7 +190,23 @@ pub fn load_call_graph(store: &Store, snapshot: SnapshotId) -> Result<CallGraph,
             Resolution::Exact | Resolution::Unresolved(_) => None,
         };
 
-        for target in targets_by_site.get(&call_site.id).into_iter().flatten() {
+        let site_targets = targets_by_site.get(&call_site.id);
+        if let Resolution::CandidateSet(completeness) = &call_site.resolution
+            && site_targets.is_none_or(Vec::is_empty)
+        {
+            empty_candidates
+                .entry(caller_norm)
+                .or_default()
+                .push(EmptyCandidateSite {
+                    call_site: call_site.id,
+                    dispatch: call_site.dispatch,
+                    completeness: *completeness,
+                    build_context: call_site.build_context,
+                    span: call_site.span,
+                });
+        }
+
+        for target in site_targets.into_iter().flatten() {
             let target_norm =
                 *symbol_to_norm
                     .get(&target.target)
@@ -187,5 +235,6 @@ pub fn load_call_graph(store: &Store, snapshot: SnapshotId) -> Result<CallGraph,
         forward,
         reverse,
         unresolved,
+        empty_candidates,
     })
 }

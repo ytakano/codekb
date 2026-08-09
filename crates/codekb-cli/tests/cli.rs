@@ -483,6 +483,7 @@ fn query_subcommands_answer_against_a_real_snapshot() {
         "semantic_coverage",
         "results",
         "unresolved_frontier",
+        "empty_candidates",
         "truncated",
     ] {
         assert!(

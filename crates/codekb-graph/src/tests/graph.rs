@@ -1,10 +1,10 @@
 //! [`CallGraph`] construction and neighborhood-query tests.
 
-use codekb_schema::CandidateCompleteness;
+use codekb_schema::{CandidateCompleteness, DispatchKind, ResolutionFailure};
 
 use crate::{CallGraph, callees_of, callers_of};
 
-use super::helpers::{diamond, may_edge, must_edge};
+use super::helpers::{diamond, empty_candidate, may_edge, must_edge, unresolved};
 
 #[test]
 fn from_parts_seeds_isolated_nodes_with_no_edges() {
@@ -53,6 +53,47 @@ fn neighborhood_of_a_node_with_no_edges_is_empty() {
     let graph = CallGraph::from_parts([0, 1], [must_edge(0, 1, 1)], []);
     assert!(callers_of(&graph, 0, true).is_empty());
     assert!(callees_of(&graph, 1, true).is_empty());
+}
+
+// --- empty-candidate side table (mirrors the unresolved side table) ---
+
+#[test]
+fn empty_candidate_sites_are_keyed_by_caller_and_isolated_from_unresolved() {
+    // Node 0's empty candidate set must not leak into node 1's slot, and
+    // node 1's unresolved site must not leak into `empty_candidates_at`
+    // (the two side tables are kept fully separate, docs/semantic-model.md
+    // section 3.1).
+    let graph = CallGraph::from_parts_with_empty_candidates(
+        [],
+        [],
+        [(1, unresolved(50, ResolutionFailure::ParseFailure))],
+        [(
+            0,
+            empty_candidate(
+                10,
+                DispatchKind::RustTraitObject,
+                CandidateCompleteness::RepositoryLocal,
+            ),
+        )],
+    );
+
+    let sites = graph.empty_candidates_at(0);
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].call_site.0, 10);
+    assert_eq!(sites[0].dispatch, DispatchKind::RustTraitObject);
+    assert_eq!(
+        sites[0].completeness,
+        CandidateCompleteness::RepositoryLocal
+    );
+
+    assert!(graph.empty_candidates_at(1).is_empty());
+    assert!(graph.unresolved_at(0).is_empty());
+    assert_eq!(graph.unresolved_at(1).len(), 1);
+
+    // The caller of an empty-candidate-only site is still a graph node,
+    // exactly like an unresolved-only caller.
+    assert!(graph.contains_node(0));
+    assert!(graph.contains_node(1));
 }
 
 #[test]

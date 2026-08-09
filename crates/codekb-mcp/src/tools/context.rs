@@ -77,6 +77,11 @@ pub(crate) fn tool_get_context_bundle(
         snapshot_id: symbol_response.snapshot_id,
         semantic_coverage: symbol_response.semantic_coverage,
         unresolved_frontier,
+        // `plan_bundle` has no concept of an empty candidate set distinct
+        // from an unresolved site; it is not a graph traversal in the
+        // `find_callers`/`find_callees`/`find_paths` sense, so there is
+        // nothing to report here (see `Response::empty_candidates`'s docs).
+        empty_candidates: Vec::new(),
         truncated,
         diagnostics: Vec::new(),
         results: bundle,

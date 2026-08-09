@@ -11,6 +11,7 @@
 
 use serde_json::json;
 
+use crate::limits::QueryLimits;
 use crate::service::QueryService;
 use crate::tests::fixture::build_fixture;
 
@@ -72,6 +73,75 @@ fn explain_impact_response_has_the_documented_json_shape() {
             ],
         },
         "unresolved_frontier": [],
+        "empty_candidates": [],
+        "truncated": false,
+        "diagnostics": [],
+    });
+
+    assert_eq!(actual, expected);
+}
+
+/// Locks down the JSON shape of a populated `empty_candidates` entry
+/// (docs/semantic-model.md sections 3.1 and 7): file, line, caller,
+/// dispatch, and completeness -- and confirms it never merges into
+/// `unresolved_frontier`, even though `app::Caller` carries both an
+/// unresolved call site and an empty-candidate one.
+#[test]
+fn find_callees_response_has_the_documented_empty_candidates_json_shape() {
+    let fx = build_fixture("snapshot-json-empty-candidates");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .find_callees(fx.caller, true, &QueryLimits::default())
+        .expect("find_callees");
+
+    let actual = serde_json::to_value(&response).expect("serialize response");
+    let expected = json!({
+        "snapshot_id": fx.snapshot.0,
+        "semantic_coverage": {
+            "requested_contexts": 2,
+            "indexed_contexts": 1,
+            "failed_contexts": 1,
+        },
+        "results": [
+            {
+                "from": {
+                    "norm_id": fx.caller,
+                    "qualified_name": "app::Caller",
+                    "kind": "function",
+                    "language": "cxx",
+                    "definition": { "file": "src/app.cpp", "line": 6 },
+                },
+                "to": {
+                    "norm_id": fx.derived_method,
+                    "qualified_name": "app::Derived::method",
+                    "kind": "method",
+                    "language": "cxx",
+                    "definition": { "file": "src/app.cpp", "line": 5 },
+                },
+                "modality": "must",
+                "dispatch": "direct",
+                "completeness": null,
+                "call_site": { "file": "src/app.cpp", "line": 20 },
+                "build_context": fx.bc0.0,
+            },
+        ],
+        "unresolved_frontier": [
+            {
+                "file": "src/app.cpp",
+                "line": 22,
+                "reason": "unknown_function_pointer_target",
+                "caller": "app::Caller",
+            },
+        ],
+        "empty_candidates": [
+            {
+                "file": "src/app.cpp",
+                "line": 25,
+                "caller": "app::Caller",
+                "dispatch": "cxx_virtual",
+                "completeness": "repository_local",
+            },
+        ],
         "truncated": false,
         "diagnostics": [],
     });

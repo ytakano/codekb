@@ -7,6 +7,7 @@
 //! empty [`Response::unresolved_frontier`], and `truncated: false` is a
 //! complete answer; anything else says exactly what is missing and why.
 
+use codekb_schema::{CandidateCompleteness, DispatchKind};
 use serde::Serialize;
 
 /// The envelope every `codekb-query` operation returns.
@@ -27,6 +28,19 @@ pub struct Response<T> {
     /// which is itself an honest answer (there was no traversal to report
     /// unresolved sites from), not a silently dropped one.
     pub unresolved_frontier: Vec<FrontierSite>,
+    /// Candidate-set call sites the query touched whose visible candidate
+    /// set is empty (docs/semantic-model.md section 3.1): a legitimate
+    /// dynamic-dispatch site with zero visible candidates, not a resolution
+    /// failure -- never merged into `unresolved_frontier`. Populated by the
+    /// same three queries as `unresolved_frontier`
+    /// ([`crate::QueryService::find_callers`],
+    /// [`crate::QueryService::find_callees`], and
+    /// [`crate::QueryService::find_paths`]) under the same attachment rule;
+    /// every other query leaves it empty. `#[serde(default)]` keeps older
+    /// serialized responses (and any consumer that has not been updated
+    /// for this field) deserializable.
+    #[serde(default)]
+    pub empty_candidates: Vec<EmptyCandidateSite>,
     /// `true` when any bound -- `max_results`, `max_paths`, `max_depth`,
     /// the path-search timeout, or the explanation step cap -- cut the
     /// answer short.
@@ -69,4 +83,27 @@ pub struct FrontierSite {
     pub reason: String,
     /// Qualified name of the call site's caller.
     pub caller: String,
+}
+
+/// One candidate-set call site with zero visible candidates, rendered for
+/// [`Response::empty_candidates`] (docs/semantic-model.md section 3.1).
+///
+/// Unlike [`FrontierSite`], this does not carry a failure reason: an empty
+/// candidate set is not a resolution failure, it is a dynamic-dispatch site
+/// whose visible candidate set happens to be empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EmptyCandidateSite {
+    /// Repository-relative path of the call expression's file, or
+    /// `"file#N"` when the file id has no entry in this snapshot's fact
+    /// file table.
+    pub file: String,
+    /// 1-based source line of the call expression.
+    pub line: u32,
+    /// Qualified name of the call site's caller.
+    pub caller: String,
+    /// Dispatch mechanism at the call site.
+    pub dispatch: DispatchKind,
+    /// Completeness of this (empty) candidate set (docs/semantic-model.md
+    /// section 3.2).
+    pub completeness: CandidateCompleteness,
 }

@@ -177,6 +177,10 @@ fn find_callers_with_candidates_includes_may_edges_and_dispatch() {
     // Neither `Base::method` nor its callers here has an unresolved call
     // site attached; the frontier is legitimately empty.
     assert!(response.unresolved_frontier.is_empty());
+    // `app::Caller`'s empty candidate set (`CS5`) is not attached to
+    // `Base::method` or to any of its callers, so it must not leak in here
+    // either -- the attachment rule scopes it to the queried/visited nodes.
+    assert!(response.empty_candidates.is_empty());
 }
 
 #[test]
@@ -196,6 +200,44 @@ fn find_callees_frontier_reports_unresolved_site_on_caller() {
     assert_eq!(site.line, 22);
     assert_eq!(site.reason, "unknown_function_pointer_target");
     assert_eq!(site.caller, "app::Caller");
+}
+
+#[test]
+fn find_callees_reports_empty_candidate_site_on_caller_separately_from_unresolved() {
+    // `app::Caller` carries both an unresolved call site (`CS2`) and an
+    // empty candidate-set call site (`CS5`, docs/semantic-model.md section
+    // 3.1); querying its callees must attach both to the response, but
+    // keep them in their own lists -- an empty candidate set is not a
+    // resolution failure.
+    let fx = build_fixture("callees-empty-candidates");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .find_callees(fx.caller, true, &limits())
+        .expect("find_callees");
+
+    assert_eq!(response.unresolved_frontier.len(), 1);
+    assert_eq!(response.empty_candidates.len(), 1);
+    let site = &response.empty_candidates[0];
+    assert_eq!(site.file, "src/app.cpp");
+    assert_eq!(site.line, 25);
+    assert_eq!(site.caller, "app::Caller");
+    assert_eq!(site.dispatch, codekb_schema::DispatchKind::CxxVirtual);
+    assert_eq!(site.completeness, CandidateCompleteness::RepositoryLocal);
+
+    // Never merged into the unresolved frontier: no frontier entry names
+    // line 25 (`CS5`), and no empty-candidate entry names line 22 (`CS2`).
+    assert!(
+        response
+            .unresolved_frontier
+            .iter()
+            .all(|frontier_site| frontier_site.line != 25)
+    );
+    assert!(
+        response
+            .empty_candidates
+            .iter()
+            .all(|candidate_site| candidate_site.line != 22)
+    );
 }
 
 #[test]
@@ -225,6 +267,15 @@ fn find_paths_folds_modality_across_a_two_hop_candidate_edge() {
     // function-pointer call site.
     assert_eq!(response.unresolved_frontier.len(), 1);
     assert_eq!(response.unresolved_frontier[0].caller, "app::Caller");
+
+    // `Caller` also carries an empty candidate-set call site (`CS5`); it
+    // must be reported separately from the unresolved frontier above.
+    assert_eq!(response.empty_candidates.len(), 1);
+    assert_eq!(response.empty_candidates[0].caller, "app::Caller");
+    assert_eq!(
+        response.empty_candidates[0].completeness,
+        CandidateCompleteness::RepositoryLocal
+    );
 }
 
 #[test]
@@ -247,6 +298,31 @@ fn find_paths_truncates_at_max_paths() {
     assert!(response.truncated);
     // The lower call-site id (the exact call) sorts first.
     assert_eq!(response.results[0].modality, EdgeModality::Must);
+}
+
+#[test]
+fn non_traversal_queries_never_populate_empty_candidates() {
+    // The fixture's `app::Caller` carries an empty candidate-set call site
+    // (`CS5`), but `search_symbols`, `get_symbol`, and `find_references`
+    // answer from an index lookup or a derived-relation check, not a graph
+    // traversal, so `empty_candidates` (like `unresolved_frontier`) must
+    // stay empty for all three -- mirrors [`Response::unresolved_frontier`]'s
+    // documented "every other query" guarantee.
+    let fx = build_fixture("non-traversal-empty-candidates");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+
+    let search = service
+        .search_symbols("app::Caller", &limits())
+        .expect("search_symbols");
+    assert!(search.empty_candidates.is_empty());
+
+    let symbol = service.get_symbol(fx.caller).expect("get_symbol");
+    assert!(symbol.empty_candidates.is_empty());
+
+    let references = service
+        .find_references(fx.shared_util, &limits())
+        .expect("find_references");
+    assert!(references.empty_candidates.is_empty());
 }
 
 #[test]

@@ -21,7 +21,9 @@ impl QueryService<'_> {
     /// `timeout` bounds (see [`QueryLimits`]'s docs). Each returned
     /// [`Path`]'s modality is [`codekb_schema::EdgeModality::combine`]
     /// folded over its edges. [`Response::unresolved_frontier`] covers
-    /// unresolved call sites on every node the search visited.
+    /// unresolved call sites on every node the search visited, and
+    /// [`Response::empty_candidates`] covers empty candidate-set call sites
+    /// on the same visited set.
     ///
     /// # Errors
     ///
@@ -65,6 +67,14 @@ impl QueryService<'_> {
             .map(|path| self.render_path(path))
             .collect::<Result<Vec<_>, _>>()?;
         let frontier = self.frontier_from_graph_sites(&result.unresolved_frontier)?;
-        Ok(self.wrap(paths, frontier, result.truncated, Vec::new()))
+        let empty_candidates =
+            self.empty_candidates_from_graph_sites(&result.empty_candidate_frontier)?;
+        Ok(self.wrap_with_empty_candidates(
+            paths,
+            frontier,
+            empty_candidates,
+            result.truncated,
+            Vec::new(),
+        ))
     }
 }

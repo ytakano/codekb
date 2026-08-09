@@ -413,6 +413,7 @@ Every query response includes:
   },
   "results": [],
   "unresolved_frontier": [],
+  "empty_candidates": [],
   "truncated": false,
   "diagnostics": []
 }
@@ -422,6 +423,12 @@ Every query response includes:
   indexed and those that failed extraction.
 * `unresolved_frontier` lists the unresolved sites the traversal touched, each with
   file, line, and `ResolutionFailure` reason.
+* `empty_candidates` lists candidate-set call sites the traversal touched whose
+  visible candidate set is empty (section 3.1's empty-set case), each with file,
+  line, caller, dispatch, and completeness. Populated by the same traversal
+  queries as `unresolved_frontier` (`callers`, `callees`, `paths`) under the same
+  attachment rule, and **never** merged into `unresolved_frontier`: an empty
+  candidate set is a legitimate answer, not a resolution failure.
 * `truncated` is true when any bound (result count, depth, paths, time, bytes) cut
   the answer.
 * A response with full coverage, empty frontier, and `truncated: false` is a

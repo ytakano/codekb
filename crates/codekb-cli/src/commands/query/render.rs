@@ -16,8 +16,8 @@
 
 use codekb_context::{ContextBundle, OmittedCandidate, Snippet};
 use codekb_query::{
-    CallRef, Derivation, EffectReport, ImpactPair, ImpactResponse, Overrides, Path, Response,
-    SourceLocation, SymbolDetails, SymbolRef,
+    CallRef, Derivation, EffectReport, EmptyCandidateSite, ImpactPair, ImpactResponse, Overrides,
+    Path, Response, SourceLocation, SymbolDetails, SymbolRef,
 };
 use codekb_schema::{
     CandidateCompleteness, DispatchKind, EdgeModality, Language, SymbolKind, Visibility,
@@ -51,6 +51,7 @@ where
         print_header(response);
         print_results(&response.results);
         print_frontier(response);
+        print_empty_candidates(response);
     }
     Ok(())
 }
@@ -154,6 +155,30 @@ fn print_frontier<T>(response: &Response<T>) {
             site.file, site.line, site.caller, site.reason
         );
     }
+}
+
+/// Prints one line per empty candidate-set call site the query touched
+/// (docs/semantic-model.md section 3.1): a legitimate dynamic-dispatch site
+/// with zero visible candidates, kept visibly distinct from
+/// [`print_frontier`]'s unresolved sites since it is not a resolution
+/// failure.
+fn print_empty_candidates<T>(response: &Response<T>) {
+    for site in &response.empty_candidates {
+        println!("{}", format_empty_candidate_line(site));
+    }
+}
+
+/// Builds the one line [`print_empty_candidates`] prints per site, factored
+/// out so its exact format is unit-testable without capturing stdout.
+fn format_empty_candidate_line(site: &EmptyCandidateSite) -> String {
+    format!(
+        "empty-candidates: {}:{} caller={} dispatch={} completeness={}",
+        site.file,
+        site.line,
+        site.caller,
+        dispatch_kind_text(site.dispatch),
+        candidate_completeness_text(site.completeness)
+    )
 }
 
 /// `norm_id, kind, qualified name, definition file:line when present` --
@@ -412,4 +437,78 @@ fn candidate_completeness_text(completeness: CandidateCompleteness) -> String {
         CandidateCompleteness::Unknown => "unknown",
     }
     .to_owned()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+mod tests {
+    use super::format_empty_candidate_line;
+    use codekb_query::EmptyCandidateSite;
+    use codekb_schema::{CandidateCompleteness, DispatchKind};
+
+    /// Locks down the exact `empty-candidates:` line format (file, line,
+    /// caller, dispatch, completeness) so a future refactor of this
+    /// module's text renderers cannot silently drop a field a human reading
+    /// `codekb query callers`/`callees`/`paths` output depends on.
+    #[test]
+    fn format_empty_candidate_line_reports_location_caller_dispatch_and_completeness() {
+        let site = EmptyCandidateSite {
+            file: "src/app.rs".to_owned(),
+            line: 42,
+            caller: "app::Caller".to_owned(),
+            dispatch: DispatchKind::RustTraitObject,
+            completeness: CandidateCompleteness::RepositoryLocal,
+        };
+
+        assert_eq!(
+            format_empty_candidate_line(&site),
+            "empty-candidates: src/app.rs:42 caller=app::Caller dispatch=rust_trait_object \
+             completeness=repository_local"
+        );
+    }
+
+    /// Every [`DispatchKind`]/[`CandidateCompleteness`] variant must render
+    /// without panicking (the `match`es in `dispatch_kind_text`/
+    /// `candidate_completeness_text` are exhaustive, so this also catches a
+    /// future variant added to either enum without a corresponding arm).
+    #[test]
+    fn format_empty_candidate_line_never_panics_across_every_dispatch_and_completeness() {
+        const DISPATCH_KINDS: &[DispatchKind] = &[
+            DispatchKind::Direct,
+            DispatchKind::CxxVirtual,
+            DispatchKind::CxxMemberPointer,
+            DispatchKind::FunctionPointer,
+            DispatchKind::RustInherentMethod,
+            DispatchKind::RustTraitStatic,
+            DispatchKind::RustTraitObject,
+            DispatchKind::Closure,
+            DispatchKind::Constructor,
+            DispatchKind::Destructor,
+            DispatchKind::Operator,
+            DispatchKind::MacroGenerated,
+            DispatchKind::ForeignFunction,
+            DispatchKind::Unknown,
+        ];
+        const COMPLETENESS_LEVELS: &[CandidateCompleteness] = &[
+            CandidateCompleteness::CompleteWithinBuildContext,
+            CandidateCompleteness::CompleteWithinRepository,
+            CandidateCompleteness::RepositoryLocal,
+            CandidateCompleteness::Partial,
+            CandidateCompleteness::Unknown,
+        ];
+
+        for &dispatch in DISPATCH_KINDS {
+            for &completeness in COMPLETENESS_LEVELS {
+                let site = EmptyCandidateSite {
+                    file: "src/app.rs".to_owned(),
+                    line: 1,
+                    caller: "app::Caller".to_owned(),
+                    dispatch,
+                    completeness,
+                };
+                let line = format_empty_candidate_line(&site);
+                assert!(line.starts_with("empty-candidates: src/app.rs:1 caller=app::Caller"));
+            }
+        }
+    }
 }

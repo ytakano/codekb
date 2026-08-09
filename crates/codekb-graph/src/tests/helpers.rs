@@ -5,11 +5,11 @@
 //! `store_backed` for the one test that does go through a real snapshot).
 
 use codekb_schema::{
-    BuildContextId, CallSiteId, CandidateCompleteness, EdgeModality, EvidenceId, FileId,
-    ResolutionFailure, SourceSpan,
+    BuildContextId, CallSiteId, CandidateCompleteness, DispatchKind, EdgeModality, EvidenceId,
+    FileId, ResolutionFailure, SourceSpan,
 };
 
-use crate::edge::{CallEdge, UnresolvedSite};
+use crate::edge::{CallEdge, EmptyCandidateSite, UnresolvedSite};
 use crate::graph::CallGraph;
 
 pub(super) const BC0: BuildContextId = BuildContextId(0);
@@ -63,6 +63,29 @@ pub(super) fn unresolved(call_site: u32, reason: ResolutionFailure) -> Unresolve
     UnresolvedSite {
         call_site: CallSiteId(call_site),
         reason,
+        build_context: BC0,
+        span: SourceSpan {
+            file: FileId(0),
+            start_line: call_site,
+            start_col: 1,
+            end_line: call_site,
+            end_col: 2,
+        },
+    }
+}
+
+/// An empty candidate-set call site in build context `BC0` (docs/semantic-model.md
+/// section 3.1), keyed by its own synthetic `call_site` id (also reused as
+/// the span's line number, for the same reason [`unresolved`] does).
+pub(super) fn empty_candidate(
+    call_site: u32,
+    dispatch: DispatchKind,
+    completeness: CandidateCompleteness,
+) -> EmptyCandidateSite {
+    EmptyCandidateSite {
+        call_site: CallSiteId(call_site),
+        dispatch,
+        completeness,
         build_context: BC0,
         span: SourceSpan {
             file: FileId(0),

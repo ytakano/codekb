@@ -3,13 +3,15 @@
 use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
-use codekb_schema::{CandidateCompleteness, EdgeModality, ResolutionFailure};
+use codekb_schema::{CandidateCompleteness, DispatchKind, EdgeModality, ResolutionFailure};
 
 use crate::{
     CallGraph, CandidateCompletenessExt, EdgeFilters, PathQuery, find_paths, reachable_within,
 };
 
-use super::helpers::{BC0, BC1, diamond, may_edge, must_edge, must_edge_in, unresolved};
+use super::helpers::{
+    BC0, BC1, diamond, empty_candidate, may_edge, must_edge, must_edge_in, unresolved,
+};
 
 fn base_query(from: u32, to: u32) -> PathQuery {
     PathQuery {
@@ -284,6 +286,79 @@ fn unresolved_frontier_on_a_found_path_appears_exactly_once() {
     assert_eq!(result.paths.len(), 1);
     assert_eq!(result.unresolved_frontier.len(), 1);
     assert_eq!(result.unresolved_frontier[0].call_site.0, 50);
+}
+
+// --- empty-candidate frontier (mirrors the unresolved frontier above) ---
+
+#[test]
+fn empty_candidate_frontier_includes_visited_dead_ends_but_not_unvisited_nodes() {
+    // A(0) -> B(1) (Must); B has an empty candidate-set call site and no
+    // outgoing edges (a dead end relative to target D(2), which is
+    // unreachable). Z(3) is disconnected and has its own empty candidate
+    // set that must never appear: the search never visits it.
+    let graph = CallGraph::from_parts_with_empty_candidates(
+        [3],
+        [must_edge(0, 1, 1)],
+        [],
+        [
+            (
+                1,
+                empty_candidate(
+                    100,
+                    DispatchKind::CxxVirtual,
+                    CandidateCompleteness::Partial,
+                ),
+            ),
+            (
+                3,
+                empty_candidate(
+                    200,
+                    DispatchKind::RustTraitObject,
+                    CandidateCompleteness::Unknown,
+                ),
+            ),
+        ],
+    );
+
+    let result = find_paths(&graph, &base_query(0, 2));
+    assert!(result.paths.is_empty());
+    assert!(
+        result.unresolved_frontier.is_empty(),
+        "an empty candidate set is not a resolution failure"
+    );
+    assert_eq!(result.empty_candidate_frontier.len(), 1);
+    assert_eq!(result.empty_candidate_frontier[0].call_site.0, 100);
+    assert_eq!(
+        result.empty_candidate_frontier[0].completeness,
+        CandidateCompleteness::Partial
+    );
+}
+
+#[test]
+fn empty_candidate_frontier_on_a_found_path_appears_exactly_once_and_stays_out_of_unresolved() {
+    // A(0) -> B(1) -> C(2); B has one empty candidate-set call site
+    // unrelated to the A->B->C path itself, but B is on the found path so
+    // it is part of the visited frontier -- and it must never be folded
+    // into `unresolved_frontier` (docs/semantic-model.md section 3.1).
+    let graph = CallGraph::from_parts_with_empty_candidates(
+        [],
+        [must_edge(0, 1, 1), must_edge(1, 2, 2)],
+        [],
+        [(
+            1,
+            empty_candidate(
+                50,
+                DispatchKind::RustTraitObject,
+                CandidateCompleteness::RepositoryLocal,
+            ),
+        )],
+    );
+
+    let result = find_paths(&graph, &base_query(0, 2));
+    assert_eq!(result.paths.len(), 1);
+    assert!(result.unresolved_frontier.is_empty());
+    assert_eq!(result.empty_candidate_frontier.len(), 1);
+    assert_eq!(result.empty_candidate_frontier[0].call_site.0, 50);
 }
 
 // --- determinism ---

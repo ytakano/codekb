@@ -9,10 +9,10 @@ use std::path::PathBuf;
 
 use codekb_normalize::normalize_snapshot;
 use codekb_schema::{
-    BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, DispatchKind, EdgeModality, Evidence,
-    EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language, Resolution, ResolutionFailure,
-    SemanticAuthority, SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId,
-    SymbolKind, Visibility,
+    BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
+    EdgeModality, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language,
+    Resolution, ResolutionFailure, SemanticAuthority, SnapshotState, SourceSpan, StableSymbolKey,
+    SymbolFact, SymbolId, SymbolKind, Visibility,
 };
 use codekb_store::Store;
 
@@ -224,4 +224,117 @@ fn end_to_end_snapshot_to_call_graph_to_path_query() {
         ResolutionFailure::UnknownFunctionPointerTarget
     );
     assert_eq!(frontier_site.build_context, bc0);
+}
+
+/// Builds and loads a two-node call graph (`main -> helper1`, `Must`)
+/// through a real store, with `helper1` also carrying a `CandidateSet` call
+/// site whose declared target has zero `call_target` rows -- a legitimate
+/// empty candidate set (docs/semantic-model.md section 3.1), not an
+/// unresolved call site. Asserts `load_call_graph` files it in the
+/// empty-candidate side table, not the unresolved one, and that
+/// [`find_paths`] surfaces it via `empty_candidate_frontier` while leaving
+/// `unresolved_frontier` empty.
+#[test]
+fn empty_candidate_set_call_site_is_recorded_separately_from_unresolved() {
+    let (store, _path) = temp_store("empty-candidate");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc0 = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+
+    let main_key = key("app::main", 0x1);
+    let helper1_key = key("app::helper1", 0x2);
+    let base_method_key = key("app::Base::method", 0x3);
+    let file0 = FileId(0);
+
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/app.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            symbol(0, &main_key, bc0, 0),
+            symbol(1, &helper1_key, bc0, 1),
+            symbol(2, &base_method_key, bc0, 2),
+        ],
+        relations: Vec::new(),
+        call_sites: vec![
+            CallSiteFact {
+                id: CallSiteId(0),
+                caller: SymbolId(0),
+                span: span(file0, 10),
+                dispatch: DispatchKind::Direct,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::Exact,
+                build_context: bc0,
+                evidence: EvidenceId(10),
+            },
+            CallSiteFact {
+                id: CallSiteId(1),
+                caller: SymbolId(1),
+                span: span(file0, 11),
+                dispatch: DispatchKind::CxxVirtual,
+                declared_target: Some(SymbolId(2)),
+                receiver_type: None,
+                resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+                build_context: bc0,
+                evidence: EvidenceId(11),
+            },
+        ],
+        call_targets: vec![CallTargetFact {
+            call_site: CallSiteId(0),
+            target: SymbolId(1),
+            modality: EdgeModality::Must,
+            evidence: EvidenceId(12),
+        }],
+        evidence: (0..=12).map(|id| evidence(id, bc0, file0)).collect(),
+    };
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    normalize_snapshot(&store, snapshot).expect("normalize snapshot");
+
+    let norm_main = store
+        .norm_id_of(snapshot, SymbolId(0))
+        .expect("norm_id_of main")
+        .expect("main is mapped");
+    let norm_helper1 = store
+        .norm_id_of(snapshot, SymbolId(1))
+        .expect("norm_id_of helper1")
+        .expect("helper1 is mapped");
+
+    let graph = load_call_graph(&store, snapshot).expect("load call graph");
+
+    let query = PathQuery {
+        from: norm_main,
+        to: norm_helper1,
+        build_contexts: None,
+        include_candidates: true,
+        require_candidate_completeness: None,
+        max_depth: 2,
+        max_paths: 10,
+        deadline: None,
+    };
+    let result = find_paths(&graph, &query);
+
+    assert!(!result.truncated);
+    assert_eq!(result.paths.len(), 1, "{:?}", result.paths);
+    assert!(
+        result.unresolved_frontier.is_empty(),
+        "an empty candidate set is not a resolution failure: {:?}",
+        result.unresolved_frontier
+    );
+    assert_eq!(result.empty_candidate_frontier.len(), 1);
+    let site = &result.empty_candidate_frontier[0];
+    assert_eq!(site.call_site, CallSiteId(1));
+    assert_eq!(site.dispatch, DispatchKind::CxxVirtual);
+    assert_eq!(site.completeness, CandidateCompleteness::RepositoryLocal);
+    assert_eq!(site.build_context, bc0);
 }

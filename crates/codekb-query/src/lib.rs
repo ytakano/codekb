@@ -13,10 +13,13 @@
 //!
 //! Every [`Response`] carries [`Coverage`] (which build contexts were
 //! actually indexed), an [`Response::unresolved_frontier`] of unresolved
-//! call sites the query touched, and a [`Response::truncated`] flag -- a
-//! response with full coverage, an empty frontier, and `truncated: false`
-//! is a complete answer; anything else says exactly what is missing
-//! (docs/semantic-model.md section 7).
+//! call sites the query touched, an [`Response::empty_candidates`] of
+//! candidate-set call sites the query touched with zero visible candidates
+//! (a legitimate answer, not a failure -- docs/semantic-model.md section
+//! 3.1 -- and never merged into the unresolved frontier), and a
+//! [`Response::truncated`] flag -- a response with full coverage, an empty
+//! frontier, and `truncated: false` is a complete answer; anything else
+//! says exactly what is missing (docs/semantic-model.md section 7).
 //!
 //! # The explanation engine
 //!
@@ -55,6 +58,6 @@ pub use impact::{ImpactPair, ImpactResponse};
 pub use limits::QueryLimits;
 pub use relations::Overrides;
 pub use resolve::ResolveError;
-pub use response::{Coverage, FrontierSite, Response};
+pub use response::{Coverage, EmptyCandidateSite, FrontierSite, Response};
 pub use service::QueryService;
 pub use symbol::{SessionSymbol, SourceLocation, SymbolDetails, SymbolRef};

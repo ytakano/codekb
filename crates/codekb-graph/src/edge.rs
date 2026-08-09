@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use codekb_schema::{
-    BuildContextId, CallSiteId, CandidateCompleteness, EdgeModality, EvidenceId, ResolutionFailure,
-    SourceSpan,
+    BuildContextId, CallSiteId, CandidateCompleteness, DispatchKind, EdgeModality, EvidenceId,
+    ResolutionFailure, SourceSpan,
 };
 
 use crate::completeness::CandidateCompletenessExt;
@@ -47,6 +47,28 @@ pub struct UnresolvedSite {
     pub call_site: CallSiteId,
     /// Why the extractor could not produce a target set.
     pub reason: ResolutionFailure,
+    /// Build context the call site was extracted in.
+    pub build_context: BuildContextId,
+    /// Source location of the call expression.
+    pub span: SourceSpan,
+}
+
+/// One call site whose resolution is
+/// [`codekb_schema::Resolution::CandidateSet`] with zero targets
+/// (docs/semantic-model.md section 3.1): it contributes no edge to the call
+/// graph -- same as an [`UnresolvedSite`] -- but records a *legitimate*
+/// empty candidate set (a dynamic-dispatch site whose visible candidates are
+/// none), not a resolution failure. Kept separately so queries can report it
+/// distinctly from the unresolved frontier rather than conflating the two
+/// (docs/semantic-model.md section 3.1's explicit warning against that).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmptyCandidateSite {
+    /// The candidate-set call site.
+    pub call_site: CallSiteId,
+    /// Dispatch mechanism at the call site.
+    pub dispatch: DispatchKind,
+    /// Completeness of this (empty) candidate set.
+    pub completeness: CandidateCompleteness,
     /// Build context the call site was extracted in.
     pub build_context: BuildContextId,
     /// Source location of the call expression.

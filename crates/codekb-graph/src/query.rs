@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use codekb_schema::{BuildContextId, CandidateCompleteness, EdgeModality};
 
-use crate::edge::{CallEdge, EdgeFilters, UnresolvedSite};
+use crate::edge::{CallEdge, EdgeFilters, EmptyCandidateSite, UnresolvedSite};
 use crate::graph::CallGraph;
 
 /// A bounded path-search request (plan/codekb.md Phase 7 "Query model"),
@@ -87,6 +87,12 @@ pub struct PathResult {
     /// sorted by call site for determinism (docs/semantic-model.md section
     /// 5.6).
     pub unresolved_frontier: Vec<UnresolvedSite>,
+    /// Empty candidate-set call sites on every node the search visited,
+    /// collected and deduplicated the same way as `unresolved_frontier`
+    /// (docs/semantic-model.md section 3.1). Never merged into
+    /// `unresolved_frontier`: an empty candidate set is not a resolution
+    /// failure.
+    pub empty_candidate_frontier: Vec<EmptyCandidateSite>,
     /// `true` if any bound (`max_depth`, `max_paths`, or `deadline`) cut the
     /// search short. The simplest honest rule: `truncated` is set the
     /// moment any bound is actually hit, even if every path that bound
@@ -116,6 +122,7 @@ pub fn find_paths(graph: &CallGraph, query: &PathQuery) -> PathResult {
         return PathResult {
             paths: Vec::new(),
             unresolved_frontier: Vec::new(),
+            empty_candidate_frontier: Vec::new(),
             truncated: true,
         };
     }
@@ -206,9 +213,17 @@ pub fn find_paths(graph: &CallGraph, query: &PathQuery) -> PathResult {
     frontier.sort_by_key(|site| site.call_site);
     frontier.dedup_by_key(|site| site.call_site);
 
+    let mut empty_candidate_frontier: Vec<EmptyCandidateSite> = visited
+        .iter()
+        .flat_map(|&node| graph.empty_candidates_at(node).iter().copied())
+        .collect();
+    empty_candidate_frontier.sort_by_key(|site| site.call_site);
+    empty_candidate_frontier.dedup_by_key(|site| site.call_site);
+
     PathResult {
         paths,
         unresolved_frontier: frontier,
+        empty_candidate_frontier,
         truncated,
     }
 }

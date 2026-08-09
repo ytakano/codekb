@@ -8,7 +8,11 @@
 //! * `app::Caller` exactly calls `app::Derived::method` (`CS0`), and
 //!   references `app::shared_util` (a `references` relation).
 //! * `app::Caller` also has one unresolved call (`CS2`, an unknown function
-//!   pointer target) -- the frontier fixture.
+//!   pointer target) -- the frontier fixture -- and one candidate-set call
+//!   whose visible candidate set is empty (`CS5`, virtual dispatch with a
+//!   declared target but zero `call_target` rows) -- the empty-candidate
+//!   fixture (docs/semantic-model.md section 3.1): a legitimate answer,
+//!   never folded into the unresolved frontier.
 //! * `app::PrivateHelper` exactly calls `app::Base::method` (`CS1`) *and*
 //!   candidate-calls it a second time via virtual dispatch (`CS4`) -- two
 //!   independent one-hop paths, for the `max_paths` truncation test.
@@ -150,6 +154,7 @@ pub(crate) mod call_site {
     pub(crate) const CALLER_UNRESOLVED: CallSiteId = CallSiteId(2);
     pub(crate) const DERIVED_METHOD_CALLS_BASE_METHOD_CANDIDATE: CallSiteId = CallSiteId(3);
     pub(crate) const PRIVATE_HELPER_CALLS_BASE_METHOD_CANDIDATE: CallSiteId = CallSiteId(4);
+    pub(crate) const CALLER_EMPTY_CANDIDATE: CallSiteId = CallSiteId(5);
 }
 
 #[allow(clippy::too_many_lines, reason = "test code: one full fixture batch")]
@@ -321,6 +326,17 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 build_context: bc0,
                 evidence: EvidenceId(19),
             },
+            CallSiteFact {
+                id: call_site::CALLER_EMPTY_CANDIDATE,
+                caller: SymbolId(CALLER),
+                span: span(file0, 25),
+                dispatch: DispatchKind::CxxVirtual,
+                declared_target: Some(SymbolId(BASE_METHOD)),
+                receiver_type: None,
+                resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+                build_context: bc0,
+                evidence: EvidenceId(21),
+            },
         ],
         call_targets: vec![
             CallTargetFact {
@@ -348,7 +364,7 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 evidence: EvidenceId(20),
             },
         ],
-        evidence: (0..=20)
+        evidence: (0..=21)
             .map(|id| {
                 if id == 8 {
                     evidence(id, bc1, file1)

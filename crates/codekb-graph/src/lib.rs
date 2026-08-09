@@ -32,7 +32,7 @@ mod scc;
 mod tests;
 
 pub use completeness::CandidateCompletenessExt;
-pub use edge::{CallEdge, EdgeFilters, UnresolvedSite};
+pub use edge::{CallEdge, EdgeFilters, EmptyCandidateSite, UnresolvedSite};
 pub use error::GraphError;
 pub use graph::{CallGraph, load_call_graph};
 pub use neighbors::{callees_of, callers_of};
