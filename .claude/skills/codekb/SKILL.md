@@ -68,6 +68,9 @@ honestly in anything you tell the user.
 - **Hardening sweeps**: `query effects panics` / `query effects
   contains_unsafe_operation` — non-test hits are candidate rust-hardening
   violations worth checking.
+- Diagnostics against a fast-moving tree: before treating "0 callers" as
+  ground truth while edits are landing, refresh the snapshot (`update`) —
+  a stale index answers confidently about code that no longer exists.
 - Symbol arguments accept a norm id or an unambiguous name
   (`codekb_store::Store::ingest_batch` style paths); ambiguity errors list
   candidates.
