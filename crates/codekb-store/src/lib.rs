@@ -32,16 +32,17 @@
 //!   module docs) -- the SQL side of `codekb-normalize`'s
 //!   `normalize_snapshot`;
 //! * Phase 11 shard-level fact reconstruction
-//!   ([`Store::shard_batch`]/[`retag_context`]; see the `reuse` module docs),
-//!   still used by `codekb status`'s staleness check and by the incremental
-//!   update path's own invalidation decision, and [`Store::copy_shard`], the
-//!   in-SQLite `INSERT ... SELECT` copy `codekb-cli`'s incremental update
-//!   path uses to copy an unchanged shard's facts into a new snapshot
-//!   instead of re-extracting it (replacing a `shard_batch` ->
-//!   `retag_context` -> [`FactOffsets::shift`] -> `ingest_batch` round trip
-//!   through Rust structs), and [`Store::file_hash`], the discovery-time
-//!   file-hash lookup that invalidation decisions compare a fresh read
-//!   against.
+//!   ([`Store::shard_batch`]/[`retag_context`]; see the `reuse` module docs
+//!   for why these are kept even though no production caller uses them
+//!   anymore), [`Store::copy_shard`], the in-SQLite `INSERT ... SELECT` copy
+//!   `codekb-cli`'s incremental update path uses to copy an unchanged
+//!   shard's facts into a new snapshot instead of re-extracting it,
+//!   [`Store::shard_file_paths`], the lightweight file-path-only projection
+//!   `codekb status`'s staleness check and the incremental update path's own
+//!   invalidation decision use instead of decoding a whole shard just to
+//!   read its file list, and [`Store::file_hash`], the discovery-time
+//!   file-hash lookup those same invalidation decisions compare a fresh
+//!   read against.
 
 mod contexts;
 mod error;

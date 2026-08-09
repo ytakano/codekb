@@ -130,9 +130,9 @@ pub(crate) enum StaleReport {
 /// Phase 11: "`codekb status --semantic` reports stale contexts").
 ///
 /// A build context is stale iff any file its own shard referenced
-/// ([`codekb_store::Store::shard_batch`]) either was never recorded with a
-/// content hash, is missing on disk now, or hashes differently now than the
-/// hash recorded for it in `snapshot`. Bounded per
+/// ([`codekb_store::Store::shard_file_paths`]) either was never recorded
+/// with a content hash, is missing on disk now, or hashes differently now
+/// than the hash recorded for it in `snapshot`. Bounded per
 /// [`MAX_FILES_FOR_STALE_CHECK`]: a snapshot recording more files than that
 /// returns [`StaleReport::Skipped`] rather than re-hashing an unbounded
 /// fraction of the repository on every `status` call.
@@ -156,11 +156,11 @@ pub(crate) fn compute_stale_contexts(
 
     let mut stale = Vec::new();
     for (context, language, _identity_hash) in store.build_contexts(snapshot)? {
-        let shard = store.shard_batch(snapshot, context)?;
+        let paths = store.shard_file_paths(snapshot, context)?;
         let mut is_stale = false;
-        for file in &shard.files {
-            let current = hash_repo_relative_file(repo, &file.relative_path);
-            let unchanged = match (store.file_hash(snapshot, &file.relative_path)?, current) {
+        for relative_path in &paths {
+            let current = hash_repo_relative_file(repo, relative_path);
+            let unchanged = match (store.file_hash(snapshot, relative_path)?, current) {
                 (Some(recorded), Some(current)) => recorded == current,
                 (None, _) | (_, None) => false,
             };

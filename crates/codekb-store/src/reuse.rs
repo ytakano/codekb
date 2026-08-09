@@ -23,28 +23,46 @@
 //! snapshot; a shard's slice of each is whatever a span or `receiver_type`
 //! inside the shard's own facts actually references.
 //!
-//! # `shard_batch` vs `copy_shard`
+//! # `shard_batch` vs `copy_shard` vs `shard_file_paths`
 //!
-//! [`Store::shard_batch`] is still the read path `codekb status`'s staleness
-//! check (`codekb-cli/src/commands/status.rs`'s `compute_stale_contexts`)
-//! and the incremental update's own invalidation decision
-//! (`codekb-cli/src/commands/update/incremental.rs`'s `decide_shard`) use to
-//! read a shard's facts back as Rust values (to compare a file's hash, for
-//! example) — nothing about `copy_shard` replaces that. `copy_shard` is
-//! purpose-built for the one caller that used to reconstruct a shard only to
-//! immediately re-encode it into another snapshot unchanged
-//! (`decide_shard`'s sibling `reuse_shard`): doing that round trip through
-//! `shard_batch` -> [`retag_context`] -> [`crate::FactOffsets::shift`] ->
-//! `Store::ingest_batch` decodes and re-encodes every fact row in Rust, and
-//! `shard_batch` alone is an `O(whole snapshot)` scan per call (dogfooding
-//! on this repository measured this as the dominant cost of a no-op `codekb
-//! update`: dozens of shards, each re-scanning every fact already in the
-//! previous snapshot). `copy_shard` expresses the same copy as one `INSERT
-//! ... SELECT` per fact family (joined against a per-family `TEMP` id-mapping
-//! table -- see [`Store::copy_shard`]'s doc comment for why a dense
-//! renumbering, not a shift, is required), so SQLite does the filtering,
-//! id-mapping, and row copying in one pass without any fact ever crossing
-//! the `rusqlite` boundary as a Rust value.
+//! [`Store::shard_batch`] reconstructs a shard's *entire* [`FactBatch`] --
+//! every symbol, relation, call site, evidence record, and the file/type
+//! slice they reference -- decoding every OTHER fact family in `snapshot`
+//! along the way (`all_symbols`/`all_relations`/... are `O(whole snapshot)`
+//! scans; see each reader's own doc comment). Two callers used to pay that
+//! full cost for two different narrower needs, both now served by a
+//! purpose-built, cheaper method instead:
+//!
+//! * `copy_shard`'s own predecessor used to reconstruct a shard only to
+//!   immediately re-encode it into another snapshot unchanged
+//!   (`codekb-cli/src/commands/update/incremental.rs`'s `reuse_shard`):
+//!   doing that round trip through `shard_batch` -> [`retag_context`] ->
+//!   [`crate::FactOffsets::shift`] -> `Store::ingest_batch` decoded and
+//!   re-encoded every fact row in Rust (dogfooding on this repository
+//!   measured this as the dominant cost of a no-op `codekb update`: dozens
+//!   of shards, each re-scanning every fact already in the previous
+//!   snapshot). [`Store::copy_shard`] expresses the same copy as one
+//!   `INSERT ... SELECT` per fact family (joined against a per-family
+//!   `TEMP` id-mapping table -- see its own doc comment for why a dense
+//!   renumbering, not a shift, is required), so SQLite does the filtering,
+//!   id-mapping, and row copying in one pass without any fact ever crossing
+//!   the `rusqlite` boundary as a Rust value.
+//! * `codekb status`'s staleness check (`codekb-cli/src/commands/status.rs`'s
+//!   `compute_stale_contexts`) and the incremental update's own invalidation
+//!   decision (`incremental.rs`'s `decide_shard`) only ever read
+//!   `batch.files`' relative paths back, to compare a file's recorded hash
+//!   against a fresh read from disk -- never any other fact family
+//!   `shard_batch` reconstructs. After `copy_shard`'s fix removed the
+//!   dominant cost above, dogfooding a second, larger repository found this
+//!   was the next one: `shard_batch` called once per candidate shard just
+//!   for its file list is still `O(shards x whole snapshot)`.
+//!   [`Store::shard_file_paths`] answers exactly that narrower question
+//!   directly in SQL, reading back only the resulting path strings.
+//!
+//! No production code calls [`Store::shard_batch`] anymore as of the second
+//! fix above, but it is kept rather than deleted: this module's own tests
+//! use it as the independent oracle [`Store::copy_shard`]'s and
+//! [`Store::shard_file_paths`]'s tests check against.
 
 use std::collections::BTreeSet;
 
@@ -54,7 +72,7 @@ use rusqlite::{Connection, named_params};
 use crate::FactOffsets;
 use crate::contexts::ensure_mutable;
 use crate::error::StoreError;
-use crate::store::{Store, build_context_id_to_sql, snapshot_id_to_sql};
+use crate::store::{Store, build_context_id_to_sql, snapshot_id_to_sql, snapshot_state_conn};
 
 impl Store {
     /// Reconstructs the [`FactBatch`] shard belonging to `context` within
@@ -166,6 +184,56 @@ impl Store {
             call_targets,
             evidence,
         })
+    }
+
+    /// The distinct relative paths of `context`'s shard's referenced
+    /// `fact_files` rows within `snapshot`, ordered by `fact_files.id` for
+    /// determinism -- exactly [`Store::shard_batch`]'s `files`, projected
+    /// down to just [`codekb_schema::FileFact::relative_path`].
+    ///
+    /// A lightweight alternative for callers that only need this one
+    /// projection: `decide_shard`'s and `compute_stale_contexts`'s
+    /// file-hash comparisons (`codekb-cli`) both used to call
+    /// [`Store::shard_batch`] purely to read `batch.files`, paying its
+    /// `O(whole snapshot)` decode of every OTHER fact family (symbols,
+    /// relations, call sites, evidence) to get a handful of path strings --
+    /// dogfooding on this repository found this was, after `copy_shard`'s
+    /// own fix, the dominant remaining cost of a no-op `codekb update` on a
+    /// larger repository. `shard_file_paths` expresses the same membership
+    /// test ([`FILE_MEMBERSHIP`], the identical SQL fragment
+    /// [`build_file_map`] uses for `copy_shard`'s own `fact_files` copy, so
+    /// the two can never disagree about which files belong to a shard)
+    /// directly in SQL and reads back only the resulting path strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::SnapshotNotFound`] if `snapshot` does not
+    /// exist, or [`StoreError::Sqlite`] on any other database failure.
+    pub fn shard_file_paths(
+        &self,
+        snapshot: SnapshotId,
+        context: BuildContextId,
+    ) -> Result<Vec<String>, StoreError> {
+        let guard = self.lock()?;
+        snapshot_state_conn(&guard, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let context_sql = build_context_id_to_sql(context);
+
+        let sql = format!(
+            "SELECT relative_path FROM fact_files
+             WHERE snapshot_id = :from_snap AND id IN ({FILE_MEMBERSHIP})
+             ORDER BY id"
+        );
+        let mut stmt = guard.prepare(&sql)?;
+        let rows = stmt.query_map(
+            named_params! { ":from_snap": snapshot_sql, ":from_ctx": context_sql },
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut paths = Vec::new();
+        for row in rows {
+            paths.push(row?);
+        }
+        Ok(paths)
     }
 }
 
@@ -937,6 +1005,65 @@ mod tests {
         let shard = store.shard_batch(snapshot, context).expect("shard");
         assert_eq!(shard.types.len(), 1);
         assert_eq!(shard.types[0].symbol, None);
+    }
+
+    /// [`Store::shard_file_paths`] must return exactly the same file paths
+    /// [`Store::shard_batch`]'s `files` does -- a subset of `snapshot`'s
+    /// whole `fact_files` table, scoped to one context -- on a two-shard
+    /// snapshot where a naive query could leak the other shard's file.
+    #[test]
+    fn shard_file_paths_matches_shard_batch_files_on_a_two_shard_snapshot() {
+        let store = open("shard-file-paths-partition");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context_a = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern a");
+        let context_b = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-b", "{}")
+            .expect("intern b");
+
+        let mut offsets = FactOffsets::default();
+        let mut batch_a = one_shard_batch(context_a, "a");
+        offsets.shift(&mut batch_a).expect("shift a");
+        store.ingest_batch(snapshot, &batch_a).expect("ingest a");
+        let mut batch_b = one_shard_batch(context_b, "b");
+        offsets.shift(&mut batch_b).expect("shift b");
+        store.ingest_batch(snapshot, &batch_b).expect("ingest b");
+
+        for (context, batch) in [(context_a, &batch_a), (context_b, &batch_b)] {
+            let expected: Vec<String> = store
+                .shard_batch(snapshot, context)
+                .expect("shard_batch")
+                .files
+                .into_iter()
+                .map(|file| file.relative_path)
+                .collect();
+            let actual = store
+                .shard_file_paths(snapshot, context)
+                .expect("shard_file_paths");
+            assert_eq!(actual, expected);
+            // Sanity: this is exactly `batch`'s one file, not the other
+            // shard's -- a naive "every fact_files row in the snapshot"
+            // query would fail this.
+            assert_eq!(
+                actual,
+                vec![batch.files.first().expect("one file").relative_path.clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn shard_file_paths_of_an_empty_shard_is_empty() {
+        let store = open("shard-file-paths-empty");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+        // No facts ever ingested for `context`.
+        let paths = store
+            .shard_file_paths(snapshot, context)
+            .expect("shard_file_paths");
+        assert_eq!(paths, Vec::<String>::new());
     }
 
     #[test]

@@ -116,26 +116,26 @@ pub(super) fn decide_shard(
         });
     };
 
-    let prev_batch = store.shard_batch(prev_snapshot, prev_context)?;
-    for file in &prev_batch.files {
-        let Some(prev_hash) = store.file_hash(prev_snapshot, &file.relative_path)? else {
+    let prev_files = store.shard_file_paths(prev_snapshot, prev_context)?;
+    for relative_path in &prev_files {
+        let Some(prev_hash) = store.file_hash(prev_snapshot, relative_path)? else {
             // Never recorded (or recorded outside `prev_snapshot`, which
             // cannot happen): treat exactly like an unreadable file, since
             // there is nothing to compare against.
             return Ok(ShardDecision::Extract {
-                reason: format!("unreadable file {}", file.relative_path),
+                reason: format!("unreadable file {relative_path}"),
             });
         };
-        match hash_repo_relative_file(repo, &file.relative_path) {
+        match hash_repo_relative_file(repo, relative_path) {
             Some(current_hash) if current_hash == prev_hash => {}
             Some(_) => {
                 return Ok(ShardDecision::Extract {
-                    reason: format!("changed file {}", file.relative_path),
+                    reason: format!("changed file {relative_path}"),
                 });
             }
             None => {
                 return Ok(ShardDecision::Extract {
-                    reason: format!("unreadable file {}", file.relative_path),
+                    reason: format!("unreadable file {relative_path}"),
                 });
             }
         }
