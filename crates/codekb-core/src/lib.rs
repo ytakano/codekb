@@ -16,8 +16,8 @@ use std::fs;
 use std::path::Path;
 
 pub use config::{
-    CONFIG_VERSION, Config, CxxSection, RepositorySection, RustContextSpec, RustSection,
-    ScipSection,
+    CONFIG_VERSION, Config, CxxSection, DaemonSection, RepositorySection, RustContextSpec,
+    RustSection, ScipSection,
 };
 pub use error::CoreError;
 pub use lock::{UpdateLock, acquire_update_lock, try_acquire_update_lock};

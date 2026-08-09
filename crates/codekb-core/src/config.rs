@@ -32,6 +32,8 @@ pub struct Config {
     pub rust: RustSection,
     /// SCIP navigation-bootstrap import configuration.
     pub scip: ScipSection,
+    /// Resident-daemon configuration (`plan/codekb.md` item 18, Phase C-2).
+    pub daemon: DaemonSection,
 }
 
 /// `[repository]` section: optional overrides for repository-level metadata.
@@ -174,6 +176,22 @@ pub struct ScipSection {
     pub indexes: Vec<PathBuf>,
 }
 
+/// `[daemon]` section: resident-daemon configuration (`plan/codekb.md` item
+/// 18, Phase C-2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonSection {
+    /// Whether `codekb daemon run` watches the repository for source changes
+    /// and turns debounced changes into incremental update jobs
+    /// (`codekb_mcp::daemon`'s "File watching" doc section). Defaults to
+    /// `false`: watching is opt-in, since it keeps a filesystem watcher and a
+    /// background task alive for the daemon's whole lifetime. `codekb daemon
+    /// run --watch` overrides this to `true` regardless of what is
+    /// configured here.
+    #[serde(default)]
+    pub watch: bool,
+}
+
 /// On-disk shape of `config.toml`: the `[config]` table carries the version,
 /// keeping it separate from [`Config`]'s flattened, caller-friendly shape.
 #[derive(Debug, Serialize, Deserialize)]
@@ -188,6 +206,8 @@ struct ConfigFile {
     rust: RustSection,
     #[serde(default)]
     scip: ScipSection,
+    #[serde(default)]
+    daemon: DaemonSection,
 }
 
 /// `[config]` table: schema metadata.
@@ -246,6 +266,7 @@ impl Config {
             cxx: CxxSection::default(),
             rust: RustSection::default(),
             scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
         }
     }
 
@@ -279,6 +300,7 @@ impl Config {
             cxx: file.cxx,
             rust: file.rust,
             scip: file.scip,
+            daemon: file.daemon,
         })
     }
 
@@ -303,6 +325,7 @@ impl Config {
             cxx: self.cxx.clone(),
             rust: self.rust.clone(),
             scip: self.scip.clone(),
+            daemon: self.daemon.clone(),
         };
         let text = toml::to_string_pretty(&file).map_err(|source| CoreError::ConfigSerialize {
             source: Box::new(source),
@@ -372,6 +395,43 @@ mod tests {
         assert_eq!(config.rust.workspace_root, PathBuf::from("."));
         assert_eq!(config.rust.contexts, Vec::<RustContextSpec>::new());
         assert_eq!(config.scip.indexes, Vec::<PathBuf>::new());
+        assert!(!config.daemon.watch);
+    }
+
+    #[test]
+    fn daemon_section_parses_watch_true() {
+        let dir = temp_dir("daemon-watch-true");
+        let path = dir.join("config.toml");
+        fs::write(&path, "[config]\nversion = 1\n[daemon]\nwatch = true\n").unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert!(config.daemon.watch);
+    }
+
+    #[test]
+    fn daemon_section_absent_defaults_to_watch_false() {
+        let dir = temp_dir("daemon-section-absent");
+        let path = dir.join("config.toml");
+        fs::write(&path, "[config]\nversion = 1\n").unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert!(!config.daemon.watch);
+    }
+
+    #[test]
+    fn daemon_section_rejects_unknown_key() {
+        let dir = temp_dir("daemon-unknown-key");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[config]\nversion = 1\n[daemon]\nwatch = true\nbogus = 1\n",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            Config::load(&path),
+            Err(CoreError::ConfigParse { .. })
+        ));
     }
 
     #[test]
@@ -442,6 +502,7 @@ mod tests {
             scip: ScipSection {
                 indexes: vec![PathBuf::from("index.scip")],
             },
+            daemon: DaemonSection { watch: true },
         };
 
         config.save(&path).unwrap();
@@ -477,6 +538,7 @@ mod tests {
                 ..RustSection::default()
             },
             scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
         };
 
         config.save(&path).unwrap();
@@ -552,6 +614,7 @@ mod tests {
                 ..RustSection::default()
             },
             scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
         };
 
         config.save(&path).unwrap();

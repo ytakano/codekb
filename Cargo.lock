@@ -493,6 +493,7 @@ dependencies = [
  "codekb-query",
  "codekb-schema",
  "codekb-store",
+ "notify",
  "rmcp",
  "schemars",
  "serde",

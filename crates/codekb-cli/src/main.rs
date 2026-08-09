@@ -128,6 +128,18 @@ enum DaemonCommand {
         /// many seconds.
         #[arg(long, default_value_t = codekb_mcp::daemon::DEFAULT_IDLE_TIMEOUT.as_secs())]
         idle_timeout_secs: u64,
+        /// Watch the repository for source changes and turn debounced
+        /// changes into incremental update jobs (`codekb_mcp::daemon`'s
+        /// "File watching" doc section). The effective setting is this flag
+        /// OR the repository's `[daemon] watch` config -- either one turns
+        /// watching on.
+        #[arg(long)]
+        watch: bool,
+        /// How many milliseconds of quiet time the file watcher waits for
+        /// before acting on a burst of changes. Only meaningful when
+        /// watching is on (`--watch` or `[daemon] watch = true`).
+        #[arg(long, default_value_t = default_watch_debounce_ms())]
+        watch_debounce_ms: u64,
     },
     /// Spawn a detached daemon process and wait for it to become ready.
     Start {
@@ -150,6 +162,17 @@ enum DaemonCommand {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+}
+
+/// `codekb daemon run --watch`'s `--watch-debounce-ms` default: the same
+/// quiet period [`codekb_mcp::daemon::DaemonOptions::watch_debounce`]
+/// defaults to, expressed in milliseconds for clap's flag surface. Falls
+/// back to `2000` (matching [`codekb_mcp::daemon::DEFAULT_WATCH_DEBOUNCE`]'s
+/// own value) only if that duration's millisecond count somehow did not fit
+/// a `u64` -- unreachable for the fixed, small constant this crate ships,
+/// but `default_value_t` still needs a total function.
+fn default_watch_debounce_ms() -> u64 {
+    u64::try_from(codekb_mcp::daemon::DEFAULT_WATCH_DEBOUNCE.as_millis()).unwrap_or(2000)
 }
 
 fn main() -> ExitCode {
@@ -196,7 +219,14 @@ fn main() -> ExitCode {
             DaemonCommand::Run {
                 dir,
                 idle_timeout_secs,
-            } => finish(commands::daemon::run(dir.as_deref(), idle_timeout_secs)),
+                watch,
+                watch_debounce_ms,
+            } => finish(commands::daemon::run(
+                dir.as_deref(),
+                idle_timeout_secs,
+                watch,
+                watch_debounce_ms,
+            )),
             DaemonCommand::Start { dir } => finish(commands::daemon::start(dir.as_deref())),
             DaemonCommand::Stop { dir } => finish(commands::daemon::stop(dir.as_deref())),
             DaemonCommand::Status { dir } => finish(commands::daemon::status(dir.as_deref())),

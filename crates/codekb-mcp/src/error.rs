@@ -160,4 +160,13 @@ pub enum McpError {
     /// startup (see [`crate::daemon`]'s graceful-shutdown doc section).
     #[error("daemon could not install its signal handlers: {0}")]
     DaemonSignalHandler(std::io::Error),
+
+    /// `opts.watch` was requested but the underlying `notify` filesystem
+    /// watcher could not be created or could not start watching the
+    /// repository root (see [`crate::daemon`]'s "File watching" doc
+    /// section). Watching was explicitly opted into, so this fails
+    /// [`crate::daemon::serve_uds`] outright rather than silently starting
+    /// the daemon without it.
+    #[error("daemon could not start its file watcher: {0}")]
+    DaemonWatch(#[from] notify::Error),
 }

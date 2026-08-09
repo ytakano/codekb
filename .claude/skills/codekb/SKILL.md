@@ -67,6 +67,14 @@ itself:
   serialized through the same `.codekb/update.lock` flock as the direct
   path — no double-write hazard), polling and printing `[daemon] <phase>`
   progress lines instead of running inline.
+- **Optional: let the daemon watch the tree** — `[daemon] watch = true` in
+  `.codekb/config.toml` (or `codekb daemon run --watch` by hand) makes the
+  daemon submit an incremental update job automatically after edits (2s
+  debounce; `.codekb/`, `target/`, `.git/`, `fixtures/` ignored; bursts
+  coalesce behind the running job). With it on, the "re-run `update` after
+  you edit" steps above mostly take care of themselves — but check
+  `status --semantic` before trusting an answer right after a large edit
+  burst, since the watcher's update may still be running.
 - **Benchmarking the direct (cold-open) path**: `codekb daemon stop` first, or
   set `CODEKB_NO_DAEMON=1`, so a warm daemon does not silently make a
   "direct-path" measurement misleading.

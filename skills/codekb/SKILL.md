@@ -167,6 +167,12 @@ read still goes through the same authoritative on-disk snapshot.
 - `codekb daemon status` / `codekb daemon stop` inspect or stop it by hand.
 - `codekb update` runs as a daemon job (progress printed, still serialized
   against direct writers) when a daemon is reachable, otherwise directly.
+- **Optional file watching**: `codekb daemon run --watch`, or `[daemon]
+  watch = true` in `.codekb/config.toml` (the config form also applies to
+  auto-spawned daemons), makes the daemon turn source changes into
+  incremental update jobs automatically (2s debounce; `.codekb/`, `target/`,
+  `.git/`, `fixtures/` ignored) — the snapshot then tracks the working tree
+  without manual `codekb update` calls.
 - `CODEKB_NO_DAEMON=1` forces the direct path (every non-interactive/CI
   invocation of `codekb` should set this for determinism).
 

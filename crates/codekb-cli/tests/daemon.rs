@@ -232,6 +232,39 @@ impl DaemonGuard {
         guard
     }
 
+    /// Spawns `codekb daemon run --dir <dir> --watch --watch-debounce-ms
+    /// <debounce_ms>` against `socket`, redirecting stderr to `stderr_path`
+    /// (created fresh) so [`watch_triggers_incremental_update`] can observe
+    /// the watcher's "watch triggered update job" line
+    /// (`codekb_mcp::daemon::spawn_watcher`) without depending on any other
+    /// side channel. `debounce_ms` overrides the 2-second production
+    /// default (`codekb_mcp::daemon::DEFAULT_WATCH_DEBOUNCE`) via
+    /// [`DaemonOptions::watch_debounce`](codekb_mcp::daemon::DaemonOptions) so
+    /// this test -- and its 5x flake-check re-run -- does not have to wait
+    /// out the real default on every trigger.
+    fn spawn_watching(dir: &Path, socket: &Path, debounce_ms: u64, stderr_path: &Path) -> Self {
+        let stderr_file = fs::File::create(stderr_path).expect("create stderr capture file");
+        let child = Command::new(env!("CARGO_BIN_EXE_codekb"))
+            .args(["daemon", "run", "--dir"])
+            .arg(dir)
+            .args(["--idle-timeout-secs", "300"])
+            .args(["--watch", "--watch-debounce-ms"])
+            .arg(debounce_ms.to_string())
+            .env_remove("CODEKB_NO_DAEMON")
+            .env("CODEKB_SOCKET", socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("spawn codekb daemon run --watch");
+        let guard = Self {
+            child,
+            socket: socket.to_path_buf(),
+        };
+        guard.wait_ready(Duration::from_secs(5));
+        guard
+    }
+
     fn wait_ready(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
@@ -532,5 +565,114 @@ fn sigterm_cleans_up_socket_and_pid_file() {
         wait_for_gone(&pid_path, Duration::from_secs(5)),
         "pid file must be removed on SIGTERM"
     );
+    drop(daemon);
+}
+
+/// The opt-in file watcher (`plan/codekb.md` item 18, Phase C-2,
+/// `codekb_mcp::daemon`'s "File watching" doc section): a non-ignored file
+/// created under the repository root debounces into exactly one incremental
+/// `codekb update` job, observable here as the active snapshot id advancing
+/// on the very next query -- chosen because `run_update` always creates and
+/// activates a fresh snapshot on success (the lifecycle test above pins this
+/// even for `prepared_repo`'s zero-build-context configuration), so it is a
+/// deterministic, content-independent signal that a real update job ran to
+/// completion, not just that the watcher noticed something. The daemon's own
+/// stderr (captured to a file, since [`DaemonGuard::spawn`]'s usual
+/// `Stdio::null()` would discard it) is asserted too, as direct evidence
+/// the watcher (not some other path) submitted the job. A file created
+/// under `.codekb/` -- where `codekb update` itself writes -- must NOT
+/// trigger anything: this pins the mandatory ignore filter that prevents the
+/// watcher from triggering an update, observing its own output as a change,
+/// and triggering another update forever.
+#[test]
+fn watch_triggers_incremental_update() {
+    let dir = prepared_repo("watch-trigger");
+    let socket = dir.join("codekb.sock");
+    // Deliberately a SIBLING of `dir`, never a descendant: the daemon's
+    // stderr (including the watcher's own "watch triggered" line) is
+    // written here on every relevant event, and the repo root is itself
+    // being watched recursively -- capturing into a path under `dir` would
+    // make every debug/trigger line about to be written a *new* watched
+    // change, self-triggering forever (caught exactly this way while
+    // developing this test).
+    let stderr_path = temp_dir("watch-trigger-stderr").join("daemon-stderr.log");
+    // A short debounce (`DaemonOptions::watch_debounce`, wired through
+    // `--watch-debounce-ms`) keeps this test -- and its 5x flake-check
+    // re-run -- fast, without weakening what it exercises: the same
+    // debounce/coalesce code path runs regardless of the quiet period's
+    // length.
+    let daemon = DaemonGuard::spawn_watching(&dir, &socket, 300, &stderr_path);
+
+    let query_args = ["query", "search-symbols", "", "--json"];
+    let before = codekb_via_socket(&query_args, &dir, &socket);
+    assert!(
+        before.status.success(),
+        "initial query failed: {}",
+        stderr_of(&before)
+    );
+    let before_json: serde_json::Value =
+        serde_json::from_slice(&before.stdout).expect("initial answer is valid JSON");
+    let snapshot_before = snapshot_id_of(&before_json);
+
+    // A new, non-ignored file under the repo root: the recursive watcher
+    // must pick this up and, after the debounce quiet period, submit it as
+    // one incremental update job.
+    fs::write(dir.join("touched.txt"), b"trigger\n").expect("write trigger file");
+
+    let trigger_deadline = Instant::now() + Duration::from_secs(20);
+    let snapshot_after = loop {
+        let output = codekb_via_socket(&query_args, &dir, &socket);
+        assert!(
+            output.status.success(),
+            "poll query failed: {}",
+            stderr_of(&output)
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("poll answer is valid JSON");
+        let snapshot = snapshot_id_of(&value);
+        if snapshot > snapshot_before {
+            break snapshot;
+        }
+        assert!(
+            Instant::now() < trigger_deadline,
+            "watcher did not trigger an update within 20s (snapshot stuck at {snapshot_before})"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+
+    let stderr_text = fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(
+        stderr_text.contains("watch triggered update job"),
+        "expected the watcher's trigger line on stderr, got: {stderr_text}"
+    );
+
+    // A file under `.codekb/` (exactly where the update just above wrote
+    // its own snapshot database) must not trigger anything: a fixed wait
+    // comfortably longer than the debounce, then confirm the snapshot id is
+    // still unchanged.
+    fs::write(dir.join(".codekb").join("ignored-write.txt"), b"noop\n")
+        .expect("write file under .codekb/");
+    std::thread::sleep(Duration::from_secs(4));
+    let after_ignored = codekb_via_socket(&query_args, &dir, &socket);
+    assert!(
+        after_ignored.status.success(),
+        "post-ignored-write query failed: {}",
+        stderr_of(&after_ignored)
+    );
+    let after_ignored_json: serde_json::Value =
+        serde_json::from_slice(&after_ignored.stdout).expect("post-ignored answer is valid JSON");
+    assert_eq!(
+        snapshot_id_of(&after_ignored_json),
+        snapshot_after,
+        "a write under .codekb/ must not trigger a watcher-submitted update"
+    );
+
+    let stop_output = codekb_via_socket(&["daemon", "stop"], &dir, &socket);
+    assert!(
+        stop_output.status.success(),
+        "cleanup daemon stop failed: {}",
+        stderr_of(&stop_output)
+    );
+    assert!(wait_for_gone(&socket, Duration::from_secs(5)));
     drop(daemon);
 }

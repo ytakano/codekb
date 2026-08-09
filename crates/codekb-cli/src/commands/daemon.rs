@@ -355,23 +355,38 @@ impl codekb_mcp::UpdateRunner for CliUpdateRunner {
     }
 }
 
-/// Runs `codekb daemon run [--dir <dir>] [--idle-timeout-secs <n>]`: the
-/// resident daemon's foreground entry point.
+/// Runs `codekb daemon run [--dir <dir>] [--idle-timeout-secs <n>] [--watch]
+/// [--watch-debounce-ms <n>]`: the resident daemon's foreground entry point.
+///
+/// The file watcher (`codekb_mcp::daemon`'s "File watching" doc section) is
+/// started when `watch` is `true` OR the repository's `[daemon] watch`
+/// config is `true` -- either one is enough to turn it on. This is why
+/// [`spawn_detached`]'s auto-spawn path (which never passes `--watch`) still
+/// honors a repository's configured `[daemon] watch = true`.
+/// `watch_debounce_ms` is ignored when watching ends up off.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] if repository discovery fails, the async runtime
-/// cannot be built, or [`codekb_mcp::daemon::serve_uds`] itself fails (see
-/// that function's own error documentation).
-pub fn run(dir: Option<&Path>, idle_timeout_secs: u64) -> Result<(), CliError> {
+/// Returns [`CliError`] if repository discovery or config loading fails,
+/// the async runtime cannot be built, or [`codekb_mcp::daemon::serve_uds`]
+/// itself fails (see that function's own error documentation).
+pub fn run(
+    dir: Option<&Path>,
+    idle_timeout_secs: u64,
+    watch: bool,
+    watch_debounce_ms: u64,
+) -> Result<(), CliError> {
     let target = resolve_dir(dir)?;
     let repo = RepoRoot::discover(&target)?;
+    let config = codekb_core::Config::load(&repo.config_path())?;
     let updater: Arc<dyn codekb_mcp::UpdateRunner> = Arc::new(CliUpdateRunner {
         root: repo.path().to_path_buf(),
     });
     let opts = codekb_mcp::daemon::DaemonOptions {
         idle_timeout: Duration::from_secs(idle_timeout_secs),
         socket_override: std::env::var_os("CODEKB_SOCKET").map(PathBuf::from),
+        watch: watch || config.daemon.watch,
+        watch_debounce: Duration::from_millis(watch_debounce_ms),
     };
     let runtime = build_runtime()?;
     runtime.block_on(codekb_mcp::daemon::serve_uds(repo, updater, opts))?;

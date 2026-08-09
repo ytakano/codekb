@@ -1780,7 +1780,8 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use codekb_core::{
-        CONFIG_VERSION, CxxSection, RepositorySection, RustSection, ScipSection, init_repository,
+        CONFIG_VERSION, CxxSection, DaemonSection, RepositorySection, RustSection, ScipSection,
+        init_repository,
     };
     use codekb_schema::{
         DispatchKind, RelationKind, Resolution, SnapshotState, StableSymbolKey, SymbolId,
@@ -1836,6 +1837,7 @@ mod tests {
                 ..RustSection::default()
             },
             scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
         }
     }
 
@@ -2005,6 +2007,7 @@ mod tests {
             scip: ScipSection {
                 indexes: vec![PathBuf::from("index.scip")],
             },
+            daemon: DaemonSection::default(),
         }
     }
 
@@ -2142,6 +2145,7 @@ mod tests {
                 ..RustSection::default()
             },
             scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
         }
     }
 
@@ -2179,6 +2183,7 @@ mod tests {
                 ..RustSection::default()
             },
             scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
         }
     }
 
@@ -2327,6 +2332,7 @@ mod tests {
                 contexts: Vec::new(),
             },
             scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
         }
     }
 
@@ -2551,6 +2557,7 @@ mod tests {
                 ..RustSection::default()
             },
             scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
         }
     }
 

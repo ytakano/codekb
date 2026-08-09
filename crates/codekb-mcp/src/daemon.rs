@@ -31,9 +31,43 @@
 //! outlive its usefulness indefinitely; the next CLI invocation's
 //! auto-spawn (`codekb-cli`'s `commands::daemon`) brings up a fresh one on
 //! demand.
+//!
+//! # File watching (`plan/codekb.md` item 18, Phase C-2)
+//!
+//! Opt-in (`opts.watch`, `codekb daemon run --watch` or the repository's
+//! `[daemon] watch = true`): when enabled, [`serve_uds`] starts a
+//! `notify::RecommendedWatcher` on `repo.path()` (recursive) and spawns a
+//! task that owns it for the daemon's whole lifetime. That task turns a
+//! burst of filesystem events into at most one incremental `codekb update`
+//! job at a time:
+//!
+//! * **Write-class kinds only**: an event is dropped unless its kind is
+//!   create/modify/remove ([`is_write_kind`]). Read-class events (opens,
+//!   reads, directory scans) are delivered by `notify` too, and an update's
+//!   own source-file reads would otherwise re-trigger the watcher forever.
+//! * **Ignore list**: an event is dropped unless at least one of its paths
+//!   is outside `.codekb/`, `target/`, `.git/`, and `fixtures/` (relative to
+//!   the repository root) -- see [`is_ignored_event`]. This is mandatory,
+//!   not an optimization: `codekb update` itself writes into `.codekb/`, so
+//!   without this filter the watcher would trigger an update, observe its
+//!   own output as a change, and trigger another update forever.
+//! * **Debounce**: after the first relevant event, the task waits for a
+//!   quiet period ([`DaemonOptions::watch_debounce`], 2 seconds by default)
+//!   with no further relevant event before acting -- every additional event
+//!   resets the quiet timer, so a burst of saves (an editor, a `git
+//!   checkout`) collapses into one trigger.
+//! * **Coalescing**: if the watcher's own previously submitted job is still
+//!   `Queued`/`Running`, the task waits for it to reach a terminal state
+//!   before submitting the next one, so a fast run of edits never queues up
+//!   more than one extra incremental update behind the one already running.
+//!
+//! A `submit_update_job` failure (or the watcher itself failing to start)
+//! never crashes the daemon by silently continuing to watch -- except at
+//! startup, where a failure to construct/start the watcher at all fails
+//! [`serve_uds`] outright, since watching was explicitly requested.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -45,7 +79,7 @@ use tokio::sync::Notify;
 
 use crate::error::McpError;
 use crate::server::CodekbServer;
-use crate::state::{DaemonState, UpdateRunner};
+use crate::state::{DaemonState, JobId, JobState, UpdateRunner};
 
 /// Default idle timeout before the daemon exits on its own: 30 minutes
 /// (plan/codekb.md item 17).
@@ -57,6 +91,21 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
 /// without adding measurable CPU load.
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Default quiet period [`spawn_watcher`]'s debounce loop waits for before
+/// acting on a burst of filesystem events (this module's "File watching" doc
+/// section).
+pub const DEFAULT_WATCH_DEBOUNCE: Duration = Duration::from_secs(2);
+
+/// How often [`wait_for_watch_job`] polls a still-running watcher-submitted
+/// job for a terminal state.
+const WATCH_JOB_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Directories under the repository root a source-change event is never
+/// interesting for (this module's "File watching" doc section): `codekb
+/// update` writes into `.codekb/`, build tooling writes into `target/`, and
+/// `.git/`/`fixtures/` are never inputs to extraction.
+const WATCH_IGNORED_DIRS: [&str; 4] = [".codekb", "target", ".git", "fixtures"];
+
 /// Options for [`serve_uds`].
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
@@ -66,6 +115,14 @@ pub struct DaemonOptions {
     /// Overrides the repository's default `.codekb/codekb.sock` path
     /// (`$CODEKB_SOCKET`, resolved by `codekb-cli`, not by this crate).
     pub socket_override: Option<PathBuf>,
+    /// Whether to start the opt-in file watcher (this module's "File
+    /// watching" doc section). Defaults to `false`.
+    pub watch: bool,
+    /// The watcher's debounce quiet period. A [`DaemonOptions`] field
+    /// (rather than a hardcoded constant) so tests can use a much shorter
+    /// one than production's default and observe debouncing without an
+    /// actual multi-second wait.
+    pub watch_debounce: Duration,
 }
 
 impl Default for DaemonOptions {
@@ -73,6 +130,8 @@ impl Default for DaemonOptions {
         Self {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             socket_override: None,
+            watch: false,
+            watch_debounce: DEFAULT_WATCH_DEBOUNCE,
         }
     }
 }
@@ -119,6 +178,10 @@ pub async fn serve_uds(
         opts.idle_timeout,
         IDLE_CHECK_INTERVAL,
     );
+
+    if opts.watch {
+        spawn_watcher(Arc::clone(&state), opts.watch_debounce)?;
+    }
 
     let result = accept_loop(listener, state, shutdown, connections, last_activity).await;
 
@@ -211,6 +274,142 @@ fn cleanup(socket_path: &Path, pid_path: &Path) -> Result<(), McpError> {
         source,
     })?;
     Ok(())
+}
+
+/// Starts the opt-in file watcher (this module's "File watching" doc
+/// section): a `notify::RecommendedWatcher` on `state.repo()`'s path, and a
+/// spawned task that owns it for the daemon's whole lifetime and drives the
+/// debounce/coalesce loop that turns a quiet period into at most one
+/// `submit_update_job` call at a time.
+///
+/// # Errors
+///
+/// Returns [`McpError::DaemonWatch`] if the underlying watcher cannot be
+/// created or cannot start watching the repository root. Watching was
+/// explicitly requested (`opts.watch`), so this failure is not swallowed --
+/// [`serve_uds`] propagates it and never starts the daemon in a state where
+/// the caller believes watching is active but it silently is not.
+fn spawn_watcher(state: Arc<DaemonState>, debounce: Duration) -> Result<(), McpError> {
+    use notify::Watcher;
+
+    let repo_root = state.repo().path().to_path_buf();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+    let filter_root = repo_root.clone();
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        if let Ok(event) = result
+            && !is_ignored_event(&filter_root, &event)
+            && let Err(_send_err) = tx.send(())
+        {
+            // An unbounded `send` only fails once the receiver has been
+            // dropped, which only happens once the watch task below has
+            // already exited (e.g. the daemon is shutting down) -- nothing
+            // more to do at that point, and this closure runs on `notify`'s
+            // own background thread, not the daemon's async runtime, so
+            // there is no `?`/async context to propagate an error through
+            // anyway.
+        }
+    })?;
+    watcher.watch(&repo_root, notify::RecursiveMode::Recursive)?;
+
+    tokio::spawn(async move {
+        // `watcher` must stay alive for as long as this task runs -- notify
+        // stops delivering events as soon as it is dropped -- so it is
+        // simply moved in here and never touched again.
+        let _watcher = watcher;
+        let mut last_job: Option<JobId> = None;
+        while rx.recv().await.is_some() {
+            // Debounce: keep resetting the quiet timer for as long as
+            // further relevant events keep arriving.
+            loop {
+                match tokio::time::timeout(debounce, rx.recv()).await {
+                    Ok(Some(())) => {}
+                    Ok(None) => return,
+                    Err(_elapsed) => break,
+                }
+            }
+            if let Some(job_id) = last_job {
+                wait_for_watch_job(&state, job_id).await;
+            }
+            match state.submit_update_job(false) {
+                Ok(job_id) => {
+                    eprintln!("codekb daemon: watch triggered update job {}", job_id.0);
+                    last_job = Some(job_id);
+                }
+                Err(err) => {
+                    eprintln!("codekb daemon: watch could not submit update job: {err}");
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+/// Polls `state.job_status(job_id)` (every [`WATCH_JOB_POLL_INTERVAL`])
+/// until it reaches a terminal state, so [`spawn_watcher`] never has more
+/// than one of its own jobs in flight at a time. Also returns on any error
+/// (an unknown job id, jobs unavailable, a poisoned lock): none of those are
+/// a reason to keep the watch task waiting forever, and the next
+/// `submit_update_job` call surfaces the same failure again if it persists.
+async fn wait_for_watch_job(state: &DaemonState, job_id: JobId) {
+    loop {
+        match state.job_status(job_id) {
+            Ok(status) if matches!(status.state, JobState::Queued | JobState::Running) => {
+                tokio::time::sleep(WATCH_JOB_POLL_INTERVAL).await;
+            }
+            Ok(_) | Err(_) => return,
+        }
+    }
+}
+
+/// `true` iff `event` should not trigger an update: it is not a
+/// write-class event at all ([`is_write_kind`]), it carries no path, or
+/// every path it carries is ignored by [`is_ignored_path`] (this module's
+/// "File watching" doc section).
+fn is_ignored_event(repo_root: &Path, event: &notify::Event) -> bool {
+    !is_write_kind(event.kind)
+        || event.paths.is_empty()
+        || event
+            .paths
+            .iter()
+            .all(|path| is_ignored_path(repo_root, path))
+}
+
+/// `true` iff `kind` describes a change to the tree's *contents* --
+/// create, modify (data, metadata, or rename), or remove.
+///
+/// Read-class kinds (`Access`: opens, reads, read-only closes) and the
+/// catch-all `Any`/`Other` MUST be excluded: `notify`'s inotify backend
+/// delivers directory-scan and file-read activity too, and `codekb update`
+/// itself reads every source file (content hashing) and walks every crate
+/// directory (discovery / rust-analyzer). With reads treated as triggers,
+/// each watch-triggered update's own reads re-trigger the next one -- a
+/// self-sustaining update loop outside the path filter's reach, observed
+/// live on the self repository (dogfooding, 2026-08-09: one `touch`
+/// produced an unbounded job 0,1,2,... chain at ~2s intervals until the
+/// daemon was stopped).
+fn is_write_kind(kind: notify::EventKind) -> bool {
+    matches!(
+        kind,
+        notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_)
+    )
+}
+
+/// `true` iff `path`, made relative to `repo_root`, starts with one of
+/// [`WATCH_IGNORED_DIRS`]. A `path` that cannot be made relative to
+/// `repo_root` at all (should not happen -- the watcher only ever watches
+/// `repo_root` itself) is conservatively treated as NOT ignored, so an
+/// unexpected path shape triggers an update rather than silently vanishing.
+fn is_ignored_path(repo_root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(repo_root) else {
+        return false;
+    };
+    matches!(
+        relative.components().next(),
+        Some(Component::Normal(name))
+            if WATCH_IGNORED_DIRS.iter().any(|dir| name == std::ffi::OsStr::new(*dir))
+    )
 }
 
 /// Spawns the background task that exits the daemon once it has had zero
@@ -386,5 +585,50 @@ mod tests {
             fired.is_err(),
             "idle task must not fire while a connection is open, no matter how long"
         );
+    }
+
+    /// Regression pin for the read-driven self-trigger loop (dogfooding
+    /// 2026-08-09, see [`super::is_write_kind`]'s doc comment): `notify`
+    /// delivers read-class events too, and `codekb update` reads every
+    /// source file, so treating an `Access` event as a trigger makes each
+    /// watch-triggered update re-trigger the next one forever.
+    #[test]
+    fn read_class_events_never_trigger_an_update() {
+        use notify::EventKind;
+        use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
+
+        let repo_root = std::path::Path::new("/repo");
+        let source_file = repo_root.join("crates/lib/src/lib.rs");
+        let event = |kind: EventKind| notify::Event::new(kind).add_path(source_file.clone());
+
+        // Read-class and catch-all kinds are ignored even on a
+        // non-ignored source path.
+        assert!(super::is_ignored_event(
+            repo_root,
+            &event(EventKind::Access(AccessKind::Any))
+        ));
+        assert!(super::is_ignored_event(repo_root, &event(EventKind::Any)));
+        assert!(super::is_ignored_event(repo_root, &event(EventKind::Other)));
+
+        // Write-class kinds on the same path do trigger.
+        assert!(!super::is_ignored_event(
+            repo_root,
+            &event(EventKind::Create(CreateKind::File))
+        ));
+        assert!(!super::is_ignored_event(
+            repo_root,
+            &event(EventKind::Modify(ModifyKind::Any))
+        ));
+        assert!(!super::is_ignored_event(
+            repo_root,
+            &event(EventKind::Remove(RemoveKind::File))
+        ));
+
+        // And a write-class kind under an ignored directory stays ignored.
+        assert!(super::is_ignored_event(
+            repo_root,
+            &notify::Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(repo_root.join(".codekb/codekb.db"))
+        ));
     }
 }
