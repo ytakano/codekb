@@ -155,4 +155,14 @@ pub enum StoreError {
     /// thread while holding the lock.
     #[error("internal store lock was poisoned")]
     LockPoisoned,
+
+    /// [`crate::Store::copy_shard`] was asked to copy a shard from a
+    /// snapshot into that same snapshot. The id-offset arithmetic assumes a
+    /// distinct destination, so this is rejected explicitly rather than
+    /// silently corrupting `snapshot`'s ids.
+    #[error("cannot copy_shard from snapshot {snapshot:?} into itself")]
+    SameSnapshotCopy {
+        /// The snapshot named as both source and destination.
+        snapshot: SnapshotId,
+    },
 }

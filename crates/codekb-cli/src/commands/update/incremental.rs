@@ -154,21 +154,37 @@ pub(super) fn decide_shard(
 /// sites it carried (for [`super::UpdateSummary::cxx_facts`]/
 /// [`super::UpdateSummary::rust_facts`]).
 ///
-/// Steps: reconstruct the shard's [`codekb_schema::FactBatch`]
-/// ([`Store::shard_batch`]), retag every fact's build context
-/// ([`codekb_store::retag_context`]), shift it past every id already used in
-/// this snapshot ([`codekb_store::FactOffsets::shift`]), ingest it, record
-/// every file it referenced, and record a `"shard-reuse"` extractor run.
+/// Steps: copy the shard entirely inside SQLite
+/// ([`codekb_store::Store::copy_shard`], id-shifting through `sink.offsets`
+/// as it goes), record every file it referenced, and record a
+/// `"shard-reuse"` extractor run. This used to reconstruct the shard as a
+/// [`codekb_schema::FactBatch`] ([`Store::shard_batch`]), retag its build
+/// context, shift it, and re-`ingest_batch` it -- a full decode/re-encode of
+/// every fact row through Rust, and `shard_batch` alone rescans the whole
+/// snapshot every time it is called (dogfooding on this repository found
+/// this was the dominant cost of a no-op `codekb update`: dozens of shards,
+/// each rescanning every fact already in the previous snapshot).
+/// `copy_shard` does the same copy as one `INSERT ... SELECT` per fact
+/// family, so no fact from this shard ever crosses into Rust here.
 ///
-/// Files are recorded using the hash [`decide_shard`] already read from
-/// `prev_snapshot` -- *not* re-read and re-hashed from disk here. That is
-/// deliberate, not a shortcut: [`decide_shard`] already proved this exact
-/// path currently hashes the same as `prev_snapshot`'s record; re-reading it
-/// a second time within the same single-threaded, single-process update
-/// would not catch anything that check did not already catch (any change
-/// between the two reads is the same TOCTOU window that exists between any
-/// other two lines of this pipeline), so it would only cost an extra read
-/// per file for no additional safety.
+/// [`Store::fact_files`] (not [`Store::shard_batch`]) supplies the file list
+/// to record: `copy_shard` advances `sink.offsets.files` past exactly the
+/// file ids this shard copied, so the files whose id falls in
+/// `[old_file_offset, new_file_offset)` in `sink.snapshot`'s `fact_files`
+/// table are exactly (and only) this shard's -- no other call ever writes
+/// into that range, since offsets only ever advance. `fact_files` reads
+/// `sink.snapshot`'s session-wide file table (bounded by the repository's
+/// file count), not the whole fact set, so this stays cheap.
+///
+/// Each file's hash is recorded using the value [`decide_shard`] already
+/// read from `prev_snapshot` -- *not* re-read and re-hashed from disk here.
+/// That is deliberate, not a shortcut: [`decide_shard`] already proved this
+/// exact path currently hashes the same as `prev_snapshot`'s record;
+/// re-reading it a second time within the same single-threaded,
+/// single-process update would not catch anything that check did not
+/// already catch (any change between the two reads is the same TOCTOU
+/// window that exists between any other two lines of this pipeline), so it
+/// would only cost an extra read per file for no additional safety.
 ///
 /// `codekb status --semantic`'s coverage logic already counts any
 /// `Succeeded` run as indexed regardless of `extractor_name`, so recording
@@ -189,18 +205,25 @@ pub(super) fn reuse_shard(
     protocol_version: Option<u32>,
     sink: &mut IngestSink<'_>,
 ) -> Result<usize, CliError> {
-    let mut batch = sink.store.shard_batch(prev_snapshot, prev_context)?;
-    codekb_store::retag_context(&mut batch, new_context);
-    sink.offsets.shift(&mut batch)?;
-
-    let stats = sink.store.ingest_batch(sink.snapshot, &batch)?;
+    let old_file_offset = sink.offsets.files;
+    let stats = sink.store.copy_shard(
+        prev_snapshot,
+        prev_context,
+        sink.snapshot,
+        new_context,
+        sink.offsets,
+    )?;
+    let new_file_offset = sink.offsets.files;
     let facts = stats
         .symbols
         .checked_add(stats.relations)
         .and_then(|total| total.checked_add(stats.call_sites))
         .ok_or(CliError::CountOverflow)?;
 
-    for file in &batch.files {
+    for file in sink.store.fact_files(sink.snapshot)? {
+        if file.id.0 < old_file_offset || file.id.0 >= new_file_offset {
+            continue;
+        }
         if let Some(hash) = sink.store.file_hash(prev_snapshot, &file.relative_path)? {
             sink.store
                 .record_file(sink.snapshot, &file.relative_path, &hash)?;

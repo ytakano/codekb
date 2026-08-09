@@ -1,13 +1,14 @@
-//! Shard-level fact reconstruction for incremental updates (plan/codekb.md
-//! Phase 11: "reuse unchanged shard facts").
+//! Shard-level fact reconstruction and copying for incremental updates
+//! (plan/codekb.md Phase 11: "reuse unchanged shard facts").
 //!
 //! A "shard" is every fact ingested for one build context — the C++
 //! translation unit or Rust crate instance that context represents
 //! ([`codekb_schema::SemanticShardKey`]). [`Store::shard_batch`]
-//! reconstructs one shard's [`FactBatch`] from an already-ingested snapshot,
-//! so `codekb update` can copy it, retagged onto a fresh build context
-//! ([`retag_context`]), into a new snapshot when nothing that shard depends
-//! on has changed, instead of re-running the extractor.
+//! reconstructs one shard's [`FactBatch`] from an already-ingested snapshot;
+//! [`Store::copy_shard`] copies one shard's facts into a new snapshot
+//! entirely inside SQLite, without ever materializing them as Rust structs.
+//! `codekb update` uses `copy_shard` to carry an unchanged shard's facts
+//! forward into the new snapshot instead of re-running the extractor.
 //!
 //! # Which facts belong to a shard
 //!
@@ -21,13 +22,39 @@
 //! ([`Store::fact_files`]/[`Store::fact_types`]) shared by every shard in a
 //! snapshot; a shard's slice of each is whatever a span or `receiver_type`
 //! inside the shard's own facts actually references.
+//!
+//! # `shard_batch` vs `copy_shard`
+//!
+//! [`Store::shard_batch`] is still the read path `codekb status`'s staleness
+//! check (`codekb-cli/src/commands/status.rs`'s `compute_stale_contexts`)
+//! and the incremental update's own invalidation decision
+//! (`codekb-cli/src/commands/update/incremental.rs`'s `decide_shard`) use to
+//! read a shard's facts back as Rust values (to compare a file's hash, for
+//! example) — nothing about `copy_shard` replaces that. `copy_shard` is
+//! purpose-built for the one caller that used to reconstruct a shard only to
+//! immediately re-encode it into another snapshot unchanged
+//! (`decide_shard`'s sibling `reuse_shard`): doing that round trip through
+//! `shard_batch` -> [`retag_context`] -> [`crate::FactOffsets::shift`] ->
+//! `Store::ingest_batch` decodes and re-encodes every fact row in Rust, and
+//! `shard_batch` alone is an `O(whole snapshot)` scan per call (dogfooding
+//! on this repository measured this as the dominant cost of a no-op `codekb
+//! update`: dozens of shards, each re-scanning every fact already in the
+//! previous snapshot). `copy_shard` expresses the same copy as one `INSERT
+//! ... SELECT` per fact family (joined against a per-family `TEMP` id-mapping
+//! table -- see [`Store::copy_shard`]'s doc comment for why a dense
+//! renumbering, not a shift, is required), so SQLite does the filtering,
+//! id-mapping, and row copying in one pass without any fact ever crossing
+//! the `rusqlite` boundary as a Rust value.
 
 use std::collections::BTreeSet;
 
 use codekb_schema::{BuildContextId, CallSiteId, FactBatch, FileId, SnapshotId, TypeFact, TypeId};
+use rusqlite::{Connection, named_params};
 
+use crate::FactOffsets;
+use crate::contexts::ensure_mutable;
 use crate::error::StoreError;
-use crate::store::Store;
+use crate::store::{Store, build_context_id_to_sql, snapshot_id_to_sql};
 
 impl Store {
     /// Reconstructs the [`FactBatch`] shard belonging to `context` within
@@ -142,6 +169,536 @@ impl Store {
     }
 }
 
+/// Counts of rows copied by one [`Store::copy_shard`] call, one field per
+/// fact family, mirroring [`crate::IngestStats`]'s field set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CopyStats {
+    /// Number of `fact_files` rows copied.
+    pub files: usize,
+    /// Number of `fact_types` rows copied.
+    pub types: usize,
+    /// Number of symbols copied.
+    pub symbols: usize,
+    /// Number of relations copied.
+    pub relations: usize,
+    /// Number of call sites copied.
+    pub call_sites: usize,
+    /// Number of call targets copied.
+    pub call_targets: usize,
+    /// Number of evidence records copied.
+    pub evidence: usize,
+}
+
+/// Snapshot/build-context identifiers shared by every per-family copy helper
+/// below, pre-converted to their SQL-bound `i64` form. Exists purely to keep
+/// those helpers under clippy's too-many-arguments limit; it carries no
+/// behavior of its own.
+struct CopyCtx {
+    /// Destination snapshot, kept in its domain form (not just `to_sql`) so
+    /// a [`StoreError::DuplicateFact`] can name it.
+    to_snapshot: SnapshotId,
+    to_sql: i64,
+    to_ctx_sql: i64,
+    from_sql: i64,
+    from_ctx_sql: i64,
+}
+
+impl Store {
+    /// Copies the shard belonging to `from_context` within `from_snapshot`
+    /// into `to_snapshot` under `to_context`, entirely inside SQLite.
+    ///
+    /// This is the fast path for the operation [`Store::shard_batch`] used
+    /// to require a full round trip through Rust for (see the module docs).
+    /// Per fact family, this first builds a `TEMP` mapping table
+    /// `(old_id, new_id)` of the shard's own ids, densely renumbered —
+    /// `new_id = off + ROW_NUMBER() OVER (ORDER BY old_id) - 1` — then
+    /// copies every row via `INSERT ... SELECT ... JOIN`, looking up each id
+    /// column and cross-reference through the matching family's map.
+    ///
+    /// # Why renumber instead of shift
+    ///
+    /// An earlier version added the running offset directly to each
+    /// *absolute* source id (`new_id = old_id + off`). That collapses to
+    /// the same thing as renumbering only when a shard's source ids are
+    /// already dense and 0-based (true for a freshly extracted batch, which
+    /// is all [`crate::FactOffsets::shift`] ever sees). It is not true of a
+    /// *repeatedly reused* shard: shifting bakes the destination's `off` into
+    /// the id itself, so the next generation shifts that already-shifted
+    /// value again, growing every reused shard's ids by roughly the
+    /// snapshot's cumulative size on every no-change update -- reachable
+    /// within a handful of `codekb update` runs (found in acceptance:
+    /// repeated no-change updates on a larger repository began failing with
+    /// `IdOverflow` after a few generations). Renumbering is immune: each
+    /// generation's map is built fresh from that generation's own row
+    /// *count*, not from whatever value the previous generation happened to
+    /// leave behind, so a shard whose row count is unchanged always lands on
+    /// exactly the same compact `[off, off + count)` range, generation after
+    /// generation.
+    ///
+    /// `NULL` cross-references (`def_file_id`, `declared_target_id`,
+    /// `receiver_type_id`, an evidence span's file, ...) stay `NULL`: they
+    /// are looked up via `LEFT JOIN`, which yields `NULL` both when the
+    /// source column itself is `NULL` and when it is non-`NULL` but does not
+    /// match any row in that family's map (`fact_types.symbol_id` pointing
+    /// outside this shard is exactly the latter case, matching
+    /// [`Store::shard_batch`]'s documented narrowing).
+    ///
+    /// `offsets` is advanced by each family's row count (`off + count`),
+    /// which -- being exactly the width of the compact range just used -- is
+    /// simultaneously the count-based and max-based rule; a family this
+    /// shard contributed nothing to is left unchanged (`count == 0`). The
+    /// whole copy, including building and dropping the per-family temp
+    /// tables, runs in one transaction: either every family's rows land in
+    /// `to_snapshot` and `offsets` advances, or nothing does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::SameSnapshotCopy`] if `from_snapshot ==
+    /// to_snapshot`, [`StoreError::FrozenSnapshot`] if `to_snapshot` is not
+    /// in a mutable state, [`StoreError::DuplicateFact`] if any copied row
+    /// collides with an existing primary key in `to_snapshot` (the whole
+    /// transaction is rolled back, so nothing from this call is committed),
+    /// and [`StoreError::IdOverflow`] if a copied id or an advanced offset
+    /// does not fit its storage width.
+    pub fn copy_shard(
+        &self,
+        from_snapshot: SnapshotId,
+        from_context: BuildContextId,
+        to_snapshot: SnapshotId,
+        to_context: BuildContextId,
+        offsets: &mut FactOffsets,
+    ) -> Result<CopyStats, StoreError> {
+        if from_snapshot == to_snapshot {
+            return Err(StoreError::SameSnapshotCopy {
+                snapshot: from_snapshot,
+            });
+        }
+
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, to_snapshot)?;
+
+        let ctx = CopyCtx {
+            to_snapshot,
+            to_sql: snapshot_id_to_sql(to_snapshot)?,
+            to_ctx_sql: build_context_id_to_sql(to_context),
+            from_sql: snapshot_id_to_sql(from_snapshot)?,
+            from_ctx_sql: build_context_id_to_sql(from_context),
+        };
+
+        let sym_off = i64::from(offsets.symbols);
+        let file_off = i64::from(offsets.files);
+        let type_off = i64::from(offsets.types);
+        let cs_off = i64::from(offsets.call_sites);
+        let ev_off = i64::try_from(offsets.evidence).map_err(|_| StoreError::IdOverflow)?;
+
+        // Defensive: a temp table left behind by an earlier call on this
+        // same connection (should not happen -- see `drop_id_maps`'s doc
+        // comment -- but costs nothing to guard against) must not collide
+        // with this call's `CREATE TEMP TABLE`.
+        drop_id_maps(&tx)?;
+        build_evidence_map(&tx, &ctx, ev_off)?;
+        build_symbol_map(&tx, &ctx, sym_off)?;
+        build_call_site_map(&tx, &ctx, cs_off)?;
+        build_file_map(&tx, &ctx, file_off)?;
+        build_type_map(&tx, &ctx, type_off)?;
+
+        let evidence = copy_evidence(&tx, &ctx)?;
+        let symbols = copy_symbols(&tx, &ctx)?;
+        let relations = copy_relations(&tx, &ctx)?;
+        let call_sites = copy_call_sites(&tx, &ctx)?;
+        let call_targets = copy_call_targets(&tx, &ctx)?;
+        let files = copy_fact_files(&tx, &ctx)?;
+        let types = copy_fact_types(&tx, &ctx)?;
+
+        // Each family's map spans exactly `[off, off + count)`: advancing by
+        // the row count this call itself just copied is simultaneously
+        // "count-based" and "max-based" (see the doc comment above).
+        offsets.evidence = advance_by_count_u64(offsets.evidence, evidence)?;
+        offsets.symbols = advance_by_count_u32(offsets.symbols, symbols)?;
+        offsets.call_sites = advance_by_count_u32(offsets.call_sites, call_sites)?;
+        offsets.files = advance_by_count_u32(offsets.files, files)?;
+        offsets.types = advance_by_count_u32(offsets.types, types)?;
+
+        drop_id_maps(&tx)?;
+        tx.commit()?;
+        Ok(CopyStats {
+            files,
+            types,
+            symbols,
+            relations,
+            call_sites,
+            call_targets,
+            evidence,
+        })
+    }
+}
+
+/// Like [`crate::facts::map_duplicate`], but keeps the row count an `INSERT
+/// ... SELECT` reports instead of discarding it:
+/// [`rusqlite::Connection::execute`]'s return value already is
+/// `sqlite3_changes()`, and [`Store::copy_shard`] needs that count for both
+/// [`CopyStats`] and advancing `offsets`.
+fn map_duplicate_rows(
+    result: rusqlite::Result<usize>,
+    table: &'static str,
+    snapshot: SnapshotId,
+) -> Result<usize, StoreError> {
+    match result {
+        Ok(rows) => Ok(rows),
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Err(StoreError::DuplicateFact { table, snapshot })
+        }
+        Err(other) => Err(StoreError::Sqlite(other)),
+    }
+}
+
+/// Every `TEMP` id-mapping table [`Store::copy_shard`] builds, in no
+/// particular order (each is independent -- `DROP TABLE IF EXISTS` on a
+/// nonexistent table is a no-op).
+const ID_MAP_TABLES: [&str; 5] = [
+    "map_evidence",
+    "map_symbols",
+    "map_call_sites",
+    "map_files",
+    "map_types",
+];
+
+/// Drops every temp id-mapping table, if present.
+///
+/// Called both before and after building this call's own maps: after, since
+/// leaving them around would collide with the next `copy_shard` call on this
+/// same connection (`TEMP` tables persist for the connection's lifetime, not
+/// just one transaction -- a `ROLLBACK` undoes their creation, but a
+/// successful `COMMIT` does not drop them); before, defensively, in case a
+/// past version of this code (or a future bug) ever left one behind.
+/// `table` is always one of [`ID_MAP_TABLES`]'s own hardcoded names, never
+/// caller-supplied, so building the statement text with `format!` carries no
+/// injection risk.
+fn drop_id_maps(tx: &Connection) -> Result<(), StoreError> {
+    for table in ID_MAP_TABLES {
+        tx.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
+    }
+    Ok(())
+}
+
+fn build_symbol_map(tx: &Connection, ctx: &CopyCtx, off: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "CREATE TEMP TABLE map_symbols (old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL)",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO map_symbols (old_id, new_id)
+         SELECT id, :off + ROW_NUMBER() OVER (ORDER BY id) - 1
+         FROM symbols WHERE snapshot_id = :from_snap AND build_context_id = :from_ctx",
+        named_params! {
+            ":off": off,
+            ":from_snap": ctx.from_sql,
+            ":from_ctx": ctx.from_ctx_sql,
+        },
+    )?;
+    Ok(())
+}
+
+fn build_evidence_map(tx: &Connection, ctx: &CopyCtx, off: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "CREATE TEMP TABLE map_evidence (old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL)",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO map_evidence (old_id, new_id)
+         SELECT id, :off + ROW_NUMBER() OVER (ORDER BY id) - 1
+         FROM evidence WHERE snapshot_id = :from_snap AND build_context_id = :from_ctx",
+        named_params! {
+            ":off": off,
+            ":from_snap": ctx.from_sql,
+            ":from_ctx": ctx.from_ctx_sql,
+        },
+    )?;
+    Ok(())
+}
+
+fn build_call_site_map(tx: &Connection, ctx: &CopyCtx, off: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "CREATE TEMP TABLE map_call_sites (old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL)",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO map_call_sites (old_id, new_id)
+         SELECT id, :off + ROW_NUMBER() OVER (ORDER BY id) - 1
+         FROM call_sites WHERE snapshot_id = :from_snap AND build_context_id = :from_ctx",
+        named_params! {
+            ":off": off,
+            ":from_snap": ctx.from_sql,
+            ":from_ctx": ctx.from_ctx_sql,
+        },
+    )?;
+    Ok(())
+}
+
+/// The `fact_files` id membership test for one shard: every file id a
+/// symbol's definition, a call site's span, or an evidence record's
+/// source/expansion span references, within `(:from_snap, :from_ctx)`.
+/// `IS NOT NULL` on every nullable column keeps a spurious `NULL` row out of
+/// the `UNION` -- unlike the old `id IN (...)` filter this replaced, this
+/// query's result becomes actual rows in [`build_file_map`]'s temp table,
+/// and an `INTEGER PRIMARY KEY` column silently autoassigns a rowid for an
+/// inserted `NULL` rather than rejecting it.
+const FILE_MEMBERSHIP: &str = "
+    SELECT def_file_id AS old_id FROM symbols
+      WHERE snapshot_id = :from_snap AND build_context_id = :from_ctx AND def_file_id IS NOT NULL
+    UNION
+    SELECT source_file_id FROM evidence
+      WHERE snapshot_id = :from_snap AND build_context_id = :from_ctx AND source_file_id IS NOT NULL
+    UNION
+    SELECT expansion_file_id FROM evidence
+      WHERE snapshot_id = :from_snap AND build_context_id = :from_ctx AND expansion_file_id IS NOT NULL
+    UNION
+    SELECT span_file_id FROM call_sites
+      WHERE snapshot_id = :from_snap AND build_context_id = :from_ctx
+";
+
+fn build_file_map(tx: &Connection, ctx: &CopyCtx, off: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "CREATE TEMP TABLE map_files (old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL)",
+        [],
+    )?;
+    tx.execute(
+        &format!(
+            "INSERT INTO map_files (old_id, new_id)
+             SELECT old_id, :off + ROW_NUMBER() OVER (ORDER BY old_id) - 1
+             FROM ({FILE_MEMBERSHIP})"
+        ),
+        named_params! {
+            ":off": off,
+            ":from_snap": ctx.from_sql,
+            ":from_ctx": ctx.from_ctx_sql,
+        },
+    )?;
+    Ok(())
+}
+
+fn build_type_map(tx: &Connection, ctx: &CopyCtx, off: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "CREATE TEMP TABLE map_types (old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL)",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO map_types (old_id, new_id)
+         SELECT old_id, :off + ROW_NUMBER() OVER (ORDER BY old_id) - 1
+         FROM (
+             SELECT DISTINCT receiver_type_id AS old_id FROM call_sites
+             WHERE snapshot_id = :from_snap AND build_context_id = :from_ctx
+               AND receiver_type_id IS NOT NULL
+         )",
+        named_params! {
+            ":off": off,
+            ":from_snap": ctx.from_sql,
+            ":from_ctx": ctx.from_ctx_sql,
+        },
+    )?;
+    Ok(())
+}
+
+fn copy_evidence(tx: &Connection, ctx: &CopyCtx) -> Result<usize, StoreError> {
+    map_duplicate_rows(
+        tx.execute(
+            "INSERT INTO evidence (
+                snapshot_id, id,
+                source_file_id, source_start_line, source_start_col, source_end_line, source_end_col,
+                expansion_file_id, expansion_start_line, expansion_start_col, expansion_end_line, expansion_end_col,
+                origin, extractor_version, build_context_id, semantic_authority
+             )
+             SELECT :to_snap, m.new_id,
+                fs.new_id, e.source_start_line, e.source_start_col, e.source_end_line, e.source_end_col,
+                fx.new_id, e.expansion_start_line, e.expansion_start_col, e.expansion_end_line, e.expansion_end_col,
+                e.origin, e.extractor_version, :to_ctx, e.semantic_authority
+             FROM evidence e
+             JOIN map_evidence m ON m.old_id = e.id
+             LEFT JOIN map_files fs ON fs.old_id = e.source_file_id
+             LEFT JOIN map_files fx ON fx.old_id = e.expansion_file_id
+             WHERE e.snapshot_id = :from_snap AND e.build_context_id = :from_ctx",
+            named_params! {
+                ":to_snap": ctx.to_sql,
+                ":to_ctx": ctx.to_ctx_sql,
+                ":from_snap": ctx.from_sql,
+                ":from_ctx": ctx.from_ctx_sql,
+            },
+        ),
+        "evidence",
+        ctx.to_snapshot,
+    )
+}
+
+fn copy_symbols(tx: &Connection, ctx: &CopyCtx) -> Result<usize, StoreError> {
+    map_duplicate_rows(
+        tx.execute(
+            "INSERT INTO symbols (
+                snapshot_id, id,
+                stable_schema_version, stable_language, stable_package, stable_semantic_path,
+                stable_kind, stable_fingerprint,
+                language, kind, display_name, qualified_name,
+                def_file_id, def_start_line, def_start_col, def_end_line, def_end_col,
+                build_context_id, visibility, evidence_id
+             )
+             SELECT :to_snap, m.new_id,
+                s.stable_schema_version, s.stable_language, s.stable_package, s.stable_semantic_path,
+                s.stable_kind, s.stable_fingerprint,
+                s.language, s.kind, s.display_name, s.qualified_name,
+                fm.new_id, s.def_start_line, s.def_start_col, s.def_end_line, s.def_end_col,
+                :to_ctx, s.visibility, em.new_id
+             FROM symbols s
+             JOIN map_symbols m ON m.old_id = s.id
+             JOIN map_evidence em ON em.old_id = s.evidence_id
+             LEFT JOIN map_files fm ON fm.old_id = s.def_file_id
+             WHERE s.snapshot_id = :from_snap AND s.build_context_id = :from_ctx",
+            named_params! {
+                ":to_snap": ctx.to_sql,
+                ":to_ctx": ctx.to_ctx_sql,
+                ":from_snap": ctx.from_sql,
+                ":from_ctx": ctx.from_ctx_sql,
+            },
+        ),
+        "symbols",
+        ctx.to_snapshot,
+    )
+}
+
+fn copy_relations(tx: &Connection, ctx: &CopyCtx) -> Result<usize, StoreError> {
+    map_duplicate_rows(
+        tx.execute(
+            "INSERT INTO relations (snapshot_id, subject_id, kind, object_id, build_context_id, evidence_id)
+             SELECT :to_snap, sm.new_id, r.kind, om.new_id, :to_ctx, em.new_id
+             FROM relations r
+             JOIN map_symbols sm ON sm.old_id = r.subject_id
+             JOIN map_symbols om ON om.old_id = r.object_id
+             JOIN map_evidence em ON em.old_id = r.evidence_id
+             WHERE r.snapshot_id = :from_snap AND r.build_context_id = :from_ctx",
+            named_params! {
+                ":to_snap": ctx.to_sql,
+                ":to_ctx": ctx.to_ctx_sql,
+                ":from_snap": ctx.from_sql,
+                ":from_ctx": ctx.from_ctx_sql,
+            },
+        ),
+        "relations",
+        ctx.to_snapshot,
+    )
+}
+
+fn copy_call_sites(tx: &Connection, ctx: &CopyCtx) -> Result<usize, StoreError> {
+    map_duplicate_rows(
+        tx.execute(
+            "INSERT INTO call_sites (
+                snapshot_id, id, caller_id,
+                span_file_id, span_start_line, span_start_col, span_end_line, span_end_col,
+                dispatch, declared_target_id, receiver_type_id,
+                resolution_state, completeness, failure,
+                build_context_id, evidence_id
+             )
+             SELECT :to_snap, m.new_id, cm.new_id,
+                fm.new_id, cs.span_start_line, cs.span_start_col, cs.span_end_line, cs.span_end_col,
+                cs.dispatch, dtm.new_id, rtm.new_id,
+                cs.resolution_state, cs.completeness, cs.failure,
+                :to_ctx, em.new_id
+             FROM call_sites cs
+             JOIN map_call_sites m ON m.old_id = cs.id
+             JOIN map_symbols cm ON cm.old_id = cs.caller_id
+             JOIN map_evidence em ON em.old_id = cs.evidence_id
+             JOIN map_files fm ON fm.old_id = cs.span_file_id
+             LEFT JOIN map_symbols dtm ON dtm.old_id = cs.declared_target_id
+             LEFT JOIN map_types rtm ON rtm.old_id = cs.receiver_type_id
+             WHERE cs.snapshot_id = :from_snap AND cs.build_context_id = :from_ctx",
+            named_params! {
+                ":to_snap": ctx.to_sql,
+                ":to_ctx": ctx.to_ctx_sql,
+                ":from_snap": ctx.from_sql,
+                ":from_ctx": ctx.from_ctx_sql,
+            },
+        ),
+        "call_sites",
+        ctx.to_snapshot,
+    )
+}
+
+/// Call targets carry no `build_context_id` of their own (see the module
+/// docs' "which facts belong to a shard"), so membership here is entirely
+/// the `JOIN map_call_sites` -- a call target's own row only survives the
+/// join when its call site is one this same call copied into `map_call_sites`.
+fn copy_call_targets(tx: &Connection, ctx: &CopyCtx) -> Result<usize, StoreError> {
+    map_duplicate_rows(
+        tx.execute(
+            "INSERT INTO call_targets (snapshot_id, call_site_id, target_id, modality, evidence_id)
+             SELECT :to_snap, csm.new_id, sm.new_id, ct.modality, em.new_id
+             FROM call_targets ct
+             JOIN map_call_sites csm ON csm.old_id = ct.call_site_id
+             JOIN map_symbols sm ON sm.old_id = ct.target_id
+             JOIN map_evidence em ON em.old_id = ct.evidence_id
+             WHERE ct.snapshot_id = :from_snap",
+            named_params! { ":to_snap": ctx.to_sql, ":from_snap": ctx.from_sql },
+        ),
+        "call_targets",
+        ctx.to_snapshot,
+    )
+}
+
+/// Copies the slice of `fact_files` this shard's symbols/evidence/call sites
+/// reference (see the module docs' "which facts belong to a shard") --
+/// exactly [`build_file_map`]'s membership, since the `JOIN` restricts to
+/// precisely that map's rows.
+fn copy_fact_files(tx: &Connection, ctx: &CopyCtx) -> Result<usize, StoreError> {
+    map_duplicate_rows(
+        tx.execute(
+            "INSERT INTO fact_files (snapshot_id, id, relative_path)
+             SELECT :to_snap, m.new_id, ff.relative_path
+             FROM fact_files ff
+             JOIN map_files m ON m.old_id = ff.id
+             WHERE ff.snapshot_id = :from_snap",
+            named_params! { ":to_snap": ctx.to_sql, ":from_snap": ctx.from_sql },
+        ),
+        "fact_files",
+        ctx.to_snapshot,
+    )
+}
+
+/// Copies the slice of `fact_types` this shard's call sites' `receiver_type`
+/// reference, narrowing `symbol_id` to `NULL` when it does not point at a
+/// symbol this same shard also copies (see [`Store::shard_batch`]'s doc
+/// comment for why) -- the `LEFT JOIN map_symbols` yields `NULL` both when
+/// `symbol_id` itself is `NULL` and when it does not match any row this
+/// shard's own [`build_symbol_map`] produced.
+fn copy_fact_types(tx: &Connection, ctx: &CopyCtx) -> Result<usize, StoreError> {
+    map_duplicate_rows(
+        tx.execute(
+            "INSERT INTO fact_types (snapshot_id, id, name, symbol_id)
+             SELECT :to_snap, m.new_id, ft.name, sm.new_id
+             FROM fact_types ft
+             JOIN map_types m ON m.old_id = ft.id
+             LEFT JOIN map_symbols sm ON sm.old_id = ft.symbol_id
+             WHERE ft.snapshot_id = :from_snap",
+            named_params! { ":to_snap": ctx.to_sql, ":from_snap": ctx.from_sql },
+        ),
+        "fact_types",
+        ctx.to_snapshot,
+    )
+}
+
+/// Advances a `u32` fact-family offset by `count` (the number of rows this
+/// call just copied for that family): `off.checked_add(count)`.
+fn advance_by_count_u32(off: u32, count: usize) -> Result<u32, StoreError> {
+    let count_u32 = u32::try_from(count).map_err(|_| StoreError::IdOverflow)?;
+    off.checked_add(count_u32).ok_or(StoreError::IdOverflow)
+}
+
+/// Like [`advance_by_count_u32`], for the one `u64`-offset family
+/// (evidence).
+fn advance_by_count_u64(off: u64, count: usize) -> Result<u64, StoreError> {
+    let count_u64 = u64::try_from(count).map_err(|_| StoreError::IdOverflow)?;
+    off.checked_add(count_u64).ok_or(StoreError::IdOverflow)
+}
+
 /// Rewrites every fact's `build_context` field in `batch` to `new_context`.
 ///
 /// Used when reusing a shard's facts across snapshots (plan/codekb.md
@@ -179,12 +736,12 @@ mod tests {
     use codekb_schema::{
         CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
         EdgeModality, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, Language,
-        RelationFact, RelationKind, Resolution, SemanticAuthority, SourceSpan, StableSymbolKey,
-        SymbolFact, SymbolId, SymbolKind, TypeFact, TypeId, Visibility,
+        RelationFact, RelationKind, Resolution, SemanticAuthority, SnapshotState, SourceSpan,
+        StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeFact, TypeId, Visibility,
     };
 
     use super::retag_context;
-    use crate::{FactOffsets, Store};
+    use crate::{FactOffsets, Store, StoreError};
 
     fn span(file: u32, line: u32) -> SourceSpan {
         SourceSpan {
@@ -421,5 +978,490 @@ mod tests {
         assert_eq!(batch.files, files_before);
         assert_eq!(batch.types, types_before);
         assert_eq!(batch.call_targets, call_targets_before);
+    }
+
+    /// `all_symbols(snapshot)`'s stable keys, order-independent -- an
+    /// id-independent projection of "which symbols exist".
+    fn symbol_stable_keys(
+        store: &Store,
+        snapshot: codekb_schema::SnapshotId,
+    ) -> std::collections::HashSet<StableSymbolKey> {
+        store
+            .all_symbols(snapshot)
+            .expect("all_symbols")
+            .into_iter()
+            .map(|symbol| symbol.stable_key)
+            .collect()
+    }
+
+    /// `SymbolId -> StableSymbolKey` for `snapshot`, used to translate a
+    /// fact's raw (snapshot-local, renumbering-sensitive) symbol references
+    /// into an id-independent identity before comparing two snapshots.
+    fn symbol_key_by_id(
+        store: &Store,
+        snapshot: codekb_schema::SnapshotId,
+    ) -> std::collections::HashMap<SymbolId, StableSymbolKey> {
+        store
+            .all_symbols(snapshot)
+            .expect("all_symbols")
+            .into_iter()
+            .map(|symbol| (symbol.id, symbol.stable_key))
+            .collect()
+    }
+
+    /// Bumps `key`'s count in `multiset` by one, via `checked_add` (this
+    /// helper, not the counting call sites, is where that arithmetic lives,
+    /// so `copy_shard_matches_the_shard_batch_round_trip`'s bodies stay
+    /// readable).
+    fn bump<K: std::hash::Hash + Eq>(multiset: &mut std::collections::HashMap<K, usize>, key: K) {
+        let count = multiset.entry(key).or_insert(0);
+        *count = count.checked_add(1).expect("multiset count overflow");
+    }
+
+    /// `all_relations(snapshot)`'s `(subject key, kind, object key)` triples,
+    /// as a multiset (a `HashMap` counting occurrences) -- an id-independent
+    /// projection of "which relations exist", robust to `copy_shard`
+    /// renumbering `snapshot`'s raw `SymbolId`s differently than the
+    /// `shard_batch` round trip did.
+    fn relation_key_multiset(
+        store: &Store,
+        snapshot: codekb_schema::SnapshotId,
+    ) -> std::collections::HashMap<(StableSymbolKey, RelationKind, StableSymbolKey), usize> {
+        let keys = symbol_key_by_id(store, snapshot);
+        let mut multiset = std::collections::HashMap::new();
+        for relation in store.all_relations(snapshot).expect("all_relations") {
+            let subject_key = keys
+                .get(&relation.subject)
+                .cloned()
+                .expect("relation subject must resolve to a copied symbol");
+            let object_key = keys
+                .get(&relation.object)
+                .cloned()
+                .expect("relation object must resolve to a copied symbol");
+            bump(&mut multiset, (subject_key, relation.kind, object_key));
+        }
+        multiset
+    }
+
+    /// `all_call_sites(snapshot)`'s `(caller key, dispatch, resolution)`
+    /// triples, as a multiset -- an id-independent projection of "which call
+    /// sites exist", same rationale as [`relation_key_multiset`].
+    fn call_site_key_multiset(
+        store: &Store,
+        snapshot: codekb_schema::SnapshotId,
+    ) -> std::collections::HashMap<(StableSymbolKey, DispatchKind, Resolution), usize> {
+        let keys = symbol_key_by_id(store, snapshot);
+        let mut multiset = std::collections::HashMap::new();
+        for call_site in store.all_call_sites(snapshot).expect("all_call_sites") {
+            let caller_key = keys
+                .get(&call_site.caller)
+                .cloned()
+                .expect("call site caller must resolve to a copied symbol");
+            bump(
+                &mut multiset,
+                (caller_key, call_site.dispatch, call_site.resolution),
+            );
+        }
+        multiset
+    }
+
+    /// `fact_files(snapshot)`'s relative paths, order- and id-independent.
+    fn file_path_set(
+        store: &Store,
+        snapshot: codekb_schema::SnapshotId,
+    ) -> std::collections::HashSet<String> {
+        store
+            .fact_files(snapshot)
+            .expect("fact_files")
+            .into_iter()
+            .map(|file| file.relative_path)
+            .collect()
+    }
+
+    /// The equivalence anchor the plan calls for: against the same 2-shard
+    /// source snapshot, the old `shard_batch` -> `retag_context` ->
+    /// `FactOffsets::shift` -> `ingest_batch` round trip and `copy_shard`
+    /// must describe the *same shard*, and neither must leak `context_b`'s
+    /// facts into a copy of `context_a`'s shard.
+    ///
+    /// This compares id-*independent* projections (stable symbol keys,
+    /// relation/call-site shapes keyed by those stable keys, and the set of
+    /// file paths) rather than raw facts: `copy_shard` now assigns dense ids
+    /// per generation (`Store::copy_shard`'s doc comment explains why), so
+    /// its raw ids are not expected to coincide with the old path's, only
+    /// the structure they describe.
+    #[test]
+    fn copy_shard_matches_the_shard_batch_round_trip() {
+        let store = open("copy-equivalence");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let context_a = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern a");
+        let context_b = store
+            .intern_build_context(source, Language::Cxx, "hash-b", "{}")
+            .expect("intern b");
+
+        let mut source_offsets = FactOffsets::default();
+        let mut batch_a = one_shard_batch(context_a, "a");
+        source_offsets.shift(&mut batch_a).expect("shift a");
+        store.ingest_batch(source, &batch_a).expect("ingest a");
+        let mut batch_b = one_shard_batch(context_b, "b");
+        source_offsets.shift(&mut batch_b).expect("shift b");
+        store.ingest_batch(source, &batch_b).expect("ingest b");
+
+        // Old path: copy `context_a`'s shard into a fresh snapshot.
+        let old_dest = store.create_snapshot(1, "t").expect("create old dest");
+        let old_ctx = store
+            .intern_build_context(old_dest, Language::Cxx, "reused", "{}")
+            .expect("intern old dest ctx");
+        let mut old_batch = store.shard_batch(source, context_a).expect("shard_batch");
+        retag_context(&mut old_batch, old_ctx);
+        let mut old_offsets = FactOffsets::default();
+        old_offsets.shift(&mut old_batch).expect("shift old batch");
+        store
+            .ingest_batch(old_dest, &old_batch)
+            .expect("ingest old batch");
+
+        // New path: `copy_shard`, into a second fresh snapshot.
+        let new_dest = store.create_snapshot(1, "t").expect("create new dest");
+        let new_ctx = store
+            .intern_build_context(new_dest, Language::Cxx, "reused", "{}")
+            .expect("intern new dest ctx");
+        let mut new_offsets = FactOffsets::default();
+        store
+            .copy_shard(source, context_a, new_dest, new_ctx, &mut new_offsets)
+            .expect("copy_shard");
+
+        assert_eq!(
+            symbol_stable_keys(&store, old_dest),
+            symbol_stable_keys(&store, new_dest),
+            "symbol identities must match modulo id renumbering"
+        );
+        assert_eq!(
+            relation_key_multiset(&store, old_dest),
+            relation_key_multiset(&store, new_dest),
+            "relation shapes must match modulo id renumbering"
+        );
+        assert_eq!(
+            call_site_key_multiset(&store, old_dest),
+            call_site_key_multiset(&store, new_dest),
+            "call site shapes must match modulo id renumbering"
+        );
+        assert_eq!(
+            file_path_set(&store, old_dest),
+            file_path_set(&store, new_dest),
+            "file paths must match modulo id renumbering"
+        );
+
+        // No cross-shard leakage: only `context_a`'s one symbol, never
+        // `context_b`'s.
+        assert_eq!(store.all_symbols(new_dest).expect("symbols").len(), 1);
+    }
+
+    #[test]
+    fn copy_shard_keeps_null_columns_null_under_a_nonzero_offset() {
+        let store = open("copy-null-safety");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let context = store
+            .intern_build_context(source, Language::Rust, "hash", "{}")
+            .expect("intern");
+
+        let evidence_id = EvidenceId(0);
+        let symbol = SymbolFact {
+            id: SymbolId(0),
+            stable_key: key("app::no_def", 0x2),
+            language: Language::Rust,
+            kind: SymbolKind::Function,
+            display_name: "no_def".to_owned(),
+            qualified_name: "app::no_def".to_owned(),
+            definition: None,
+            build_context: context,
+            visibility: Visibility::Public,
+            evidence: evidence_id,
+        };
+        let call_site = CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(0, 1),
+            dispatch: DispatchKind::Direct,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+            build_context: context,
+            evidence: evidence_id,
+        };
+        let evidence = Evidence {
+            id: evidence_id,
+            source_span: None,
+            expansion_span: None,
+            origin: FactOrigin::RustAnalyzer,
+            extractor_version: "1.0.0".to_owned(),
+            build_context: context,
+            semantic_authority: SemanticAuthority::CompilerResolved,
+        };
+        let batch = FactBatch {
+            files: Vec::new(),
+            types: Vec::new(),
+            symbols: vec![symbol],
+            relations: Vec::new(),
+            call_sites: vec![call_site],
+            call_targets: Vec::new(),
+            evidence: vec![evidence],
+        };
+        store.ingest_batch(source, &batch).expect("ingest");
+
+        // The destination already holds an unrelated shard, so `offsets`
+        // starts nonzero -- proving `NULL + offset` stays `NULL` rather than
+        // landing on some shifted value.
+        let dest = store.create_snapshot(1, "t").expect("create dest");
+        let unrelated_ctx = store
+            .intern_build_context(dest, Language::Rust, "unrelated", "{}")
+            .expect("intern unrelated");
+        let mut offsets = FactOffsets::default();
+        let mut unrelated_batch = one_shard_batch(unrelated_ctx, "unrelated");
+        offsets
+            .shift(&mut unrelated_batch)
+            .expect("shift unrelated");
+        store
+            .ingest_batch(dest, &unrelated_batch)
+            .expect("ingest unrelated");
+        assert_ne!(
+            offsets,
+            FactOffsets::default(),
+            "offsets must be nonzero before the copy under test"
+        );
+
+        let new_ctx = store
+            .intern_build_context(dest, Language::Rust, "target", "{}")
+            .expect("intern target");
+        store
+            .copy_shard(source, context, dest, new_ctx, &mut offsets)
+            .expect("copy_shard");
+
+        let copied_symbols = store.all_symbols(dest).expect("all_symbols");
+        let copied = copied_symbols
+            .iter()
+            .find(|s| s.qualified_name == "app::no_def")
+            .expect("copied symbol present");
+        assert_eq!(copied.definition, None);
+
+        let copied_call_sites = store.all_call_sites(dest).expect("all_call_sites");
+        let copied_call = copied_call_sites
+            .iter()
+            .find(|c| c.caller == copied.id)
+            .expect("copied call site present");
+        assert_eq!(copied_call.declared_target, None);
+        assert_eq!(copied_call.receiver_type, None);
+
+        let copied_evidence = store.all_evidence(dest).expect("all_evidence");
+        let matching = copied_evidence
+            .iter()
+            .find(|e| e.build_context == new_ctx)
+            .expect("copied evidence present");
+        assert_eq!(matching.source_span, None);
+        assert_eq!(matching.expansion_span, None);
+    }
+
+    #[test]
+    fn copy_shard_narrows_a_type_symbol_link_that_points_outside_the_shard() {
+        let store = open("copy-type-narrowing");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let context = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+
+        let mut batch = one_shard_batch(context, "solo");
+        batch.types[0].symbol = Some(SymbolId(999));
+        store.ingest_batch(source, &batch).expect("ingest");
+
+        let dest = store.create_snapshot(1, "t").expect("create dest");
+        let new_ctx = store
+            .intern_build_context(dest, Language::Cxx, "target", "{}")
+            .expect("intern target");
+        let mut offsets = FactOffsets::default();
+        store
+            .copy_shard(source, context, dest, new_ctx, &mut offsets)
+            .expect("copy_shard");
+
+        let types = store.fact_types(dest).expect("fact_types");
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].symbol, None);
+    }
+
+    /// Regression for the id-growth defect acceptance found: repeatedly
+    /// copying the SAME two-shard snapshot forward, generation after
+    /// generation (each generation a fresh destination snapshot, `copy_shard`
+    /// applied to both shards in the same order every time -- exactly
+    /// `codekb update`'s no-change shape), must keep every family's max id
+    /// bounded, not growing.
+    ///
+    /// `context_a` is always copied first (`off = 0` for every family), so
+    /// it can never expose the bug on its own; `context_b` is always copied
+    /// second, so every generation's copy of it sees a *nonzero* incoming
+    /// offset -- the shape that an id-*shifting* implementation compounds
+    /// generation over generation (each generation's shift gets folded into
+    /// the next generation's source id, then shifted again). A dense
+    /// per-generation renumbering (`Store::copy_shard`'s fix) recomputes
+    /// each family's `[off, off + count)` range from that generation's own
+    /// row count every time, so -- both shards' sizes being unchanged across
+    /// generations -- every generation must land on exactly the same max id.
+    #[test]
+    fn copy_shard_ids_stay_bounded_across_repeated_generations() {
+        let store = open("copy-repeated-generations");
+
+        let mut snapshot = store.create_snapshot(1, "t").expect("create gen0");
+        let mut context_a = store
+            .intern_build_context(snapshot, Language::Rust, "a", "{}")
+            .expect("intern a gen0");
+        let mut context_b = store
+            .intern_build_context(snapshot, Language::Rust, "b", "{}")
+            .expect("intern b gen0");
+        let mut gen0_offsets = FactOffsets::default();
+        let mut batch_a = one_shard_batch(context_a, "a");
+        gen0_offsets.shift(&mut batch_a).expect("shift a");
+        store.ingest_batch(snapshot, &batch_a).expect("ingest a");
+        let mut batch_b = one_shard_batch(context_b, "b");
+        gen0_offsets.shift(&mut batch_b).expect("shift b");
+        store.ingest_batch(snapshot, &batch_b).expect("ingest b");
+
+        let mut max_symbol_id_per_generation = Vec::new();
+        for _generation in 0..5 {
+            let dest = store.create_snapshot(1, "t").expect("create dest");
+            let dest_context_a = store
+                .intern_build_context(dest, Language::Rust, "a", "{}")
+                .expect("intern a dest");
+            let dest_context_b = store
+                .intern_build_context(dest, Language::Rust, "b", "{}")
+                .expect("intern b dest");
+            let mut offsets = FactOffsets::default();
+            store
+                .copy_shard(snapshot, context_a, dest, dest_context_a, &mut offsets)
+                .expect("copy a");
+            store
+                .copy_shard(snapshot, context_b, dest, dest_context_b, &mut offsets)
+                .expect("copy b");
+
+            let symbols = store.all_symbols(dest).expect("all_symbols");
+            let max_id = symbols
+                .iter()
+                .map(|symbol| symbol.id.0)
+                .max()
+                .expect("at least one symbol");
+            max_symbol_id_per_generation.push(max_id);
+
+            snapshot = dest;
+            context_a = dest_context_a;
+            context_b = dest_context_b;
+        }
+
+        // Both shards are exactly one symbol every generation, so the
+        // bounded (fixed-point) shape is `off(=1 for b) + count(=1) - 1 =
+        // 1`: `context_a` at id 0, `context_b` at id 1, forever.
+        let first = *max_symbol_id_per_generation
+            .first()
+            .expect("at least one generation");
+        assert_eq!(first, 1, "generation 0 must already be at the bounded max");
+        assert!(
+            max_symbol_id_per_generation.iter().all(|&id| id == first),
+            "symbol ids must stay bounded across generations, got {max_symbol_id_per_generation:?}"
+        );
+    }
+
+    #[test]
+    fn copy_shard_rejects_copying_a_snapshot_into_itself() {
+        let store = open("copy-same-snapshot");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+        let mut offsets = FactOffsets::default();
+
+        let err = store
+            .copy_shard(snapshot, context, snapshot, context, &mut offsets)
+            .expect_err("copy_shard into the same snapshot must fail");
+        assert!(matches!(
+            err,
+            StoreError::SameSnapshotCopy { snapshot: s } if s == snapshot
+        ));
+    }
+
+    #[test]
+    fn copy_shard_rejects_a_frozen_destination_snapshot() {
+        let store = open("copy-frozen-dest");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let context = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+        let batch = one_shard_batch(context, "solo");
+        store.ingest_batch(source, &batch).expect("ingest");
+
+        let dest = store.create_snapshot(1, "t").expect("create dest");
+        store
+            .advance_snapshot(dest, SnapshotState::Extracting)
+            .expect("creating -> extracting");
+        store
+            .advance_snapshot(dest, SnapshotState::Normalizing)
+            .expect("extracting -> normalizing");
+        store
+            .advance_snapshot(dest, SnapshotState::Validating)
+            .expect("normalizing -> validating");
+        store
+            .advance_snapshot(dest, SnapshotState::Ready)
+            .expect("validating -> ready");
+
+        let mut offsets = FactOffsets::default();
+        let err = store
+            .copy_shard(
+                source,
+                context,
+                dest,
+                codekb_schema::BuildContextId(0),
+                &mut offsets,
+            )
+            .expect_err("copy_shard into a Ready snapshot must fail");
+        assert!(matches!(
+            err,
+            StoreError::FrozenSnapshot { snapshot: s, state: SnapshotState::Ready } if s == dest
+        ));
+    }
+
+    #[test]
+    fn copy_shard_rolls_back_the_whole_transaction_on_a_primary_key_collision() {
+        let store = open("copy-pk-collision");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let context = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern source ctx");
+        let batch = one_shard_batch(context, "solo");
+        store.ingest_batch(source, &batch).expect("ingest source");
+
+        // The destination already has a shard whose facts occupy exactly
+        // the same ids `one_shard_batch` always assigns (symbol/call
+        // site/type id 0, evidence ids 0/1), so copying with all-zero
+        // offsets collides.
+        let dest = store.create_snapshot(1, "t").expect("create dest");
+        let other_ctx = store
+            .intern_build_context(dest, Language::Cxx, "other", "{}")
+            .expect("intern dest ctx");
+        let colliding_batch = one_shard_batch(other_ctx, "colliding");
+        store
+            .ingest_batch(dest, &colliding_batch)
+            .expect("ingest colliding");
+        let before = store.fact_counts(dest).expect("fact_counts before");
+
+        let target_ctx = store
+            .intern_build_context(dest, Language::Cxx, "target", "{}")
+            .expect("intern target ctx");
+        let mut offsets = FactOffsets::default();
+        let err = store
+            .copy_shard(source, context, dest, target_ctx, &mut offsets)
+            .expect_err("copy_shard must fail on a primary key collision");
+        assert!(matches!(err, StoreError::DuplicateFact { .. }));
+
+        let after = store.fact_counts(dest).expect("fact_counts after");
+        assert_eq!(
+            before, after,
+            "a failed copy_shard must not commit any partial rows"
+        );
     }
 }

@@ -21,12 +21,17 @@
 //!   one already-loaded [`codekb_graph::CallGraph`]/[`QueryService`] -- is
 //!   built ONCE and reused across every iteration and across every metric
 //!   that reads it.
-//! * [`WRITE_ITERATIONS`] (3) for `store_ingest` and `normalize`: both
-//!   mutate a snapshot in a way that cannot be repeated on it
+//! * [`WRITE_ITERATIONS`] (3) for `store_ingest`, `normalize`, and
+//!   `shard_reuse`: all three mutate state that cannot be repeated
 //!   (`ingest_batch` rejects a second batch of colliding fact ids;
-//!   `normalize_snapshot` writes the norm tables exactly once per
-//!   snapshot), so each iteration needs its own fresh temp store. That is
-//!   the dominant cost of this tier, hence the smaller sample.
+//!   `normalize_snapshot` writes the norm tables exactly once per snapshot;
+//!   `copy_shard` needs a fresh destination snapshot each time so its ids
+//!   never collide with a previous iteration's copy). `store_ingest`/
+//!   `normalize` each need a fresh temp *store* per iteration and are the
+//!   dominant cost of this tier; `shard_reuse` only needs a fresh
+//!   *destination snapshot* inside the read tier's already-open store (see
+//!   `bench_shard_reuse`'s doc comment), so it stays cheap despite the same
+//!   iteration count.
 //!
 //! `logic_impact`/`logic_effects` are the one pair of metrics that never
 //! touch a `Store` at all: they build a
@@ -44,7 +49,7 @@ use codekb_graph::{
 use codekb_logic::{EffectKind, LogicInputs, change_impact, effect_reachability};
 use codekb_query::{QueryLimits, QueryService};
 use codekb_schema::{Language, SnapshotId, SnapshotState};
-use codekb_store::{IngestStats, Store};
+use codekb_store::{FactOffsets, IngestStats, Store};
 use serde::Serialize;
 
 use crate::error::BenchError;
@@ -157,6 +162,8 @@ pub fn run_micro_bench() -> Result<MicroReport, BenchError> {
     operations.push(bench_query_search(&service, &corpus)?);
     operations.push(bench_query_callers(&service, &corpus)?);
     operations.push(bench_query_impact(&service, &corpus)?);
+
+    operations.push(bench_shard_reuse(&store, &corpus)?);
 
     operations.push(bench_logic_impact()?);
     operations.push(bench_logic_effects()?);
@@ -277,6 +284,58 @@ fn bench_normalize() -> Result<TimedOperation, BenchError> {
     }
     Ok(TimedOperation {
         name: "normalize",
+        timing: min_and_median(durations)?,
+    })
+}
+
+/// `shard_reuse`: times `Store::copy_shard` alone, copying the synthetic
+/// corpus's one shard into a fresh destination snapshot (created inside
+/// `store`, the same connection `corpus.snapshot` already lives in --
+/// `copy_shard` requires both snapshots on one connection) each iteration.
+/// Like `store_ingest`/`normalize`, this mutates state that cannot be
+/// repeated (a destination snapshot cannot be copied into twice with the
+/// same offsets without colliding), so it needs its own destination
+/// snapshot per iteration -- but unlike those two, it does not need a fresh
+/// *store*: creating a new snapshot inside the already-open `store` is
+/// cheap, and reusing `corpus` (rather than re-generating a batch) is
+/// exactly the point of measuring the copy path in isolation.
+fn bench_shard_reuse(
+    store: &Store,
+    corpus: &SyntheticCorpus,
+) -> Result<TimedOperation, BenchError> {
+    let from_context = store
+        .build_contexts(corpus.snapshot)?
+        .into_iter()
+        .next()
+        .map(|(id, _language, _identity_hash)| id)
+        .ok_or_else(|| {
+            BenchError::Internal("synthetic corpus has no build context to copy".to_owned())
+        })?;
+
+    let mut durations = Vec::with_capacity(WRITE_ITERATIONS);
+    for index in 0..WRITE_ITERATIONS {
+        let dest = store.create_snapshot(1, "codekb-bench-micro")?;
+        store.advance_snapshot(dest, SnapshotState::Extracting)?;
+        let to_context = store.intern_build_context(
+            dest,
+            Language::Rust,
+            &format!("shard-reuse-{index}"),
+            "{}",
+        )?;
+        let mut offsets = FactOffsets::default();
+
+        let start = Instant::now();
+        store.copy_shard(
+            corpus.snapshot,
+            from_context,
+            dest,
+            to_context,
+            &mut offsets,
+        )?;
+        durations.push(start.elapsed());
+    }
+    Ok(TimedOperation {
+        name: "shard_reuse",
         timing: min_and_median(durations)?,
     })
 }

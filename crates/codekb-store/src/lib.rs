@@ -32,11 +32,16 @@
 //!   module docs) -- the SQL side of `codekb-normalize`'s
 //!   `normalize_snapshot`;
 //! * Phase 11 shard-level fact reconstruction
-//!   ([`Store::shard_batch`]/[`retag_context`]; see the `reuse` module docs)
-//!   -- used by `codekb-cli`'s incremental update path to copy an unchanged
-//!   shard's facts into a new snapshot instead of re-extracting it, and
-//!   [`Store::file_hash`], the discovery-time file-hash lookup that
-//!   invalidation decisions compare a fresh read against.
+//!   ([`Store::shard_batch`]/[`retag_context`]; see the `reuse` module docs),
+//!   still used by `codekb status`'s staleness check and by the incremental
+//!   update path's own invalidation decision, and [`Store::copy_shard`], the
+//!   in-SQLite `INSERT ... SELECT` copy `codekb-cli`'s incremental update
+//!   path uses to copy an unchanged shard's facts into a new snapshot
+//!   instead of re-extracting it (replacing a `shard_batch` ->
+//!   `retag_context` -> [`FactOffsets::shift`] -> `ingest_batch` round trip
+//!   through Rust structs), and [`Store::file_hash`], the discovery-time
+//!   file-hash lookup that invalidation decisions compare a fresh read
+//!   against.
 
 mod contexts;
 mod error;
@@ -55,5 +60,5 @@ pub use error::StoreError;
 pub use facts::{FactCounts, IngestStats};
 pub use norm::NormSymbol;
 pub use offsets::{FactOffsets, offset_batch};
-pub use reuse::retag_context;
+pub use reuse::{CopyStats, retag_context};
 pub use store::{SnapshotMeta, Store};
