@@ -6,6 +6,7 @@ license.workspace = true
 description = "Configuration, repository model, and shared error types."
 
 [dependencies]
+fd-lock = "4.0.4"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.19"
 toml = "1.1.4"

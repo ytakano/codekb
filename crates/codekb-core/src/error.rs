@@ -72,4 +72,22 @@ pub enum CoreError {
         /// The name that appeared more than once.
         name: String,
     },
+
+    /// Opening or (exclusively) locking a repository's
+    /// `.codekb/update.lock` failed (`plan/codekb.md` item 16, Phase 0; see
+    /// [`crate::acquire_update_lock`]/[`crate::try_acquire_update_lock`]).
+    ///
+    /// Not reported for the expected "another process already holds the
+    /// lock" case -- [`crate::try_acquire_update_lock`] reports that as
+    /// `Ok(None)` instead, since it is not a failure. This variant is for
+    /// everything else: the lock file could not be opened, or the
+    /// underlying `flock`/`LockFileEx` call failed for a reason other than
+    /// contention.
+    #[error("failed to lock {path}")]
+    UpdateLockIo {
+        /// Path of the lock file.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        source: io::Error,
+    },
 }

@@ -20,9 +20,11 @@
 )]
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::Once;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Once, mpsc};
+use std::time::Duration;
 
 use codekb_extract_cxx::DRIVER_ENV_VAR;
 
@@ -632,5 +634,94 @@ fn query_subcommands_answer_against_a_real_snapshot() {
         stderr_of(&no_snapshot_output).contains("no active snapshot; run codekb update"),
         "{}",
         stderr_of(&no_snapshot_output)
+    );
+}
+
+/// Phase 0 (plan/codekb.md item 16): two concurrent `codekb update`
+/// processes on the same repository serialize on `.codekb/update.lock`
+/// instead of racing each other's orphan-snapshot recovery.
+///
+/// This test holds the lock itself (via `codekb_core`, already an ordinary
+/// dependency of this crate) rather than spawning two child processes, so
+/// it can deterministically observe the "waiting" line and the still-alive
+/// child before releasing the lock. `rust.enabled = false` and no C++
+/// database keep the child's `codekb update` fast.
+#[test]
+fn concurrent_updates_serialize_on_the_update_lock() {
+    let dir = temp_dir("lock-serialize");
+
+    let init_output = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(init_output.status.success(), "init failed");
+    disable_rust(&dir);
+
+    let repo = codekb_core::RepoRoot::discover(&dir).expect("discover repo");
+    let held = codekb_core::acquire_update_lock(&repo).expect("acquire update.lock in-test");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codekb"))
+        .args(["update", "--dir", dir.to_str().unwrap()])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn codekb update");
+
+    // Keep draining the child's stdout for its whole lifetime (rather than
+    // stopping once the "waiting" line is seen): the child keeps printing
+    // its summary after the lock is released, and leaving the pipe's read
+    // end closed while that happens would make the child's own `println!`
+    // fail with a broken-pipe error and abort the update.
+    let stdout = child.stdout.take().expect("child has piped stdout");
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if line_tx.send(line.clone()).is_err() {
+                        // Nobody is listening for lines anymore; keep
+                        // draining the pipe anyway so the child never sees
+                        // a broken-pipe write error.
+                    }
+                }
+            }
+        }
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            remaining > Duration::ZERO,
+            "codekb update never printed the waiting line"
+        );
+        let line = line_rx
+            .recv_timeout(remaining)
+            .expect("codekb update's stdout closed before printing the waiting line");
+        if line.contains("another update holds .codekb/update.lock; waiting...") {
+            break;
+        }
+    }
+
+    // The child must still be blocked on the lock a moment later -- it has
+    // nothing else in its path (rust disabled, no C++ database) that could
+    // plausibly take this long on its own.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(
+        child.try_wait().expect("poll child status").is_none(),
+        "child exited before the in-test lock was released"
+    );
+
+    drop(held);
+
+    let output = child
+        .wait_with_output()
+        .expect("wait for codekb update to finish");
+    assert!(
+        output.status.success(),
+        "codekb update did not exit successfully; stderr: {}",
+        stderr_of(&output)
     );
 }

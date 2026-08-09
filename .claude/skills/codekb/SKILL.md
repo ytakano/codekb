@@ -44,6 +44,8 @@ Notes for this repository:
   background and keep working.
 - After editing code, the snapshot is stale (`status --semantic` reports it);
   `update` before re-querying what you changed.
+- Concurrent `codekb update`s serialize on `.codekb/update.lock` — safe to
+  run from parallel agents; later ones wait.
 
 ## The contract you must respect
 

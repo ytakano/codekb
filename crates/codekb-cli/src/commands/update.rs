@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use codekb_build_rust::{RustBuildContext, SystemRunner, TargetKind};
-use codekb_core::{Config, RepoRoot};
+use codekb_core::{Config, RepoRoot, UpdateLock, acquire_update_lock, try_acquire_update_lock};
 use codekb_extract_cxx::DriverConfig;
 use codekb_extract_rust::{RaWorkerConfig, RustTarget};
 use codekb_schema::{
@@ -224,6 +224,16 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
     let target = resolve_dir(dir)?;
     let repo = RepoRoot::discover(&target)?;
     let config = Config::load(&repo.config_path())?;
+
+    // Phase 0 (plan/codekb.md item 16): serialize concurrent `codekb
+    // update` processes on this repository so orphan-snapshot recovery
+    // below never races another live writer. Held for the rest of this
+    // function -- through `Store::open`, the whole update transaction
+    // (including activation and garbage collection inside `run_update`),
+    // and this function's own summary printing -- and released when `_lock`
+    // drops at the end of `run`.
+    let _lock = acquire_run_lock(&repo)?;
+
     let store = Store::open(&repo.db_path())?;
     let cxx_driver = locate_cxx_driver(&repo);
     let ra_worker = locate_ra_worker(&repo, &config);
@@ -318,6 +328,24 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
         summary.validation_unresolved
     );
     Ok(())
+}
+
+/// Acquires `repo`'s `.codekb/update.lock` for [`run`] (Phase 0,
+/// plan/codekb.md item 16): tries the non-blocking path first, and only
+/// prints the "waiting" line and falls back to a blocking acquire if
+/// another process already holds it. Factored out of `run` to keep it
+/// under the workspace's function-length lint.
+///
+/// # Errors
+///
+/// Propagates [`CoreError::UpdateLockIo`](codekb_core::CoreError::UpdateLockIo)
+/// from either the non-blocking or the blocking acquisition attempt.
+fn acquire_run_lock(repo: &RepoRoot) -> Result<UpdateLock, CliError> {
+    if let Some(lock) = try_acquire_update_lock(repo)? {
+        return Ok(lock);
+    }
+    println!("another update holds .codekb/update.lock; waiting...");
+    Ok(acquire_update_lock(repo)?)
 }
 
 /// Prints [`run`]'s C++/Rust extraction sub-sections: fact/failed-shard
@@ -481,16 +509,24 @@ pub fn run_update(
 /// before a new update begins, and returns how many were demoted.
 ///
 /// **Single-writer assumption**: codekb allows only one `codekb update`
-/// process to operate on a given repository's `.codekb` store at a time
-/// (there is no cross-process lock enforcing this; it is a documented
-/// operational invariant). Under that assumption, a snapshot found in one
-/// of the four mutable states when this function runs cannot belong to a
-/// concurrently running update -- it can only be a leftover from a
-/// previous process that was killed (SIGKILL, OOM, power loss) before it
+/// process to operate on a given repository's `.codekb` store at a time.
+/// Since Phase 0 (`plan/codekb.md` item 16), this is not just a documented
+/// convention: [`run`] acquires `.codekb/update.lock`
+/// ([`codekb_core::try_acquire_update_lock`]/
+/// [`codekb_core::acquire_update_lock`]) before opening the store and holds
+/// it for the whole update transaction, so a second `codekb update` process
+/// blocks on that lock rather than running concurrently -- concurrent-process
+/// demotion of another process's in-flight snapshot is impossible in normal
+/// operation. What the lock cannot prevent is a process being killed
+/// (SIGKILL, OOM, power loss) mid-update: the OS releases its flock
+/// automatically (no stale-lock file to clean up), so the *next* update
+/// acquires the lock immediately but can still find a snapshot wedged in one
+/// of the four mutable states, left there by the killed process before it
 /// could either demote its own snapshot to `Failed` on error
 /// ([`demote_failed_snapshot`]) or advance it to `Ready`/`Active` on
-/// success. Left alone, such a snapshot would stay stuck in a mutable
-/// state forever: [`Store::collect_garbage`] only removes
+/// success. This function's recovery exists for exactly that crash case,
+/// not for concurrent-writer races. Left alone, such a snapshot would stay
+/// stuck in a mutable state forever: [`Store::collect_garbage`] only removes
 /// `GarbageCollectable` snapshots, and `Ready -> GarbageCollectable`/
 /// `Failed -> GarbageCollectable` are the only paths that feed it, so a
 /// snapshot wedged in `Extracting` (for example) would neither be queried

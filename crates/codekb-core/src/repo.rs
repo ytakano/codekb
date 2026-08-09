@@ -13,6 +13,11 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 /// Name of the snapshot database file inside [`CODEKB_DIR_NAME`].
 pub const DB_FILE_NAME: &str = "codekb.sqlite3";
 
+/// Name of the advisory cross-process lock file inside [`CODEKB_DIR_NAME`]
+/// that serializes concurrent `codekb update` invocations (plan/codekb.md
+/// item 16, Phase 0; see [`crate::acquire_update_lock`]).
+pub const UPDATE_LOCK_FILE_NAME: &str = "update.lock";
+
 /// The root directory of an initialized `codekb` repository.
 ///
 /// A `RepoRoot` is a validated (or, via [`RepoRoot::new_unchecked`],
@@ -84,6 +89,14 @@ impl RepoRoot {
     #[must_use]
     pub fn db_path(&self) -> PathBuf {
         self.codekb_dir().join(DB_FILE_NAME)
+    }
+
+    /// The repository's `.codekb/update.lock` advisory lock file (Phase 0:
+    /// mutual exclusion for concurrent `codekb update` processes; see
+    /// [`crate::acquire_update_lock`]/[`crate::try_acquire_update_lock`]).
+    #[must_use]
+    pub fn update_lock_path(&self) -> PathBuf {
+        self.codekb_dir().join(UPDATE_LOCK_FILE_NAME)
     }
 
     /// Returns `true` iff `candidate`, after lexical normalization, stays
@@ -191,6 +204,10 @@ mod tests {
         assert_eq!(repo.codekb_dir(), root.join(".codekb"));
         assert_eq!(repo.config_path(), root.join(".codekb").join("config.toml"));
         assert_eq!(repo.db_path(), root.join(".codekb").join("codekb.sqlite3"));
+        assert_eq!(
+            repo.update_lock_path(),
+            root.join(".codekb").join("update.lock")
+        );
     }
 
     #[test]
