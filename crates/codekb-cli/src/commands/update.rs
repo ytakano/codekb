@@ -60,6 +60,13 @@ pub struct UpdateSummary {
     /// Number of previously superseded snapshots removed by the
     /// post-activation garbage collection pass.
     pub gc_removed: usize,
+    /// Wall-clock time spent in each update phase, in execution order
+    /// (label, duration). Rendered as the summary's "Phase timings" block
+    /// so a slow update is diagnosable from its own output instead of
+    /// requiring external profiling (plan/codekb.md item 13's residual
+    /// analysis: normalization and validation are deliberately O(N) per
+    /// snapshot -- this makes that cost visible per run).
+    pub phase_timings: Vec<(&'static str, std::time::Duration)>,
     /// Number of snapshots found in a mutable ("building") lifecycle state
     /// -- `Creating`/`Extracting`/`Normalizing`/`Validating` -- before this
     /// update began, and demoted to `Failed`.
@@ -462,6 +469,13 @@ fn write_summary_tail(out: &mut String, summary: &UpdateSummary) -> Result<(), C
         summary.validation_unresolved
     )
     .map_err(CliError::SummaryRender)?;
+    if !summary.phase_timings.is_empty() {
+        writeln!(out, "  Phase timings:").map_err(CliError::SummaryRender)?;
+        for (label, duration) in &summary.phase_timings {
+            writeln!(out, "    {label}: {:.2}s", duration.as_secs_f64())
+                .map_err(CliError::SummaryRender)?;
+        }
+    }
     Ok(())
 }
 
@@ -650,10 +664,14 @@ pub fn run_update(
     match extract_into_snapshot(repo, config, store, snapshot, cxx_driver, ra_worker, full) {
         Ok(mut summary) => {
             summary.orphaned_snapshots = orphaned_snapshots;
+            let gc_started = std::time::Instant::now();
             promote_stale_snapshots_to_gc(store)?;
             let removed = store.collect_garbage()?;
             summary.gc_removed = removed.len();
             remove_graph_caches(repo, &removed)?;
+            summary
+                .phase_timings
+                .push(("garbage collection", gc_started.elapsed()));
             Ok(summary)
         }
         Err(err) => {
@@ -824,6 +842,7 @@ fn extract_into_snapshot(
         files_recorded: 0,
         missing_files: 0,
         gc_removed: 0,
+        phase_timings: Vec::new(),
         orphaned_snapshots: 0,
         rust_skipped_no_manifest: false,
         scip_symbols: 0,
@@ -870,6 +889,7 @@ fn extract_into_snapshot(
     let mut plan = incremental::ShardPlan::default();
 
     if let Some(compile_commands) = &config.cxx.compile_commands {
+        let started = std::time::Instant::now();
         extract_cxx(
             repo,
             compile_commands,
@@ -882,8 +902,12 @@ fn extract_into_snapshot(
             full,
             &mut plan,
         )?;
+        summary
+            .phase_timings
+            .push(("cxx extraction", started.elapsed()));
     }
     if config.rust.enabled {
+        let started = std::time::Instant::now();
         extract_rust(
             repo,
             config,
@@ -896,37 +920,76 @@ fn extract_into_snapshot(
             full,
             &mut plan,
         )?;
+        summary
+            .phase_timings
+            .push(("rust extraction (incl. discovery)", started.elapsed()));
     }
+    let scip_started = std::time::Instant::now();
     extract_scip(repo, config, store, snapshot, &mut offsets, &mut summary)?;
+    if !config.scip.indexes.is_empty() {
+        summary
+            .phase_timings
+            .push(("scip import", scip_started.elapsed()));
+    }
 
     summary.shards_reused = plan.reused.len();
     summary.shards_extracted = plan.extracted.len();
     summary.invalidation_reasons = plan.invalidation_reasons;
 
-    // Phase 5 normalization: build the snapshot-wide symbol identity
-    // overlay (stable-key grouping, authority precedence, file-table
-    // reconciliation) over every fact ingested above. A normalization
-    // failure propagates with `?` and fails the update the same way any
-    // other extraction failure does -- the new snapshot is demoted, the
-    // previously active one is untouched (see this function's "Failure
-    // semantics" doc comment).
-    store.advance_snapshot(snapshot, SnapshotState::Normalizing)?;
-    let norm_stats = codekb_normalize::normalize_snapshot(store, snapshot)?;
-    apply_norm_stats(&mut summary, &norm_stats);
+    normalize_and_validate(store, snapshot, &mut summary)?;
 
-    // Phase 6 semantic validation: check every base-fact invariant
-    // docs/semantic-model.md promises over the snapshot just normalized.
-    // Any violation fails the whole update -- an internally-inconsistent
-    // snapshot must never be promoted to `Ready`/`Active` (plan/codekb.md
-    // Phase 1: "an incomplete snapshot is never queryable as active",
-    // restated as a Phase 6 release gate). `validate_snapshot` runs to
-    // completion regardless of outcome, so `summary`'s resolution counts are
-    // always populated, even on the failure path -- but note the update
-    // returns `Err` before reaching `run`'s print statements in that case,
-    // so `run`'s "Validation: N violations" line is only ever seen with
-    // `N == 0`.
+    store.advance_snapshot(snapshot, SnapshotState::Ready)?;
+    store.activate_snapshot(snapshot)?;
+
+    Ok(summary)
+}
+
+/// The normalization and validation stages of [`extract_into_snapshot`],
+/// factored out to keep that function under the workspace's
+/// function-length lint.
+///
+/// Phase 5 normalization builds the snapshot-wide symbol identity overlay
+/// (stable-key grouping, authority precedence, file-table reconciliation)
+/// over every fact ingested before this call. A normalization failure
+/// propagates with `?` and fails the update the same way any other
+/// extraction failure does -- the new snapshot is demoted, the previously
+/// active one is untouched (see [`extract_into_snapshot`]'s "Failure
+/// semantics" doc comment).
+///
+/// Phase 6 semantic validation checks every base-fact invariant
+/// docs/semantic-model.md promises over the snapshot just normalized. Any
+/// violation fails the whole update -- an internally-inconsistent snapshot
+/// must never be promoted to `Ready`/`Active` (plan/codekb.md Phase 1: "an
+/// incomplete snapshot is never queryable as active", restated as a Phase 6
+/// release gate). `validate_snapshot` runs to completion regardless of
+/// outcome, so `summary`'s resolution counts are always populated, even on
+/// the failure path -- but note the update returns `Err` before reaching
+/// [`run`]'s print statements in that case, so [`run`]'s "Validation: N
+/// violations" line is only ever seen with `N == 0`.
+///
+/// # Errors
+///
+/// Propagates store, normalization, and validation failures, and returns
+/// [`CliError::ValidationFailed`] if validation completes with violations.
+fn normalize_and_validate(
+    store: &Store,
+    snapshot: SnapshotId,
+    summary: &mut UpdateSummary,
+) -> Result<(), CliError> {
+    store.advance_snapshot(snapshot, SnapshotState::Normalizing)?;
+    let norm_started = std::time::Instant::now();
+    let norm_stats = codekb_normalize::normalize_snapshot(store, snapshot)?;
+    summary
+        .phase_timings
+        .push(("normalization", norm_started.elapsed()));
+    apply_norm_stats(summary, &norm_stats);
+
     store.advance_snapshot(snapshot, SnapshotState::Validating)?;
+    let validate_started = std::time::Instant::now();
     let validation = codekb_validate::validate_snapshot(store, snapshot)?;
+    summary
+        .phase_timings
+        .push(("validation", validate_started.elapsed()));
     summary.validation_violations = validation.violations.len();
     summary.validation_exact = validation.metrics.call_sites.exact;
     summary.validation_candidate_set = validation.metrics.call_sites.candidate_set;
@@ -937,11 +1000,7 @@ fn extract_into_snapshot(
             details: summarize_violations(&validation.violations),
         });
     }
-
-    store.advance_snapshot(snapshot, SnapshotState::Ready)?;
-    store.activate_snapshot(snapshot)?;
-
-    Ok(summary)
+    Ok(())
 }
 
 /// Copies [`codekb_normalize::NormalizeStats`] into `summary`'s `norm_*`
@@ -1237,6 +1296,67 @@ struct PendingRustExtraction<'a> {
     build_context: BuildContextId,
     context: &'a RustBuildContext,
 }
+/// The `Reuse` arm of [`extract_rust`]'s shard-decision loop: copies the
+/// previous snapshot's shard into this one ([`incremental::reuse_shard`])
+/// and adds its fact count to the summary. Factored out to keep
+/// [`extract_rust`] under the workspace's function-length lint.
+///
+/// # Errors
+///
+/// Propagates [`incremental::reuse_shard`]'s failures, and
+/// [`CliError::CountOverflow`] if the fact tally would overflow.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a private helper mirroring reuse_shard's own arity"
+)]
+fn reuse_rust_shard(
+    store: &Store,
+    snapshot: SnapshotId,
+    offsets: &mut FactOffsets,
+    summary: &mut UpdateSummary,
+    prev_snapshot: SnapshotId,
+    prev_context: codekb_schema::BuildContextId,
+    build_context: codekb_schema::BuildContextId,
+    extractor_version: &str,
+    protocol_version: Option<u32>,
+) -> Result<(), CliError> {
+    let facts = incremental::reuse_shard(
+        prev_snapshot,
+        prev_context,
+        build_context,
+        extractor_version,
+        protocol_version,
+        &mut IngestSink {
+            store,
+            snapshot,
+            offsets,
+            summary,
+        },
+    )?;
+    summary.rust_facts = summary
+        .rust_facts
+        .checked_add(facts)
+        .ok_or(CliError::CountOverflow)?;
+    Ok(())
+}
+
+/// Maps the configuration's `[[rust.contexts]]` entries into
+/// `codekb-build-rust`'s spec type. Factored out of [`extract_rust`] purely
+/// to keep that function under the workspace's function-length lint.
+fn rust_context_specs(config: &Config) -> Vec<codekb_build_rust::RustContextSpec> {
+    config
+        .rust
+        .contexts
+        .iter()
+        .map(|spec| codekb_build_rust::RustContextSpec {
+            name: spec.name.clone(),
+            features: spec.features.clone(),
+            no_default_features: spec.no_default_features,
+            target: spec.target.clone(),
+            packages: spec.packages.clone(),
+        })
+        .collect()
+}
 
 /// Probes the Rust toolchain, discovers this workspace's default build
 /// contexts, interns each, records its crate root's content hash, and --
@@ -1279,19 +1399,9 @@ fn extract_rust(
         summary.rust_skipped_no_manifest = true;
         return Ok(());
     }
+    let discovery_started = std::time::Instant::now();
     let toolchain = codekb_build_rust::probe_toolchain(&SystemRunner)?;
-    let specs: Vec<codekb_build_rust::RustContextSpec> = config
-        .rust
-        .contexts
-        .iter()
-        .map(|spec| codekb_build_rust::RustContextSpec {
-            name: spec.name.clone(),
-            features: spec.features.clone(),
-            no_default_features: spec.no_default_features,
-            target: spec.target.clone(),
-            packages: spec.packages.clone(),
-        })
-        .collect();
+    let specs = rust_context_specs(config);
     let contexts = codekb_build_rust::discover_contexts(
         &workspace_root,
         &toolchain,
@@ -1299,6 +1409,9 @@ fn extract_rust(
         &specs,
         &SystemRunner,
     )?;
+    summary
+        .phase_timings
+        .push(("rust context discovery", discovery_started.elapsed()));
 
     if ra_worker.is_none() {
         summary.rust_extraction_skipped = true;
@@ -1313,6 +1426,8 @@ fn extract_rust(
     // assigned above, before grouping.
     let mut groups: BTreeMap<RustBatchGroupKey, Vec<PendingRustExtraction<'_>>> = BTreeMap::new();
 
+    let mut decide_total = std::time::Duration::ZERO;
+    let mut reuse_total = std::time::Duration::ZERO;
     for context in &contexts {
         let identity_hash = context.identity_hash();
         let payload = context.payload_json()?;
@@ -1320,37 +1435,36 @@ fn extract_rust(
             store.intern_build_context(snapshot, Language::Rust, &identity_hash, &payload)?;
         increment(&mut summary.rust_contexts)?;
 
-        match incremental::decide_shard(
+        let decide_started = std::time::Instant::now();
+        let decision = incremental::decide_shard(
             store,
             repo,
             prev_snapshot,
             Language::Rust,
             &identity_hash,
             full,
-        )? {
+        )?;
+        decide_total = decide_total.saturating_add(decide_started.elapsed());
+        match decision {
             incremental::ShardDecision::Reuse {
                 prev_snapshot,
                 prev_context,
                 extractor_version,
                 protocol_version,
             } => {
-                let facts = incremental::reuse_shard(
+                let reuse_started = std::time::Instant::now();
+                reuse_rust_shard(
+                    store,
+                    snapshot,
+                    offsets,
+                    summary,
                     prev_snapshot,
                     prev_context,
                     build_context,
                     &extractor_version,
                     protocol_version,
-                    &mut IngestSink {
-                        store,
-                        snapshot,
-                        offsets,
-                        summary,
-                    },
                 )?;
-                summary.rust_facts = summary
-                    .rust_facts
-                    .checked_add(facts)
-                    .ok_or(CliError::CountOverflow)?;
+                reuse_total = reuse_total.saturating_add(reuse_started.elapsed());
                 plan.reused.push(build_context);
             }
             incremental::ShardDecision::Extract { reason } => {
@@ -1370,6 +1484,13 @@ fn extract_rust(
             }
         }
     }
+
+    summary
+        .phase_timings
+        .push(("rust shard decide (file hashing)", decide_total));
+    summary
+        .phase_timings
+        .push(("rust shard reuse (in-store copy)", reuse_total));
 
     if let Some(worker) = ra_worker {
         run_rust_batch_groups(
