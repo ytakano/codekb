@@ -230,7 +230,8 @@ fn end_to_end_snapshot_to_change_impact() {
     let norm_base = norm_of(BASE);
     let norm_derived = norm_of(DERIVED);
 
-    let inputs = load_inputs(&store, snapshot).expect("load logic inputs");
+    let graph = codekb_graph::load_call_graph(&store, snapshot).expect("load call graph");
+    let inputs = load_inputs(&store, snapshot, &graph).expect("load logic inputs");
 
     assert_eq!(inputs.inherits, vec![(norm_derived, norm_base)]);
     assert_eq!(
@@ -423,7 +424,8 @@ fn end_to_end_snapshot_to_effect_reachability() {
     let norm_panicker = norm_of(PANICKER);
     let norm_another_panicker = norm_of(ANOTHER_PANICKER);
 
-    let inputs = load_inputs(&store, snapshot).expect("load logic inputs");
+    let graph = codekb_graph::load_call_graph(&store, snapshot).expect("load call graph");
+    let inputs = load_inputs(&store, snapshot, &graph).expect("load logic inputs");
 
     let mut direct_panics = inputs
         .effect_sources
@@ -534,7 +536,8 @@ fn end_to_end_snapshot_to_affected_test() {
     let norm_helper = norm_of(HELPER);
     let norm_test_fn = norm_of(TEST_FN);
 
-    let inputs = load_inputs(&store, snapshot).expect("load logic inputs");
+    let graph = codekb_graph::load_call_graph(&store, snapshot).expect("load call graph");
+    let inputs = load_inputs(&store, snapshot, &graph).expect("load logic inputs");
     assert!(
         inputs.tests.contains(&norm_test_fn),
         "declares_test's object must appear in LogicInputs::tests: {:?}",

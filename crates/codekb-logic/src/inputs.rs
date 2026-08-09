@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use codekb_graph::{callees_of, load_call_graph};
+use codekb_graph::{CallGraph, callees_of};
 use codekb_schema::{EdgeModality, RelationKind, SnapshotId, SymbolId, Visibility};
 use codekb_store::Store;
 
@@ -75,13 +75,19 @@ pub struct LogicInputs {
     pub effect_sources: BTreeMap<EffectKind, Vec<u32>>,
 }
 
-/// Extracts [`LogicInputs`] for `snapshot` from `store`.
+/// Extracts [`LogicInputs`] for `snapshot` from `store` and `graph`.
 ///
-/// Calls are read through [`codekb_graph::load_call_graph`] (the same
-/// norm-id translation `codekb-graph` already performs and tests), split
-/// into `exact_calls`/`possible_calls` by edge modality. Every other
-/// relation is read via [`codekb_store::Store::all_relations`] and
-/// translated through the norm map directly. `public_api` cross-references
+/// Calls are read from `graph` -- a caller-provided [`CallGraph`] for the
+/// same `snapshot` (the same norm-id translation `codekb-graph` already
+/// performs and tests) -- split into `exact_calls`/`possible_calls` by edge
+/// modality. Taking the graph as a parameter, instead of loading it here,
+/// lets the caller share one instance between graph-traversal queries and
+/// logic queries and route it through the per-snapshot disk cache
+/// (`codekb_graph::load_call_graph_cached`; plan/codekb.md item 19 --
+/// previously this function rebuilt the graph, uncached, on every call).
+/// Every other relation is read via
+/// [`codekb_store::Store::all_relations`] and translated through the norm
+/// map directly. `public_api` cross-references
 /// [`codekb_store::Store::norm_symbols`]' canonical symbol against
 /// [`codekb_store::Store::all_symbols`]' visibility. `effect_sources` groups
 /// every relation whose kind is one of [`EffectKind::ALL`]'s eight relation
@@ -91,12 +97,15 @@ pub struct LogicInputs {
 /// # Errors
 ///
 /// Returns [`LogicError::Store`] on any store failure,
-/// [`LogicError::Graph`] if the call graph fails to load,
 /// [`LogicError::UnmappedSymbol`] if a relation endpoint has no norm-id
 /// mapping, and [`LogicError::MissingCanonicalSymbol`] if a norm symbol's
-/// canonical symbol id has no matching row -- all three indicate
+/// canonical symbol id has no matching row -- all of which indicate
 /// normalization has not (yet, or successfully) completed for `snapshot`.
-pub fn load_inputs(store: &Store, snapshot: SnapshotId) -> Result<LogicInputs, LogicError> {
+pub fn load_inputs(
+    store: &Store,
+    snapshot: SnapshotId,
+    graph: &CallGraph,
+) -> Result<LogicInputs, LogicError> {
     let symbol_to_norm = store.all_norm_symbol_map(snapshot)?;
     let norm_of = build_norm_lookup(&symbol_to_norm);
 
@@ -135,11 +144,10 @@ pub fn load_inputs(store: &Store, snapshot: SnapshotId) -> Result<LogicInputs, L
         }
     }
 
-    let graph = load_call_graph(store, snapshot)?;
     let mut exact_calls = BTreeSet::new();
     let mut possible_calls = BTreeSet::new();
     for node in graph.nodes() {
-        for edge in callees_of(&graph, node, true) {
+        for edge in callees_of(graph, node, true) {
             match edge.modality {
                 EdgeModality::Must => {
                     exact_calls.insert((edge.caller, edge.target));

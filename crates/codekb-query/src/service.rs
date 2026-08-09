@@ -340,14 +340,19 @@ impl QueryService {
     }
 
     /// The snapshot's Ascent logic inputs, built on first use and cached
-    /// for the lifetime of this service.
+    /// for the lifetime of this service. Built from [`QueryService::graph`]
+    /// -- the same (possibly disk-cached) call graph the traversal queries
+    /// use -- so logic queries neither rebuild the graph a second time nor
+    /// bypass the per-snapshot graph cache (plan/codekb.md item 19).
     ///
     /// # Errors
     ///
-    /// Returns [`QueryError::Logic`] if loading fails.
+    /// Returns [`QueryError::Graph`] if the underlying call graph fails to
+    /// load, and [`QueryError::Logic`] if extracting the inputs fails.
     pub(crate) fn logic_inputs(&self) -> Result<&LogicInputs, QueryError> {
+        let graph = self.graph()?;
         self.logic_inputs
-            .get_or_try_init(|| load_inputs(&self.store, self.snapshot))
+            .get_or_try_init(|| load_inputs(&self.store, self.snapshot, graph))
             .map_err(QueryError::from)
     }
 
