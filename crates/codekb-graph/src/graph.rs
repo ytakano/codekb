@@ -10,7 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use codekb_schema::{CallSiteId, CallTargetFact, Resolution, SnapshotId, SymbolId};
+use codekb_schema::{
+    CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, EdgeModality, EdgeProvenance,
+    Resolution, SnapshotId, SymbolId,
+};
 use codekb_store::Store;
 
 use crate::edge::{CallEdge, EmptyCandidateSite, UnresolvedSite};
@@ -120,17 +123,30 @@ impl CallGraph {
 
 /// Loads the `calls`-only [`CallGraph`] for `snapshot` from `store`.
 ///
-/// Every `call_target` fact becomes a [`CallEdge`] once its call site's
-/// caller and its own target [`SymbolId`] are translated to norm ids through
-/// `snapshot`'s `norm_symbol_map`. Every call site whose resolution is
-/// [`Resolution::Unresolved`] contributes no edge, but is recorded in the
-/// unresolved side table keyed by its caller's norm id, for frontier
-/// reporting by [`crate::find_paths`]. Every call site whose resolution is
-/// [`Resolution::CandidateSet`] but which has zero call targets (a
+/// Every `call_target` fact becomes a [`CallEdge`] (`provenance:
+/// `[`EdgeProvenance::Base`]) once its call site's caller and its own target
+/// [`SymbolId`] are translated to norm ids through `snapshot`'s
+/// `norm_symbol_map`. Every `widened_call_targets` row for a `candidate_set`
+/// call site becomes an additional `May` [`CallEdge`] (`provenance:
+/// `[`EdgeProvenance::CrossContext`], evidence copied from the *owning call
+/// site* rather than a per-target fact -- see [`CallEdge::evidence`]'s doc
+/// comment). A `candidate_set` call site's `completeness` is resolved
+/// *effective-first*: `snapshot`'s `effective_completeness` row when one
+/// exists, otherwise the base `Resolution::CandidateSet` completeness
+/// (docs/semantic-model.md section 3.2) -- applied uniformly to every edge
+/// (base and widened alike) the call site contributes, since effective
+/// completeness is a property of the call site, not of one target.
+///
+/// Every call site whose resolution is [`Resolution::Unresolved`]
+/// contributes no edge, but is recorded in the unresolved side table keyed
+/// by its caller's norm id, for frontier reporting by [`crate::find_paths`].
+/// Every `candidate_set` call site with zero targets *after* widening (a
 /// legitimate empty candidate set, docs/semantic-model.md section 3.1)
 /// likewise contributes no edge, but is recorded in the
 /// [`CallGraph::empty_candidates_at`] side table, keyed the same way, so it
-/// stays visible and distinguishable from the unresolved frontier.
+/// stays visible and distinguishable from the unresolved frontier -- a call
+/// site widening backfills with a cross-context target is, by construction,
+/// no longer empty.
 ///
 /// # Errors
 ///
@@ -148,14 +164,12 @@ pub fn load_call_graph(store: &Store, snapshot: SnapshotId) -> Result<CallGraph,
 
     let call_sites = store.all_call_sites(snapshot)?;
     let call_targets = store.all_call_targets(snapshot)?;
-
-    let mut targets_by_site: BTreeMap<CallSiteId, Vec<&CallTargetFact>> = BTreeMap::new();
-    for target in &call_targets {
-        targets_by_site
-            .entry(target.call_site)
-            .or_default()
-            .push(target);
-    }
+    let widened_targets = store.all_widened_call_targets(snapshot)?;
+    let effective_completeness: HashMap<CallSiteId, CandidateCompleteness> = store
+        .all_effective_completeness(snapshot)?
+        .into_iter()
+        .collect();
+    let (targets_by_site, widened_by_site) = index_targets(&call_targets, &widened_targets);
 
     let mut forward: HashMap<u32, Vec<CallEdge>> = HashMap::new();
     let mut reverse: HashMap<u32, Vec<CallEdge>> = HashMap::new();
@@ -172,62 +186,66 @@ pub fn load_call_graph(store: &Store, snapshot: SnapshotId) -> Result<CallGraph,
                 })?;
         nodes.insert(caller_norm);
 
-        if let Resolution::Unresolved(reason) = &call_site.resolution {
-            unresolved
-                .entry(caller_norm)
-                .or_default()
-                .push(UnresolvedSite {
-                    call_site: call_site.id,
-                    reason: reason.clone(),
-                    build_context: call_site.build_context,
-                    span: call_site.span,
-                });
-            continue;
-        }
+        let Resolution::Unresolved(reason) = &call_site.resolution else {
+            let site_targets = targets_by_site.get(&call_site.id);
+            let site_widened = widened_by_site.get(&call_site.id);
 
-        let completeness = match &call_site.resolution {
-            Resolution::CandidateSet(completeness) => Some(*completeness),
-            Resolution::Exact | Resolution::Unresolved(_) => None,
-        };
-
-        let site_targets = targets_by_site.get(&call_site.id);
-        if let Resolution::CandidateSet(completeness) = &call_site.resolution
-            && site_targets.is_none_or(Vec::is_empty)
-        {
-            empty_candidates
-                .entry(caller_norm)
-                .or_default()
-                .push(EmptyCandidateSite {
-                    call_site: call_site.id,
-                    dispatch: call_site.dispatch,
-                    completeness: *completeness,
-                    build_context: call_site.build_context,
-                    span: call_site.span,
-                });
-        }
-
-        for target in site_targets.into_iter().flatten() {
-            let target_norm =
-                *symbol_to_norm
-                    .get(&target.target)
-                    .ok_or(GraphError::UnmappedSymbol {
-                        call_site: call_site.id,
-                        symbol: target.target,
-                    })?;
-            nodes.insert(target_norm);
-
-            let edge = CallEdge {
-                caller: caller_norm,
-                target: target_norm,
-                modality: target.modality,
-                completeness,
-                call_site: call_site.id,
-                evidence: target.evidence,
-                build_context: call_site.build_context,
+            let Resolution::CandidateSet(base) = &call_site.resolution else {
+                // Exact: a single Must edge, no completeness, never widened
+                // (widening only ever targets a `candidate_set` call site).
+                for edge in candidate_set_edges(
+                    call_site,
+                    caller_norm,
+                    None,
+                    &symbol_to_norm,
+                    site_targets,
+                    None,
+                )? {
+                    insert_edge(&mut nodes, &mut forward, &mut reverse, edge);
+                }
+                continue;
             };
-            forward.entry(caller_norm).or_default().push(edge);
-            reverse.entry(target_norm).or_default().push(edge);
-        }
+            let completeness = effective_completeness
+                .get(&call_site.id)
+                .copied()
+                .unwrap_or(*base);
+
+            let has_any_target = site_targets.is_some_and(|t| !t.is_empty())
+                || site_widened.is_some_and(|w| !w.is_empty());
+            if !has_any_target {
+                empty_candidates
+                    .entry(caller_norm)
+                    .or_default()
+                    .push(EmptyCandidateSite {
+                        call_site: call_site.id,
+                        dispatch: call_site.dispatch,
+                        completeness,
+                        build_context: call_site.build_context,
+                        span: call_site.span,
+                    });
+            }
+
+            for edge in candidate_set_edges(
+                call_site,
+                caller_norm,
+                Some(completeness),
+                &symbol_to_norm,
+                site_targets,
+                site_widened,
+            )? {
+                insert_edge(&mut nodes, &mut forward, &mut reverse, edge);
+            }
+            continue;
+        };
+        unresolved
+            .entry(caller_norm)
+            .or_default()
+            .push(UnresolvedSite {
+                call_site: call_site.id,
+                reason: reason.clone(),
+                build_context: call_site.build_context,
+                span: call_site.span,
+            });
     }
 
     Ok(CallGraph {
@@ -237,4 +255,100 @@ pub fn load_call_graph(store: &Store, snapshot: SnapshotId) -> Result<CallGraph,
         unresolved,
         empty_candidates,
     })
+}
+
+/// Maps a call site to its base `call_target` rows.
+type TargetsBySite<'a> = BTreeMap<CallSiteId, Vec<&'a CallTargetFact>>;
+/// Maps a call site to its widened targets, as `(norm id, provenance)` pairs.
+type WidenedBySite = BTreeMap<CallSiteId, Vec<(u32, EdgeProvenance)>>;
+
+/// The `(call_site -> base targets)` and `(call_site -> widened targets)`
+/// indexes [`load_call_graph`] looks up per call site, built once from the
+/// flat `call_targets`/`widened_call_targets` reads.
+fn index_targets<'a>(
+    call_targets: &'a [CallTargetFact],
+    widened_targets: &'a [(CallSiteId, u32, EdgeProvenance)],
+) -> (TargetsBySite<'a>, WidenedBySite) {
+    let mut targets_by_site: BTreeMap<CallSiteId, Vec<&CallTargetFact>> = BTreeMap::new();
+    for target in call_targets {
+        targets_by_site
+            .entry(target.call_site)
+            .or_default()
+            .push(target);
+    }
+    let mut widened_by_site: BTreeMap<CallSiteId, Vec<(u32, EdgeProvenance)>> = BTreeMap::new();
+    for (call_site, target_norm, provenance) in widened_targets {
+        widened_by_site
+            .entry(*call_site)
+            .or_default()
+            .push((*target_norm, *provenance));
+    }
+    (targets_by_site, widened_by_site)
+}
+
+/// Builds the [`CallEdge`]s one call site contributes: one `Base` edge per
+/// entry in `site_targets` (its own `call_target` rows, `Must` when
+/// `completeness` is `None` -- an `Exact` call site -- and `May` otherwise),
+/// followed by one `CrossContext` `May` edge per entry in `site_widened`
+/// (citing `call_site`'s own evidence -- see [`CallEdge::evidence`]'s doc
+/// comment). `completeness` is applied uniformly to every edge produced.
+///
+/// # Errors
+///
+/// Returns [`GraphError::UnmappedSymbol`] if a base target's symbol has no
+/// norm-id mapping.
+fn candidate_set_edges(
+    call_site: &CallSiteFact,
+    caller_norm: u32,
+    completeness: Option<CandidateCompleteness>,
+    symbol_to_norm: &HashMap<SymbolId, u32>,
+    site_targets: Option<&Vec<&CallTargetFact>>,
+    site_widened: Option<&Vec<(u32, EdgeProvenance)>>,
+) -> Result<Vec<CallEdge>, GraphError> {
+    let mut edges = Vec::new();
+    for target in site_targets.into_iter().flatten() {
+        let target_norm =
+            *symbol_to_norm
+                .get(&target.target)
+                .ok_or(GraphError::UnmappedSymbol {
+                    call_site: call_site.id,
+                    symbol: target.target,
+                })?;
+        edges.push(CallEdge {
+            caller: caller_norm,
+            target: target_norm,
+            modality: target.modality,
+            completeness,
+            call_site: call_site.id,
+            evidence: target.evidence,
+            build_context: call_site.build_context,
+            provenance: EdgeProvenance::Base,
+        });
+    }
+    for &(target_norm, provenance) in site_widened.into_iter().flatten() {
+        edges.push(CallEdge {
+            caller: caller_norm,
+            target: target_norm,
+            modality: EdgeModality::May,
+            completeness,
+            call_site: call_site.id,
+            evidence: call_site.evidence,
+            build_context: call_site.build_context,
+            provenance,
+        });
+    }
+    Ok(edges)
+}
+
+/// Registers `edge`'s target as a graph node and files it into both the
+/// forward (by caller) and reverse (by target) edge indexes.
+fn insert_edge(
+    nodes: &mut BTreeSet<u32>,
+    forward: &mut HashMap<u32, Vec<CallEdge>>,
+    reverse: &mut HashMap<u32, Vec<CallEdge>>,
+    edge: CallEdge,
+) {
+    nodes.insert(edge.target);
+    forward.entry(edge.caller).or_default().push(edge);
+    reverse.entry(edge.target).or_default().push(edge);
 }

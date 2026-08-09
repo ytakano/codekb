@@ -189,9 +189,47 @@ pub enum CandidateCompleteness {
   targets; the set is known to possibly miss repository-local targets.
 * `Unknown` — no completeness statement can be made.
 
-The validator rejects a candidate set claiming more completeness than its coverage
-metadata supports (e.g. `CompleteWithinRepository` while a contributing context
-failed).
+A candidate set's completeness as extracted is scoped to its own build context: a
+single translation unit or crate instance cannot know whether some *other*,
+unindexed or failed context would have contributed another override. Reconciling
+that across the whole snapshot is a merge-time concern, layered on top of the base
+facts as a **derived overlay** rather than folded back into `call_sites`/
+`call_targets` themselves (section 3.1's "facts from different contexts merge only
+through explicit cross-context queries" applies here too: normalization never
+deletes or rewrites a base fact).
+
+`codekb-normalize`'s widening pass (plan section 8, Phase 5) computes two overlay
+tables from the snapshot's own facts, written once per `normalize_snapshot` run and
+read by `codekb-graph`'s call graph loader and `codekb-query`'s empty-candidate
+reporting in preference to the base value:
+
+* **Widened targets** — for every `candidate_set` call site with a
+  `declared_target`, every norm symbol reachable from the declared target through
+  the snapshot-wide `overrides` chain (transitive, any depth — C++ virtual override
+  chains and Rust impl-method → trait-method-declaration edges are both `overrides`
+  facts already) that the call site's own `call_target` rows did not already name
+  becomes a widened target. A call site with zero targets before widening but at
+  least one widened target is no longer an empty candidate set (section 3.1). This
+  is intentionally coarse: it closes the `overrides` chain globally, not filtered by
+  which build context contributed which override, so it can occasionally surface a
+  target a more precise per-context analysis (CHA/RTA, final-class narrowing) would
+  have excluded — documented here rather than treated as a defect, since a
+  false-possible `May` edge is the conservative direction to err in.
+* **Effective completeness** — if the snapshot has at least one `Failed`/`TimedOut`
+  extractor run, *every* `candidate_set` call site whose base completeness is not
+  already `Partial` degrades to `Partial`: a failed context could have contributed
+  an override anywhere, and this rule does not attempt to prove it couldn't have
+  affected any particular call site. Finer per-file/per-context attribution (a
+  failed context degrading only the call sites it could plausibly have affected)
+  is future work. A call site whose effective completeness would equal its base
+  value records nothing — absence means "inherit the base completeness", not
+  "degradation never ran".
+
+The validator enforces both directions of this contract: `widened_targets_reference_valid_norm_symbols`
+checks that every widened-target row names a real call site and norm symbol, and
+`effective_completeness_never_stronger` checks that an effective value is never a
+*stronger* completeness than the base value it overlays (an overlay may only ever
+weaken what the base extraction found, never invent certainty it didn't have).
 
 ### 3.3 Resolution failure reasons
 
@@ -351,6 +389,16 @@ compiler-resolved authority required for `Must`.
 | `destroys` | symbol → type | C++ destructor invocation points the compiler can attribute (end of scope, delete). Best-effort; absence is not proof. |
 | `awaits` | awaiting fn → awaited expression type/symbol | Rust `.await`. |
 | `spawns` | spawner → spawned callable | recognized thread/task spawn through the standard APIs listed in the extension tables. `May`. |
+
+#### 5.3.1 Merge-time candidate-set widening overlay
+
+Not a `RelationKind` — a derived overlay on top of `call_target`, computed and
+stored separately (see section 3.2's full contract):
+
+| Table | Direction | Contract |
+|---|---|---|
+| `widened_call_targets` | candidate-set call-site → target norm symbol | present only for a target the call site's own `call_target` rows did not name, reachable through the declared target's snapshot-wide `overrides` chain. Always `May`; provenance `cross_context` in every row written today (the column is `TEXT`, reserved for a future widening source). Rendered as a `CallEdge`/`CallRef` with `provenance: cross_context`, citing the *owning call site's* own evidence (there is no per-target fact to cite for a target the call site's own context never observed). |
+| `effective_completeness` | candidate-set call-site → completeness | present only when the call site's effective completeness (section 3.2's snapshot-wide degradation rule) differs from its base `Resolution::CandidateSet` completeness. Read in preference to the base value by every consumer that reports a candidate set's completeness. |
 
 ### 5.4 Boundary relations
 

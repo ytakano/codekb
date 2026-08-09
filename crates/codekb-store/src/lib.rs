@@ -31,6 +31,12 @@
 //!   [`Store::all_norm_symbol_map`], [`Store::norm_files`]; see the `norm`
 //!   module docs) -- the SQL side of `codekb-normalize`'s
 //!   `normalize_snapshot`;
+//! * the merge-time candidate-set widening overlay
+//!   ([`Store::write_widened_call_targets`], [`Store::all_widened_call_targets`],
+//!   [`Store::write_effective_completeness`], [`Store::all_effective_completeness`];
+//!   see the `widen` module docs) -- also written by `codekb-normalize`'s
+//!   `normalize_snapshot`, layered strictly on top of the identity overlay
+//!   above and never rewriting a base `call_sites`/`call_targets` row;
 //! * Phase 11 shard-level fact reconstruction
 //!   ([`Store::shard_batch`]/[`retag_context`]; see the `reuse` module docs
 //!   for why these are kept even though no production caller uses them
@@ -52,6 +58,7 @@ mod norm;
 mod offsets;
 mod reuse;
 mod store;
+mod widen;
 
 #[cfg(test)]
 mod tests;

@@ -11,9 +11,10 @@ use std::path::PathBuf;
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
-    EdgeModality, Evidence, EvidenceId, FactBatch, FactOrigin, FileId, Language, RelationFact,
-    RelationKind, Resolution, ResolutionFailure, SemanticAuthority, SnapshotId, SnapshotState,
-    SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeId, Visibility,
+    EdgeModality, EdgeProvenance, Evidence, EvidenceId, FactBatch, FactOrigin, FileId, Language,
+    RelationFact, RelationKind, Resolution, ResolutionFailure, SemanticAuthority, SnapshotId,
+    SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeId,
+    Visibility,
 };
 
 use crate::{
@@ -25,7 +26,7 @@ use crate::{
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 5;
+const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -1354,4 +1355,122 @@ fn files_reader_lists_recorded_files() {
         store.files(snapshot).expect("files"),
         vec![(file_id, "src/lib.rs".to_owned())]
     );
+}
+
+// --- Migration 6: the merge-time candidate-set widening overlay
+// (`widened_call_targets`/`effective_completeness`). The widening/degradation
+// *logic* is `codekb-normalize`'s to test; these tests only cover the
+// store-level contract it depends on: writes are guarded to `Normalizing`
+// and round-trip through the read-back APIs, mirroring the `norm.rs` tests
+// above.
+
+#[test]
+fn write_widened_call_targets_requires_normalizing_state() {
+    let (store, _path) = open_store("widen-wrong-state");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+
+    let err = store
+        .write_widened_call_targets(snapshot, &[])
+        .expect_err("write_widened_call_targets must reject a non-Normalizing snapshot");
+    match err {
+        StoreError::NotNormalizing {
+            snapshot: id,
+            state,
+        } => {
+            assert_eq!(id, snapshot);
+            assert_eq!(state, SnapshotState::Extracting);
+        }
+        other => panic!("expected NotNormalizing, got {other:?}"),
+    }
+}
+
+#[test]
+fn write_effective_completeness_requires_normalizing_state() {
+    let (store, _path) = open_store("effective-wrong-state");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+
+    let err = store
+        .write_effective_completeness(snapshot, &[])
+        .expect_err("write_effective_completeness must reject a non-Normalizing snapshot");
+    assert!(matches!(err, StoreError::NotNormalizing { .. }));
+}
+
+#[test]
+fn widen_tables_round_trip_through_store_read_back_apis() {
+    let (store, _path) = open_store("widen-round-trip");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    let batch = full_fact_batch(build_context);
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    // Absent before any write: absence means "inherit the base value", not
+    // "widening/degradation never ran".
+    assert_eq!(
+        store
+            .all_widened_call_targets(snapshot)
+            .expect("all_widened_call_targets before write"),
+        Vec::new()
+    );
+    assert_eq!(
+        store
+            .all_effective_completeness(snapshot)
+            .expect("all_effective_completeness before write"),
+        Vec::new()
+    );
+
+    let call_site = CallSiteId(2);
+    store
+        .write_widened_call_targets(
+            snapshot,
+            &[
+                (call_site, 3, EdgeProvenance::CrossContext),
+                (call_site, 1, EdgeProvenance::CrossContext),
+            ],
+        )
+        .expect("write widened call targets");
+    store
+        .write_effective_completeness(snapshot, &[(call_site, CandidateCompleteness::Partial)])
+        .expect("write effective completeness");
+
+    // Ordered by `(call_site_id, target_norm_id)` regardless of write order.
+    assert_eq!(
+        store
+            .all_widened_call_targets(snapshot)
+            .expect("all_widened_call_targets"),
+        vec![
+            (call_site, 1, EdgeProvenance::CrossContext),
+            (call_site, 3, EdgeProvenance::CrossContext),
+        ]
+    );
+    assert_eq!(
+        store
+            .all_effective_completeness(snapshot)
+            .expect("all_effective_completeness"),
+        vec![(call_site, CandidateCompleteness::Partial)]
+    );
+
+    // A repeat write conflicts with the existing primary key: neither
+    // overlay table is ever silently overwritten.
+    let err = store
+        .write_widened_call_targets(snapshot, &[(call_site, 1, EdgeProvenance::CrossContext)])
+        .expect_err("a repeat write_widened_call_targets call must be rejected");
+    assert!(matches!(err, StoreError::DuplicateFact { .. }));
+    let err = store
+        .write_effective_completeness(snapshot, &[(call_site, CandidateCompleteness::Unknown)])
+        .expect_err("a repeat write_effective_completeness call must be rejected");
+    assert!(matches!(err, StoreError::DuplicateFact { .. }));
 }

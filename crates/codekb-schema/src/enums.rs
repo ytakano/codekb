@@ -259,6 +259,26 @@ impl Resolution {
     }
 }
 
+/// Provenance of one derived call-graph edge (docs/semantic-model.md section
+/// 3.2's merge-time candidate-set widening overlay): whether it comes
+/// directly from a stored `call_target` fact (`Base`), or was added by
+/// merge-time candidate-set widening -- `codekb-normalize` closing a
+/// candidate-set call site's declared target over the snapshot-wide
+/// `overrides` chain and finding a target no single build context's own
+/// `call_target` facts named (`CrossContext`).
+///
+/// Also the vocabulary stored in `codekb-store`'s `widened_call_targets.
+/// provenance` column: every row written there is `CrossContext` today (a
+/// `Base` edge is simply the untouched `call_targets` table, never copied
+/// into the overlay), but the column is `TEXT` so a future widening source
+/// can be added without a migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeProvenance {
+    Base,
+    CrossContext,
+}
+
 /// Cross-snapshot symbol match quality (docs/semantic-model.md section 4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -340,8 +360,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CandidateCompleteness, DispatchKind, EdgeModality, FactOrigin, Language, RelationKind,
-        Resolution, ResolutionFailure, SemanticAuthority, SnapshotState, SymbolKind,
+        CandidateCompleteness, DispatchKind, EdgeModality, EdgeProvenance, FactOrigin, Language,
+        RelationKind, Resolution, ResolutionFailure, SemanticAuthority, SnapshotState, SymbolKind,
         SymbolMatchQuality, Visibility,
     };
 
@@ -579,6 +599,16 @@ mod tests {
         assert_eq!(
             serde_json::to_value(EdgeModality::May).unwrap(),
             json!("may")
+        );
+    }
+
+    #[test]
+    fn edge_provenance_roundtrips_and_matches_snake_case() {
+        roundtrip(&EdgeProvenance::Base);
+        roundtrip(&EdgeProvenance::CrossContext);
+        assert_eq!(
+            serde_json::to_value(EdgeProvenance::CrossContext).unwrap(),
+            json!("cross_context")
         );
     }
 

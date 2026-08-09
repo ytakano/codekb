@@ -10,11 +10,11 @@ use std::path::PathBuf;
 use codekb_normalize::normalize_snapshot;
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
-    EdgeModality, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language,
-    Resolution, ResolutionFailure, SemanticAuthority, SnapshotState, SourceSpan, StableSymbolKey,
-    SymbolFact, SymbolId, SymbolKind, Visibility,
+    EdgeModality, EdgeProvenance, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId,
+    Language, RelationFact, RelationKind, Resolution, ResolutionFailure, SemanticAuthority,
+    SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, Visibility,
 };
-use codekb_store::Store;
+use codekb_store::{ExtractorRunStatus, Store};
 
 use crate::{PathQuery, find_paths, load_call_graph};
 
@@ -337,4 +337,155 @@ fn empty_candidate_set_call_site_is_recorded_separately_from_unresolved() {
     assert_eq!(site.dispatch, DispatchKind::CxxVirtual);
     assert_eq!(site.completeness, CandidateCompleteness::RepositoryLocal);
     assert_eq!(site.build_context, bc0);
+}
+
+/// End-to-end Part 3 test: a virtual call site (`app::measure`, declared
+/// target `app::Shape::area`) whose own `call_target` rows name only
+/// `app::Circle::area`, while `app::Square::area` also overrides
+/// `app::Shape::area` (an `overrides` relation the same build context
+/// already carries -- standing in for "a different build context knows
+/// about `Square`", the scenario merge-time widening backfills). A failed
+/// extractor run is also recorded, so the base `CompleteWithinBuildContext`
+/// completeness must degrade to `partial` throughout. Asserts
+/// [`load_call_graph`] surfaces both effects together: a `CrossContext` may
+/// edge to `Square::area` with effective (`partial`) completeness, citing
+/// the call site's own evidence -- and that the pre-existing `Base` edge to
+/// `Circle::area` picks up the same effective completeness.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "test code: one end-to-end fixture covering ingest, normalize, load, and query"
+)]
+fn merge_time_widening_and_degradation_surface_as_a_cross_context_may_edge() {
+    const SHAPE_AREA: u32 = 0;
+    const CIRCLE_AREA: u32 = 1;
+    const SQUARE_AREA: u32 = 2;
+    const MEASURE: u32 = 3;
+    const CS0: CallSiteId = CallSiteId(0);
+
+    let (store, _path) = temp_store("widening-load-call-graph");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc0 = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+
+    let shape_area_key = key("app::Shape::area", 0x1);
+    let circle_area_key = key("app::Circle::area", 0x2);
+    let square_area_key = key("app::Square::area", 0x3);
+    let measure_key = key("app::measure", 0x4);
+    let file0 = FileId(0);
+
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/app.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            symbol(SHAPE_AREA, &shape_area_key, bc0, 0),
+            symbol(CIRCLE_AREA, &circle_area_key, bc0, 1),
+            symbol(SQUARE_AREA, &square_area_key, bc0, 2),
+            symbol(MEASURE, &measure_key, bc0, 3),
+        ],
+        relations: vec![
+            RelationFact {
+                subject: SymbolId(CIRCLE_AREA),
+                kind: RelationKind::Overrides,
+                object: SymbolId(SHAPE_AREA),
+                build_context: bc0,
+                evidence: EvidenceId(4),
+            },
+            RelationFact {
+                subject: SymbolId(SQUARE_AREA),
+                kind: RelationKind::Overrides,
+                object: SymbolId(SHAPE_AREA),
+                build_context: bc0,
+                evidence: EvidenceId(5),
+            },
+        ],
+        call_sites: vec![CallSiteFact {
+            id: CS0,
+            caller: SymbolId(MEASURE),
+            span: span(file0, 10),
+            dispatch: DispatchKind::CxxVirtual,
+            declared_target: Some(SymbolId(SHAPE_AREA)),
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(CandidateCompleteness::CompleteWithinBuildContext),
+            build_context: bc0,
+            evidence: EvidenceId(6),
+        }],
+        call_targets: vec![CallTargetFact {
+            call_site: CS0,
+            target: SymbolId(CIRCLE_AREA),
+            modality: EdgeModality::May,
+            evidence: EvidenceId(7),
+        }],
+        evidence: (0..=7).map(|id| evidence(id, bc0, file0)).collect(),
+    };
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+    // A failed extractor run anywhere in the snapshot degrades every
+    // non-partial candidate set to `partial` (coarse, snapshot-wide; Part 3
+    // of the merge-time candidate widening effort).
+    store
+        .record_extractor_run(
+            snapshot,
+            Some(bc0),
+            "test-extractor",
+            "1.0.0",
+            None,
+            ExtractorRunStatus::Failed,
+            Some("boom"),
+        )
+        .expect("record failed run");
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    normalize_snapshot(&store, snapshot).expect("normalize snapshot");
+
+    let norm_of = |id: u32| {
+        store
+            .norm_id_of(snapshot, SymbolId(id))
+            .expect("norm_id_of")
+            .expect("mapped")
+    };
+    let measure_norm = norm_of(MEASURE);
+    let square_norm = norm_of(SQUARE_AREA);
+    let circle_norm = norm_of(CIRCLE_AREA);
+
+    let graph = load_call_graph(&store, snapshot).expect("load call graph");
+
+    let callees = crate::callees_of(&graph, measure_norm, true);
+    let widened = callees
+        .iter()
+        .find(|edge| edge.target == square_norm)
+        .expect("widened edge to Square::area");
+    assert_eq!(widened.provenance, EdgeProvenance::CrossContext);
+    assert_eq!(widened.modality, EdgeModality::May);
+    assert_eq!(
+        widened.completeness,
+        Some(CandidateCompleteness::Partial),
+        "the failed run degrades the base completeness"
+    );
+    assert_eq!(widened.call_site, CS0);
+    assert_eq!(
+        widened.evidence,
+        EvidenceId(6),
+        "a widened edge cites the owning call site's own evidence"
+    );
+
+    let base = callees
+        .iter()
+        .find(|edge| edge.target == circle_norm)
+        .expect("base edge to Circle::area");
+    assert_eq!(base.provenance, EdgeProvenance::Base);
+    assert_eq!(
+        base.completeness,
+        Some(CandidateCompleteness::Partial),
+        "effective completeness applies to base edges too"
+    );
 }

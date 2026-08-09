@@ -14,11 +14,12 @@
 use std::path::PathBuf;
 
 use codekb_schema::{
-    BuildContextId, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language,
-    SemanticAuthority, SnapshotId, SnapshotState, SourceSpan, StableSymbolKey, SymbolFact,
-    SymbolId, SymbolKind, Visibility,
+    BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
+    EdgeModality, EdgeProvenance, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId,
+    Language, RelationFact, RelationKind, Resolution, SemanticAuthority, SnapshotId, SnapshotState,
+    SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, Visibility,
 };
-use codekb_store::{Store, StoreError};
+use codekb_store::{ExtractorRunStatus, Store, StoreError};
 
 use crate::{NormalizeError, normalize_snapshot};
 
@@ -340,4 +341,366 @@ fn normalize_snapshot_rejects_a_snapshot_not_in_normalizing_state() {
         }
         other => panic!("expected NotNormalizing, got {other:?}"),
     }
+}
+
+// --- Part 3: merge-time candidate-set widening
+// (`widened_call_targets`/`effective_completeness`).
+//
+// Scenario shared by every test below: a virtual method `app::Shape::area`
+// is overridden by both `app::Circle::area` and `app::Square::area`
+// (`overrides` relations), and `app::measure` has one `candidate_set` call
+// site (`declared_target = Shape::area`) whose own `call_target` rows name
+// only whichever of the two overriders `include_square_target` says were
+// visible to the extractor -- modeling a call site whose own build context
+// only ever saw one override, with the other coming from elsewhere in the
+// snapshot (a different build context, in production; here, simply a
+// `call_target` row this scenario chooses not to include).
+
+const SHAPE_AREA: u32 = 0;
+const CIRCLE_AREA: u32 = 1;
+const SQUARE_AREA: u32 = 2;
+const MEASURE: u32 = 3;
+const WIDENING_CALL_SITE: CallSiteId = CallSiteId(0);
+
+fn widening_scenario_batch(
+    bc: BuildContextId,
+    include_square_target: bool,
+    completeness: CandidateCompleteness,
+) -> FactBatch {
+    let shape_area_key = sample_key("app::Shape::area", SymbolKind::Method, 0x9001);
+    let circle_area_key = sample_key("app::Circle::area", SymbolKind::Method, 0x9002);
+    let square_area_key = sample_key("app::Square::area", SymbolKind::Method, 0x9003);
+    let measure_key = sample_key("app::measure", SymbolKind::Function, 0x9004);
+
+    let mut call_targets = vec![CallTargetFact {
+        call_site: WIDENING_CALL_SITE,
+        target: SymbolId(CIRCLE_AREA),
+        modality: EdgeModality::May,
+        evidence: EvidenceId(20),
+    }];
+    if include_square_target {
+        call_targets.push(CallTargetFact {
+            call_site: WIDENING_CALL_SITE,
+            target: SymbolId(SQUARE_AREA),
+            modality: EdgeModality::May,
+            evidence: EvidenceId(21),
+        });
+    }
+
+    FactBatch {
+        files: Vec::new(),
+        types: Vec::new(),
+        symbols: vec![
+            sample_symbol(SHAPE_AREA, &shape_area_key, bc, 10, false),
+            sample_symbol(CIRCLE_AREA, &circle_area_key, bc, 11, true),
+            sample_symbol(SQUARE_AREA, &square_area_key, bc, 12, true),
+            sample_symbol(MEASURE, &measure_key, bc, 13, true),
+        ],
+        relations: vec![
+            RelationFact {
+                subject: SymbolId(CIRCLE_AREA),
+                kind: RelationKind::Overrides,
+                object: SymbolId(SHAPE_AREA),
+                build_context: bc,
+                evidence: EvidenceId(14),
+            },
+            RelationFact {
+                subject: SymbolId(SQUARE_AREA),
+                kind: RelationKind::Overrides,
+                object: SymbolId(SHAPE_AREA),
+                build_context: bc,
+                evidence: EvidenceId(15),
+            },
+        ],
+        call_sites: vec![CallSiteFact {
+            id: WIDENING_CALL_SITE,
+            caller: SymbolId(MEASURE),
+            span: sample_span(),
+            dispatch: DispatchKind::CxxVirtual,
+            declared_target: Some(SymbolId(SHAPE_AREA)),
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(completeness),
+            build_context: bc,
+            evidence: EvidenceId(16),
+        }],
+        call_targets,
+        evidence: vec![
+            sample_evidence(10, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(11, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(12, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(13, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(14, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(15, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(16, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(20, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(21, bc, SemanticAuthority::CompilerResolved),
+        ],
+    }
+}
+
+/// Walks a fresh snapshot through the real lifecycle and ingests
+/// [`widening_scenario_batch`], optionally recording one extractor run with
+/// `run_status` against the interned build context (so degradation has
+/// something to react to), and advances to `Normalizing`. Returns the
+/// snapshot id and the build context.
+fn build_widening_snapshot(
+    store: &Store,
+    include_square_target: bool,
+    completeness: CandidateCompleteness,
+    run_status: Option<ExtractorRunStatus>,
+) -> SnapshotId {
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+
+    let bc = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-widening", "{}")
+        .expect("intern build context");
+
+    let batch = widening_scenario_batch(bc, include_square_target, completeness);
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+    if let Some(status) = run_status {
+        store
+            .record_extractor_run(
+                snapshot,
+                Some(bc),
+                "test-extractor",
+                "1.0.0",
+                None,
+                status,
+                None,
+            )
+            .expect("record extractor run");
+    }
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    snapshot
+}
+
+#[test]
+fn widening_adds_a_cross_context_override_the_call_sites_own_targets_missed() {
+    let (store, _path) = temp_store("widen-delta");
+    let snapshot = build_widening_snapshot(
+        &store,
+        false,
+        CandidateCompleteness::CompleteWithinBuildContext,
+        None,
+    );
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.widened_call_sites, 1);
+    assert_eq!(stats.widened_targets, 1);
+    assert_eq!(stats.widening_corrupt_declared_targets, 0);
+    assert_eq!(stats.degraded_call_sites, 0);
+
+    let square_norm = store
+        .norm_id_of(snapshot, SymbolId(SQUARE_AREA))
+        .expect("norm_id_of square")
+        .expect("square is mapped");
+    assert_eq!(
+        store
+            .all_widened_call_targets(snapshot)
+            .expect("all_widened_call_targets"),
+        vec![(
+            WIDENING_CALL_SITE,
+            square_norm,
+            EdgeProvenance::CrossContext
+        )]
+    );
+    assert!(
+        store
+            .all_effective_completeness(snapshot)
+            .expect("all_effective_completeness")
+            .is_empty(),
+        "no extractor run failed, so nothing degrades"
+    );
+}
+
+#[test]
+fn widening_is_a_no_op_when_every_known_override_is_already_a_base_target() {
+    let (store, _path) = temp_store("widen-noop");
+    let snapshot = build_widening_snapshot(
+        &store,
+        true,
+        CandidateCompleteness::CompleteWithinBuildContext,
+        None,
+    );
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.widened_call_sites, 0);
+    assert_eq!(stats.widened_targets, 0);
+    assert!(
+        store
+            .all_widened_call_targets(snapshot)
+            .expect("all_widened_call_targets")
+            .is_empty()
+    );
+}
+
+#[test]
+fn degradation_only_fires_when_an_extractor_run_failed() {
+    let (store, _path) = temp_store("degrade-only-on-failure");
+    let snapshot = build_widening_snapshot(
+        &store,
+        true,
+        CandidateCompleteness::CompleteWithinBuildContext,
+        Some(ExtractorRunStatus::Succeeded),
+    );
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.degraded_call_sites, 0);
+    assert!(
+        store
+            .all_effective_completeness(snapshot)
+            .expect("all_effective_completeness")
+            .is_empty()
+    );
+}
+
+#[test]
+fn degradation_demotes_a_non_partial_candidate_set_to_partial_when_a_run_failed() {
+    let (store, _path) = temp_store("degrade-on-failure");
+    let snapshot = build_widening_snapshot(
+        &store,
+        true,
+        CandidateCompleteness::CompleteWithinBuildContext,
+        Some(ExtractorRunStatus::Failed),
+    );
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.degraded_call_sites, 1);
+    assert_eq!(
+        store
+            .all_effective_completeness(snapshot)
+            .expect("all_effective_completeness"),
+        vec![(WIDENING_CALL_SITE, CandidateCompleteness::Partial)]
+    );
+}
+
+#[test]
+fn degradation_leaves_an_already_partial_candidate_set_unrecorded() {
+    let (store, _path) = temp_store("degrade-already-partial");
+    let snapshot = build_widening_snapshot(
+        &store,
+        true,
+        CandidateCompleteness::Partial,
+        Some(ExtractorRunStatus::TimedOut),
+    );
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    // Already `partial`: no change, so nothing is written (absence means
+    // "inherit the base value", which already is `partial`).
+    assert_eq!(stats.degraded_call_sites, 0);
+    assert!(
+        store
+            .all_effective_completeness(snapshot)
+            .expect("all_effective_completeness")
+            .is_empty()
+    );
+}
+
+#[test]
+fn widening_skips_and_counts_a_declared_target_with_no_norm_mapping() {
+    let (store, _path) = temp_store("widen-corrupt-declared-target");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-corrupt", "{}")
+        .expect("intern build context");
+
+    // `declared_target` names `SymbolId(999)`, which is never ingested as a
+    // symbol (a dangling reference `call_sites`' schema does not forbid at
+    // the storage layer -- `codekb-validate`'s `call_site_caller_exists`
+    // rule is what catches this in a real pipeline run). Widening must skip
+    // it (count it, not panic or error) rather than treat a missing
+    // mapping as "no override chain".
+    let measure_key = sample_key("app::measure", SymbolKind::Function, 0x9101);
+    let batch = FactBatch {
+        files: Vec::new(),
+        types: Vec::new(),
+        symbols: vec![sample_symbol(MEASURE, &measure_key, bc, 30, true)],
+        relations: Vec::new(),
+        call_sites: vec![CallSiteFact {
+            id: WIDENING_CALL_SITE,
+            caller: SymbolId(MEASURE),
+            span: sample_span(),
+            dispatch: DispatchKind::CxxVirtual,
+            declared_target: Some(SymbolId(999)),
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+            build_context: bc,
+            evidence: EvidenceId(31),
+        }],
+        call_targets: Vec::new(),
+        evidence: vec![
+            sample_evidence(30, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(31, bc, SemanticAuthority::CompilerResolved),
+        ],
+    };
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.widening_corrupt_declared_targets, 1);
+    assert_eq!(stats.widened_call_sites, 0);
+    assert!(
+        store
+            .all_widened_call_targets(snapshot)
+            .expect("all_widened_call_targets")
+            .is_empty()
+    );
+}
+
+#[test]
+fn widening_and_degradation_are_deterministic_across_identically_built_snapshots() {
+    let (store, _path) = temp_store("widen-determinism");
+    let snapshot_a = build_widening_snapshot(
+        &store,
+        false,
+        CandidateCompleteness::CompleteWithinBuildContext,
+        Some(ExtractorRunStatus::Failed),
+    );
+    let snapshot_b = build_widening_snapshot(
+        &store,
+        false,
+        CandidateCompleteness::CompleteWithinBuildContext,
+        Some(ExtractorRunStatus::Failed),
+    );
+
+    let stats_a = normalize_snapshot(&store, snapshot_a).expect("normalize a");
+    let stats_b = normalize_snapshot(&store, snapshot_b).expect("normalize b");
+    assert_eq!(stats_a, stats_b);
+
+    let widened_a = store
+        .all_widened_call_targets(snapshot_a)
+        .expect("all_widened_call_targets a");
+    let widened_b = store
+        .all_widened_call_targets(snapshot_b)
+        .expect("all_widened_call_targets b");
+    assert_eq!(widened_a, widened_b);
+    assert_eq!(
+        widened_a.len(),
+        1,
+        "square must widen in via the overrides chain"
+    );
+
+    let effective_a = store
+        .all_effective_completeness(snapshot_a)
+        .expect("all_effective_completeness a");
+    let effective_b = store
+        .all_effective_completeness(snapshot_b)
+        .expect("all_effective_completeness b");
+    assert_eq!(effective_a, effective_b);
+    assert_eq!(
+        effective_a,
+        vec![(WIDENING_CALL_SITE, CandidateCompleteness::Partial)]
+    );
 }

@@ -17,10 +17,10 @@ use std::path::PathBuf;
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
-    EdgeModality, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language,
-    RelationFact, RelationKind, Resolution, ResolutionFailure, SemanticAuthority, SnapshotId,
-    SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeFact, TypeId,
-    Visibility,
+    EdgeModality, EdgeProvenance, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId,
+    Language, RelationFact, RelationKind, Resolution, ResolutionFailure, SemanticAuthority,
+    SnapshotId, SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind,
+    TypeFact, TypeId, Visibility,
 };
 use codekb_store::{NormSymbol, Store};
 
@@ -779,6 +779,156 @@ fn norm_map_complete_is_skipped_when_normalization_never_ran() {
             .violations
             .iter()
             .all(|v| v.rule != "norm_map_complete"),
+        "{report:#?}"
+    );
+}
+
+// --- Part 3: merge-time candidate-set widening overlay rules ---
+
+/// Builds a minimal snapshot with one `candidate_set` call site
+/// (`CallSiteId(0)`, base completeness `base`) whose caller (`SymbolId(0)`)
+/// is normalized to norm id `0`, advanced to `Normalizing` (but not past
+/// it -- `validate_snapshot` does not care about lifecycle state, matching
+/// this file's other overlay-table tests).
+fn snapshot_with_one_candidate_set_call_site(
+    store: &Store,
+    base: CandidateCompleteness,
+) -> SnapshotId {
+    let caller_key = key("app::caller", SymbolKind::Function, 0x1);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![symbol(0, &caller_key, BuildContextId(0), 0, None)],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(FileId(0), 1),
+            dispatch: DispatchKind::CxxVirtual,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(base),
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(0),
+        }],
+        evidence: vec![evidence(0, BuildContextId(0), FileId(0))],
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(store, &batch);
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    let norm_rows = vec![NormSymbol {
+        id: 0,
+        stable_key: caller_key,
+        display_name: "app::caller".to_owned(),
+        qualified_name: "app::caller".to_owned(),
+        kind: SymbolKind::Function,
+        canonical_symbol_id: SymbolId(0),
+        authority: SemanticAuthority::CompilerResolved,
+        representative_count: 1,
+        corroborated_by_lower_authority: false,
+    }];
+    store
+        .write_normalization(snapshot, &norm_rows, &[(SymbolId(0), 0)], &[])
+        .expect("write normalization");
+    snapshot
+}
+
+#[test]
+fn rule_effective_completeness_never_stronger_flags_a_stronger_effective_value() {
+    let (store, _path) = temp_store("effective-stronger");
+    // Base is `partial`, the weakest classification; any effective value
+    // above it is exactly what this rule forbids.
+    let snapshot =
+        snapshot_with_one_candidate_set_call_site(&store, CandidateCompleteness::Partial);
+    store
+        .write_effective_completeness(
+            snapshot,
+            &[(
+                CallSiteId(0),
+                CandidateCompleteness::CompleteWithinBuildContext,
+            )],
+        )
+        .expect("write effective completeness");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        only_rule(&report, "effective_completeness_never_stronger"),
+        "{report:#?}"
+    );
+    assert_eq!(report.violations.len(), 1);
+}
+
+#[test]
+fn effective_completeness_weaker_than_or_equal_to_base_is_not_a_violation() {
+    let (store, _path) = temp_store("effective-weaker");
+    let snapshot = snapshot_with_one_candidate_set_call_site(
+        &store,
+        CandidateCompleteness::CompleteWithinBuildContext,
+    );
+    // Degrading (the only direction Part 3's own widening pass ever
+    // writes) and recording the exact same value are both legal.
+    store
+        .write_effective_completeness(snapshot, &[(CallSiteId(0), CandidateCompleteness::Partial)])
+        .expect("write effective completeness");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        report
+            .violations
+            .iter()
+            .all(|v| v.rule != "effective_completeness_never_stronger"),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn rule_widened_targets_reference_valid_norm_symbols_flags_dangling_references() {
+    let (store, _path) = temp_store("widened-dangling");
+    let snapshot =
+        snapshot_with_one_candidate_set_call_site(&store, CandidateCompleteness::RepositoryLocal);
+    // References a call site that was never ingested and a norm id that
+    // was never assigned.
+    store
+        .write_widened_call_targets(
+            snapshot,
+            &[(CallSiteId(99), 42, EdgeProvenance::CrossContext)],
+        )
+        .expect("write widened call targets");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        only_rule(&report, "widened_targets_reference_valid_norm_symbols"),
+        "{report:#?}"
+    );
+    assert_eq!(
+        report.violations.len(),
+        2,
+        "one for the missing call site, one for the missing norm symbol: {report:#?}"
+    );
+}
+
+#[test]
+fn widened_targets_referencing_a_real_call_site_and_norm_symbol_is_not_a_violation() {
+    let (store, _path) = temp_store("widened-valid");
+    let snapshot =
+        snapshot_with_one_candidate_set_call_site(&store, CandidateCompleteness::RepositoryLocal);
+    store
+        .write_widened_call_targets(
+            snapshot,
+            &[(CallSiteId(0), 0, EdgeProvenance::CrossContext)],
+        )
+        .expect("write widened call targets");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        report
+            .violations
+            .iter()
+            .all(|v| v.rule != "widened_targets_reference_valid_norm_symbols"),
         "{report:#?}"
     );
 }

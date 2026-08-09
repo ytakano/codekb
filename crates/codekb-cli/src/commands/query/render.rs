@@ -20,7 +20,8 @@ use codekb_query::{
     Path, Response, SourceLocation, SymbolDetails, SymbolRef,
 };
 use codekb_schema::{
-    CandidateCompleteness, DispatchKind, EdgeModality, Language, SymbolKind, Visibility,
+    CandidateCompleteness, DispatchKind, EdgeModality, EdgeProvenance, Language, SymbolKind,
+    Visibility,
 };
 use serde::Serialize;
 
@@ -235,25 +236,37 @@ pub(super) fn print_symbol_details(details: &SymbolDetails) {
     }
 }
 
-/// `from -> to, dispatch, modality, completeness when present, file:line` --
-/// shared by `callers`, `callees`, and each path's edges.
+/// `from -> to, dispatch, modality, completeness when present, provenance,
+/// file:line` -- shared by `callers`, `callees`, and each path's edges.
+/// `provenance` is always shown (never a `-` placeholder): `base` is the
+/// overwhelmingly common case, but showing it uniformly matches this
+/// crate's "incompleteness is always explicit" rendering policy rather than
+/// only marking the unusual `cross-context` case.
 pub(super) fn print_call_refs(edges: &[CallRef]) {
     if edges.is_empty() {
         println!("(no results)");
         return;
     }
     for edge in edges {
-        println!(
-            "{} -> {}  dispatch={} modality={} completeness={} at {}",
-            edge.from.qualified_name,
-            edge.to.qualified_name,
-            dispatch_kind_text(edge.dispatch),
-            edge_modality_text(edge.modality),
-            edge.completeness
-                .map_or_else(|| "-".to_owned(), candidate_completeness_text),
-            format_location(Some(&edge.call_site))
-        );
+        println!("{}", format_call_ref_line(edge));
     }
+}
+
+/// Builds the one line [`print_call_refs`] prints per edge, factored out so
+/// its exact format is unit-testable without capturing stdout (mirrors
+/// [`format_empty_candidate_line`]).
+fn format_call_ref_line(edge: &CallRef) -> String {
+    format!(
+        "{} -> {}  dispatch={} modality={} completeness={} via={} at {}",
+        edge.from.qualified_name,
+        edge.to.qualified_name,
+        dispatch_kind_text(edge.dispatch),
+        edge_modality_text(edge.modality),
+        edge.completeness
+            .map_or_else(|| "-".to_owned(), candidate_completeness_text),
+        edge_provenance_text(edge.provenance),
+        format_location(Some(&edge.call_site))
+    )
 }
 
 /// `codekb query overrides`: both directions, labeled.
@@ -409,6 +422,13 @@ fn edge_modality_text(modality: EdgeModality) -> &'static str {
     }
 }
 
+fn edge_provenance_text(provenance: EdgeProvenance) -> &'static str {
+    match provenance {
+        EdgeProvenance::Base => "base",
+        EdgeProvenance::CrossContext => "cross-context",
+    }
+}
+
 fn dispatch_kind_text(kind: DispatchKind) -> &'static str {
     match kind {
         DispatchKind::Direct => "direct",
@@ -442,9 +462,11 @@ fn candidate_completeness_text(completeness: CandidateCompleteness) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 mod tests {
-    use super::format_empty_candidate_line;
-    use codekb_query::EmptyCandidateSite;
-    use codekb_schema::{CandidateCompleteness, DispatchKind};
+    use super::{format_call_ref_line, format_empty_candidate_line};
+    use codekb_query::{CallRef, EmptyCandidateSite, SourceLocation, SymbolRef};
+    use codekb_schema::{
+        CandidateCompleteness, DispatchKind, EdgeModality, EdgeProvenance, Language, SymbolKind,
+    };
 
     /// Locks down the exact `empty-candidates:` line format (file, line,
     /// caller, dispatch, completeness) so a future refactor of this
@@ -510,5 +532,70 @@ mod tests {
                 assert!(line.starts_with("empty-candidates: src/app.rs:1 caller=app::Caller"));
             }
         }
+    }
+
+    fn sample_symbol_ref(norm_id: u32, qualified_name: &str) -> SymbolRef {
+        SymbolRef {
+            norm_id,
+            qualified_name: qualified_name.to_owned(),
+            kind: SymbolKind::Function,
+            language: Language::Cxx,
+            definition: Some(SourceLocation {
+                file: "src/app.cpp".to_owned(),
+                line: 1,
+            }),
+        }
+    }
+
+    /// Locks down `print_call_refs`'s exact per-edge line format, including
+    /// the `via=` provenance marker Part 3 (merge-time candidate-set
+    /// widening) adds -- always shown, `base` in the common case.
+    #[test]
+    fn format_call_ref_line_reports_dispatch_modality_completeness_and_provenance() {
+        let edge = CallRef {
+            from: sample_symbol_ref(1, "app::Caller"),
+            to: sample_symbol_ref(2, "app::Callee"),
+            modality: EdgeModality::May,
+            dispatch: DispatchKind::CxxVirtual,
+            completeness: Some(CandidateCompleteness::Partial),
+            provenance: EdgeProvenance::CrossContext,
+            call_site: SourceLocation {
+                file: "src/app.cpp".to_owned(),
+                line: 25,
+            },
+            build_context: 0,
+        };
+
+        assert_eq!(
+            format_call_ref_line(&edge),
+            "app::Caller -> app::Callee  dispatch=cxx_virtual modality=may \
+             completeness=partial via=cross-context at src/app.cpp:25"
+        );
+    }
+
+    /// A `Base`-provenance `Must` edge (no completeness) still always shows
+    /// `via=base` -- provenance is never omitted, matching this crate's
+    /// "incompleteness is always explicit" rendering policy.
+    #[test]
+    fn format_call_ref_line_always_shows_base_provenance() {
+        let edge = CallRef {
+            from: sample_symbol_ref(1, "app::Caller"),
+            to: sample_symbol_ref(2, "app::Callee"),
+            modality: EdgeModality::Must,
+            dispatch: DispatchKind::Direct,
+            completeness: None,
+            provenance: EdgeProvenance::Base,
+            call_site: SourceLocation {
+                file: "src/app.cpp".to_owned(),
+                line: 10,
+            },
+            build_context: 0,
+        };
+
+        assert_eq!(
+            format_call_ref_line(&edge),
+            "app::Caller -> app::Callee  dispatch=direct modality=must completeness=- \
+             via=base at src/app.cpp:10"
+        );
     }
 }

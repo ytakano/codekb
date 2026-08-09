@@ -57,12 +57,22 @@
 //!    not reached the `Normalizing` stage yet): every symbol id appears in
 //!    the norm map, every map entry names an existing norm row, and every
 //!    norm row's canonical symbol exists and maps back to that same norm id.
+//! 10. `effective_completeness_never_stronger` -- Part 3's merge-time
+//!     candidate-set widening overlay (docs/semantic-model.md section 3.2):
+//!     every `effective_completeness` row names an existing `candidate_set`
+//!     call site, and its effective completeness is never a *stronger*
+//!     guarantee than that call site's base completeness (an overlay may
+//!     only ever weaken, never strengthen, what the base extraction found).
+//! 11. `widened_targets_reference_valid_norm_symbols` -- every
+//!     `widened_call_targets` row names an existing call site and an
+//!     existing norm symbol.
 
 use std::collections::{HashMap, HashSet};
 
 use codekb_schema::{
-    BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, EdgeModality, Evidence, EvidenceId,
-    FileId, Language, RelationFact, Resolution, SnapshotId, SymbolFact, SymbolId, TypeId,
+    BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, EdgeModality,
+    EdgeProvenance, Evidence, EvidenceId, FileId, Language, RelationFact, Resolution, SnapshotId,
+    SymbolFact, SymbolId, TypeId,
 };
 use codekb_store::{ExtractorRun, ExtractorRunStatus, NormSymbol, Store};
 
@@ -206,6 +216,8 @@ pub fn validate_snapshot(
     let build_contexts = store.build_contexts(snapshot)?;
     let extractor_runs = store.extractor_runs(snapshot)?;
     let norm_symbols = store.norm_symbols(snapshot)?;
+    let widened_call_targets = store.all_widened_call_targets(snapshot)?;
+    let effective_completeness = store.all_effective_completeness(snapshot)?;
 
     let symbol_ids: HashSet<SymbolId> = symbols.iter().map(|symbol| symbol.id).collect();
     let evidence_ids: HashSet<EvidenceId> = evidence.iter().map(|record| record.id).collect();
@@ -254,6 +266,18 @@ pub fn validate_snapshot(
         &mut violations,
     );
     check_norm_map_complete(store, snapshot, &symbols, &norm_symbols, &mut violations)?;
+    check_effective_completeness_never_stronger(
+        &call_sites,
+        &effective_completeness,
+        &mut violations,
+    );
+    let norm_ids: HashSet<u32> = norm_symbols.iter().map(|row| row.id).collect();
+    check_widened_targets_reference_valid_norm_symbols(
+        &call_site_ids,
+        &norm_ids,
+        &widened_call_targets,
+        &mut violations,
+    );
 
     let metrics = compute_metrics(
         &symbols,
@@ -723,6 +747,105 @@ fn check_norm_map_complete(
         }
     }
     Ok(())
+}
+
+/// Ranks [`CandidateCompleteness`] from least to most complete -- a local
+/// copy of `codekb-graph`'s `CandidateCompletenessExt::rank` ordering
+/// (docs/semantic-model.md section 3.2: `Unknown` (0) < `Partial` (1) <
+/// `RepositoryLocal` (2) < `CompleteWithinRepository` (3) <
+/// `CompleteWithinBuildContext` (4), higher is a stronger guarantee).
+///
+/// Reimplemented here rather than depending on `codekb-graph`:
+/// `codekb-validate` (Phase 6) runs earlier in the pipeline than
+/// `codekb-graph` (Phase 7), and validation must never depend on a
+/// later-phase crate (plan/codekb.md's one-way pipeline). Keep this in sync
+/// with `codekb_graph::CandidateCompletenessExt::rank` if the ordering ever
+/// changes.
+fn completeness_rank(completeness: CandidateCompleteness) -> u8 {
+    match completeness {
+        CandidateCompleteness::Unknown => 0,
+        CandidateCompleteness::Partial => 1,
+        CandidateCompleteness::RepositoryLocal => 2,
+        CandidateCompleteness::CompleteWithinRepository => 3,
+        CandidateCompleteness::CompleteWithinBuildContext => 4,
+    }
+}
+
+/// Rule 10: `effective_completeness_never_stronger`. Part 3's merge-time
+/// widening overlay may only ever *weaken* a candidate set's completeness
+/// (docs/semantic-model.md section 3.2's coarse, snapshot-wide degradation
+/// rule); an effective value ranked above the base completeness would mean
+/// the overlay invented certainty the base extraction never found.
+fn check_effective_completeness_never_stronger(
+    call_sites: &[CallSiteFact],
+    effective_completeness: &[(CallSiteId, CandidateCompleteness)],
+    violations: &mut Vec<Violation>,
+) {
+    const RULE: &str = "effective_completeness_never_stronger";
+    let call_sites_by_id: HashMap<CallSiteId, &CallSiteFact> =
+        call_sites.iter().map(|site| (site.id, site)).collect();
+
+    for (call_site_id, effective) in effective_completeness {
+        let Some(site) = call_sites_by_id.get(call_site_id) else {
+            violations.push(Violation::new(
+                RULE,
+                format!(
+                    "effective completeness references missing call site {}",
+                    call_site_id.0
+                ),
+            ));
+            continue;
+        };
+        let Resolution::CandidateSet(base) = &site.resolution else {
+            violations.push(Violation::new(
+                RULE,
+                format!(
+                    "call site {} has an effective completeness but is not a candidate_set resolution",
+                    call_site_id.0
+                ),
+            ));
+            continue;
+        };
+        if completeness_rank(*effective) > completeness_rank(*base) {
+            violations.push(Violation::new(
+                RULE,
+                format!(
+                    "call site {}'s effective completeness {effective:?} is stronger than its base completeness {base:?}",
+                    call_site_id.0
+                ),
+            ));
+        }
+    }
+}
+
+/// Rule 11: `widened_targets_reference_valid_norm_symbols`.
+fn check_widened_targets_reference_valid_norm_symbols(
+    call_site_ids: &HashSet<CallSiteId>,
+    norm_ids: &HashSet<u32>,
+    widened_call_targets: &[(CallSiteId, u32, EdgeProvenance)],
+    violations: &mut Vec<Violation>,
+) {
+    const RULE: &str = "widened_targets_reference_valid_norm_symbols";
+    for (call_site_id, target_norm_id, _provenance) in widened_call_targets {
+        if !call_site_ids.contains(call_site_id) {
+            violations.push(Violation::new(
+                RULE,
+                format!(
+                    "widened call target references missing call site {}",
+                    call_site_id.0
+                ),
+            ));
+        }
+        if !norm_ids.contains(target_norm_id) {
+            violations.push(Violation::new(
+                RULE,
+                format!(
+                    "widened call target of call site {} references missing norm symbol {target_norm_id}",
+                    call_site_id.0
+                ),
+            ));
+        }
+    }
 }
 
 /// Converts a ratio `numerator / denominator` to `f64` without a lossy `as`

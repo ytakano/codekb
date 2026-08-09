@@ -235,4 +235,22 @@ fn full_rebuild_of_identical_inputs_is_deterministic() {
         norm_a, norm_b,
         "normalized symbol identities must be byte-identical across identical rebuilds"
     );
+
+    // Part 3's merge-time candidate-set widening overlay: already returned
+    // in a fully deterministic order by the store's own `ORDER BY` clauses
+    // over their (unique) composite primary keys, so no additional sort is
+    // needed (mirrors `relations`/`call_targets` above).
+    let widened_a = store_a.all_widened_call_targets(snapshot_a).unwrap();
+    let widened_b = store_b.all_widened_call_targets(snapshot_b).unwrap();
+    assert_eq!(
+        widened_a, widened_b,
+        "the widened-call-targets overlay must be byte-identical across identical rebuilds"
+    );
+
+    let effective_a = store_a.all_effective_completeness(snapshot_a).unwrap();
+    let effective_b = store_b.all_effective_completeness(snapshot_b).unwrap();
+    assert_eq!(
+        effective_a, effective_b,
+        "the effective-completeness overlay must be byte-identical across identical rebuilds"
+    );
 }

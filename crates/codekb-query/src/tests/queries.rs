@@ -222,7 +222,12 @@ fn find_callees_reports_empty_candidate_site_on_caller_separately_from_unresolve
     assert_eq!(site.line, 25);
     assert_eq!(site.caller, "app::Caller");
     assert_eq!(site.dispatch, codekb_schema::DispatchKind::CxxVirtual);
-    assert_eq!(site.completeness, CandidateCompleteness::RepositoryLocal);
+    // Base completeness is `repository_local`, but `bc1`'s failed extractor
+    // run degrades every non-`partial` candidate set snapshot-wide (Part 3
+    // of the merge-time candidate widening effort) -- this reports the
+    // *effective* value, matching what `codekb-graph` resolves for the same
+    // call site's graph edges.
+    assert_eq!(site.completeness, CandidateCompleteness::Partial);
 
     // Never merged into the unresolved frontier: no frontier entry names
     // line 25 (`CS5`), and no empty-candidate entry names line 22 (`CS2`).
@@ -269,12 +274,14 @@ fn find_paths_folds_modality_across_a_two_hop_candidate_edge() {
     assert_eq!(response.unresolved_frontier[0].caller, "app::Caller");
 
     // `Caller` also carries an empty candidate-set call site (`CS5`); it
-    // must be reported separately from the unresolved frontier above.
+    // must be reported separately from the unresolved frontier above. Base
+    // completeness is `repository_local`, but the snapshot-wide degradation
+    // rule (Part 3) reports its effective value instead.
     assert_eq!(response.empty_candidates.len(), 1);
     assert_eq!(response.empty_candidates[0].caller, "app::Caller");
     assert_eq!(
         response.empty_candidates[0].completeness,
-        CandidateCompleteness::RepositoryLocal
+        CandidateCompleteness::Partial
     );
 }
 
@@ -286,7 +293,15 @@ fn find_paths_truncates_at_max_paths() {
     let full = service
         .find_paths(fx.private_helper, fx.base_method, true, None, &limits())
         .expect("find_paths full");
-    assert_eq!(full.results.len(), 2, "{:?}", full.results);
+    // Three, not two: `CS1` (exact) and `CS4` (candidate) are the two direct
+    // one-hop paths this test originally exercised, plus a third that
+    // Part 3's merge-time widening legitimately opens -- `CS4`'s declared
+    // target (`Base::method`) carries an `overrides` chain to
+    // `Derived::method`, so widening backfills a `cross_context` edge
+    // `PrivateHelper -> Derived::method`, which chains through `CS3`'s
+    // existing `Derived::method -> Base::method` edge into a real second
+    // two-hop path (see this fixture's module doc comment).
+    assert_eq!(full.results.len(), 3, "{:?}", full.results);
     assert!(!full.truncated);
 
     let mut capped = limits();
@@ -298,6 +313,40 @@ fn find_paths_truncates_at_max_paths() {
     assert!(response.truncated);
     // The lower call-site id (the exact call) sorts first.
     assert_eq!(response.results[0].modality, EdgeModality::Must);
+}
+
+#[test]
+fn find_callers_reports_a_merge_time_widened_edges_provenance() {
+    // `PrivateHelper`'s candidate call to `Base::method` (`CS4`) widens to
+    // `Derived::method` (Part 3 of the merge-time candidate widening
+    // effort, see the fixture's module doc comment): `find_callers` on
+    // `Derived::method` must show it as a `CrossContext` edge, alongside
+    // `Caller`'s pre-existing `Base` exact edge to the same target.
+    let fx = build_fixture("callers-cross-context-provenance");
+    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let response = service
+        .find_callers(fx.derived_method, true, &limits())
+        .expect("find_callers");
+
+    let widened = response
+        .results
+        .iter()
+        .find(|edge| edge.from.norm_id == fx.private_helper)
+        .expect("PrivateHelper -> Derived::method must appear");
+    assert_eq!(widened.modality, EdgeModality::May);
+    assert_eq!(
+        widened.provenance,
+        codekb_schema::EdgeProvenance::CrossContext
+    );
+    assert_eq!(widened.completeness, Some(CandidateCompleteness::Partial));
+
+    let base = response
+        .results
+        .iter()
+        .find(|edge| edge.from.norm_id == fx.caller)
+        .expect("Caller -> Derived::method must appear");
+    assert_eq!(base.modality, EdgeModality::Must);
+    assert_eq!(base.provenance, codekb_schema::EdgeProvenance::Base);
 }
 
 #[test]

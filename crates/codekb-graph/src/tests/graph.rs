@@ -1,10 +1,14 @@
 //! [`CallGraph`] construction and neighborhood-query tests.
 
-use codekb_schema::{CandidateCompleteness, DispatchKind, ResolutionFailure};
+use codekb_schema::{
+    CandidateCompleteness, DispatchKind, EdgeModality, EdgeProvenance, ResolutionFailure,
+};
 
 use crate::{CallGraph, callees_of, callers_of};
 
-use super::helpers::{diamond, empty_candidate, may_edge, must_edge, unresolved};
+use super::helpers::{
+    cross_context_edge, diamond, empty_candidate, may_edge, must_edge, unresolved,
+};
 
 #[test]
 fn from_parts_seeds_isolated_nodes_with_no_edges() {
@@ -94,6 +98,41 @@ fn empty_candidate_sites_are_keyed_by_caller_and_isolated_from_unresolved() {
     // exactly like an unresolved-only caller.
     assert!(graph.contains_node(0));
     assert!(graph.contains_node(1));
+}
+
+// --- merge-time candidate-set widening overlay: `EdgeProvenance` ---
+
+#[test]
+fn cross_context_edges_appear_in_neighborhoods_with_their_provenance() {
+    let graph = CallGraph::from_parts(
+        [],
+        [
+            must_edge(0, 1, 1),
+            cross_context_edge(0, 2, 2, CandidateCompleteness::Partial),
+        ],
+        [],
+    );
+
+    let callees = callees_of(&graph, 0, true);
+    let widened = callees
+        .iter()
+        .find(|edge| edge.target == 2)
+        .expect("widened edge present in callees");
+    assert_eq!(widened.provenance, EdgeProvenance::CrossContext);
+    assert_eq!(widened.modality, EdgeModality::May);
+    assert_eq!(widened.completeness, Some(CandidateCompleteness::Partial));
+
+    let base = callees
+        .iter()
+        .find(|edge| edge.target == 1)
+        .expect("base edge present in callees");
+    assert_eq!(base.provenance, EdgeProvenance::Base);
+
+    // A `CrossContext` edge is still a `May` edge for every existing
+    // purpose: excluded from an exact-only neighborhood exactly like an
+    // ordinary `Base` candidate edge.
+    let exact_only = callees_of(&graph, 0, false);
+    assert!(exact_only.iter().all(|edge| edge.target != 2));
 }
 
 #[test]

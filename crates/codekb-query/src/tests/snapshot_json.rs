@@ -121,6 +121,7 @@ fn find_callees_response_has_the_documented_empty_candidates_json_shape() {
                 "modality": "must",
                 "dispatch": "direct",
                 "completeness": null,
+                "provenance": "base",
                 "call_site": { "file": "src/app.cpp", "line": 20 },
                 "build_context": fx.bc0.0,
             },
@@ -139,7 +140,11 @@ fn find_callees_response_has_the_documented_empty_candidates_json_shape() {
                 "line": 25,
                 "caller": "app::Caller",
                 "dispatch": "cxx_virtual",
-                "completeness": "repository_local",
+                // Base completeness is `repository_local`; `bc1`'s failed
+                // extractor run degrades every non-`partial` candidate set
+                // snapshot-wide (Part 3 of the merge-time candidate
+                // widening effort), so the effective value is reported here.
+                "completeness": "partial",
             },
         ],
         "truncated": false,

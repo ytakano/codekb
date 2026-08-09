@@ -15,8 +15,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use codekb_graph::{CallEdge, CallGraph, load_call_graph};
 use codekb_logic::{LogicInputs, load_inputs};
 use codekb_schema::{
-    CallSiteFact, CallSiteId, FileId, RelationKind, Resolution, SnapshotId, SourceSpan, SymbolFact,
-    SymbolId,
+    CallSiteFact, CallSiteId, CandidateCompleteness, FileId, RelationKind, Resolution, SnapshotId,
+    SourceSpan, SymbolFact, SymbolId,
 };
 use codekb_store::{ExtractorRunStatus, NormSymbol, Store};
 use once_cell::sync::OnceCell;
@@ -45,6 +45,15 @@ pub struct QueryService<'a> {
     pub(crate) call_sites_by_id: HashMap<CallSiteId, CallSiteFact>,
     unresolved_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
     empty_candidates_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
+    /// The merge-time candidate-set widening overlay's effective
+    /// completeness, keyed by call site (docs/semantic-model.md section
+    /// 3.2): present only for a call site whose effective completeness
+    /// differs from its base `Resolution::CandidateSet` completeness.
+    /// [`QueryService::render_empty_candidates`] consults this so an
+    /// empty-candidate site's reported completeness matches what
+    /// [`codekb_graph::load_call_graph`] resolves for the same call site's
+    /// graph edges.
+    effective_completeness: HashMap<CallSiteId, CandidateCompleteness>,
     fact_files: HashMap<FileId, String>,
     pub(crate) references_by_object: HashMap<u32, BTreeSet<u32>>,
     pub(crate) implements_by_object: HashMap<u32, BTreeSet<u32>>,
@@ -93,8 +102,18 @@ impl<'a> QueryService<'a> {
             .map(|symbol| (symbol.id, symbol))
             .collect();
 
+        let widened_sites: HashSet<CallSiteId> = store
+            .all_widened_call_targets(snapshot)?
+            .into_iter()
+            .map(|(call_site, _, _)| call_site)
+            .collect();
+        let effective_completeness: HashMap<CallSiteId, CandidateCompleteness> = store
+            .all_effective_completeness(snapshot)?
+            .into_iter()
+            .collect();
+
         let (call_sites_by_id, unresolved_by_caller_norm, empty_candidates_by_caller_norm) =
-            scan_call_sites(store, snapshot, norm_of)?;
+            scan_call_sites(store, snapshot, &widened_sites, norm_of)?;
 
         let fact_files: HashMap<FileId, String> = store
             .fact_files(snapshot)?
@@ -154,6 +173,7 @@ impl<'a> QueryService<'a> {
             call_sites_by_id,
             unresolved_by_caller_norm,
             empty_candidates_by_caller_norm,
+            effective_completeness,
             fact_files,
             references_by_object,
             implements_by_object,
@@ -250,6 +270,7 @@ impl<'a> QueryService<'a> {
             modality: edge.modality,
             dispatch: call_site.dispatch,
             completeness: edge.completeness,
+            provenance: edge.provenance,
             call_site: self.source_location(call_site.span),
             build_context: edge.build_context.0,
         })
@@ -427,10 +448,12 @@ impl<'a> QueryService<'a> {
 
     /// Renders a set of call-site ids known to be empty candidate sets into
     /// [`EmptyCandidateSite`]s, sorted by call site id (mirrors
-    /// [`QueryService::render_frontier`], but reads `dispatch` and the
-    /// candidate completeness from the call site's own
-    /// [`codekb_schema::Resolution::CandidateSet`] payload instead of a
-    /// failure reason).
+    /// [`QueryService::render_frontier`], but reads `dispatch` from the call
+    /// site and reports its *effective* completeness -- `effective_completeness`
+    /// when the call site has one, otherwise the base
+    /// [`codekb_schema::Resolution::CandidateSet`] completeness -- exactly
+    /// the same resolution [`codekb_graph::load_call_graph`] applies to the
+    /// same call site's graph edges).
     ///
     /// # Errors
     ///
@@ -449,7 +472,7 @@ impl<'a> QueryService<'a> {
                 .call_sites_by_id
                 .get(&id)
                 .ok_or_else(|| QueryError::missing_call_site(id))?;
-            let completeness = match fact.resolution {
+            let base_completeness = match fact.resolution {
                 Resolution::CandidateSet(completeness) => completeness,
                 Resolution::Exact | Resolution::Unresolved(_) => {
                     return Err(QueryError::Internal(format!(
@@ -457,6 +480,11 @@ impl<'a> QueryService<'a> {
                     )));
                 }
             };
+            let completeness = self
+                .effective_completeness
+                .get(&id)
+                .copied()
+                .unwrap_or(base_completeness);
             let caller_norm = self.symbol_to_norm.get(&fact.caller).copied().ok_or(
                 QueryError::UnmappedSymbol {
                     symbol: fact.caller,
@@ -522,9 +550,14 @@ type CallSiteIndexes = (
 
 /// Scans `snapshot`'s call sites once, building [`CallSiteIndexes`]:
 /// resolution `Unresolved` sites go to the unresolved index, and
-/// `CandidateSet` sites with no matching `call_target` row (a legitimate
-/// empty candidate set, docs/semantic-model.md section 3.1) go to the
-/// empty-candidate index. `norm_of` resolves a call site's caller
+/// `CandidateSet` sites with no matching `call_target` row *and* no
+/// `widened_call_targets` row (a legitimate empty candidate set,
+/// docs/semantic-model.md section 3.1 -- a call site the merge-time
+/// widening overlay backfilled with a cross-context target is, by
+/// construction, no longer empty, exactly like
+/// [`codekb_graph::load_call_graph`] resolves it) go to the empty-candidate
+/// index. `widened_sites` is the set of call sites with at least one
+/// `widened_call_targets` row. `norm_of` resolves a call site's caller
 /// [`SymbolId`] to its norm id.
 ///
 /// # Errors
@@ -534,6 +567,7 @@ type CallSiteIndexes = (
 fn scan_call_sites(
     store: &Store,
     snapshot: SnapshotId,
+    widened_sites: &HashSet<CallSiteId>,
     norm_of: impl Fn(SymbolId) -> Result<u32, QueryError>,
 ) -> Result<CallSiteIndexes, QueryError> {
     let sites_with_targets: HashSet<CallSiteId> = store
@@ -554,7 +588,9 @@ fn scan_call_sites(
                     .or_default()
                     .push(site.id);
             }
-            Resolution::CandidateSet(_) if !sites_with_targets.contains(&site.id) => {
+            Resolution::CandidateSet(_)
+                if !sites_with_targets.contains(&site.id) && !widened_sites.contains(&site.id) =>
+            {
                 let caller_norm = norm_of(site.caller)?;
                 empty_candidates_by_caller_norm
                     .entry(caller_norm)

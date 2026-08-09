@@ -252,6 +252,37 @@ CREATE TABLE norm_files (
 );
 ";
 
+/// Migration 6 (Part 3 of the merge-time candidate widening effort;
+/// docs/semantic-model.md sections 3.2/5): the merge-time candidate-set
+/// widening overlay -- `widened_call_targets` (norm-space `overrides`-chain
+/// deltas `codekb-normalize` finds beyond a call site's own build-context
+/// targets) and `effective_completeness` (the coarse partial-degradation
+/// overlay applied snapshot-wide when at least one extractor run failed).
+///
+/// Both tables are a derived overlay only, exactly like migration 5's
+/// `norm_*` tables (see `norm.rs`'s module docs): normalization never
+/// deletes or rewrites a `call_sites`/`call_targets` row, so absence of a
+/// row here means "inherit the base value" (no widening / no degradation).
+/// `widened_call_targets.provenance` stores a [`codekb_schema::EdgeProvenance`]
+/// (always `cross_context` today; see that enum's doc comment).
+const MIGRATION_6: &str = r"
+CREATE TABLE widened_call_targets (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    call_site_id INTEGER NOT NULL,
+    target_norm_id INTEGER NOT NULL,
+    provenance TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, call_site_id, target_norm_id)
+);
+CREATE INDEX idx_widened_call_targets_call_site ON widened_call_targets(snapshot_id, call_site_id);
+
+CREATE TABLE effective_completeness (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    call_site_id INTEGER NOT NULL,
+    completeness TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, call_site_id)
+);
+";
+
 /// SQL executed by each migration step, in order.
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -259,6 +290,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_3,
     MIGRATION_4,
     MIGRATION_5,
+    MIGRATION_6,
 ];
 
 /// Run every migration needed to bring `conn` up to the current schema

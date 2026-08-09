@@ -1283,11 +1283,11 @@ pub(crate) fn sql_to_symbol_id(value: i64) -> Result<SymbolId, StoreError> {
     i64_to_u32(value).map(SymbolId)
 }
 
-fn call_site_id_to_sql(id: CallSiteId) -> i64 {
+pub(crate) fn call_site_id_to_sql(id: CallSiteId) -> i64 {
     i64::from(id.0)
 }
 
-fn sql_to_call_site_id(value: i64) -> Result<CallSiteId, StoreError> {
+pub(crate) fn sql_to_call_site_id(value: i64) -> Result<CallSiteId, StoreError> {
     i64_to_u32(value).map(CallSiteId)
 }
 

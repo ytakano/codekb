@@ -24,8 +24,8 @@ mod ids;
 mod protocol;
 
 pub use enums::{
-    CandidateCompleteness, DispatchKind, EdgeModality, FactOrigin, Language, RelationKind,
-    Resolution, ResolutionFailure, SemanticAuthority, SnapshotState, SymbolKind,
+    CandidateCompleteness, DispatchKind, EdgeModality, EdgeProvenance, FactOrigin, Language,
+    RelationKind, Resolution, ResolutionFailure, SemanticAuthority, SnapshotState, SymbolKind,
     SymbolMatchQuality, Visibility,
 };
 pub use facts::{

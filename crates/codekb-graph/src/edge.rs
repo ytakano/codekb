@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use codekb_schema::{
-    BuildContextId, CallSiteId, CandidateCompleteness, DispatchKind, EdgeModality, EvidenceId,
-    ResolutionFailure, SourceSpan,
+    BuildContextId, CallSiteId, CandidateCompleteness, DispatchKind, EdgeModality, EdgeProvenance,
+    EvidenceId, ResolutionFailure, SourceSpan,
 };
 
 use crate::completeness::CandidateCompletenessExt;
@@ -15,9 +15,12 @@ use crate::completeness::CandidateCompletenessExt;
 ///
 /// `caller`/`target` are [`crate::CallGraph`] node ids -- dense norm ids, not
 /// session [`codekb_schema::SymbolId`]s. `completeness` mirrors the
-/// [`codekb_schema::Resolution::CandidateSet`] completeness carried by the
-/// owning call site; it is `None` exactly when `modality` is
-/// [`EdgeModality::Must`] (the call site resolved `Exact`).
+/// candidate set's *effective* completeness (docs/semantic-model.md section
+/// 3.2's merge-time widening overlay: the snapshot's
+/// `effective_completeness` row when the call site has one, otherwise the
+/// base [`codekb_schema::Resolution::CandidateSet`] completeness); it is
+/// `None` exactly when `modality` is [`EdgeModality::Must`] (the call site
+/// resolved `Exact`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallEdge {
     /// Caller node (norm id).
@@ -27,15 +30,25 @@ pub struct CallEdge {
     /// Whether this edge holds on every execution reaching the call site
     /// (`Must`) or only possibly holds (`May`).
     pub modality: EdgeModality,
-    /// Completeness of the candidate set this edge belongs to, when
-    /// `modality` is `May`; `None` for `Must` edges.
+    /// Effective completeness of the candidate set this edge belongs to,
+    /// when `modality` is `May`; `None` for `Must` edges.
     pub completeness: Option<CandidateCompleteness>,
     /// The call site this edge originates from.
     pub call_site: CallSiteId,
-    /// Evidence for this specific target.
+    /// Evidence for this specific target. For a [`EdgeProvenance::CrossContext`]
+    /// edge, this is the *owning call site's own* evidence -- there is no
+    /// per-target evidence for a target the call site's own build context
+    /// never named; the overlay's justification is derivational (the
+    /// declared target's `overrides` chain), not a source-level fact. An
+    /// explain-level witness that cites that chain for a widened edge is out
+    /// of scope here (future work).
     pub evidence: EvidenceId,
     /// Build context the call site was extracted in.
     pub build_context: BuildContextId,
+    /// Whether this edge comes directly from a stored `call_target` fact
+    /// (`Base`) or was added by merge-time candidate-set widening
+    /// (`CrossContext`).
+    pub provenance: EdgeProvenance,
 }
 
 /// One call site whose resolution is [`codekb_schema::Resolution::Unresolved`]

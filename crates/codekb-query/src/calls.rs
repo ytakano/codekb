@@ -1,7 +1,7 @@
 //! [`CallRef`]/[`Path`]: rendered call-graph edges and paths (OBJECTIVE C.4,
 //! C.6).
 
-use codekb_schema::{CandidateCompleteness, DispatchKind, EdgeModality};
+use codekb_schema::{CandidateCompleteness, DispatchKind, EdgeModality, EdgeProvenance};
 use serde::Serialize;
 
 use crate::symbol::{SourceLocation, SymbolRef};
@@ -18,9 +18,16 @@ pub struct CallRef {
     pub modality: EdgeModality,
     /// Dispatch mechanism at the call site.
     pub dispatch: DispatchKind,
-    /// Completeness of the candidate set this edge belongs to, when
-    /// `modality` is `May`; `None` for `Must` edges.
+    /// Effective completeness of the candidate set this edge belongs to
+    /// (docs/semantic-model.md section 3.2's merge-time widening overlay:
+    /// the snapshot's `effective_completeness` when the call site has one,
+    /// otherwise its base completeness), when `modality` is `May`; `None`
+    /// for `Must` edges.
     pub completeness: Option<CandidateCompleteness>,
+    /// Whether this edge comes directly from a stored `call_target` fact
+    /// (`Base`) or was added by merge-time candidate-set widening
+    /// (`CrossContext`).
+    pub provenance: EdgeProvenance,
     /// Source location of the call expression.
     pub call_site: SourceLocation,
     /// Build context the call site was extracted in.

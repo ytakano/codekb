@@ -31,6 +31,23 @@ use crate::facts::{
 };
 use crate::store::{Store, i64_to_u32, snapshot_id_to_sql, snapshot_state_conn, sql_to_file_id};
 
+/// Rejects `snapshot` unless it is exactly `Normalizing` (see this module's
+/// doc comment for why that is stricter than [`crate::contexts::ensure_mutable`]).
+///
+/// `pub(crate)` so `widen.rs`'s Part 3 overlay writes ([`Store::write_widened_call_targets`],
+/// [`Store::write_effective_completeness`]) share this exact guard with
+/// [`Store::write_normalization`] instead of duplicating it.
+pub(crate) fn ensure_normalizing(
+    conn: &Connection,
+    snapshot: SnapshotId,
+) -> Result<(), StoreError> {
+    let state = snapshot_state_conn(conn, snapshot)?;
+    if state != SnapshotState::Normalizing {
+        return Err(StoreError::NotNormalizing { snapshot, state });
+    }
+    Ok(())
+}
+
 /// One normalized (stable-key) symbol identity: a row of `norm_symbols`.
 ///
 /// Used both to write normalization output
@@ -89,10 +106,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction()?;
-        let state = snapshot_state_conn(&tx, snapshot)?;
-        if state != SnapshotState::Normalizing {
-            return Err(StoreError::NotNormalizing { snapshot, state });
-        }
+        ensure_normalizing(&tx, snapshot)?;
         let snapshot_sql = snapshot_id_to_sql(snapshot)?;
 
         for symbol in symbols {

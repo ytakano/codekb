@@ -10,7 +10,8 @@ use crate::{
 };
 
 use super::helpers::{
-    BC0, BC1, diamond, empty_candidate, may_edge, must_edge, must_edge_in, unresolved,
+    BC0, BC1, cross_context_edge, diamond, empty_candidate, may_edge, must_edge, must_edge_in,
+    unresolved,
 };
 
 fn base_query(from: u32, to: u32) -> PathQuery {
@@ -120,6 +121,36 @@ fn exact_edges_always_pass_the_completeness_floor() {
         result.paths.len(),
         1,
         "Must edges are exempt from the floor"
+    );
+}
+
+#[test]
+fn completeness_filter_applies_identically_to_a_cross_context_widened_edge() {
+    // A merge-time-widened edge is a `May` edge like any other: the
+    // completeness floor filters it exactly the same way it filters a
+    // `Base` candidate edge (docs/semantic-model.md section 3.2 -- the
+    // filter operates on the edge's *effective* completeness, regardless of
+    // provenance).
+    let graph = CallGraph::from_parts(
+        [],
+        [cross_context_edge(0, 1, 1, CandidateCompleteness::Partial)],
+        [],
+    );
+    let mut query = base_query(0, 1);
+    query.require_candidate_completeness = Some(CandidateCompleteness::RepositoryLocal);
+
+    let result = find_paths(&graph, &query);
+    assert!(
+        result.paths.is_empty(),
+        "a Partial cross-context edge must not satisfy a RepositoryLocal floor"
+    );
+
+    query.require_candidate_completeness = Some(CandidateCompleteness::Partial);
+    let result = find_paths(&graph, &query);
+    assert_eq!(result.paths.len(), 1);
+    assert_eq!(
+        result.paths[0].edges[0].provenance,
+        codekb_schema::EdgeProvenance::CrossContext
     );
 }
 

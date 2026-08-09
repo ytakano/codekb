@@ -12,14 +12,30 @@
 //!   whose visible candidate set is empty (`CS5`, virtual dispatch with a
 //!   declared target but zero `call_target` rows) -- the empty-candidate
 //!   fixture (docs/semantic-model.md section 3.1): a legitimate answer,
-//!   never folded into the unresolved frontier.
+//!   never folded into the unresolved frontier. `CS5`'s declared target is
+//!   `app::IFace` (not `app::Base::method`) *specifically* so it carries no
+//!   `overrides` chain: Part 3's merge-time widening would otherwise
+//!   backfill it with `app::Derived::method` (a real, intended effect --
+//!   see `CS3`/`CS4` below -- but not the one this fixture's empty-candidate
+//!   scenario means to exercise).
 //! * `app::PrivateHelper` exactly calls `app::Base::method` (`CS1`) *and*
 //!   candidate-calls it a second time via virtual dispatch (`CS4`) -- two
 //!   independent one-hop paths, for the `max_paths` truncation test.
+//!   `CS4`'s declared target (`app::Base::method`) *does* carry an
+//!   `overrides` chain to `app::Derived::method`, so Part 3's merge-time
+//!   widening legitimately backfills it with a `cross_context` edge to
+//!   `Derived::method` -- which, chained through `CS3` below, opens a real
+//!   third `PrivateHelper -> Derived::method -> Base::method` path a full
+//!   (uncapped) `find_paths` query must report.
 //! * `app::Derived::method` also candidate-calls `app::Base::method` via
 //!   virtual dispatch (`CS3`): combined with `CS0`, this gives a two-hop
 //!   `Caller -> Derived::method -> Base::method` path whose modality folds
-//!   `Must` + `May` = `May`.
+//!   `Must` + `May` = `May`. (`CS3`'s own declared target also reaches
+//!   `Derived::method` through the same `overrides` chain, but `Derived::method`
+//!   is already `CS3`'s caller and never one of its base targets, so
+//!   widening it would only ever add a self-loop -- harmless, and excluded
+//!   from every test's assertions here since a self-loop can never appear on
+//!   a simple path.)
 //! * Critically, `app::Caller` has *no* direct call edge to
 //!   `app::Base::method` at all: the only way `Caller` is possibly
 //!   affected by a change to `Base::method` is through the override on
@@ -29,7 +45,12 @@
 //!   one per build context (`bc0`, `bc1`), with different visibility and
 //!   definitions -- the cross-context stable-key group.
 //! * `bc0` has one succeeded extractor run; `bc1` has one failed run --
-//!   the coverage fixture (requested=2, indexed=1, failed=1).
+//!   the coverage fixture (requested=2, indexed=1, failed=1). Part 3's
+//!   snapshot-wide degradation rule reacts to `bc1`'s failure regardless of
+//!   which build context a candidate-set call site belongs to, so every
+//!   non-`partial` candidate set in this fixture (`CS4`, `CS5`) has an
+//!   *effective* completeness of `partial` -- `CS3` is already `partial` and
+//!   so is unaffected.
 
 use std::path::PathBuf;
 
@@ -331,7 +352,12 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 caller: SymbolId(CALLER),
                 span: span(file0, 25),
                 dispatch: DispatchKind::CxxVirtual,
-                declared_target: Some(SymbolId(BASE_METHOD)),
+                // Declared target is `IFace`, not `Base::method`: see this
+                // module's doc comment for why (`Base::method` carries an
+                // `overrides` chain that Part 3's merge-time widening would
+                // backfill, which is not what this empty-candidate scenario
+                // means to exercise).
+                declared_target: Some(SymbolId(IFACE)),
                 receiver_type: None,
                 resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
                 build_context: bc0,

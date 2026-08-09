@@ -5,8 +5,8 @@
 //! `store_backed` for the one test that does go through a real snapshot).
 
 use codekb_schema::{
-    BuildContextId, CallSiteId, CandidateCompleteness, DispatchKind, EdgeModality, EvidenceId,
-    FileId, ResolutionFailure, SourceSpan,
+    BuildContextId, CallSiteId, CandidateCompleteness, DispatchKind, EdgeModality, EdgeProvenance,
+    EvidenceId, FileId, ResolutionFailure, SourceSpan,
 };
 
 use crate::edge::{CallEdge, EmptyCandidateSite, UnresolvedSite};
@@ -35,6 +35,7 @@ pub(super) fn must_edge_in(
         call_site: CallSiteId(call_site),
         evidence: EvidenceId(u64::from(call_site)),
         build_context,
+        provenance: EdgeProvenance::Base,
     }
 }
 
@@ -53,6 +54,28 @@ pub(super) fn may_edge(
         call_site: CallSiteId(call_site),
         evidence: EvidenceId(u64::from(call_site)),
         build_context: BC0,
+        provenance: EdgeProvenance::Base,
+    }
+}
+
+/// A merge-time-widened (`May`, [`EdgeProvenance::CrossContext`]) edge in
+/// build context `BC0`, mirroring [`may_edge`] -- the shape `codekb-normalize`'s
+/// widening pass produces (docs/semantic-model.md section 3.2).
+pub(super) fn cross_context_edge(
+    caller: u32,
+    target: u32,
+    call_site: u32,
+    completeness: CandidateCompleteness,
+) -> CallEdge {
+    CallEdge {
+        caller,
+        target,
+        modality: EdgeModality::May,
+        completeness: Some(completeness),
+        call_site: CallSiteId(call_site),
+        evidence: EvidenceId(u64::from(call_site)),
+        build_context: BC0,
+        provenance: EdgeProvenance::CrossContext,
     }
 }
 

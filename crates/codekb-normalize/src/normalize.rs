@@ -18,12 +18,13 @@
 //! superseded lower-authority duplicate *relation* is deferred until the
 //! query layer proves it needs that (YAGNI).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use codekb_schema::{
-    FileId, Language, SemanticAuthority, SnapshotId, StableSymbolKey, SymbolFact, SymbolKind,
+    CallSiteId, CandidateCompleteness, EdgeProvenance, FileId, Language, RelationKind, Resolution,
+    SemanticAuthority, SnapshotId, StableSymbolKey, SymbolFact, SymbolId, SymbolKind,
 };
-use codekb_store::{NormSymbol, Store};
+use codekb_store::{ExtractorRunStatus, NormSymbol, Store};
 
 use crate::error::NormalizeError;
 
@@ -48,6 +49,25 @@ pub struct NormalizeStats {
     pub files_matched: usize,
     /// Number of extractor-local files that could not be matched.
     pub files_unmatched: usize,
+    /// Number of `candidate_set` call sites for which merge-time widening
+    /// (Part 3 of the merge-time candidate widening effort) found at least
+    /// one norm symbol beyond the call site's own base targets, reachable
+    /// through the declared target's snapshot-wide `overrides` chain.
+    pub widened_call_sites: usize,
+    /// Total number of `widened_call_targets` rows written across every
+    /// widened call site (`>= widened_call_sites`, since a widened call site
+    /// may gain more than one target).
+    pub widened_targets: usize,
+    /// Number of `candidate_set` call sites whose effective completeness
+    /// was written to `effective_completeness` because at least one
+    /// extractor run in the snapshot failed and the call site's base
+    /// completeness was not already `partial`.
+    pub degraded_call_sites: usize,
+    /// Number of `candidate_set` call sites skipped by the widening pass
+    /// because their `declared_target` has no norm-id mapping (a corruption
+    /// guard: this should not happen in a normalized snapshot, since every
+    /// session symbol read by this same run is mapped).
+    pub widening_corrupt_declared_targets: usize,
 }
 
 /// Precedence order for [`SemanticAuthority`] when picking a stable-key
@@ -293,6 +313,16 @@ pub fn normalize_snapshot(
 
     store.write_normalization(snapshot, &norm_rows, &symbol_map, &reconciliation.file_map)?;
 
+    // Part 3 of the merge-time candidate widening effort: the merge-time
+    // candidate-set widening overlay, computed over the norm-id space this
+    // run just wrote (`symbol_to_norm`, built from `symbol_map` above rather
+    // than re-reading `store.all_norm_symbol_map`, since it is exactly the
+    // same map and already in memory).
+    let symbol_to_norm: HashMap<SymbolId, u32> = symbol_map.iter().copied().collect();
+    let widening = widen_candidate_sets(store, snapshot, &symbol_to_norm)?;
+    store.write_widened_call_targets(snapshot, &widening.widened_rows)?;
+    store.write_effective_completeness(snapshot, &widening.effective_rows)?;
+
     Ok(NormalizeStats {
         session_symbols,
         norm_symbols,
@@ -300,5 +330,166 @@ pub fn normalize_snapshot(
         corroborated,
         files_matched: reconciliation.files_matched,
         files_unmatched: reconciliation.files_unmatched,
+        widened_call_sites: widening.widened_call_sites,
+        widened_targets: widening.widened_targets,
+        degraded_call_sites: widening.degraded_call_sites,
+        widening_corrupt_declared_targets: widening.corrupt_declared_targets,
     })
+}
+
+/// Output of [`widen_candidate_sets`]: the rows it wants written to the two
+/// Part 3 overlay tables, plus the counters folded into [`NormalizeStats`].
+#[derive(Debug, Default)]
+struct WideningOutcome {
+    widened_rows: Vec<(CallSiteId, u32, EdgeProvenance)>,
+    effective_rows: Vec<(CallSiteId, CandidateCompleteness)>,
+    widened_call_sites: usize,
+    widened_targets: usize,
+    degraded_call_sites: usize,
+    corrupt_declared_targets: usize,
+}
+
+/// Computes the merge-time candidate-set widening overlay (Part 3) over
+/// every `candidate_set` call site in `snapshot`:
+///
+/// 1. **Widening**: for a call site with a `declared_target`, the norm ids
+///    reachable from the declared target's norm id through the
+///    snapshot-wide `overrides` chain (transitive, any depth), minus the
+///    call site's own base targets' norm image, become its widened targets.
+///    The declared target's own norm id is only ever a candidate if it was
+///    already a base target (guards a hypothetical `overrides` cycle from
+///    inventing a target the base extractor never named -- acyclic
+///    `overrides` graphs, the only kind any extractor emits today, never
+///    trigger this).
+/// 2. **Degradation**: if `snapshot` has at least one `Failed`/`TimedOut`
+///    extractor run, every `candidate_set` call site whose base
+///    completeness is not already [`CandidateCompleteness::Partial`]
+///    degrades to `Partial` (coarse and snapshot-wide: a failed build
+///    context could hide an override anywhere, so this does not attempt
+///    finer per-file attribution -- future work).
+///
+/// Both are derived overlays: this function never reads or writes a
+/// `call_sites`/`call_targets` row itself beyond the read-only
+/// [`Store::all_call_sites`]/[`Store::all_call_targets`]/[`Store::all_relations`]/
+/// [`Store::extractor_runs`] calls needed to compute them.
+fn widen_candidate_sets(
+    store: &Store,
+    snapshot: SnapshotId,
+    symbol_to_norm: &HashMap<SymbolId, u32>,
+) -> Result<WideningOutcome, NormalizeError> {
+    // The norm-space `overrides` graph, reversed (base -> its known
+    // overriders): built directly from `all_relations`, independent of
+    // `codekb-graph`/`codekb-logic` (which build their own copies from the
+    // same `RelationKind::Overrides` facts for their own purposes) -- Phase
+    // 5 normalization must not depend on later-phase crates.
+    let mut reverse_overrides: HashMap<u32, Vec<u32>> = HashMap::new();
+    for relation in store.all_relations(snapshot)? {
+        if relation.kind != RelationKind::Overrides {
+            continue;
+        }
+        let overriding_norm = symbol_to_norm.get(&relation.subject).copied();
+        let base_norm = symbol_to_norm.get(&relation.object).copied();
+        if let (Some(overriding_norm), Some(base_norm)) = (overriding_norm, base_norm) {
+            reverse_overrides
+                .entry(base_norm)
+                .or_default()
+                .push(overriding_norm);
+        }
+    }
+
+    let call_targets = store.all_call_targets(snapshot)?;
+    let mut base_targets_by_site: HashMap<CallSiteId, BTreeSet<u32>> = HashMap::new();
+    for target in &call_targets {
+        if let Some(norm) = symbol_to_norm.get(&target.target) {
+            base_targets_by_site
+                .entry(target.call_site)
+                .or_default()
+                .insert(*norm);
+        }
+    }
+
+    let has_failed_run = store.extractor_runs(snapshot)?.iter().any(|run| {
+        matches!(
+            run.status,
+            ExtractorRunStatus::Failed | ExtractorRunStatus::TimedOut
+        )
+    });
+
+    let mut outcome = WideningOutcome::default();
+    let empty_targets: BTreeSet<u32> = BTreeSet::new();
+
+    for call_site in store.all_call_sites(snapshot)? {
+        let Resolution::CandidateSet(base_completeness) = call_site.resolution else {
+            continue;
+        };
+
+        if has_failed_run && base_completeness != CandidateCompleteness::Partial {
+            outcome
+                .effective_rows
+                .push((call_site.id, CandidateCompleteness::Partial));
+            outcome.degraded_call_sites = outcome
+                .degraded_call_sites
+                .checked_add(1)
+                .ok_or(NormalizeError::CountOverflow)?;
+        }
+
+        let Some(declared_target) = call_site.declared_target else {
+            continue;
+        };
+        let Some(declared_norm) = symbol_to_norm.get(&declared_target).copied() else {
+            outcome.corrupt_declared_targets = outcome
+                .corrupt_declared_targets
+                .checked_add(1)
+                .ok_or(NormalizeError::CountOverflow)?;
+            continue;
+        };
+
+        let base_targets = base_targets_by_site
+            .get(&call_site.id)
+            .unwrap_or(&empty_targets);
+        let mut candidates = transitive_overriders(&reverse_overrides, declared_norm);
+        if !base_targets.contains(&declared_norm) {
+            candidates.remove(&declared_norm);
+        }
+
+        let delta: Vec<u32> = candidates.difference(base_targets).copied().collect();
+        if delta.is_empty() {
+            continue;
+        }
+        outcome.widened_call_sites = outcome
+            .widened_call_sites
+            .checked_add(1)
+            .ok_or(NormalizeError::CountOverflow)?;
+        outcome.widened_targets = outcome
+            .widened_targets
+            .checked_add(delta.len())
+            .ok_or(NormalizeError::CountOverflow)?;
+        for target_norm in delta {
+            outcome
+                .widened_rows
+                .push((call_site.id, target_norm, EdgeProvenance::CrossContext));
+        }
+    }
+
+    Ok(outcome)
+}
+
+/// Every norm id reachable from `start` by following `reverse` edges
+/// (base -> overrider) any number of times, i.e. every known transitive
+/// overrider of `start`. Never includes `start` itself unless the
+/// `overrides` graph is cyclic (see [`widen_candidate_sets`]'s doc comment).
+fn transitive_overriders(reverse: &HashMap<u32, Vec<u32>>, start: u32) -> BTreeSet<u32> {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(node) = stack.pop() {
+        let Some(children) = reverse.get(&node) else {
+            continue;
+        };
+        for &child in children {
+            if seen.insert(child) {
+                stack.push(child);
+            }
+        }
+    }
+    seen
 }

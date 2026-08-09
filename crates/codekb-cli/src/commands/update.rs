@@ -146,6 +146,24 @@ pub struct UpdateSummary {
     pub norm_files_matched: usize,
     /// Number of extractor-local files that could not be matched.
     pub norm_files_unmatched: usize,
+    /// Number of `candidate_set` call sites for which Part 3's merge-time
+    /// candidate-set widening pass found at least one norm symbol beyond
+    /// the call site's own base targets, reachable through the declared
+    /// target's snapshot-wide `overrides` chain
+    /// (`codekb_normalize::NormalizeStats::widened_call_sites`).
+    pub norm_widened_call_sites: usize,
+    /// Total number of `widened_call_targets` rows written across every
+    /// widened call site.
+    pub norm_widened_targets: usize,
+    /// Number of `candidate_set` call sites whose effective completeness
+    /// was degraded to `partial` because at least one extractor run in the
+    /// snapshot failed.
+    pub norm_degraded_call_sites: usize,
+    /// Number of `candidate_set` call sites the widening pass skipped
+    /// because their `declared_target` had no norm-id mapping -- a
+    /// corruption guard that should always be `0` in practice; printed only
+    /// when nonzero (mirrors [`UpdateSummary::degraded_cfg_shards`]).
+    pub norm_widening_corrupt_declared_targets: usize,
     /// Number of Phase 6 validation violations found
     /// (`codekb_validate::validate_snapshot`; `plan/codekb.md` Phase 6).
     /// Always `0` by the time [`run`] prints it: any violation fails the
@@ -278,6 +296,20 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
         summary.norm_files_matched,
         summary.norm_files_unmatched
     );
+    println!(
+        "  Merge-time widening: {} call site(s) widened ({} target(s)); \
+         degraded to partial: {} call site(s)",
+        summary.norm_widened_call_sites,
+        summary.norm_widened_targets,
+        summary.norm_degraded_call_sites
+    );
+    if summary.norm_widening_corrupt_declared_targets > 0 {
+        println!(
+            "  Widening corruption guard: {} call site(s) had a declared_target with no \
+             norm-id mapping and were skipped",
+            summary.norm_widening_corrupt_declared_targets
+        );
+    }
     println!(
         "  Validation: {} violations; exact={} candidate={} unresolved={}",
         summary.validation_violations,
@@ -583,6 +615,10 @@ fn extract_into_snapshot(
         norm_corroborated: 0,
         norm_files_matched: 0,
         norm_files_unmatched: 0,
+        norm_widened_call_sites: 0,
+        norm_widened_targets: 0,
+        norm_degraded_call_sites: 0,
+        norm_widening_corrupt_declared_targets: 0,
         validation_violations: 0,
         validation_exact: 0,
         validation_candidate_set: 0,
@@ -649,12 +685,7 @@ fn extract_into_snapshot(
     // semantics" doc comment).
     store.advance_snapshot(snapshot, SnapshotState::Normalizing)?;
     let norm_stats = codekb_normalize::normalize_snapshot(store, snapshot)?;
-    summary.norm_session_symbols = norm_stats.session_symbols;
-    summary.norm_symbols = norm_stats.norm_symbols;
-    summary.norm_cross_context_groups = norm_stats.cross_context_groups;
-    summary.norm_corroborated = norm_stats.corroborated;
-    summary.norm_files_matched = norm_stats.files_matched;
-    summary.norm_files_unmatched = norm_stats.files_unmatched;
+    apply_norm_stats(&mut summary, &norm_stats);
 
     // Phase 6 semantic validation: check every base-fact invariant
     // docs/semantic-model.md promises over the snapshot just normalized.
@@ -684,6 +715,23 @@ fn extract_into_snapshot(
     store.activate_snapshot(snapshot)?;
 
     Ok(summary)
+}
+
+/// Copies [`codekb_normalize::NormalizeStats`] into `summary`'s `norm_*`
+/// fields. Factored out of [`extract_into_snapshot`] purely to keep that
+/// function under the workspace's function-length lint; it carries no logic
+/// of its own beyond the field-by-field copy.
+fn apply_norm_stats(summary: &mut UpdateSummary, norm_stats: &codekb_normalize::NormalizeStats) {
+    summary.norm_session_symbols = norm_stats.session_symbols;
+    summary.norm_symbols = norm_stats.norm_symbols;
+    summary.norm_cross_context_groups = norm_stats.cross_context_groups;
+    summary.norm_corroborated = norm_stats.corroborated;
+    summary.norm_files_matched = norm_stats.files_matched;
+    summary.norm_files_unmatched = norm_stats.files_unmatched;
+    summary.norm_widened_call_sites = norm_stats.widened_call_sites;
+    summary.norm_widened_targets = norm_stats.widened_targets;
+    summary.norm_degraded_call_sites = norm_stats.degraded_call_sites;
+    summary.norm_widening_corrupt_declared_targets = norm_stats.widening_corrupt_declared_targets;
 }
 
 /// Maximum number of violations rendered in
