@@ -11,12 +11,32 @@ codekb-core = { version = "0.1.0", path = "../codekb-core" }
 codekb-query = { version = "0.1.0", path = "../codekb-query" }
 codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
 codekb-store = { version = "0.1.0", path = "../codekb-store" }
-rmcp = { version = "3.1.1", features = ["server", "transport-io"] }
+rmcp = { version = "3.1.1", features = [
+    "server",
+    "transport-io",
+    "transport-async-rw",
+    "client",
+] }
 schemars = "1.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+# `preserve_order`: Phase B'-2's daemon UDS path returns every tool's answer
+# as a `serde_json::Value` (`rmcp::model::CallToolResult::structured_content`
+# is typed `Option<Value>`, not a generic `Serialize`), and the thin CLI
+# client prints that `Value` back out verbatim for `--json`. Without this
+# feature, `Value`'s object map is a `BTreeMap` and reorders every key
+# alphabetically on the round trip through `serde_json::to_value`, which
+# would silently break the "direct vs UDS `--json` output is byte-identical"
+# requirement (`codekb-cli`'s `commands::query` renders the direct path
+# straight from the typed `Response<T>` struct, in field-declaration order).
+# `preserve_order` swaps the map to an `IndexMap` that preserves the order
+# fields were visited in, which for a derived `Serialize` impl is
+# declaration order -- restoring byte-for-byte equality. This is a
+# workspace-wide dependency, so enabling it here applies to every crate that
+# depends on `serde_json` (verified empirically; no other crate in this
+# workspace relies on `Value`'s default alphabetical key order).
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
 thiserror = "2.0.19"
-tokio = { version = "1", features = ["rt", "macros", "io-std"] }
+tokio = { version = "1", features = ["rt", "macros", "io-std", "net", "time", "sync", "signal"] }
 
 [lints]
 workspace = true

@@ -18,6 +18,17 @@ pub const DB_FILE_NAME: &str = "codekb.sqlite3";
 /// item 16, Phase 0; see [`crate::acquire_update_lock`]).
 pub const UPDATE_LOCK_FILE_NAME: &str = "update.lock";
 
+/// Name of the Unix domain socket inside [`CODEKB_DIR_NAME`] the resident
+/// daemon (`codekb daemon run`) listens on (plan/codekb.md item 17, Phase
+/// B'-2). `$CODEKB_SOCKET` overrides this path entirely; that override is
+/// resolved by the CLI/daemon layer (`codekb-cli`), not here -- this crate
+/// only names the repository-relative default.
+pub const DAEMON_SOCKET_FILE_NAME: &str = "codekb.sock";
+
+/// Name of the file inside [`CODEKB_DIR_NAME`] the resident daemon writes
+/// its process id to while running (plan/codekb.md item 17, Phase B'-2).
+pub const DAEMON_PID_FILE_NAME: &str = "daemon.pid";
+
 /// The root directory of an initialized `codekb` repository.
 ///
 /// A `RepoRoot` is a validated (or, via [`RepoRoot::new_unchecked`],
@@ -97,6 +108,22 @@ impl RepoRoot {
     #[must_use]
     pub fn update_lock_path(&self) -> PathBuf {
         self.codekb_dir().join(UPDATE_LOCK_FILE_NAME)
+    }
+
+    /// The repository's default `.codekb/codekb.sock` daemon socket path
+    /// (Phase B'-2). Callers that want to honor `$CODEKB_SOCKET` must check
+    /// that environment variable themselves before falling back to this
+    /// path -- see this module's doc comment.
+    #[must_use]
+    pub fn daemon_socket_path(&self) -> PathBuf {
+        self.codekb_dir().join(DAEMON_SOCKET_FILE_NAME)
+    }
+
+    /// The repository's `.codekb/daemon.pid` file path (Phase B'-2): holds
+    /// the resident daemon's process id while it is running.
+    #[must_use]
+    pub fn daemon_pid_path(&self) -> PathBuf {
+        self.codekb_dir().join(DAEMON_PID_FILE_NAME)
     }
 
     /// Returns `true` iff `candidate`, after lexical normalization, stays
@@ -207,6 +234,14 @@ mod tests {
         assert_eq!(
             repo.update_lock_path(),
             root.join(".codekb").join("update.lock")
+        );
+        assert_eq!(
+            repo.daemon_socket_path(),
+            root.join(".codekb").join("codekb.sock")
+        );
+        assert_eq!(
+            repo.daemon_pid_path(),
+            root.join(".codekb").join("daemon.pid")
         );
     }
 

@@ -24,6 +24,7 @@ use codekb_schema::{
     Visibility,
 };
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::error::CliError;
 
@@ -69,6 +70,69 @@ where
 /// Returns [`CliError::QueryJsonRender`] if `json` is set and `bundle`
 /// cannot be serialized (never expected in practice: every field of
 /// [`ContextBundle`] is composed of `Serialize`-derived types).
+/// Renders a daemon tool's raw JSON answer (Phase B'-2, plan/codekb.md item
+/// 17): as pretty JSON when `json` -- byte-identical to what the direct
+/// path's [`emit`] would print for the same query, since `codekb-mcp`'s
+/// `serde_json` dependency enables the `preserve_order` feature specifically
+/// so this round trip (`Response<T>` -> `serde_json::Value` on the daemon
+/// side -> back to text here) does not reorder any keys -- or a generic,
+/// best-effort human summary otherwise.
+///
+/// # Why not the same typed tables [`emit`] uses
+///
+/// [`emit`]'s human rendering (`print_symbol_table`, `print_call_refs`, ...)
+/// takes a concrete `codekb-query` result type, which requires
+/// `Deserialize` to reconstruct from JSON -- `codekb-query`'s `Response<T>`
+/// and its result types (`CallRef`, `SymbolRef`, ...) only derive
+/// `Serialize` today, and adding `Deserialize` there is out of this phase's
+/// scope. This function instead reads the small set of fields every
+/// `Response<T>` envelope shares (`semantic_coverage`, `unresolved_frontier`,
+/// `empty_candidates`, `truncated`) directly off the `Value`, so the
+/// CLAUDE.md/`docs/semantic-model.md` contract ("coverage/frontier/
+/// truncation are never silently dropped") still holds for the daemon path,
+/// and prints `results` as pretty JSON rather than a query-specific table.
+///
+/// # Errors
+///
+/// Returns [`CliError::QueryJsonRender`] if `json` is set and `value`
+/// cannot be serialized (never expected: `value` was itself already
+/// deserialized from JSON the daemon sent).
+pub(super) fn emit_remote(value: &Value, json: bool) -> Result<(), CliError> {
+    if json {
+        let text = serde_json::to_string_pretty(value).map_err(CliError::QueryJsonRender)?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    if let Some(coverage) = value.get("semantic_coverage") {
+        println!("coverage: {coverage}");
+    }
+    if let Some(snapshot_id) = value.get("snapshot_id") {
+        println!("snapshot: {snapshot_id}");
+    }
+    if let Some(true) = value.get("truncated").and_then(Value::as_bool) {
+        println!("truncated: true (results may be incomplete)");
+    }
+    if let Some(frontier) = value.get("unresolved_frontier").and_then(Value::as_array)
+        && !frontier.is_empty()
+    {
+        println!("unresolved_frontier: {} site(s)", frontier.len());
+    }
+    if let Some(empty_candidates) = value.get("empty_candidates").and_then(Value::as_array)
+        && !empty_candidates.is_empty()
+    {
+        println!("empty_candidates: {} site(s)", empty_candidates.len());
+    }
+    // `results` is present on every `Response<T>` envelope, and is the
+    // whole answer for `codekb query context` (this function is also used
+    // there, on the already-unwrapped bundle -- see `run_context` -- so
+    // `results` is absent in that case and the bundle itself is printed).
+    let payload = value.get("results").unwrap_or(value);
+    let text = serde_json::to_string_pretty(payload).map_err(CliError::QueryJsonRender)?;
+    println!("results:\n{text}");
+    Ok(())
+}
+
 pub(super) fn emit_context_bundle(bundle: &ContextBundle, json: bool) -> Result<(), CliError> {
     if json {
         let text = serde_json::to_string_pretty(bundle).map_err(CliError::QueryJsonRender)?;

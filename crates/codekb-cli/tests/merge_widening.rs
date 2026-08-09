@@ -108,6 +108,7 @@ fn codekb_with_driver(args: &[&str], dir: &Path, driver: &Path) -> Output {
         .args(args)
         .current_dir(dir)
         .env(DRIVER_ENV_VAR, driver)
+        .env("CODEKB_NO_DAEMON", "1")
         .output()
         .expect("spawn codekb")
 }

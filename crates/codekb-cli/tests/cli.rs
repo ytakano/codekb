@@ -44,6 +44,13 @@ fn codekb(args: &[&str], dir: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_codekb"))
         .args(args)
         .current_dir(dir)
+        // Every integration test in this suite must run deterministically
+        // against a repository it fully controls: an ambient resident
+        // daemon (left over from another test, or from interactive use of
+        // this same repository) must never intercept these invocations.
+        // Phase B'-2 (plan/codekb.md item 17) honors this to force every
+        // subcommand onto the direct (non-daemon) code path.
+        .env("CODEKB_NO_DAEMON", "1")
         .output()
         .expect("spawn codekb")
 }
@@ -132,6 +139,7 @@ fn codekb_with_driver(args: &[&str], dir: &Path, driver: &Path) -> Output {
         .args(args)
         .current_dir(dir)
         .env(DRIVER_ENV_VAR, driver)
+        .env("CODEKB_NO_DAEMON", "1")
         .output()
         .expect("spawn codekb")
 }
@@ -660,6 +668,7 @@ fn concurrent_updates_serialize_on_the_update_lock() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_codekb"))
         .args(["update", "--dir", dir.to_str().unwrap()])
         .current_dir(&dir)
+        .env("CODEKB_NO_DAEMON", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

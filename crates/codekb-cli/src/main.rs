@@ -105,6 +105,51 @@ enum Command {
         #[arg(long, default_value_t = codekb_viz::DEFAULT_PORT)]
         port: u16,
     },
+    /// Manage the resident UDS daemon that backs `codekb query`/`codekb
+    /// update`'s thin-client path (`plan/codekb.md` item 17, Phase B'-2).
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
+}
+
+/// `codekb daemon <SUBCOMMAND>` (`plan/codekb.md` item 17, Phase B'-2).
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Run the daemon in the foreground until it is shut down (the
+    /// `shutdown` tool, or the idle-exit timer). Normally not run directly
+    /// -- `codekb query`/`codekb update` auto-spawn a detached daemon on
+    /// demand, and `codekb daemon start` does the same explicitly.
+    Run {
+        /// Repository root to serve. Defaults to the current directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Exit once the daemon has had zero open connections for this
+        /// many seconds.
+        #[arg(long, default_value_t = codekb_mcp::daemon::DEFAULT_IDLE_TIMEOUT.as_secs())]
+        idle_timeout_secs: u64,
+    },
+    /// Spawn a detached daemon process and wait for it to become ready.
+    Start {
+        /// Repository root to serve. Defaults to the current directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Request a graceful shutdown of the resident daemon (falls back to
+    /// `SIGTERM` if no live connection can be made).
+    Stop {
+        /// Repository root whose daemon to stop. Defaults to the current
+        /// directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Report whether a daemon is running for this repository, and its
+    /// socket path, pid, and version-handshake string.
+    Status {
+        /// Repository root to inspect. Defaults to the current directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -147,6 +192,15 @@ fn main() -> ExitCode {
             viz,
             port,
         } => finish(commands::serve::run(dir.as_deref(), mcp, viz, port)),
+        Command::Daemon { command } => match command {
+            DaemonCommand::Run {
+                dir,
+                idle_timeout_secs,
+            } => finish(commands::daemon::run(dir.as_deref(), idle_timeout_secs)),
+            DaemonCommand::Start { dir } => finish(commands::daemon::start(dir.as_deref())),
+            DaemonCommand::Stop { dir } => finish(commands::daemon::stop(dir.as_deref())),
+            DaemonCommand::Status { dir } => finish(commands::daemon::status(dir.as_deref())),
+        },
     }
 }
 

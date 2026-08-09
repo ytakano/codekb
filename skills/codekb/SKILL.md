@@ -153,6 +153,23 @@ All tools are read-only and bounded (limit ≤ 100 results, ≤ 10 paths, depth
 (features/cfg/TU): code disabled under the indexed configuration is absent, not
 analyzed.
 
+## Daemon (transparent; usually nothing to do)
+
+`codekb query`/`codekb update` are thin clients over a resident background
+daemon that keeps the derived query model (indices, call graph) warm instead
+of rebuilding it — O(1) per call instead of O(total facts) — every SQLite
+read still goes through the same authoritative on-disk snapshot.
+
+- **Auto-spawn**: the first query with no daemon reachable starts one
+  automatically (`.codekb/codekb.sock`); nothing to configure. A version/
+  schema handshake auto-restarts a daemon left over from an older `codekb`
+  build.
+- `codekb daemon status` / `codekb daemon stop` inspect or stop it by hand.
+- `codekb update` runs as a daemon job (progress printed, still serialized
+  against direct writers) when a daemon is reachable, otherwise directly.
+- `CODEKB_NO_DAEMON=1` forces the direct path (every non-interactive/CI
+  invocation of `codekb` should set this for determinism).
+
 ## When NOT to use codekb
 
 - Text/comment/string search, TODO hunting → grep.

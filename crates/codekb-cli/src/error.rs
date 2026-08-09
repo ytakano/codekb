@@ -139,6 +139,14 @@ pub enum CliError {
         source: std::io::Error,
     },
 
+    /// Rendering `codekb update`'s summary into an in-memory `String`
+    /// failed (`commands::update::render_summary`; Phase B'-2, plan/codekb.md
+    /// item 17, needs the summary as a `String` rather than printed
+    /// directly, so the resident daemon's update job can report it back
+    /// over the wire).
+    #[error("failed to render the update summary: {0}")]
+    SummaryRender(std::fmt::Error),
+
     /// A summary counter would have overflowed `usize`.
     ///
     /// Not expected to happen in practice (it would require more discovered
@@ -240,6 +248,91 @@ pub enum CliError {
     /// ever runs.
     #[error(transparent)]
     Context(#[from] codekb_context::ContextError),
+
+    /// A thin-client operation against the resident daemon failed at the
+    /// protocol level (`plan/codekb.md` item 17, Phase B'-2).
+    ///
+    /// Only ever surfaced by `codekb daemon status`/`stop` and by
+    /// `commands::daemon::run_foreground`'s own use of `codekb_mcp::daemon`
+    /// -- `commands::query`/`commands::update`'s thin-client dispatch never
+    /// propagates this variant, since a daemon that cannot be used there
+    /// falls back to the direct path instead (see `commands::daemon`'s
+    /// module docs).
+    #[error(transparent)]
+    DaemonClient(#[from] codekb_mcp::client::ClientError),
+
+    /// The thin client's (or `codekb daemon run`'s own) Tokio runtime could
+    /// not be built.
+    #[error("failed to start the daemon client's async runtime: {0}")]
+    ClientRuntime(std::io::Error),
+
+    /// A read query executed through the resident daemon failed at the
+    /// tool level (`commands::daemon::RemoteRead::ToolError`): the query's
+    /// own error (unknown symbol, no active snapshot, ...), relayed
+    /// verbatim so the daemon path and the direct path render the same
+    /// message -- never a reason to fall back and re-run the query
+    /// directly.
+    #[error("{message}")]
+    DaemonTool {
+        /// The daemon-reported error text.
+        message: String,
+    },
+
+    /// Spawning a detached `codekb daemon run` process failed (`codekb
+    /// daemon start`, or the thin client's auto-spawn).
+    #[error("failed to spawn a detached daemon process: {0}")]
+    DaemonSpawn(std::io::Error),
+
+    /// `codekb daemon stop`/`status`, or the thin client's version-mismatch
+    /// restart, could not read the daemon's `.codekb/daemon.pid` file.
+    #[error("failed to read {path}: {source}")]
+    DaemonPidRead {
+        /// The pid file path.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        source: std::io::Error,
+    },
+
+    /// `.codekb/daemon.pid`'s content was not a valid process id.
+    #[error("{path} does not contain a valid process id: {content:?}")]
+    DaemonPidParse {
+        /// The pid file path.
+        path: PathBuf,
+        /// The file's (invalid) content.
+        content: String,
+    },
+
+    /// Sending `SIGTERM` to the daemon process failed.
+    #[error("failed to send SIGTERM to daemon process {pid}: {source}")]
+    DaemonKill {
+        /// The process id `SIGTERM` was sent to.
+        pid: i32,
+        /// The underlying `errno`, as an [`std::io::Error`].
+        source: std::io::Error,
+    },
+
+    /// `codekb daemon stop` found neither a live socket nor a readable pid
+    /// file: there is nothing to stop.
+    #[error("no daemon appears to be running for this repository")]
+    DaemonNotRunning,
+
+    /// `codekb daemon start` (or the thin client's auto-spawn) spawned a
+    /// detached daemon process, but its socket never became connectable
+    /// within the wait budget.
+    #[error("daemon did not become ready within {waited_secs}s of starting")]
+    DaemonNotReady {
+        /// How long this process waited before giving up.
+        waited_secs: u64,
+    },
+
+    /// `codekb update` ran through the resident daemon's `run_update` job
+    /// and the job itself reported a failure (as opposed to a protocol- or
+    /// connection-level failure, which falls back to the direct path
+    /// instead -- see `commands::daemon`'s module docs). `message` is
+    /// exactly the error [`commands::update::run_update_and_render`]
+    /// produced inside the daemon's job thread.
+    #[error("update failed: {0}")]
+    RemoteUpdateFailed(String),
 }
 
 /// Maps `codekb_query::QueryService::resolve_symbol`'s error into the two

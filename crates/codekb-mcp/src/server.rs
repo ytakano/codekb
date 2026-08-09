@@ -17,10 +17,11 @@
 //! something the calling agent should see and can act on, not a server
 //! malfunction.
 
-use codekb_core::RepoRoot;
+use std::sync::Arc;
+
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde_json::Value;
 
@@ -28,9 +29,12 @@ use crate::error::McpError;
 use crate::params::{
     ChangeImpactParams, ExplainEffectParams, ExplainRelationParams, FindCallsParams,
     FindEffectsParams, FindPathsParams, FindReferencesParams, FindRelationParams,
-    GetContextBundleParams, GetSymbolParams, SearchSymbolsParams,
+    GetContextBundleParams, GetSymbolParams, RunUpdateParams, SearchSymbolsParams,
+    UpdateJobStatusParams,
 };
+use crate::state::DaemonState;
 use crate::tools;
+use crate::version::expected_server_version;
 
 /// Translates a plain `tool_*` function's result into `rmcp`'s tool-call
 /// result type (see this module's docs for why every [`McpError`] becomes a
@@ -42,23 +46,26 @@ fn respond(result: Result<Value, McpError>) -> CallToolResult {
     }
 }
 
-/// The codekb MCP server: one fixed [`RepoRoot`], bound at construction
-/// time and never overridable by a tool call (`plan/codekb.md` Phase 10
-/// acceptance criterion: "repository-root boundaries are enforced" -- no
-/// tool here accepts a filesystem path, so the boundary is structural
-/// rather than a runtime check).
+/// The codekb MCP server: one fixed [`DaemonState`] (in turn bound to one
+/// [`codekb_core::RepoRoot`]), shared at construction time and never
+/// overridable by a tool call (`plan/codekb.md` Phase 10 acceptance
+/// criterion: "repository-root boundaries are enforced" -- no tool here
+/// accepts a filesystem path, so the boundary is structural rather than a
+/// runtime check). `Clone` is cheap: it clones the `Arc<DaemonState>`, so
+/// every connection the daemon accepts (`crate::daemon::serve_uds`) shares
+/// the same cached query model and update-job queue.
 #[derive(Debug, Clone)]
 pub struct CodekbServer {
-    repo: RepoRoot,
+    state: Arc<DaemonState>,
     tool_router: ToolRouter<Self>,
 }
 
 impl CodekbServer {
-    /// Builds a server bound to `repo`.
+    /// Builds a server sharing `state`.
     #[must_use]
-    pub fn new(repo: RepoRoot) -> Self {
+    pub fn new(state: Arc<DaemonState>) -> Self {
         Self {
-            repo,
+            state,
             tool_router: Self::tool_router(),
         }
     }
@@ -70,28 +77,28 @@ impl CodekbServer {
     /// repository.
     #[tool]
     fn knowledge_base_status(&self) -> CallToolResult {
-        respond(tools::tool_knowledge_base_status(&self.repo))
+        respond(tools::tool_knowledge_base_status(&self.state))
     }
 
     /// Build-context coverage (requested/indexed/failed) and every
     /// extractor run recorded against the active snapshot.
     #[tool]
     fn semantic_coverage(&self) -> CallToolResult {
-        respond(tools::tool_semantic_coverage(&self.repo))
+        respond(tools::tool_semantic_coverage(&self.state))
     }
 
     /// Repository root, configuration summary, and symbol/context counts
     /// for the active snapshot.
     #[tool]
     fn repository_overview(&self) -> CallToolResult {
-        respond(tools::tool_repository_overview(&self.repo))
+        respond(tools::tool_repository_overview(&self.state))
     }
 
     /// Every build context interned in the active snapshot: id, language,
     /// identity hash, and its opaque payload JSON.
     #[tool]
     fn list_build_contexts(&self) -> CallToolResult {
-        respond(tools::tool_list_build_contexts(&self.repo))
+        respond(tools::tool_list_build_contexts(&self.state))
     }
 
     /// Search for symbols by a substring of their qualified name or
@@ -101,14 +108,14 @@ impl CodekbServer {
         &self,
         Parameters(params): Parameters<SearchSymbolsParams>,
     ) -> CallToolResult {
-        respond(tools::tool_search_symbols(&self.repo, &params))
+        respond(tools::tool_search_symbols(&self.state, &params))
     }
 
     /// Full detail for one symbol: its reference, stable key, and every
     /// per-build-context session.
     #[tool]
     fn get_symbol(&self, Parameters(params): Parameters<GetSymbolParams>) -> CallToolResult {
-        respond(tools::tool_get_symbol(&self.repo, &params))
+        respond(tools::tool_get_symbol(&self.state, &params))
     }
 
     /// Every symbol with a direct `references` relation to a symbol.
@@ -117,19 +124,19 @@ impl CodekbServer {
         &self,
         Parameters(params): Parameters<FindReferencesParams>,
     ) -> CallToolResult {
-        respond(tools::tool_find_references(&self.repo, &params))
+        respond(tools::tool_find_references(&self.state, &params))
     }
 
     /// Every direct caller of a symbol.
     #[tool]
     fn find_callers(&self, Parameters(params): Parameters<FindCallsParams>) -> CallToolResult {
-        respond(tools::tool_find_callers(&self.repo, &params))
+        respond(tools::tool_find_callers(&self.state, &params))
     }
 
     /// Every direct callee of a symbol.
     #[tool]
     fn find_callees(&self, Parameters(params): Parameters<FindCallsParams>) -> CallToolResult {
-        respond(tools::tool_find_callees(&self.repo, &params))
+        respond(tools::tool_find_callees(&self.state, &params))
     }
 
     /// Every symbol implementing a trait/interface symbol.
@@ -138,25 +145,25 @@ impl CodekbServer {
         &self,
         Parameters(params): Parameters<FindRelationParams>,
     ) -> CallToolResult {
-        respond(tools::tool_find_implementations(&self.repo, &params))
+        respond(tools::tool_find_implementations(&self.state, &params))
     }
 
     /// `overrides` relations in both directions for a symbol.
     #[tool]
     fn find_overrides(&self, Parameters(params): Parameters<FindRelationParams>) -> CallToolResult {
-        respond(tools::tool_find_overrides(&self.repo, &params))
+        respond(tools::tool_find_overrides(&self.state, &params))
     }
 
     /// Enumerate call paths between two symbols.
     #[tool]
     fn find_paths(&self, Parameters(params): Parameters<FindPathsParams>) -> CallToolResult {
-        respond(tools::tool_find_paths(&self.repo, &params))
+        respond(tools::tool_find_paths(&self.state, &params))
     }
 
     /// Compute change impact for one or more changed symbols.
     #[tool]
     fn change_impact(&self, Parameters(params): Parameters<ChangeImpactParams>) -> CallToolResult {
-        respond(tools::tool_change_impact(&self.repo, &params))
+        respond(tools::tool_change_impact(&self.state, &params))
     }
 
     /// Explain why a symbol is (definitely or possibly) affected by a
@@ -166,14 +173,14 @@ impl CodekbServer {
         &self,
         Parameters(params): Parameters<ExplainRelationParams>,
     ) -> CallToolResult {
-        respond(tools::tool_explain_relation(&self.repo, &params))
+        respond(tools::tool_explain_relation(&self.state, &params))
     }
 
     /// Every symbol that definitely/possibly has a derived transitive
     /// effect (`plan/codekb.md` Phase 13b).
     #[tool]
     fn find_effects(&self, Parameters(params): Parameters<FindEffectsParams>) -> CallToolResult {
-        respond(tools::tool_find_effects(&self.repo, &params))
+        respond(tools::tool_find_effects(&self.state, &params))
     }
 
     /// Explain why a symbol (definitely or possibly) has a derived
@@ -183,7 +190,7 @@ impl CodekbServer {
         &self,
         Parameters(params): Parameters<ExplainEffectParams>,
     ) -> CallToolResult {
-        respond(tools::tool_explain_effect(&self.repo, &params))
+        respond(tools::tool_explain_effect(&self.state, &params))
     }
 
     /// Ranked, token-bounded context bundle for one symbol and purpose
@@ -196,7 +203,31 @@ impl CodekbServer {
         &self,
         Parameters(params): Parameters<GetContextBundleParams>,
     ) -> CallToolResult {
-        respond(tools::tool_get_context_bundle(&self.repo, &params))
+        respond(tools::tool_get_context_bundle(&self.state, &params))
+    }
+
+    /// Enqueues an update job and returns its id immediately (Phase B'-2,
+    /// resident daemon only -- see [`crate::error::McpError::JobsUnavailable`]).
+    #[tool]
+    fn run_update(&self, Parameters(params): Parameters<RunUpdateParams>) -> CallToolResult {
+        respond(tools::tool_run_update(&self.state, &params))
+    }
+
+    /// Reads one update job's state, coarse progress markers, and (once
+    /// terminal) its rendered summary or error message (Phase B'-2,
+    /// resident daemon only).
+    #[tool]
+    fn update_job_status(
+        &self,
+        Parameters(params): Parameters<UpdateJobStatusParams>,
+    ) -> CallToolResult {
+        respond(tools::tool_update_job_status(&self.state, &params))
+    }
+
+    /// Requests a graceful daemon shutdown (Phase B'-2).
+    #[tool]
+    fn shutdown(&self) -> CallToolResult {
+        CallToolResult::structured(tools::tool_shutdown(&self.state))
     }
 }
 
@@ -212,10 +243,19 @@ impl CodekbServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for CodekbServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Read-only semantic knowledge base for one codekb repository. Every tool answers \
-             from the repository's active snapshot; if none exists, run `codekb update` in the \
-             repository first.",
-        )
+        // `serverInfo.version` carries the Phase B'-2 daemon version
+        // handshake (`crate::version`): the thin CLI client compares this
+        // against its own `expected_server_version()` to detect a stale
+        // daemon left running after a rebuild. `Implementation::from_build_env`
+        // (what `ServerInfo::new` would otherwise use) reads `rmcp`'s own
+        // crate name/version at its compile time, not this crate's -- so the
+        // server info is set explicitly here instead.
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("codekb", expected_server_version()))
+            .with_instructions(
+                "Read-only semantic knowledge base for one codekb repository. Every tool \
+                 answers from the repository's active snapshot; if none exists, run `codekb \
+                 update` in the repository first.",
+            )
     }
 }

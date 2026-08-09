@@ -8,6 +8,7 @@
 //! [`run`] is the CLI-facing wrapper that discovers all three from `--dir`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -215,14 +216,64 @@ const MAX_INVALIDATION_LINES: usize = 10;
 /// [`run_update`]'s doc comment for the incremental decision it makes by
 /// default.
 ///
+/// # Thin-client dispatch (Phase B'-2, plan/codekb.md item 17)
+///
+/// Prefers the resident daemon's `run_update` job
+/// (`commands::daemon::remote_run_update`) -- unlike `codekb query`'s
+/// dispatch, a job-level failure here is a real update failure, not a
+/// reason to silently redo the update through the direct path; only a
+/// connection-level failure (no daemon reachable, none could be spawned)
+/// falls back to running the update directly, with the Phase 0 flock
+/// (`acquire_run_lock`) still protecting it against a concurrent daemon job.
+///
 /// # Errors
 ///
 /// Returns [`CliError`] if repository discovery, configuration loading,
 /// opening the snapshot database, or the update transaction itself
-/// ([`run_update`]) fails.
+/// ([`run_update`]) fails, or [`CliError::RemoteUpdateFailed`] if the
+/// daemon ran the update and it failed.
 pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
     let target = resolve_dir(dir)?;
     let repo = RepoRoot::discover(&target)?;
+
+    if let Some(outcome) = super::daemon::remote_run_update(&repo, full) {
+        return match outcome {
+            Ok(rendered) => {
+                print!("{rendered}");
+                Ok(())
+            }
+            Err(message) => Err(CliError::RemoteUpdateFailed(message)),
+        };
+    }
+
+    let rendered = run_update_and_render(&target, full)?;
+    print!("{rendered}");
+    Ok(())
+}
+
+/// The direct-path update orchestration, factored out of [`run`] so the
+/// resident daemon's update-job worker thread
+/// (`commands::daemon::CliUpdateRunner`, Phase B'-2, plan/codekb.md item 17)
+/// can drive the exact same lock/extract/normalize/validate/activate
+/// sequence and get back a rendered summary [`String`] instead of having it
+/// printed to this process's own stdout -- the daemon's job then reports
+/// that string back over the wire (`update_job_status`'s `summary` field)
+/// rather than needing to instrument the update pipeline itself with
+/// progress callbacks.
+///
+/// `target` must already be an absolute, resolved path (see
+/// [`super::resolve_dir`]); unlike [`run`], this function does not resolve
+/// `--dir`/the current directory itself, so it can be called from a context
+/// (the daemon's job thread) that has no `--dir` flag of its own -- the
+/// daemon already resolved its own repository root once, at startup.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if repository discovery, configuration loading,
+/// opening the snapshot database, the update transaction itself
+/// ([`run_update`]), or rendering the summary fails.
+pub(crate) fn run_update_and_render(target: &Path, full: bool) -> Result<String, CliError> {
+    let repo = RepoRoot::discover(target)?;
     let config = Config::load(&repo.config_path())?;
 
     // Phase 0 (plan/codekb.md item 16): serialize concurrent `codekb
@@ -230,8 +281,11 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
     // below never races another live writer. Held for the rest of this
     // function -- through `Store::open`, the whole update transaction
     // (including activation and garbage collection inside `run_update`),
-    // and this function's own summary printing -- and released when `_lock`
-    // drops at the end of `run`.
+    // and this function's own summary rendering -- and released when
+    // `_lock` drops at the end of this function. This also protects against
+    // a non-daemon `codekb update` invocation racing a daemon update job:
+    // the daemon's job runner calls this same function, so it takes the
+    // same lock.
     let _lock = acquire_run_lock(&repo)?;
 
     let store = Store::open(&repo.db_path())?;
@@ -247,34 +301,99 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
         full,
     )?;
 
-    println!("Snapshot {} activated", summary.snapshot.0);
+    render_summary(&config, &summary)
+}
+
+/// Renders [`run_update_and_render`]'s summary exactly as [`run`] used to
+/// print it directly, into a `String` instead (see [`run_update_and_render`]'s
+/// doc comment for why). Every line ends with `\n`, so the caller can
+/// `print!` the whole result without adding its own trailing newline.
+///
+/// # Errors
+///
+/// Returns [`CliError::SummaryRender`] if writing to the in-memory `String`
+/// buffer fails -- not expected in practice ([`std::fmt::Write`] on a
+/// `String` only fails if a `Display` impl involved returns
+/// [`std::fmt::Error`], and every value rendered here is a plain integer,
+/// string, or path), but propagated rather than assumed infallible, per
+/// this project's hardening rules.
+fn render_summary(config: &Config, summary: &UpdateSummary) -> Result<String, CliError> {
+    let mut out = String::new();
+    write_summary_head(&mut out, summary)?;
+    if !config.scip.indexes.is_empty() {
+        writeln!(out, "  SCIP symbols imported: {}", summary.scip_symbols)
+            .map_err(CliError::SummaryRender)?;
+        writeln!(out, "  SCIP relations imported: {}", summary.scip_relations)
+            .map_err(CliError::SummaryRender)?;
+        writeln!(
+            out,
+            "  SCIP documents skipped (unsupported language): {}",
+            summary.scip_skipped_documents
+        )
+        .map_err(CliError::SummaryRender)?;
+    }
+    write_extraction_summary(&mut out, config, summary)?;
+    write_summary_tail(&mut out, summary)?;
+    Ok(out)
+}
+
+/// The first half of [`render_summary`]'s output (everything before the
+/// C++/Rust extraction sub-sections). Split out purely to keep
+/// `render_summary` under the workspace's function-length lint; see
+/// [`write_summary_tail`] for the rest.
+///
+/// # Errors
+///
+/// Returns [`CliError::SummaryRender`]/[`CliError::CountOverflow`] -- see
+/// [`render_summary`]'s doc comment.
+fn write_summary_head(out: &mut String, summary: &UpdateSummary) -> Result<(), CliError> {
+    writeln!(out, "Snapshot {} activated", summary.snapshot.0).map_err(CliError::SummaryRender)?;
     if summary.orphaned_snapshots > 0 {
-        println!(
+        writeln!(
+            out,
             "  Orphaned snapshots demoted to failed: {}",
             summary.orphaned_snapshots
-        );
+        )
+        .map_err(CliError::SummaryRender)?;
     }
-    println!("  C++ build contexts interned: {}", summary.cxx_contexts);
-    println!("  Rust build contexts interned: {}", summary.rust_contexts);
-    println!("  Files recorded: {}", summary.files_recorded);
-    println!("  Missing files: {}", summary.missing_files);
-    println!(
+    writeln!(
+        out,
+        "  C++ build contexts interned: {}",
+        summary.cxx_contexts
+    )
+    .map_err(CliError::SummaryRender)?;
+    writeln!(
+        out,
+        "  Rust build contexts interned: {}",
+        summary.rust_contexts
+    )
+    .map_err(CliError::SummaryRender)?;
+    writeln!(out, "  Files recorded: {}", summary.files_recorded)
+        .map_err(CliError::SummaryRender)?;
+    writeln!(out, "  Missing files: {}", summary.missing_files).map_err(CliError::SummaryRender)?;
+    writeln!(
+        out,
         "  Touched files unreadable: {}",
         summary.touched_files_unreadable
-    );
-    println!("  Garbage-collected snapshots: {}", summary.gc_removed);
-    println!(
+    )
+    .map_err(CliError::SummaryRender)?;
+    writeln!(out, "  Garbage-collected snapshots: {}", summary.gc_removed)
+        .map_err(CliError::SummaryRender)?;
+    writeln!(
+        out,
         "  Shards reused: {} extracted: {}",
         summary.shards_reused, summary.shards_extracted
-    );
+    )
+    .map_err(CliError::SummaryRender)?;
     if !summary.invalidation_reasons.is_empty() {
-        println!("  Invalidated shards:");
+        writeln!(out, "  Invalidated shards:").map_err(CliError::SummaryRender)?;
         for (context_id, reason) in summary
             .invalidation_reasons
             .iter()
             .take(MAX_INVALIDATION_LINES)
         {
-            println!("    build_context {context_id}: {reason}");
+            writeln!(out, "    build_context {context_id}: {reason}")
+                .map_err(CliError::SummaryRender)?;
         }
         if summary.invalidation_reasons.len() > MAX_INVALIDATION_LINES {
             let more = summary
@@ -282,22 +401,31 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
                 .len()
                 .checked_sub(MAX_INVALIDATION_LINES)
                 .ok_or(CliError::CountOverflow)?;
-            println!("    ... and {more} more");
+            writeln!(out, "    ... and {more} more").map_err(CliError::SummaryRender)?;
         }
     }
     if summary.rust_skipped_no_manifest {
-        println!("  Rust discovery skipped: no Cargo.toml under rust.workspace_root");
+        writeln!(
+            out,
+            "  Rust discovery skipped: no Cargo.toml under rust.workspace_root"
+        )
+        .map_err(CliError::SummaryRender)?;
     }
-    if !config.scip.indexes.is_empty() {
-        println!("  SCIP symbols imported: {}", summary.scip_symbols);
-        println!("  SCIP relations imported: {}", summary.scip_relations);
-        println!(
-            "  SCIP documents skipped (unsupported language): {}",
-            summary.scip_skipped_documents
-        );
-    }
-    print_extraction_summary(&config, &summary);
-    println!(
+    Ok(())
+}
+
+/// The second half of [`render_summary`]'s output: SCIP import counts (if
+/// configured), the normalization/widening/validation sections. Split out
+/// purely to keep `render_summary` under the workspace's function-length
+/// lint; see [`write_summary_head`] for the rest.
+///
+/// # Errors
+///
+/// Returns [`CliError::SummaryRender`] -- see [`render_summary`]'s doc
+/// comment.
+fn write_summary_tail(out: &mut String, summary: &UpdateSummary) -> Result<(), CliError> {
+    writeln!(
+        out,
         "  Normalized: {} session symbols -> {} identities, {} cross-context, \
          files matched {}/{}",
         summary.norm_session_symbols,
@@ -305,28 +433,35 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
         summary.norm_cross_context_groups,
         summary.norm_files_matched,
         summary.norm_files_unmatched
-    );
-    println!(
+    )
+    .map_err(CliError::SummaryRender)?;
+    writeln!(
+        out,
         "  Merge-time widening: {} call site(s) widened ({} target(s)); \
          degraded to partial: {} call site(s)",
         summary.norm_widened_call_sites,
         summary.norm_widened_targets,
         summary.norm_degraded_call_sites
-    );
+    )
+    .map_err(CliError::SummaryRender)?;
     if summary.norm_widening_corrupt_declared_targets > 0 {
-        println!(
+        writeln!(
+            out,
             "  Widening corruption guard: {} call site(s) had a declared_target with no \
              norm-id mapping and were skipped",
             summary.norm_widening_corrupt_declared_targets
-        );
+        )
+        .map_err(CliError::SummaryRender)?;
     }
-    println!(
+    writeln!(
+        out,
         "  Validation: {} violations; exact={} candidate={} unresolved={}",
         summary.validation_violations,
         summary.validation_exact,
         summary.validation_candidate_set,
         summary.validation_unresolved
-    );
+    )
+    .map_err(CliError::SummaryRender)?;
     Ok(())
 }
 
@@ -348,40 +483,60 @@ fn acquire_run_lock(repo: &RepoRoot) -> Result<UpdateLock, CliError> {
     Ok(acquire_update_lock(repo)?)
 }
 
-/// Prints [`run`]'s C++/Rust extraction sub-sections: fact/failed-shard
-/// counts, whether extraction was skipped for lack of a driver/worker
-/// binary, and (Rust only) how many shards reported
-/// [`UpdateSummary::degraded_cfg_shards`]. Factored out of `run` to keep it
-/// under the workspace's function-length lint.
-fn print_extraction_summary(config: &Config, summary: &UpdateSummary) {
+/// Renders [`render_summary`]'s C++/Rust extraction sub-sections:
+/// fact/failed-shard counts, whether extraction was skipped for lack of a
+/// driver/worker binary, and (Rust only) how many shards reported
+/// [`UpdateSummary::degraded_cfg_shards`]. Factored out of `render_summary`
+/// to keep it under the workspace's function-length lint.
+///
+/// # Errors
+///
+/// Returns [`CliError::SummaryRender`] if writing to `out` fails (see
+/// [`render_summary`]'s doc comment).
+fn write_extraction_summary(
+    out: &mut String,
+    config: &Config,
+    summary: &UpdateSummary,
+) -> Result<(), CliError> {
     if config.cxx.compile_commands.is_some() {
-        println!("  C++ facts ingested: {}", summary.cxx_facts);
-        println!("  C++ failed shards: {}", summary.cxx_failed_shards);
+        writeln!(out, "  C++ facts ingested: {}", summary.cxx_facts)
+            .map_err(CliError::SummaryRender)?;
+        writeln!(out, "  C++ failed shards: {}", summary.cxx_failed_shards)
+            .map_err(CliError::SummaryRender)?;
         if summary.cxx_extraction_skipped {
-            println!(
+            writeln!(
+                out,
                 "  C++ semantic extraction skipped: codekb-clang-driver not found \
                  (extraction is optional until the driver is packaged)"
-            );
+            )
+            .map_err(CliError::SummaryRender)?;
         }
     }
     if config.rust.enabled && !summary.rust_skipped_no_manifest {
-        println!("  Rust facts ingested: {}", summary.rust_facts);
-        println!("  Rust failed shards: {}", summary.rust_failed_shards);
+        writeln!(out, "  Rust facts ingested: {}", summary.rust_facts)
+            .map_err(CliError::SummaryRender)?;
+        writeln!(out, "  Rust failed shards: {}", summary.rust_failed_shards)
+            .map_err(CliError::SummaryRender)?;
         if summary.rust_extraction_skipped {
-            println!(
+            writeln!(
+                out,
                 "  Rust semantic extraction skipped: codekb-ra-worker not found \
                  (extraction is optional until the worker is packaged)"
-            );
+            )
+            .map_err(CliError::SummaryRender)?;
         }
         if summary.degraded_cfg_shards > 0 {
-            println!(
+            writeln!(
+                out,
                 "  Degraded cfg evaluation: {} shard(s) reported no target_arch atom \
                  (facts from these shards come from a cfg-empty skeleton, not this \
                  crate instance's real configuration)",
                 summary.degraded_cfg_shards
-            );
+            )
+            .map_err(CliError::SummaryRender)?;
         }
     }
+    Ok(())
 }
 
 /// Resolves the [`DriverConfig`] `run` passes to [`run_update`], honoring

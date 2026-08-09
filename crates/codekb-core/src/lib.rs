@@ -21,7 +21,10 @@ pub use config::{
 };
 pub use error::CoreError;
 pub use lock::{UpdateLock, acquire_update_lock, try_acquire_update_lock};
-pub use repo::{CODEKB_DIR_NAME, CONFIG_FILE_NAME, DB_FILE_NAME, RepoRoot, UPDATE_LOCK_FILE_NAME};
+pub use repo::{
+    CODEKB_DIR_NAME, CONFIG_FILE_NAME, DAEMON_PID_FILE_NAME, DAEMON_SOCKET_FILE_NAME, DB_FILE_NAME,
+    RepoRoot, UPDATE_LOCK_FILE_NAME,
+};
 
 /// Initialize a new `codekb` repository at `root`: create its `.codekb/`
 /// state directory and write `config`.

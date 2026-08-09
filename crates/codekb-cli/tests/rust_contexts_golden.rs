@@ -117,6 +117,7 @@ fn codekb(args: &[&str], dir: &Path, worker: &Path) -> Output {
         .args(args)
         .current_dir(dir)
         .env(WORKER_ENV_VAR, worker)
+        .env("CODEKB_NO_DAEMON", "1")
         .output()
         .expect("spawn codekb")
 }

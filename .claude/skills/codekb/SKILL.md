@@ -47,6 +47,36 @@ Notes for this repository:
 - Concurrent `codekb update`s serialize on `.codekb/update.lock` — safe to
   run from parallel agents; later ones wait.
 
+## The resident daemon (plan/codekb.md item 17, Phase B'-2)
+
+`codekb query`/`codekb update` are thin clients: the first query with no
+daemon reachable auto-spawns one (`.codekb/codekb.sock`), which then keeps a
+warm derived query model (indices, call graph) in memory instead of
+rebuilding it from scratch on every invocation. This is transparent — you do
+not need to start it yourself — but two things matter when developing codekb
+itself:
+
+- **After rebuilding the `codekb`/`codekb-mcp` binaries, a running daemon is
+  STALE.** The version handshake (binary version + schema version + build
+  fingerprint) auto-restarts a mismatched daemon on the very next CLI call, so
+  this is usually invisible — but if a query behaves unexpectedly right after
+  a rebuild, run `./target/release/codekb daemon status` to check whether the
+  version match line says "no", and `./target/release/codekb daemon stop` to
+  force a clean respawn.
+- **`codekb update` runs as a daemon job when a daemon is up** (still
+  serialized through the same `.codekb/update.lock` flock as the direct
+  path — no double-write hazard), polling and printing `[daemon] <phase>`
+  progress lines instead of running inline.
+- **Benchmarking the direct (cold-open) path**: `codekb daemon stop` first, or
+  set `CODEKB_NO_DAEMON=1`, so a warm daemon does not silently make a
+  "direct-path" measurement misleading.
+- **Tests and CI must set `CODEKB_NO_DAEMON=1`** (every integration test in
+  this workspace already does — see `crates/codekb-cli/tests/*.rs`'s shared
+  `codekb`/`codekb_direct` helpers) so a daemon left resident on the machine
+  never makes a test suite run nondeterministic. `crates/codekb-cli/tests/
+  daemon.rs` is the one suite that deliberately exercises the daemon itself,
+  always through an isolated `$CODEKB_SOCKET` in a per-test temp directory.
+
 ## The contract you must respect
 
 Every response carries `semantic_coverage`, an `unresolved_frontier`, and

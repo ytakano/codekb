@@ -7,47 +7,58 @@
 //! answers from (Phase 10 acceptance criterion: "CLI and MCP use the same
 //! query service").
 //!
-//! # Tool set (all 15 of the plan's MVP tools)
+//! # Tool set (the plan's 15 MVP tools, plus 3 Phase B'-2 daemon-lifecycle
+//! # tools)
 //!
 //! `knowledge_base_status`, `semantic_coverage`, `repository_overview`,
 //! `list_build_contexts`, `search_symbols`, `get_symbol`, `find_references`,
 //! `find_callers`, `find_callees`, `find_implementations`, `find_overrides`,
-//! `find_paths`, `change_impact`, `explain_relation`, `get_context_bundle`.
+//! `find_paths`, `change_impact`, `explain_relation`, `get_context_bundle`,
+//! `run_update`, `update_job_status`, `shutdown`.
 //!
 //! `get_context_bundle` (Phase 12's context bundle planner) delegates to
 //! `codekb-context`'s [`codekb_context::plan_bundle`] the same way every
-//! other tool delegates to [`codekb_query::QueryService`]; see
+//! other query tool delegates to [`codekb_query::QueryService`]; see
 //! [`tools::context`]'s module docs for why its answer is still wrapped in
 //! a [`codekb_query::Response`] envelope even though `plan_bundle` itself
-//! does not return one.
+//! does not return one. `run_update`/`update_job_status`/`shutdown` (Phase
+//! B'-2, `plan/codekb.md` item 17) are the exception to the next section:
+//! see [`tools::daemon`] and [`state`].
 //!
-//! # Every tool is read-only
+//! # Every query tool is read-only; three daemon-lifecycle tools are not
 //!
-//! No tool in this crate writes to the repository's store, its
-//! configuration, or its filesystem. Every tool answers a query already
+//! No *query* tool in this crate writes to the repository's store, its
+//! configuration, or its filesystem: each one answers a query already
 //! implemented by [`codekb_query::QueryService`] (or reads snapshot/build-
-//! context metadata directly from [`codekb_store::Store`]); none of them
-//! runs extraction, normalization, validation, or `codekb update`.
+//! context metadata directly from [`codekb_store::Store`]), and none of
+//! them runs extraction, normalization, or validation directly. `run_update`
+//! is the deliberate exception (Phase B'-2 adds a way to *trigger* `codekb
+//! update` through the resident daemon, still layered so this crate itself
+//! never depends on the update pipeline -- see [`state`]'s "The
+//! `UpdateRunner` inversion of control" doc section); `update_job_status`
+//! only reads that job's progress; `shutdown` only requests the daemon
+//! process exit.
 //!
 //! # Repository-root boundary is structural
 //!
-//! [`serve_stdio`] binds to exactly one [`codekb_core::RepoRoot`] for the
-//! whole lifetime of the server process. No tool parameter is a filesystem
-//! path -- every tool's input is a symbol name/id, a search pattern, or a
-//! bound like `limit`/`max_depth` -- so there is no argument through which a
-//! caller could ask this server to read anything outside that one
-//! repository's snapshot database. The boundary is enforced by the tools'
-//! type signatures, not by a runtime path check.
+//! Every [`CodekbServer`] is bound to exactly one [`codekb_core::RepoRoot`]
+//! (via its [`DaemonState`]) for its whole lifetime. No tool parameter is a
+//! filesystem path -- every tool's input is a symbol name/id, a search
+//! pattern, a job id, or a bound like `limit`/`max_depth` -- so there is no
+//! argument through which a caller could ask this server to read anything
+//! outside that one repository's snapshot database. The boundary is
+//! enforced by the tools' type signatures, not by a runtime path check.
 //!
-//! # Snapshots are re-read on every call
+//! # Snapshots are cache-checked on every call (Phase B'-2)
 //!
-//! Every tool re-opens a [`codekb_query::QueryService`] against whatever
-//! [`codekb_store::Store::active_snapshot`] returns *at call time* (see
-//! [`tools`]'s module docs). A concurrent `codekb update` that activates a
-//! new snapshot while this server is running is picked up by the very next
-//! tool call; nothing here caches a snapshot handle across calls. If the
-//! repository has no active snapshot at all, every tool answers with the
-//! same tool-level error telling the caller to run `codekb update` first.
+//! Every query tool reads [`codekb_store::Store::active_snapshot`] fresh on
+//! every call, through [`DaemonState::query_service`] -- but only rebuilds
+//! the (expensive) derived [`codekb_query::QueryService`] when that id
+//! changed since the last call; see [`state`]'s module docs. A concurrent
+//! `codekb update` that activates a new snapshot while this server is
+//! running is still picked up by the very next tool call. If the repository
+//! has no active snapshot at all, every query tool answers with the same
+//! tool-level error telling the caller to run `codekb update` first.
 //!
 //! # Bounded, non-configurable limits
 //!
@@ -61,45 +72,66 @@
 //! # Runtime
 //!
 //! [`serve_stdio`] is `async` but does not require a multi-threaded Tokio
-//! runtime: every tool call is a synchronous SQLite read (through
+//! runtime: every query tool call is a synchronous SQLite read (through
 //! [`codekb_store::Store`]'s internal mutex) with no concurrent I/O of its
 //! own, so the `codekb` binary's `codekb serve --mcp` command (see
 //! `codekb-cli`'s `commands::serve`) drives this function on a
 //! `Builder::new_current_thread` runtime rather than paying for a thread
-//! pool a multi-threaded runtime would spin up for no benefit.
+//! pool a multi-threaded runtime would spin up for no benefit. `run_update`
+//! is the one operation this crate performs that can take minutes: it never
+//! runs on the async runtime at all, only enqueues work for a dedicated
+//! `std::thread` (see [`state`]), so it does not change this runtime
+//! requirement. `crate::daemon::serve_uds` (the resident daemon, a
+//! different entry point from `serve_stdio`) accepts concurrently from
+//! multiple clients and so is driven from `codekb-cli`'s own runtime
+//! instead -- see that module's docs.
 
+pub mod client;
+pub mod daemon;
 mod error;
 mod limits;
 mod params;
 mod server;
+mod state;
 #[cfg(test)]
 mod tests;
 mod text;
 mod tools;
+pub mod version;
 
 pub use error::McpError;
 pub use params::{
     ChangeImpactParams, ExplainRelationParams, FindCallsParams, FindPathsParams,
-    FindReferencesParams, FindRelationParams, GetSymbolParams, SearchSymbolsParams,
+    FindReferencesParams, FindRelationParams, GetSymbolParams, RunUpdateParams,
+    SearchSymbolsParams, UpdateJobStatusParams,
 };
 pub use server::CodekbServer;
+pub use state::{DaemonState, JobId, JobState, JobStatus, UpdateRunner};
 
 use codekb_core::RepoRoot;
 use rmcp::ServiceExt;
 
 /// Serves the codekb MCP tool set over stdio until the client disconnects.
 ///
-/// Builds a [`CodekbServer`] bound to `repo` and drives the MCP `initialize`
-/// handshake and every subsequent `tools/list`/`tools/call` request over
-/// stdin/stdout (newline-delimited JSON-RPC, per the MCP stdio transport
-/// spec). Returns once the client closes its side of the connection.
+/// Builds a [`CodekbServer`] over a fresh, updater-less [`DaemonState`]
+/// bound to `repo` (Phase B'-2: this session gets the same in-process
+/// `QueryService` caching the resident daemon does, for the lifetime of the
+/// stdio connection -- see [`state`]'s module docs -- but `run_update`/
+/// `update_job_status` answer [`McpError::JobsUnavailable`], since there is
+/// no daemon process here to run an update-job worker thread on) and drives
+/// the MCP `initialize` handshake and every subsequent `tools/list`/
+/// `tools/call` request over stdin/stdout (newline-delimited JSON-RPC, per
+/// the MCP stdio transport spec). Returns once the client closes its side of
+/// the connection.
 ///
 /// # Errors
 ///
-/// Returns [`McpError::Initialize`] if the `initialize` handshake fails, and
+/// Returns [`McpError::Store`] if `repo`'s snapshot database cannot be
+/// opened, [`McpError::Initialize`] if the `initialize` handshake fails, and
 /// [`McpError::Join`] if the server's background task panics.
 pub async fn serve_stdio(repo: RepoRoot) -> Result<(), McpError> {
-    let server = CodekbServer::new(repo);
+    let state = DaemonState::open(repo)?;
+    let server = CodekbServer::new(state);
     let running = server
         .serve(rmcp::transport::io::stdio())
         .await

@@ -5,12 +5,13 @@
 
 use std::collections::BTreeMap;
 
-use codekb_core::{Config, RepoRoot};
+use codekb_core::Config;
 use codekb_store::ExtractorRunStatus;
 use serde_json::{Value, json};
 
-use super::{increment, open_active_store};
+use super::increment;
 use crate::error::McpError;
+use crate::state::DaemonState;
 use crate::text::{language_text, symbol_kind_text};
 
 /// Maximum number of `(language, kind)` rows
@@ -19,8 +20,8 @@ const MAX_SYMBOL_KIND_ROWS: usize = 20;
 
 /// `knowledge_base_status`: snapshot meta, fact counts, and the full
 /// snapshot list.
-pub(crate) fn tool_knowledge_base_status(repo: &RepoRoot) -> Result<Value, McpError> {
-    let (store, snapshot) = open_active_store(repo)?;
+pub(crate) fn tool_knowledge_base_status(state: &DaemonState) -> Result<Value, McpError> {
+    let (store, snapshot) = state.store_and_snapshot()?;
     let meta = store.snapshot_meta(snapshot)?;
     let counts = store.fact_counts(snapshot)?;
     let snapshots: Vec<Value> = store
@@ -54,8 +55,8 @@ pub(crate) fn tool_knowledge_base_status(repo: &RepoRoot) -> Result<Value, McpEr
 /// `semantic_coverage`: the coverage struct (requested/indexed/failed
 /// contexts, the same counts `codekb status --semantic` reports) plus every
 /// build context's own status and every recorded extractor run.
-pub(crate) fn tool_semantic_coverage(repo: &RepoRoot) -> Result<Value, McpError> {
-    let (store, snapshot) = open_active_store(repo)?;
+pub(crate) fn tool_semantic_coverage(state: &DaemonState) -> Result<Value, McpError> {
+    let (store, snapshot) = state.store_and_snapshot()?;
     let contexts = store.build_contexts(snapshot)?;
     let runs = store.extractor_runs(snapshot)?;
 
@@ -129,9 +130,10 @@ pub(crate) fn tool_semantic_coverage(repo: &RepoRoot) -> Result<Value, McpError>
 
 /// `repository_overview`: repo root, a config summary, context counts by
 /// language, and top-level symbol counts by language/kind.
-pub(crate) fn tool_repository_overview(repo: &RepoRoot) -> Result<Value, McpError> {
+pub(crate) fn tool_repository_overview(state: &DaemonState) -> Result<Value, McpError> {
+    let repo = state.repo();
     let config = Config::load(&repo.config_path())?;
-    let (store, snapshot) = open_active_store(repo)?;
+    let (store, snapshot) = state.store_and_snapshot()?;
 
     let contexts = store.build_contexts(snapshot)?;
     let mut context_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -179,8 +181,8 @@ pub(crate) fn tool_repository_overview(repo: &RepoRoot) -> Result<Value, McpErro
 
 /// `list_build_contexts`: id, language, identity hash, and the opaque
 /// payload JSON of every build context interned in the active snapshot.
-pub(crate) fn tool_list_build_contexts(repo: &RepoRoot) -> Result<Value, McpError> {
-    let (store, snapshot) = open_active_store(repo)?;
+pub(crate) fn tool_list_build_contexts(state: &DaemonState) -> Result<Value, McpError> {
+    let (store, snapshot) = state.store_and_snapshot()?;
     let contexts = store.build_contexts(snapshot)?;
 
     let mut rows = Vec::with_capacity(contexts.len());

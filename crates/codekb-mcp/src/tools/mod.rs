@@ -1,8 +1,9 @@
 //! Plain, SDK-independent `tool_*` functions -- one per MCP tool
-//! (`plan/codekb.md` Phase 10 "MCP tools").
+//! (`plan/codekb.md` Phase 10 "MCP tools"; Phase B'-2 adds `run_update`/
+//! `update_job_status`/`shutdown`, see [`daemon`]).
 //!
 //! [`crate::server`] is the only place that knows about `rmcp`: every
-//! function here takes a [`codekb_core::RepoRoot`] plus (when the tool
+//! function here takes a [`crate::state::DaemonState`] plus (when the tool
 //! takes input) a typed params struct from [`crate::params`], and returns
 //! `Result<serde_json::Value, McpError>`. This keeps the SDK glue in
 //! `server.rs` thin (decode `Parameters<T>`, call one of these, wrap the
@@ -10,15 +11,15 @@
 //! without spinning up a `rmcp` server at all (this crate's tests call
 //! these functions directly).
 //!
-//! # Every tool re-opens its snapshot at call time
+//! # Every tool answers from `DaemonState`'s cache (Phase B'-2)
 //!
-//! Every function here opens its own [`codekb_store::Store`] handle from
-//! `repo.db_path()` and looks up [`codekb_store::Store::active_snapshot`]
-//! fresh, then builds a new [`codekb_query::QueryService`] over whatever
-//! snapshot that returns. None of this is cached across calls: if a
-//! concurrent `codekb update` activates a new snapshot between two tool
-//! calls, the second call answers from the new snapshot, not a stale one
-//! held in memory. If there is no active snapshot at all,
+//! Every function here reads its snapshot/`QueryService` through
+//! [`crate::state::DaemonState`] (see that module's docs): a cheap read of
+//! the active snapshot id, then either the cached [`codekb_query::QueryService`]
+//! (if that id is unchanged since it was built) or a freshly rebuilt one. A
+//! concurrent `codekb update` that activates a new snapshot is still picked
+//! up by the very next tool call -- only the *rebuild* is now conditional,
+//! not the snapshot-id check. If there is no active snapshot at all,
 //! [`McpError::NoActiveSnapshot`] is returned uniformly by every tool
 //! (including the informational ones in [`overview`], which do not
 //! otherwise need a [`codekb_query::QueryService`]) -- an agent's first
@@ -26,10 +27,12 @@
 //! instruction to run `codekb update`, never a tool-specific error shape.
 
 mod context;
+mod daemon;
 mod overview;
 mod query;
 
 pub(crate) use context::tool_get_context_bundle;
+pub(crate) use daemon::{tool_run_update, tool_shutdown, tool_update_job_status};
 pub(crate) use overview::{
     tool_knowledge_base_status, tool_list_build_contexts, tool_repository_overview,
     tool_semantic_coverage,
@@ -40,22 +43,9 @@ pub(crate) use query::{
     tool_find_paths, tool_find_references, tool_get_symbol, tool_search_symbols,
 };
 
-use std::sync::Arc;
-
-use codekb_core::RepoRoot;
 use codekb_query::QueryLimits;
-use codekb_schema::SnapshotId;
-use codekb_store::Store;
 
 use crate::error::McpError;
-
-/// Opens `repo`'s store and looks up its active snapshot, or
-/// [`McpError::NoActiveSnapshot`] if there is none.
-pub(crate) fn open_active_store(repo: &RepoRoot) -> Result<(Arc<Store>, SnapshotId), McpError> {
-    let store = Arc::new(Store::open(&repo.db_path())?);
-    let snapshot = store.active_snapshot()?.ok_or(McpError::NoActiveSnapshot)?;
-    Ok((store, snapshot))
-}
 
 /// Parses `text` as a `snake_case`
 /// [`codekb_schema::CandidateCompleteness`] name (`find_paths`'s

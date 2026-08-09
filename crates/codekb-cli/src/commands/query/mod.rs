@@ -35,7 +35,9 @@ use codekb_context::{BundleRequest, ContextPurpose, plan_bundle};
 use codekb_core::RepoRoot;
 use codekb_query::{QueryLimits, QueryService};
 use codekb_store::Store;
+use serde_json::{Map, Value};
 
+use super::daemon;
 use super::resolve_dir;
 use crate::error::CliError;
 
@@ -346,68 +348,155 @@ fn resolve_arg(service: &QueryService, limits: &QueryLimits, arg: &str) -> Resul
     Ok(service.resolve_symbol(arg, limits)?)
 }
 
+/// Tries the resident daemon first (Phase B'-2, plan/codekb.md item 17):
+/// calls MCP tool `tool` with `arguments` through `commands::daemon`'s thin
+/// client, and renders its answer exactly like the direct path would
+/// (`render::emit_remote`) if that succeeds. Falls back to `local` --
+/// running the same query directly against the store, exactly as if the
+/// daemon did not exist -- for any daemon-path failure at all (disabled,
+/// unreachable, spawn failed, handshake failed; see
+/// `commands::daemon::try_remote_read`'s doc comment).
+///
+/// Every `run_*` function below builds `arguments` to mirror the
+/// corresponding `codekb_mcp::params` struct's JSON shape exactly, so the
+/// remote tool resolves name-or-id symbol arguments itself (server-side)
+/// the same way `resolve_arg` does locally.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if repository discovery fails, if rendering the
+/// daemon's answer fails, or whatever `local` itself returns.
+fn dispatch<F>(
+    args: &QueryArgs,
+    tool: &'static str,
+    arguments: Option<Map<String, Value>>,
+    local: F,
+) -> Result<(), CliError>
+where
+    F: FnOnce() -> Result<(), CliError>,
+{
+    let target = resolve_dir(args.dir.as_deref())?;
+    let repo = RepoRoot::discover(&target)?;
+    match daemon::try_remote_read(&repo, tool, arguments) {
+        daemon::RemoteRead::Answered(value) => render::emit_remote(&value, args.json),
+        daemon::RemoteRead::ToolError(message) => Err(CliError::DaemonTool { message }),
+        daemon::RemoteRead::Unavailable => local(),
+    }
+}
+
+/// Inserts `key: value` into `map` only when `value` is `Some` -- an
+/// absent key deserializes back to `None` for every `Option<T>` params
+/// field in [`codekb_mcp::params`] (serde's derive treats a missing key on
+/// an `Option<T>` field as `None` even without `#[serde(default)]`), so
+/// there is no need to emit an explicit `null`.
+fn insert_opt(map: &mut Map<String, Value>, key: &str, value: Option<impl Into<Value>>) {
+    if let Some(value) = value {
+        map.insert(key.to_owned(), value.into());
+    }
+}
+
 fn run_search_symbols(pattern: &str, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let response = service.search_symbols(pattern, &limits)?;
-        render::emit(&response, args.json, |results: &Vec<_>| {
-            render::print_symbol_table(results);
+    let mut params = Map::new();
+    params.insert("pattern".to_owned(), Value::String(pattern.to_owned()));
+    insert_opt(&mut params, "limit", args.limit);
+    dispatch(args, "search_symbols", Some(params), || {
+        with_service(args, |service, limits| {
+            let response = service.search_symbols(pattern, &limits)?;
+            render::emit(&response, args.json, |results: &Vec<_>| {
+                render::print_symbol_table(results);
+            })
         })
     })
 }
 
 fn run_symbol(symbol: &str, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let norm_id = resolve_arg(service, &limits, symbol)?;
-        let response = service.get_symbol(norm_id)?;
-        render::emit(&response, args.json, render::print_symbol_details)
+    let mut params = Map::new();
+    params.insert("symbol".to_owned(), Value::String(symbol.to_owned()));
+    dispatch(args, "get_symbol", Some(params), || {
+        with_service(args, |service, limits| {
+            let norm_id = resolve_arg(service, &limits, symbol)?;
+            let response = service.get_symbol(norm_id)?;
+            render::emit(&response, args.json, render::print_symbol_details)
+        })
     })
 }
 
 fn run_references(symbol: &str, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let norm_id = resolve_arg(service, &limits, symbol)?;
-        let response = service.find_references(norm_id, &limits)?;
-        render::emit(&response, args.json, |results: &Vec<_>| {
-            render::print_symbol_table(results);
+    let mut params = Map::new();
+    params.insert("symbol".to_owned(), Value::String(symbol.to_owned()));
+    insert_opt(&mut params, "limit", args.limit);
+    dispatch(args, "find_references", Some(params), || {
+        with_service(args, |service, limits| {
+            let norm_id = resolve_arg(service, &limits, symbol)?;
+            let response = service.find_references(norm_id, &limits)?;
+            render::emit(&response, args.json, |results: &Vec<_>| {
+                render::print_symbol_table(results);
+            })
         })
     })
 }
 
 fn run_callers(symbol: &str, include_candidates: bool, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let norm_id = resolve_arg(service, &limits, symbol)?;
-        let response = service.find_callers(norm_id, include_candidates, &limits)?;
-        render::emit(&response, args.json, |results: &Vec<_>| {
-            render::print_call_refs(results);
+    let mut params = Map::new();
+    params.insert("symbol".to_owned(), Value::String(symbol.to_owned()));
+    params.insert(
+        "include_candidates".to_owned(),
+        Value::Bool(include_candidates),
+    );
+    insert_opt(&mut params, "limit", args.limit);
+    dispatch(args, "find_callers", Some(params), || {
+        with_service(args, |service, limits| {
+            let norm_id = resolve_arg(service, &limits, symbol)?;
+            let response = service.find_callers(norm_id, include_candidates, &limits)?;
+            render::emit(&response, args.json, |results: &Vec<_>| {
+                render::print_call_refs(results);
+            })
         })
     })
 }
 
 fn run_callees(symbol: &str, include_candidates: bool, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let norm_id = resolve_arg(service, &limits, symbol)?;
-        let response = service.find_callees(norm_id, include_candidates, &limits)?;
-        render::emit(&response, args.json, |results: &Vec<_>| {
-            render::print_call_refs(results);
+    let mut params = Map::new();
+    params.insert("symbol".to_owned(), Value::String(symbol.to_owned()));
+    params.insert(
+        "include_candidates".to_owned(),
+        Value::Bool(include_candidates),
+    );
+    insert_opt(&mut params, "limit", args.limit);
+    dispatch(args, "find_callees", Some(params), || {
+        with_service(args, |service, limits| {
+            let norm_id = resolve_arg(service, &limits, symbol)?;
+            let response = service.find_callees(norm_id, include_candidates, &limits)?;
+            render::emit(&response, args.json, |results: &Vec<_>| {
+                render::print_call_refs(results);
+            })
         })
     })
 }
 
 fn run_implementations(symbol: &str, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let norm_id = resolve_arg(service, &limits, symbol)?;
-        let response = service.find_implementations(norm_id, &limits)?;
-        render::emit(&response, args.json, |results: &Vec<_>| {
-            render::print_symbol_table(results);
+    let mut params = Map::new();
+    params.insert("symbol".to_owned(), Value::String(symbol.to_owned()));
+    dispatch(args, "find_implementations", Some(params), || {
+        with_service(args, |service, limits| {
+            let norm_id = resolve_arg(service, &limits, symbol)?;
+            let response = service.find_implementations(norm_id, &limits)?;
+            render::emit(&response, args.json, |results: &Vec<_>| {
+                render::print_symbol_table(results);
+            })
         })
     })
 }
 
 fn run_overrides(symbol: &str, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let norm_id = resolve_arg(service, &limits, symbol)?;
-        let response = service.find_overrides(norm_id, &limits)?;
-        render::emit(&response, args.json, render::print_overrides)
+    let mut params = Map::new();
+    params.insert("symbol".to_owned(), Value::String(symbol.to_owned()));
+    dispatch(args, "find_overrides", Some(params), || {
+        with_service(args, |service, limits| {
+            let norm_id = resolve_arg(service, &limits, symbol)?;
+            let response = service.find_overrides(norm_id, &limits)?;
+            render::emit(&response, args.json, render::print_overrides)
+        })
     })
 }
 
@@ -420,67 +509,125 @@ fn run_paths(
     max_paths: Option<usize>,
     args: &QueryArgs,
 ) -> Result<(), CliError> {
+    // Built from the raw `--min-completeness` string, not the parsed
+    // `CandidateCompleteness` below: `find_paths`'s tool param is the same
+    // `snake_case` string the CLI flag takes, and the remote tool parses it
+    // itself server-side, so there is no need to parse-then-reformat it.
+    let mut params = Map::new();
+    params.insert("from".to_owned(), Value::String(from.to_owned()));
+    params.insert("to".to_owned(), Value::String(to.to_owned()));
+    params.insert(
+        "include_candidates".to_owned(),
+        Value::Bool(include_candidates),
+    );
+    if let Some(text) = min_completeness {
+        params.insert(
+            "min_completeness".to_owned(),
+            Value::String(text.to_owned()),
+        );
+    }
+    insert_opt(&mut params, "max_depth", max_depth);
+    insert_opt(&mut params, "max_paths", max_paths);
+
     let min_completeness = min_completeness
         .map(resolve::parse_candidate_completeness)
         .transpose()?;
-    with_service(args, |service, mut limits| {
-        if let Some(depth) = max_depth {
-            limits.max_depth = depth;
-        }
-        if let Some(paths) = max_paths {
-            limits.max_paths = paths;
-        }
-        let from_id = resolve_arg(service, &limits, from)?;
-        let to_id = resolve_arg(service, &limits, to)?;
-        let response = service.find_paths(
-            from_id,
-            to_id,
-            include_candidates,
-            min_completeness,
-            &limits,
-        )?;
-        render::emit(&response, args.json, |results: &Vec<_>| {
-            render::print_paths(results);
+
+    dispatch(args, "find_paths", Some(params), || {
+        with_service(args, |service, mut limits| {
+            if let Some(depth) = max_depth {
+                limits.max_depth = depth;
+            }
+            if let Some(paths) = max_paths {
+                limits.max_paths = paths;
+            }
+            let from_id = resolve_arg(service, &limits, from)?;
+            let to_id = resolve_arg(service, &limits, to)?;
+            let response = service.find_paths(
+                from_id,
+                to_id,
+                include_candidates,
+                min_completeness,
+                &limits,
+            )?;
+            render::emit(&response, args.json, |results: &Vec<_>| {
+                render::print_paths(results);
+            })
         })
     })
 }
 
+/// Splits `changed` on `,`, trimming and dropping empty segments -- shared
+/// by [`run_impact`]'s local and remote paths so both see the exact same
+/// list of changed symbols.
+fn split_changed(changed: &str) -> Vec<&str> {
+    changed
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
 fn run_impact(changed: &str, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let mut changed_ids = Vec::new();
-        for part in changed.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
+    let mut params = Map::new();
+    params.insert(
+        "changed".to_owned(),
+        Value::Array(
+            split_changed(changed)
+                .into_iter()
+                .map(|part| Value::String(part.to_owned()))
+                .collect(),
+        ),
+    );
+    insert_opt(&mut params, "limit", args.limit);
+    dispatch(args, "change_impact", Some(params), || {
+        with_service(args, |service, limits| {
+            let mut changed_ids = Vec::new();
+            for trimmed in split_changed(changed) {
+                changed_ids.push(resolve_arg(service, &limits, trimmed)?);
             }
-            changed_ids.push(resolve_arg(service, &limits, trimmed)?);
-        }
-        let response = service.change_impact(&changed_ids, &limits)?;
-        render::emit(&response, args.json, render::print_impact)
+            let response = service.change_impact(&changed_ids, &limits)?;
+            render::emit(&response, args.json, render::print_impact)
+        })
     })
 }
 
 fn run_explain(root: &str, affected: &str, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let root_id = resolve_arg(service, &limits, root)?;
-        let affected_id = resolve_arg(service, &limits, affected)?;
-        let response = service.explain_impact(root_id, affected_id)?;
-        render::emit(&response, args.json, render::print_derivation)
+    let mut params = Map::new();
+    params.insert("root".to_owned(), Value::String(root.to_owned()));
+    params.insert("affected".to_owned(), Value::String(affected.to_owned()));
+    dispatch(args, "explain_relation", Some(params), || {
+        with_service(args, |service, limits| {
+            let root_id = resolve_arg(service, &limits, root)?;
+            let affected_id = resolve_arg(service, &limits, affected)?;
+            let response = service.explain_impact(root_id, affected_id)?;
+            render::emit(&response, args.json, render::print_derivation)
+        })
     })
 }
 
 fn run_effects(effect: &str, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let response = service.effects(effect, &limits)?;
-        render::emit(&response, args.json, render::print_effects)
+    let mut params = Map::new();
+    params.insert("effect".to_owned(), Value::String(effect.to_owned()));
+    insert_opt(&mut params, "limit", args.limit);
+    dispatch(args, "find_effects", Some(params), || {
+        with_service(args, |service, limits| {
+            let response = service.effects(effect, &limits)?;
+            render::emit(&response, args.json, render::print_effects)
+        })
     })
 }
 
 fn run_explain_effect(effect: &str, symbol: &str, args: &QueryArgs) -> Result<(), CliError> {
-    with_service(args, |service, limits| {
-        let symbol_id = resolve_arg(service, &limits, symbol)?;
-        let response = service.explain_effect(effect, symbol_id)?;
-        render::emit(&response, args.json, render::print_derivation)
+    let mut params = Map::new();
+    params.insert("effect".to_owned(), Value::String(effect.to_owned()));
+    params.insert("symbol".to_owned(), Value::String(symbol.to_owned()));
+    dispatch(args, "explain_effect", Some(params), || {
+        with_service(args, |service, limits| {
+            let symbol_id = resolve_arg(service, &limits, symbol)?;
+            let response = service.explain_effect(effect, symbol_id)?;
+            render::emit(&response, args.json, render::print_derivation)
+        })
     })
 }
 
@@ -490,6 +637,27 @@ fn run_context(
     budget: Option<usize>,
     args: &QueryArgs,
 ) -> Result<(), CliError> {
+    let mut params = Map::new();
+    params.insert("symbol".to_owned(), Value::String(symbol.to_owned()));
+    params.insert("purpose".to_owned(), Value::String(purpose.to_string()));
+    insert_opt(&mut params, "budget", budget);
+
+    let target = resolve_dir(args.dir.as_deref())?;
+    let repo = RepoRoot::discover(&target)?;
+    // `get_context_bundle`'s tool answer is a `Response<ContextBundle>`
+    // envelope (`codekb-mcp`'s `tools::context` module docs); direct mode's
+    // `--json` prints the unwrapped `ContextBundle` instead
+    // (`render::emit_context_bundle`), so `results` is pulled back out here
+    // to keep the two paths' `--json` output shapes equal.
+    match daemon::try_remote_read(&repo, "get_context_bundle", Some(params)) {
+        daemon::RemoteRead::Answered(envelope) => {
+            let bundle = envelope.get("results").cloned().unwrap_or(Value::Null);
+            return render::emit_remote(&bundle, args.json);
+        }
+        daemon::RemoteRead::ToolError(message) => return Err(CliError::DaemonTool { message }),
+        daemon::RemoteRead::Unavailable => {}
+    }
+
     with_service_and_repo(args, |service, repo, limits| {
         let norm_id = resolve_arg(service, &limits, symbol)?;
         let mut request = BundleRequest::new(norm_id, purpose);

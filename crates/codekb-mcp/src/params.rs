@@ -151,6 +151,30 @@ pub struct GetContextBundleParams {
     pub budget: Option<usize>,
 }
 
+/// Parameters for `run_update` (Phase B'-2, daemon mode only).
+///
+/// Deliberately not `Copy` (unlike its two `bool`/`u64` fields might
+/// suggest): every other tool's params struct in this module is taken by
+/// reference in `crate::tools`, and a `Copy` params type on one tool alone
+/// would make `clippy::trivially_copy_pass_by_ref` flag that one function
+/// for taking `&RunUpdateParams` instead of `RunUpdateParams` -- keeping it
+/// `Clone`-only keeps every `tool_*` function's signature uniform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunUpdateParams {
+    /// Force re-extraction of every discovered build context, mirroring
+    /// `codekb update --full`. Defaults to `false` (incremental).
+    #[serde(default)]
+    pub full: bool,
+}
+
+/// Parameters for `update_job_status` (Phase B'-2, daemon mode only). See
+/// [`RunUpdateParams`]'s doc comment for why this is not `Copy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UpdateJobStatusParams {
+    /// The job id `run_update` returned.
+    pub job_id: u64,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 mod tests {
@@ -160,7 +184,8 @@ mod tests {
     use super::{
         ChangeImpactParams, ExplainEffectParams, ExplainRelationParams, FindCallsParams,
         FindEffectsParams, FindPathsParams, FindReferencesParams, FindRelationParams,
-        GetContextBundleParams, GetSymbolParams, SearchSymbolsParams,
+        GetContextBundleParams, GetSymbolParams, RunUpdateParams, SearchSymbolsParams,
+        UpdateJobStatusParams,
     };
 
     fn round_trip<T>(value: &T)
@@ -301,5 +326,22 @@ mod tests {
         let params: GetContextBundleParams =
             serde_json::from_str(r#"{"symbol":"1","purpose":"understand"}"#).unwrap();
         assert_eq!(params.budget, None);
+    }
+
+    #[test]
+    fn run_update_params_round_trips() {
+        round_trip(&RunUpdateParams { full: true });
+        round_trip(&RunUpdateParams { full: false });
+    }
+
+    #[test]
+    fn run_update_params_defaults_full_to_false_when_omitted() {
+        let params: RunUpdateParams = serde_json::from_str("{}").unwrap();
+        assert!(!params.full);
+    }
+
+    #[test]
+    fn update_job_status_params_round_trips() {
+        round_trip(&UpdateJobStatusParams { job_id: 7 });
     }
 }

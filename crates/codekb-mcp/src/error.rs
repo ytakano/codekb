@@ -89,4 +89,75 @@ pub enum McpError {
     /// The background task driving the MCP server panicked.
     #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
+
+    /// [`crate::state::DaemonState`]'s cached-`QueryService` lock was
+    /// poisoned by a previous panic while held.
+    #[error("internal query-service cache lock was poisoned by a previous panic")]
+    CachePoisoned,
+
+    /// `run_update`/`update_job_status` was called against a
+    /// [`crate::state::DaemonState`] opened without an
+    /// [`crate::state::UpdateRunner`] (`crate::serve_stdio`'s stdio mode,
+    /// which has no daemon process to run an update-job worker thread on).
+    #[error(
+        "update jobs are only available through the resident daemon; run `codekb daemon start`"
+    )]
+    JobsUnavailable,
+
+    /// `update_job_status` was given a job id this process never submitted
+    /// (or does not remember, e.g. after a daemon restart).
+    #[error("unknown update job id {0}")]
+    UnknownJob(u64),
+
+    /// The update-job queue's internal lock was poisoned by a previous
+    /// panic while held.
+    #[error("internal update-job queue lock was poisoned by a previous panic")]
+    JobLockPoisoned,
+
+    /// `run_update` could not enqueue a job because the daemon's update-job
+    /// worker thread has already exited (a bug, not a normal condition:
+    /// that thread's loop only ends if its channel disconnects, which only
+    /// happens if every [`crate::state::DaemonState`] handle -- including
+    /// the one the accept loop itself holds -- was already dropped).
+    #[error("the update-job worker thread is no longer running")]
+    JobWorkerGone,
+
+    /// Binding, unlinking, or setting permissions on the daemon's Unix
+    /// domain socket failed (`crate::daemon::serve_uds`).
+    #[error("daemon socket I/O failed at {path}: {source}")]
+    DaemonSocketIo {
+        /// The socket path the failing operation targeted.
+        path: std::path::PathBuf,
+        /// Underlying I/O failure.
+        source: std::io::Error,
+    },
+
+    /// Writing or removing the daemon's `.codekb/daemon.pid` file failed.
+    #[error("daemon pid file I/O failed at {path}: {source}")]
+    DaemonPidIo {
+        /// The pid file path the failing operation targeted.
+        path: std::path::PathBuf,
+        /// Underlying I/O failure.
+        source: std::io::Error,
+    },
+
+    /// `crate::daemon::serve_uds` found a socket at its target path that a
+    /// live daemon (something accepted the connect attempt) is already
+    /// listening on.
+    #[error("a daemon is already listening on {path}")]
+    DaemonAlreadyRunning {
+        /// The socket path a live daemon answered on.
+        path: std::path::PathBuf,
+    },
+
+    /// The daemon accept loop's listener itself failed (not a single
+    /// connection -- see [`crate::daemon`]'s per-connection handling, which
+    /// never propagates a single client's error here).
+    #[error("daemon socket accept loop failed: {0}")]
+    DaemonAcceptLoop(std::io::Error),
+
+    /// Installing the daemon's `SIGTERM`/`SIGINT` handlers failed at
+    /// startup (see [`crate::daemon`]'s graceful-shutdown doc section).
+    #[error("daemon could not install its signal handlers: {0}")]
+    DaemonSignalHandler(std::io::Error),
 }

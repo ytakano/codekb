@@ -22,13 +22,13 @@
 //!   short.
 
 use codekb_context::{BundleRequest, plan_bundle};
-use codekb_core::RepoRoot;
-use codekb_query::{QueryService, Response};
+use codekb_query::Response;
 use serde_json::Value;
 
-use super::{default_limits, open_active_store};
+use super::default_limits;
 use crate::error::McpError;
 use crate::params::GetContextBundleParams;
+use crate::state::DaemonState;
 
 /// Maximum `budget` an MCP caller may request. Deliberately not the same
 /// ceiling [`crate::limits::clamp`] uses for result-count limits: those cap
@@ -40,12 +40,12 @@ use crate::params::GetContextBundleParams;
 const MAX_CONTEXT_BUDGET_TOKENS: usize = 50_000;
 
 pub(crate) fn tool_get_context_bundle(
-    repo: &RepoRoot,
+    state: &DaemonState,
     params: &GetContextBundleParams,
 ) -> Result<Value, McpError> {
     let purpose = params.purpose.parse()?;
-    let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(store, snapshot)?;
+    let repo = state.repo();
+    let service = state.query_service()?;
     let limits = default_limits();
     let norm_id = service.resolve_symbol(&params.symbol, &limits)?;
     let budget_tokens = params

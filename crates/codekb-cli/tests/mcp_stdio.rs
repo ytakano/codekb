@@ -44,6 +44,7 @@ fn codekb(args: &[&str], dir: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_codekb"))
         .args(args)
         .current_dir(dir)
+        .env("CODEKB_NO_DAEMON", "1")
         .output()
         .expect("spawn codekb")
 }
@@ -79,6 +80,7 @@ impl McpChild {
         let mut child = Command::new(env!("CARGO_BIN_EXE_codekb"))
             .args(["serve", "--mcp"])
             .current_dir(dir)
+            .env("CODEKB_NO_DAEMON", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -160,6 +162,12 @@ const EXPECTED_TOOL_NAMES: &[&str] = &[
     "find_effects",
     "explain_effect",
     "get_context_bundle",
+    // Phase B'-2 daemon-lifecycle tools: listed in stdio mode too (one
+    // shared tool router), but `run_update`/`update_job_status` answer
+    // `jobs_unavailable` there -- pinned below.
+    "run_update",
+    "update_job_status",
+    "shutdown",
 ];
 
 #[test]
@@ -227,6 +235,23 @@ fn initialize_list_tools_and_call_knowledge_base_status() {
     assert!(structured.get("active_snapshot").is_some());
     assert!(structured.get("fact_counts").is_some());
     assert!(structured.get("snapshots").is_some());
+
+    // stdio mode has no update-job worker thread: `run_update` must fail
+    // with the documented `jobs_unavailable` tool-level error rather than
+    // silently running an update inline (codekb-mcp/src/tools/daemon.rs).
+    mcp.send(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": { "name": "run_update", "arguments": { "full": false } }
+    }));
+    let run_update_response = mcp.recv();
+    assert_eq!(run_update_response["jsonrpc"], "2.0");
+    assert_eq!(
+        run_update_response["result"]["isError"],
+        serde_json::Value::Bool(true),
+        "run_update in stdio mode must be a tool-level error: {run_update_response:?}"
+    );
 
     mcp.shutdown(Duration::from_secs(10));
 }

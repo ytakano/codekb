@@ -27,6 +27,7 @@ use codekb_store::Store;
 
 use crate::McpError;
 use crate::params::{GetContextBundleParams, SearchSymbolsParams};
+use crate::state::DaemonState;
 
 fn temp_repo(tag: &str) -> RepoRoot {
     let root = std::env::temp_dir().join(format!("codekb-mcp-test-{tag}-{}", std::process::id()));
@@ -123,8 +124,9 @@ fn build_active_snapshot_with_one_symbol(store: &Store) {
 #[test]
 fn no_active_snapshot_is_a_clear_tool_error() {
     let repo = temp_repo("no-snapshot");
+    let state = DaemonState::open(repo).expect("open daemon state");
 
-    let err = crate::tools::tool_knowledge_base_status(&repo).unwrap_err();
+    let err = crate::tools::tool_knowledge_base_status(&state).unwrap_err();
     assert!(matches!(err, McpError::NoActiveSnapshot));
     assert!(err.to_string().contains("codekb update"));
 
@@ -133,7 +135,7 @@ fn no_active_snapshot_is_a_clear_tool_error() {
         pattern: "Foo".to_owned(),
         limit: None,
     };
-    let err = crate::tools::tool_search_symbols(&repo, &params).unwrap_err();
+    let err = crate::tools::tool_search_symbols(&state, &params).unwrap_err();
     assert!(matches!(err, McpError::NoActiveSnapshot));
 }
 
@@ -142,15 +144,16 @@ fn search_symbols_smoke_test_returns_the_full_response_envelope() {
     let repo = temp_repo("search-smoke");
     let store = Store::open(&repo.db_path()).expect("open store");
     build_active_snapshot_with_one_symbol(&store);
-    // `tool_search_symbols` opens its own `Store` handle from `repo`, not
-    // this one, deliberately -- see `crate::tools`'s module docs.
+    // `DaemonState::open` opens its own `Store` handle from `repo`, not
+    // this one, deliberately -- see `crate::state`'s module docs.
     drop(store);
+    let state = DaemonState::open(repo).expect("open daemon state");
 
     let params = SearchSymbolsParams {
         pattern: "Foo".to_owned(),
         limit: None,
     };
-    let value = crate::tools::tool_search_symbols(&repo, &params).expect("tool call");
+    let value = crate::tools::tool_search_symbols(&state, &params).expect("tool call");
 
     let object = value.as_object().expect("response is a JSON object");
     for key in [
@@ -190,13 +193,14 @@ fn get_context_bundle_smoke_test_returns_the_wrapped_envelope() {
         "int Foo() { return 0; }\n",
     )
     .unwrap();
+    let state = DaemonState::open(repo).expect("open daemon state");
 
     let params = GetContextBundleParams {
         symbol: "Foo".to_owned(),
         purpose: "understand".to_owned(),
         budget: None,
     };
-    let value = crate::tools::tool_get_context_bundle(&repo, &params).expect("tool call");
+    let value = crate::tools::tool_get_context_bundle(&state, &params).expect("tool call");
 
     let object = value.as_object().expect("response is a JSON object");
     for key in [
@@ -240,12 +244,59 @@ fn get_context_bundle_rejects_an_unknown_purpose() {
     let store = Store::open(&repo.db_path()).expect("open store");
     build_active_snapshot_with_one_symbol(&store);
     drop(store);
+    let state = DaemonState::open(repo).expect("open daemon state");
 
     let params = GetContextBundleParams {
         symbol: "Foo".to_owned(),
         purpose: "bogus".to_owned(),
         budget: None,
     };
-    let err = crate::tools::tool_get_context_bundle(&repo, &params).unwrap_err();
+    let err = crate::tools::tool_get_context_bundle(&state, &params).unwrap_err();
     assert!(matches!(err, McpError::InvalidContextPurpose(_)));
+}
+
+/// Phase B'-2 (plan/codekb.md item 17): [`DaemonState::query_service`]
+/// returns the cached service while the active snapshot is unchanged, and
+/// rebuilds it after a new snapshot is activated -- the core cache-
+/// invalidation contract every daemon/stdio tool call relies on.
+#[test]
+fn query_service_cache_is_invalidated_by_a_new_active_snapshot() {
+    let repo = temp_repo("cache-invalidation");
+    let store = Store::open(&repo.db_path()).expect("open store");
+    build_active_snapshot_with_one_symbol(&store);
+    drop(store);
+    let state = DaemonState::open(repo).expect("open daemon state");
+
+    let first = state.query_service().expect("first query_service call");
+    let second = state.query_service().expect("second query_service call");
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &second),
+        "an unchanged active snapshot must reuse the cached QueryService"
+    );
+
+    // Activate a second snapshot the same way `codekb update` would.
+    let store = Store::open(&state.repo().db_path()).expect("reopen store");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Validating)
+        .expect("normalizing -> validating");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Ready)
+        .expect("validating -> ready");
+    store.activate_snapshot(snapshot).expect("activate");
+    drop(store);
+
+    let third = state.query_service().expect("third query_service call");
+    assert!(
+        !std::sync::Arc::ptr_eq(&first, &third),
+        "a newly activated snapshot must invalidate the cached QueryService"
+    );
+    let (_, active) = state.store_and_snapshot().expect("active snapshot");
+    assert_eq!(active.0, snapshot.0);
 }

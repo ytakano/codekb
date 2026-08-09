@@ -151,6 +151,7 @@ pub fn run_doctor(
 
     if let Some(repo) = repo {
         checks.push(check_snapshot_database(repo));
+        checks.push(check_daemon(repo));
     }
 
     checks
@@ -368,6 +369,43 @@ fn check_snapshot_database(repo: &RepoRoot) -> CheckResult {
             }
         },
         Err(source) => CheckResult::new("snapshot database", CheckStatus::Fail, source.to_string()),
+    }
+}
+
+/// Check 10 (only when a repository is present): is a resident daemon
+/// (`plan/codekb.md` item 17, Phase B'-2) running for this repository, and
+/// does it answer its MCP handshake? No socket present is `Ok` ("not
+/// running" is a normal, healthy state -- the thin client auto-spawns one
+/// on demand); a socket present but unreachable is `Warn` (the thin client
+/// falls back to the direct path either way, so this is not fatal to
+/// `codekb`'s own operation, but is worth a human's attention).
+fn check_daemon(repo: &RepoRoot) -> CheckResult {
+    match super::daemon::doctor_probe(repo) {
+        Ok(None) => CheckResult::new("daemon", CheckStatus::Ok, "not running"),
+        Ok(Some(version)) => {
+            let expected = codekb_mcp::version::expected_server_version();
+            if version == expected {
+                CheckResult::new(
+                    "daemon",
+                    CheckStatus::Ok,
+                    format!("running, version {version}"),
+                )
+            } else {
+                CheckResult::new(
+                    "daemon",
+                    CheckStatus::Warn,
+                    format!(
+                        "running with stale version {version} (this binary expects {expected}); \
+                         `codekb daemon stop` to clear it"
+                    ),
+                )
+            }
+        }
+        Err(detail) => CheckResult::new(
+            "daemon",
+            CheckStatus::Warn,
+            format!("socket present but unreachable: {detail}"),
+        ),
     }
 }
 
