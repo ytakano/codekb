@@ -124,6 +124,11 @@ pub(crate) fn walk_crate_bodies(emitter: &mut Emitter<'_>) -> Result<()> {
             continue;
         };
         let caller_path = path.clone();
+
+        if has_test_attribute(fn_node) {
+            emit_declares_test(&mut walker, *function, caller_symbol, *vfs_file_id, fn_node)?;
+        }
+
         let Some(body) = fn_node.body() else {
             continue;
         };
@@ -156,6 +161,72 @@ pub(crate) fn walk_crate_bodies(emitter: &mut Emitter<'_>) -> Result<()> {
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Test declarations
+// ---------------------------------------------------------------------
+
+/// Whether `fn_node` carries an attribute whose path's *final* segment is
+/// literally `test` -- covers `#[test]`, `#[tokio::test]`,
+/// `#[actix_rt::test]`, and any other `#[<path>::test]`-shaped test-harness
+/// attribute (plan/codekb.md dogfooding item 14's documented suffix
+/// heuristic).
+///
+/// This is a syntactic check of the attribute's own path, not a resolved-
+/// macro-identity check: a hypothetical `#[some_crate::test]` attribute that
+/// is not actually a test-harness entry point would be a false positive.
+/// The alternative -- resolving each attribute macro and checking it
+/// against a maintained allowlist of known test-harness crates -- would be
+/// strictly narrower (it can only ever recognize harnesses this worker has
+/// been told about in advance) without being any more correct in practice:
+/// every real-world test-harness attribute this worker is aware of
+/// (`#[test]`, `#[tokio::test]`, `#[actix_rt::test]`, ...) follows the
+/// `#[<path>::test]` convention, and nothing else in the ecosystem is known
+/// to reuse a bare `test` final segment for a non-test purpose.
+fn has_test_attribute(fn_node: &ast::Fn) -> bool {
+    fn_node.attrs().any(|attr| {
+        attr.path()
+            .and_then(|path| path.segment())
+            .and_then(|segment| segment.name_ref())
+            .is_some_and(|name_ref| name_ref.text() == "test")
+    })
+}
+
+/// Emits the `declares_test` relation for `function` (already established by
+/// [`has_test_attribute`] to carry a `#[test]`/`#[tokio::test]`-style
+/// attribute): subject = `function`'s containing module symbol, object =
+/// `function`'s own symbol (docs/semantic-model.md section 5.5's
+/// `declares_test` contract).
+///
+/// Does nothing (rather than failing the whole extraction) when
+/// `function`'s module has no symbol recorded yet -- not expected for any
+/// function this pass already has a `functions_by_def` entry for, since
+/// `emit.rs`'s definitional pass always records a module's own symbol
+/// before walking any of that module's declarations, but this resolution
+/// pass makes no assumption about ordering beyond what `functions_by_def`
+/// itself already guarantees.
+fn emit_declares_test(
+    walker: &mut Walker<'_, '_>,
+    function: hir::Function,
+    function_symbol: SymbolId,
+    vfs_file_id: VfsFileId,
+    fn_node: &ast::Fn,
+) -> Result<()> {
+    let module_symbol = walker
+        .emitter
+        .module_symbol(function.module(walker.emitter.db))
+        .map(|(id, _)| id);
+    let Some(module_symbol) = module_symbol else {
+        return Ok(());
+    };
+    let span = span_for_file_range(walker.emitter, vfs_file_id, fn_node.syntax().text_range())?;
+    walker.emitter.push_relation(
+        module_symbol,
+        RelationKind::DeclaresTest,
+        function_symbol,
+        span,
+    )
 }
 
 // ---------------------------------------------------------------------

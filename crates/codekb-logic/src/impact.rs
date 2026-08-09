@@ -115,8 +115,9 @@ pub struct ImpactResult {
     /// pair and `May` for a `possibly` pair.
     pub affected_public_api: Vec<(u32, u32, EdgeModality)>,
     /// `(root, affected, modality)` triples where `affected` is also in
-    /// [`LogicInputs::tests`]; empty today since no extractor populates
-    /// `tests` yet (see [`LogicInputs::tests`]).
+    /// [`LogicInputs::tests`] -- the changed symbol's blast radius
+    /// restricted to test functions, non-empty whenever a `declares_test`
+    /// target transitively depends on `root` (see [`LogicInputs::tests`]).
     pub affected_test: Vec<(u32, u32, EdgeModality)>,
 }
 

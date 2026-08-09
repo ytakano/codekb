@@ -22,18 +22,19 @@
 //! respectively. [`unsafe_reachable`] is the same call fixed to
 //! [`EffectKind::ContainsUnsafeOperation`].
 //!
-//! Two of plan Phase 13's other named derived relations are out of scope
+//! One of plan Phase 13's other named derived relations is out of scope
 //! here: `cross_language_dependency` needs FFI-boundary linkage the current
 //! fact set does not resolve to a concrete callee (`crosses_ffi_boundary`
 //! is a self-edge per docs/semantic-model.md section 5.7's pre-Phase-13a
 //! contract, not a link to a foreign-side symbol), so it is deferred rather
-//! than approximated. `test_reaches_symbol` needs `declares_test` facts to
-//! seed from, and -- per [`LogicInputs::tests`]'s own doc comment -- no
-//! extractor emits `RelationKind::DeclaresTest` yet, so
-//! [`LogicInputs::tests`] is always empty and there is nothing for this
-//! relation to compute over today; it is intentionally not implemented
-//! rather than given a function that could only ever return an empty
-//! result.
+//! than approximated.
+//!
+//! `test_reaches_symbol` (seeded forward reachability from
+//! [`LogicInputs::tests`], "what does the test suite exercise") lives in
+//! [`crate::dependency`] next to [`crate::dependency::reaches_from`] instead
+//! of here: it is a single always-forward walk with no per-`EffectKind`
+//! variation, so this module's `EffectKind`-indexed machinery does not fit
+//! it any better than calling `reaches_from` directly would.
 
 use std::collections::{BTreeSet, HashMap};
 

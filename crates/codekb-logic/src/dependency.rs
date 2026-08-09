@@ -136,6 +136,29 @@ pub fn reaches_from(
     }
 }
 
+/// Seeded forward reachability from every symbol [`LogicInputs::tests`]
+/// names (a `declares_test` object -- codekb-ra-worker emits these for
+/// `#[test]`/`#[tokio::test]`-style attributed functions, plan/codekb.md
+/// dogfooding item 14), over the same exact/possible call edges
+/// [`reaches_from`] walks: "what does the test suite exercise, transitively".
+/// A thin instance of the same seeded-reachability primitive
+/// [`crate::change_impact`]'s reverse walk and [`crate::effect_reachability`]'s
+/// forward-from-effect-sources walk both build on -- there is no separate
+/// Ascent program here, just [`reaches_from`] seeded at a different input.
+///
+/// No CLI/MCP surface consumes this yet (a deliberate Part 2 scope decision,
+/// not an oversight): it exists so [`LogicInputs::tests`] -- populated now
+/// that an extractor emits `declares_test` -- has a logic-layer consumer
+/// proving the data is usable, ahead of a query surface being designed for
+/// it.
+///
+/// Pure and total; both result vectors are sorted and deduplicated (see
+/// [`reaches_from`]).
+#[must_use]
+pub fn test_reaches_symbol(inputs: &LogicInputs) -> ReachResult {
+    reaches_from(&inputs.tests, &inputs.exact_calls, &inputs.possible_calls)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -144,7 +167,7 @@ pub fn reaches_from(
     reason = "test code"
 )]
 mod tests {
-    use super::{LogicInputs, reaches_from, transitive_contains};
+    use super::{LogicInputs, reaches_from, test_reaches_symbol, transitive_contains};
 
     #[test]
     fn contains_closes_transitively_over_a_module_tree() {
@@ -193,6 +216,43 @@ mod tests {
     #[test]
     fn reaches_from_empty_inputs_yields_no_reachability() {
         let result = reaches_from(&[], &[], &[]);
+        assert!(result.definite.is_empty());
+        assert!(result.possible.is_empty());
+    }
+
+    #[test]
+    fn test_reaches_symbol_is_reaches_from_seeded_at_the_tests_input() {
+        // test(0) exactly calls 1, 1 possibly calls 2 -- mirrors
+        // `reaches_from_taints_everything_past_one_possible_edge`'s shape,
+        // seeded from `LogicInputs::tests` instead of a caller-supplied
+        // root list.
+        let inputs = LogicInputs {
+            tests: vec![0],
+            exact_calls: vec![(0, 1)],
+            possible_calls: vec![(1, 2)],
+            ..Default::default()
+        };
+
+        let result = test_reaches_symbol(&inputs);
+
+        // Reference check against calling `reaches_from` directly with the
+        // same seed/edges: `test_reaches_symbol` must be exactly that call,
+        // not an independent reimplementation.
+        assert_eq!(
+            result,
+            reaches_from(&inputs.tests, &inputs.exact_calls, &inputs.possible_calls)
+        );
+        assert_eq!(result.definite, vec![(0, 0), (0, 1)]);
+        assert_eq!(result.possible, vec![(0, 2)]);
+    }
+
+    #[test]
+    fn test_reaches_symbol_is_empty_when_no_test_declares_a_seed() {
+        let inputs = LogicInputs {
+            exact_calls: vec![(0, 1)],
+            ..Default::default()
+        };
+        let result = test_reaches_symbol(&inputs);
         assert!(result.definite.is_empty());
         assert!(result.possible.is_empty());
     }

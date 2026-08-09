@@ -235,6 +235,12 @@ fn without_the_feature_only_alt_is_absent_and_uncfgd() {
         "active_cfgs must not report feature=\"alt\" without --features alt: {:?}",
         extraction.header.active_cfgs
     );
+    assert!(
+        extraction.header.active_cfgs.contains(&"test".to_owned()),
+        "active_cfgs must report the `test` flag atom for every local crate \
+         (rust-analyzer IDE parity, docs/semantic-model.md 2.3): {:?}",
+        extraction.header.active_cfgs
+    );
 }
 
 #[test]

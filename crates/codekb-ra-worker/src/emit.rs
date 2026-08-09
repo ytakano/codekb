@@ -53,7 +53,10 @@ pub const EXTRACTOR_VERSION: &str = "0.0.345";
 ///
 /// Resolution pass (delegated to [`crate::body`]): calls (inherent/static-
 /// trait/trait-object/closure/foreign-function/macro-generated dispatch),
-/// `awaits`, `satisfies_bound`, `reexports`, and unresolved records for
+/// `awaits`, `satisfies_bound`, `reexports`, `declares_test` (for every
+/// `#[test]`/`#[tokio::test]`-style attributed function -- every Rust
+/// context indexed by this worker evaluates `cfg(test)` as enabled, see
+/// [`crate::workspace::load_workspace`]), and unresolved records for
 /// proc-macro expansion and type-inference failures.
 ///
 /// Every symbol and relation carries its own [`codekb_schema::Evidence`]

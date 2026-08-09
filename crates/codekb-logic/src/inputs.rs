@@ -54,11 +54,15 @@ pub struct LogicInputs {
     pub overrides: Vec<(u32, u32)>,
     /// Norm ids of symbols declared as tests (`declares_test` objects).
     ///
-    /// No extractor emits `declares_test` yet (plan section 7.7 lists it as
-    /// a base relation, but Phase 3/4 extraction does not produce it), so
-    /// this is empty today. The field stays so `affected_test` (in
-    /// [`crate::change_impact`]) has somewhere to read from once a producer
-    /// lands.
+    /// Populated from `RelationKind::DeclaresTest`'s object endpoint;
+    /// `codekb-ra-worker` emits these for every `#[test]`/`#[tokio::test]`-
+    /// style attributed function (plan/codekb.md dogfooding item 14; every
+    /// Rust context evaluates `cfg(test)` as enabled, so a test function's
+    /// containing `#[cfg(test)] mod` is indexed like any other module).
+    /// Consumed by `affected_test` (in [`crate::change_impact`]) and by
+    /// [`crate::test_reaches_symbol`]. C++ extraction does not populate this
+    /// yet (docs/semantic-model.md section 5.5: gtest recognition remains
+    /// future work), so this is empty for a C++-only snapshot.
     pub tests: Vec<u32>,
     /// Norm ids whose canonical symbol has [`Visibility::Public`].
     pub public_api: Vec<u32>,

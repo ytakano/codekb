@@ -162,6 +162,13 @@ impl LoadedWorkspace {
 /// ordinary whole-workspace unification in effect, unchanged from a caller
 /// that never uses this mechanism.
 ///
+/// Every crate instance loaded through this function evaluates `cfg(test)`
+/// as enabled (`CargoConfig::set_test`, unconditional -- see the inline
+/// comment on this function's `set_test: true` for why this is not gated by
+/// any parameter): `#[cfg(test)] mod tests { ... }` and its `#[test]`-
+/// attributed functions are indexed like any other code, matching
+/// rust-analyzer's own IDE view of a crate (docs/semantic-model.md 2.3).
+///
 /// # Errors
 ///
 /// Returns an error if `workspace_root` is not a valid absolute UTF-8
@@ -193,6 +200,21 @@ pub fn load_workspace(
         },
         target: target_triple.map(|triple| resolve_target_triple(&workspace_root, triple)),
         cfg_overrides: overrides.cfg_overrides,
+        // rust-analyzer IDE parity (dogfooding item 14, docs/semantic-model.md
+        // 2.3): every local crate this worker ever loads evaluates
+        // `cfg(test)` as enabled, the same as rust-analyzer's own IDE view of
+        // a crate, so `#[cfg(test)] mod tests { ... }` and its `#[test]`-
+        // attributed functions are indexed instead of being invisible to
+        // `query callers`/`query impact`. `set_test` is `ra_ap_project_model`'s
+        // own sanctioned mechanism for this (`cargo_to_crate_graph` inserts
+        // the `test` cfg atom for every `is_local` package -- workspace
+        // members and path dependencies, never a sysroot or crates.io
+        // dependency -- before `cfg_overrides` is applied to that same
+        // package), so it composes with `overrides.cfg_overrides.selective`
+        // (the `--select` per-package feature disables above) without
+        // needing to merge cfg diffs by hand: the two fields are independent
+        // inputs to the same per-package `CfgOptions` construction.
+        set_test: true,
         ..CargoConfig::default()
     };
     if target_triple.is_some_and(is_custom_target_spec) {

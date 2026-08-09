@@ -119,6 +119,23 @@ safely rather than silently: a survived atom surfaces as a `Warning`
 diagnostic on the affected extractor run rather than a silently wrong fact
 set.
 
+Every default Rust context additionally evaluates `cfg(test)` as enabled
+(`codekb-ra-worker::workspace::load_workspace`'s `CargoConfig::set_test`,
+applied unconditionally to every locally-owned crate instance it loads —
+workspace members and path dependencies, never a sysroot or crates.io
+dependency). This is a deliberate parity choice with rust-analyzer's own IDE
+view of a crate, not a separate "test context": `#[cfg(test)] mod tests {
+... }` and its `#[test]`/`#[tokio::test]`-style attributed functions are
+indexed like any other code in the same context, rather than requiring a
+second, doubled-cost extraction pass. `declares_test` relations (module →
+test symbol, section 5.5) are emitted for every such attributed function.
+This has an inverse blind spot, symmetric with the one it fixes: code gated
+on `#[cfg(not(test))]` is invisible to the indexed context, exactly as
+`#[cfg(test)]` code used to be before this policy. C++ test detection
+(recognizing gtest's `TEST*` macro family, per section 5.5's documented but
+not yet implemented `declares_test` contract for C++) remains extraction-side
+future work — no C++ extractor emits `declares_test` today.
+
 ## 3. Resolution, completeness, and modality
 
 ### 3.1 Resolution

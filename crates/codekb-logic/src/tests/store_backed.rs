@@ -25,7 +25,7 @@ use codekb_schema::{
 };
 use codekb_store::Store;
 
-use crate::{EffectKind, change_impact, effect_reachability, load_inputs};
+use crate::{EffectKind, change_impact, effect_reachability, load_inputs, test_reaches_symbol};
 
 fn temp_store(tag: &str) -> (Store, PathBuf) {
     let path = std::env::temp_dir().join(format!(
@@ -444,5 +444,120 @@ fn end_to_end_snapshot_to_effect_reachability() {
         result.possibly.is_empty(),
         "the May edge to another_panicker adds nothing once main is already definite: {:?}",
         result.possibly
+    );
+}
+
+/// End-to-end test for `declares_test`/`affected_test` (plan Part 2 /
+/// dogfooding item 14): a `declares_test` relation from a module to a test
+/// function makes [`load_inputs`] populate [`crate::LogicInputs::tests`],
+/// which makes [`change_impact`]'s `affected_test` non-empty whenever the
+/// changed symbol is (transitively) called from that test function, and
+/// makes [`test_reaches_symbol`] report the test function reaching it
+/// forward.
+///
+/// Scenario: module `Tests` declares test function `ItCallsHelper`
+/// (`declares_test`); `ItCallsHelper` exactly calls `Helper`. Changing
+/// `Helper` must definitely affect `ItCallsHelper`, and `ItCallsHelper`
+/// being a `declares_test` object must surface it in `affected_test`.
+#[test]
+fn end_to_end_snapshot_to_affected_test() {
+    let (store, _path) = temp_store("affected-test");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc0 = store
+        .intern_build_context(snapshot, Language::Rust, "hash-a", "{}")
+        .expect("intern build context");
+    let file0 = FileId(0);
+
+    const MODULE: u32 = 0;
+    const HELPER: u32 = 1;
+    const TEST_FN: u32 = 2;
+
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/lib.rs".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            symbol(MODULE, "app::tests", Visibility::Private, bc0, 0),
+            symbol(HELPER, "app::helper", Visibility::Public, bc0, 1),
+            symbol(
+                TEST_FN,
+                "app::tests::it_calls_helper",
+                Visibility::Private,
+                bc0,
+                2,
+            ),
+        ],
+        relations: vec![
+            relation(MODULE, RelationKind::Contains, TEST_FN, bc0, 3),
+            relation(MODULE, RelationKind::DeclaresTest, TEST_FN, bc0, 4),
+        ],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(TEST_FN),
+            span: span(file0, 10),
+            dispatch: DispatchKind::Direct,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::Exact,
+            build_context: bc0,
+            evidence: EvidenceId(5),
+        }],
+        call_targets: vec![
+            // ItCallsHelper -> Helper (exact).
+            CallTargetFact {
+                call_site: CallSiteId(0),
+                target: SymbolId(HELPER),
+                modality: EdgeModality::Must,
+                evidence: EvidenceId(6),
+            },
+        ],
+        evidence: (0..=6).map(|id| evidence(id, bc0, file0)).collect(),
+    };
+    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    normalize_snapshot(&store, snapshot).expect("normalize snapshot");
+
+    let norm_of = |id: u32| {
+        store
+            .norm_id_of(snapshot, SymbolId(id))
+            .expect("norm_id_of")
+            .unwrap_or_else(|| panic!("symbol {id} must be mapped"))
+    };
+    let norm_helper = norm_of(HELPER);
+    let norm_test_fn = norm_of(TEST_FN);
+
+    let inputs = load_inputs(&store, snapshot).expect("load logic inputs");
+    assert!(
+        inputs.tests.contains(&norm_test_fn),
+        "declares_test's object must appear in LogicInputs::tests: {:?}",
+        inputs.tests
+    );
+
+    let result = change_impact(&inputs, &[norm_helper]);
+    assert!(
+        result.definitely.contains(&(norm_helper, norm_test_fn)),
+        "the test fn exactly calls the changed symbol, so it must be definitely affected: {:?}",
+        result.definitely
+    );
+    assert_eq!(
+        result.affected_test,
+        vec![(norm_helper, norm_test_fn, EdgeModality::Must)],
+        "affected_test must be non-empty once a declares_test target is \
+         (transitively) affected by the changed symbol"
+    );
+
+    let reach = test_reaches_symbol(&inputs);
+    assert!(
+        reach.definite.contains(&(norm_test_fn, norm_helper)),
+        "test_reaches_symbol must forward-reach the symbol its declared test calls: {:?}",
+        reach.definite
     );
 }
