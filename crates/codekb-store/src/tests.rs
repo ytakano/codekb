@@ -999,6 +999,137 @@ fn ingesting_two_overlapping_batches_via_fact_offsets_preserves_both() {
     );
 }
 
+/// The seam this commit adds (`plan/codekb.md`'s O-3 shard-sharing
+/// redesign, commit 1): `Store::ingest_session` must derive exactly the
+/// offsets a caller-threaded [`FactOffsets`] would have held at each call
+/// (see `Store::ingest_session`'s doc comment for the equivalence
+/// argument). Ingesting the same two overlapping-id batches into two
+/// otherwise-identical fresh snapshots -- one via the old
+/// `FactOffsets::default()` + `shift` + `ingest_batch` sequence, one via
+/// `ingest_session` alone, with no offset of the caller's own -- must
+/// produce byte-identical stored facts (same ids and all), not merely
+/// facts that are equivalent up to renumbering.
+#[test]
+fn ingest_session_matches_the_threaded_fact_offsets_sequence() {
+    let (store, _path) = open_store("ingest-session-equivalence");
+    let threaded = store
+        .create_snapshot(1, "t")
+        .expect("create threaded snapshot");
+    let derived = store
+        .create_snapshot(1, "t")
+        .expect("create derived snapshot");
+
+    let threaded_context_a = store
+        .intern_build_context(threaded, Language::Cxx, "hash-a", "{}")
+        .expect("intern a (threaded)");
+    let threaded_context_b = store
+        .intern_build_context(threaded, Language::Cxx, "hash-b", "{}")
+        .expect("intern b (threaded)");
+    let derived_context_a = store
+        .intern_build_context(derived, Language::Cxx, "hash-a", "{}")
+        .expect("intern a (derived)");
+    let derived_context_b = store
+        .intern_build_context(derived, Language::Cxx, "hash-b", "{}")
+        .expect("intern b (derived)");
+    // Both snapshots intern the same two contexts in the same order, so
+    // their dense per-snapshot build-context ids coincide -- required for
+    // the byte-identical comparison below to be meaningful.
+    assert_eq!(threaded_context_a, derived_context_a);
+    assert_eq!(threaded_context_b, derived_context_b);
+
+    // Old path: the caller threads a `FactOffsets` itself.
+    let mut offsets = FactOffsets::default();
+    let mut threaded_first = full_fact_batch(threaded_context_a);
+    offsets.shift(&mut threaded_first).expect("shift first");
+    store
+        .ingest_batch(threaded, &threaded_first)
+        .expect("ingest first (threaded)");
+    let mut threaded_second = full_fact_batch(threaded_context_b);
+    offsets.shift(&mut threaded_second).expect("shift second");
+    store
+        .ingest_batch(threaded, &threaded_second)
+        .expect("ingest second (threaded)");
+
+    // New path: `ingest_session` derives the same offsets itself.
+    store
+        .ingest_session(derived, &full_fact_batch(derived_context_a))
+        .expect("ingest first (derived)");
+    store
+        .ingest_session(derived, &full_fact_batch(derived_context_b))
+        .expect("ingest second (derived)");
+
+    assert_eq!(
+        store.fact_counts(threaded).expect("threaded counts"),
+        store.fact_counts(derived).expect("derived counts")
+    );
+    assert_eq!(
+        store.all_symbols(threaded).expect("threaded symbols"),
+        store.all_symbols(derived).expect("derived symbols")
+    );
+    assert_eq!(
+        store.all_relations(threaded).expect("threaded relations"),
+        store.all_relations(derived).expect("derived relations")
+    );
+    assert_eq!(
+        store.all_call_sites(threaded).expect("threaded call sites"),
+        store.all_call_sites(derived).expect("derived call sites")
+    );
+    assert_eq!(
+        store
+            .all_call_targets(threaded)
+            .expect("threaded call targets"),
+        store
+            .all_call_targets(derived)
+            .expect("derived call targets")
+    );
+    assert_eq!(
+        store.all_evidence(threaded).expect("threaded evidence"),
+        store.all_evidence(derived).expect("derived evidence")
+    );
+    assert_eq!(
+        store.fact_files(threaded).expect("threaded files"),
+        store.fact_files(derived).expect("derived files")
+    );
+    assert_eq!(
+        store.fact_types(threaded).expect("threaded types"),
+        store.fact_types(derived).expect("derived types")
+    );
+}
+
+/// `Store::ingest_session` must still reject ingestion into a frozen
+/// snapshot, exactly like [`Store::ingest_batch`] -- the mutability guard
+/// runs before offsets are even derived.
+#[test]
+fn ingest_session_on_ready_snapshot_is_rejected() {
+    let (store, _path) = open_store("ingest-session-frozen");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash", "{}")
+        .expect("intern build context");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("advance to extracting");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("advance to normalizing");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Validating)
+        .expect("advance to validating");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Ready)
+        .expect("advance to ready");
+
+    let err = store
+        .ingest_session(snapshot, &full_fact_batch(build_context))
+        .expect_err("ingest_session on a Ready snapshot must fail");
+    assert!(matches!(err, StoreError::FrozenSnapshot { .. }));
+    assert_eq!(
+        store.fact_counts(snapshot).expect("fact counts").symbols,
+        0,
+        "a rejected ingest_session must not have committed anything"
+    );
+}
+
 #[test]
 fn duplicate_symbol_id_in_batch_rolls_back_the_whole_batch() {
     let (store, _path) = open_store("ingest-duplicate");

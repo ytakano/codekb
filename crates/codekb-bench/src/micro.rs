@@ -25,8 +25,8 @@
 //!   `shard_reuse`: all three mutate state that cannot be repeated
 //!   (`ingest_batch` rejects a second batch of colliding fact ids;
 //!   `normalize_snapshot` writes the norm tables exactly once per snapshot;
-//!   `copy_shard` needs a fresh destination snapshot each time so its ids
-//!   never collide with a previous iteration's copy). `store_ingest`/
+//!   `reuse_session` needs a fresh destination snapshot each time so its
+//!   ids never collide with a previous iteration's copy). `store_ingest`/
 //!   `normalize` each need a fresh temp *store* per iteration and are the
 //!   dominant cost of this tier; `shard_reuse` only needs a fresh
 //!   *destination snapshot* inside the read tier's already-open store (see
@@ -50,7 +50,7 @@ use codekb_graph::{
 use codekb_logic::{EffectKind, LogicInputs, change_impact, effect_reachability};
 use codekb_query::{QueryLimits, QueryService};
 use codekb_schema::{Language, SnapshotId, SnapshotState};
-use codekb_store::{FactOffsets, IngestStats, Store};
+use codekb_store::{IngestStats, Store};
 use serde::Serialize;
 
 use crate::error::BenchError;
@@ -293,17 +293,23 @@ fn bench_normalize() -> Result<TimedOperation, BenchError> {
     })
 }
 
-/// `shard_reuse`: times `Store::copy_shard` alone, copying the synthetic
+/// `shard_reuse`: times `Store::reuse_session` alone, copying the synthetic
 /// corpus's one shard into a fresh destination snapshot (created inside
 /// `store`, the same connection `corpus.snapshot` already lives in --
-/// `copy_shard` requires both snapshots on one connection) each iteration.
-/// Like `store_ingest`/`normalize`, this mutates state that cannot be
-/// repeated (a destination snapshot cannot be copied into twice with the
-/// same offsets without colliding), so it needs its own destination
-/// snapshot per iteration -- but unlike those two, it does not need a fresh
-/// *store*: creating a new snapshot inside the already-open `store` is
-/// cheap, and reusing `corpus` (rather than re-generating a batch) is
-/// exactly the point of measuring the copy path in isolation.
+/// `reuse_session` requires both snapshots on one connection) each
+/// iteration. Like `store_ingest`/`normalize`, this mutates state that
+/// cannot be repeated (a destination snapshot cannot be copied into twice
+/// without colliding), so it needs its own destination snapshot per
+/// iteration -- but unlike those two, it does not need a fresh *store*:
+/// creating a new snapshot inside the already-open `store` is cheap, and
+/// reusing `corpus` (rather than re-generating a batch) is exactly the
+/// point of measuring the copy path in isolation.
+///
+/// Measures `reuse_session` (not the lower-level `copy_shard`, which now
+/// needs a caller-threaded offset) as of `plan/codekb.md`'s O-3
+/// shard-sharing redesign, commit 1: `reuse_session` is what
+/// `codekb-cli`'s incremental update path actually calls, so this is the
+/// path whose performance matters.
 fn bench_shard_reuse(
     store: &Store,
     corpus: &SyntheticCorpus,
@@ -327,16 +333,9 @@ fn bench_shard_reuse(
             &format!("shard-reuse-{index}"),
             "{}",
         )?;
-        let mut offsets = FactOffsets::default();
 
         let start = Instant::now();
-        store.copy_shard(
-            corpus.snapshot,
-            from_context,
-            dest,
-            to_context,
-            &mut offsets,
-        )?;
+        store.reuse_session(corpus.snapshot, from_context, dest, to_context)?;
         durations.push(start.elapsed());
     }
     Ok(TimedOperation {

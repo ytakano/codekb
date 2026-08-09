@@ -46,14 +46,32 @@
 
 use codekb_schema::{
     CallSiteFact, CallSiteId, CallTargetFact, Evidence, EvidenceId, FactBatch, FileId,
-    RelationFact, SourceSpan, SymbolFact, SymbolId, TypeId,
+    RelationFact, SnapshotId, SourceSpan, SymbolFact, SymbolId, TypeId,
 };
+use rusqlite::{Connection, params};
 
 use crate::error::StoreError;
+use crate::store::snapshot_id_to_sql;
 
 /// Running per-fact-family id offsets for one snapshot; see the module
 /// docs. All-zero (the [`Default`]) is a no-op, correct for the first batch
 /// ingested into a snapshot.
+///
+/// **Deprecated for new callers as of the `Store::ingest_session`/
+/// `Store::reuse_session` seam** (`plan/codekb.md`'s O-3 shard-sharing
+/// redesign, commit 1: "move fact-id offset management from callers into
+/// `codekb-store`"): every *production* caller that used to thread a
+/// `FactOffsets` through a sequence of `ingest_batch`/`copy_shard` calls
+/// itself now calls [`crate::Store::ingest_session`]/
+/// [`crate::Store::reuse_session`] instead, which derive the equivalent
+/// offsets internally (via [`derive_offsets`]) from the snapshot's own
+/// stored state -- see those methods' doc comments for the equivalence
+/// argument. This type stays `pub` rather than `pub(crate)` only because one
+/// pre-existing test fixture outside this crate
+/// (`codekb-cli`'s `commands::update::incremental::tests`) still constructs
+/// a multi-shard snapshot with it directly; new code should prefer
+/// `ingest_session`/`reuse_session` and never construct a `FactOffsets`
+/// itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FactOffsets {
     /// Offset added to every [`FileId`].
@@ -117,7 +135,7 @@ impl FactOffsets {
 ///
 /// Returns [`StoreError::IdOverflow`] if any rewritten id would not fit its
 /// storage width.
-pub fn offset_batch(batch: &mut FactBatch, offsets: &FactOffsets) -> Result<(), StoreError> {
+pub(crate) fn offset_batch(batch: &mut FactBatch, offsets: &FactOffsets) -> Result<(), StoreError> {
     for file in &mut batch.files {
         file.id = shift_file_id(file.id, offsets)?;
     }
@@ -143,6 +161,80 @@ pub fn offset_batch(batch: &mut FactBatch, offsets: &FactOffsets) -> Result<(), 
         shift_call_target_in_place(call_target, offsets)?;
     }
     Ok(())
+}
+
+/// Derives the [`FactOffsets`] `snapshot` would have accumulated by now
+/// under today's threaded-offsets scheme, by reading `snapshot`'s own
+/// stored state instead of requiring a caller to have replayed every
+/// previous [`FactOffsets::shift`]/[`crate::Store::copy_shard`] call itself.
+///
+/// # Why `MAX(id) + 1` (`0` when the table is empty) is exactly the
+/// threaded value
+///
+/// [`FactOffsets::default()`] -- all zero -- is exactly `MAX(id) + 1` over
+/// an empty snapshot (there is no id, so the "next free id" is `0`). Every
+/// write that has ever advanced a threaded `FactOffsets` since then keeps
+/// the invariant: [`FactOffsets::shift`] (run before every extractor-batch
+/// [`crate::Store::ingest_batch`] call) advances each family's field to one
+/// past the *maximum* id the just-shifted batch uses -- literally
+/// `MAX(id) + 1` for the ids that batch just added, on top of whatever the
+/// family's offset already was. [`crate::Store::copy_shard`]'s count-based
+/// advance is the same thing in different arithmetic: that method's own doc
+/// comment proves its dense `[off, off + count)` output range makes
+/// "advance by count" and "advance past the max id written" identical.
+/// Since both of `FactOffsets`'s only two producers preserve "offset ==
+/// `MAX(id) + 1` over everything written to this snapshot's family so far",
+/// the invariant holds by induction at every point in a `codekb update`
+/// run, and `derive_offsets` computing it directly from `snapshot`'s
+/// current rows recovers exactly the value a threaded `FactOffsets` would
+/// hold at that same point -- without the caller ever constructing one.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on database failure, or
+/// [`StoreError::IdOverflow`] if a table's maximum id (plus one) does not
+/// fit its storage width -- not expected in practice, since every id
+/// already fit when it was written, but propagated rather than assumed.
+pub(crate) fn derive_offsets(
+    conn: &Connection,
+    snapshot: SnapshotId,
+) -> Result<FactOffsets, StoreError> {
+    let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+    Ok(FactOffsets {
+        files: next_id_u32(conn, "fact_files", snapshot_sql)?,
+        types: next_id_u32(conn, "fact_types", snapshot_sql)?,
+        symbols: next_id_u32(conn, "symbols", snapshot_sql)?,
+        call_sites: next_id_u32(conn, "call_sites", snapshot_sql)?,
+        evidence: next_id_u64(conn, "evidence", snapshot_sql)?,
+    })
+}
+
+/// One [`derive_offsets`] step: `MAX(id) + 1` over `table`'s rows in
+/// `snapshot` (`0` if there are none), as a `u32`. `table` is always one of
+/// `derive_offsets`'s own hardcoded fact-table names, never caller-supplied,
+/// so building the statement text with `format!` carries no injection risk
+/// (mirrors `facts.rs`'s `count_rows`).
+fn next_id_u32(
+    conn: &Connection,
+    table: &'static str,
+    snapshot_sql: i64,
+) -> Result<u32, StoreError> {
+    let sql = format!("SELECT COALESCE(MAX(id), -1) FROM {table} WHERE snapshot_id = ?1");
+    let max: i64 = conn.query_row(&sql, params![snapshot_sql], |row| row.get(0))?;
+    let next = max.checked_add(1).ok_or(StoreError::IdOverflow)?;
+    u32::try_from(next).map_err(|_| StoreError::IdOverflow)
+}
+
+/// Like [`next_id_u32`], for the one `u64`-offset family (evidence).
+fn next_id_u64(
+    conn: &Connection,
+    table: &'static str,
+    snapshot_sql: i64,
+) -> Result<u64, StoreError> {
+    let sql = format!("SELECT COALESCE(MAX(id), -1) FROM {table} WHERE snapshot_id = ?1");
+    let max: i64 = conn.query_row(&sql, params![snapshot_sql], |row| row.get(0))?;
+    let next = max.checked_add(1).ok_or(StoreError::IdOverflow)?;
+    u64::try_from(next).map_err(|_| StoreError::IdOverflow)
 }
 
 fn shift_file_id(id: FileId, offsets: &FactOffsets) -> Result<FileId, StoreError> {

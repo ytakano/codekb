@@ -22,7 +22,7 @@ use codekb_schema::{
     SnapshotId, SnapshotState,
 };
 use codekb_scip::{FileResolver, ScipImportAbort};
-use codekb_store::{ExtractorRunStatus, FactOffsets, Store};
+use codekb_store::{ExtractorRunStatus, Store};
 use sha2::{Digest, Sha256};
 
 mod incremental;
@@ -927,10 +927,16 @@ fn demote_failed_snapshot(store: &Store, snapshot: SnapshotId) {
 ///    ([`incremental::reuse_shard`]) or the context is queued for/run
 ///    through fresh extraction -- in the *same* per-context order the
 ///    decide pass used. This ordering is required, not incidental: Rust's
-///    reuse copies advance [`FactOffsets`] inline while extract-bound
+///    reuse copies land in `snapshot` (via
+///    [`codekb_store::Store::reuse_session`]) inline while extract-bound
 ///    contexts are queued for batch extraction afterward, so preserving
 ///    the order preserves the exact id assignment the golden fixtures pin
-///    (see [`materialize_rust`]'s doc comment).
+///    (see [`materialize_rust`]'s doc comment) -- `ingest_session`/
+///    `reuse_session` each derive their own offset from whatever `snapshot`
+///    already holds at the moment they are called, so the id each fact
+///    family lands on still depends on call order, just as it did when this
+///    caller threaded a `codekb_store::FactOffsets` through that same order
+///    itself.
 ///
 /// Splitting the pass this way is what makes the short-circuit possible at
 /// all: the decide pass alone is enough to know whether *anything* needs
@@ -955,14 +961,6 @@ fn extract_into_snapshot(
     let prev_snapshot = store.active_snapshot()?;
 
     let mut summary = new_update_summary(snapshot);
-
-    // One running set of per-family id offsets, shared across every batch
-    // ingested into this snapshot regardless of which extractor produced
-    // it: each C++ translation unit and each Rust crate instance is its own
-    // extractor session with its own zero-based id counters (see
-    // `codekb_store::FactOffsets`'s module docs), so every `ingest_batch`
-    // call below goes through `offsets.shift` first.
-    let mut offsets = FactOffsets::default();
 
     // The running tally of shard-level reuse/extraction decisions,
     // accumulated across both languages (plan/codekb.md Phase 11); folded
@@ -1038,7 +1036,6 @@ fn extract_into_snapshot(
         snapshot,
         cxx_driver,
         ra_worker,
-        &mut offsets,
         &mut summary,
         plan,
         cxx_decision,
@@ -1152,7 +1149,6 @@ fn materialize_and_activate(
     snapshot: SnapshotId,
     cxx_driver: Option<&DriverConfig>,
     ra_worker: Option<&RaWorkerConfig>,
-    offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
     plan: incremental::ShardPlan,
     cxx_decision: Option<CxxDecisionSet>,
@@ -1161,36 +1157,20 @@ fn materialize_and_activate(
     rust_started: std::time::Instant,
 ) -> Result<(), CliError> {
     if let Some(decision_set) = cxx_decision {
-        materialize_cxx(
-            repo,
-            cxx_driver,
-            store,
-            snapshot,
-            offsets,
-            summary,
-            decision_set,
-        )?;
+        materialize_cxx(repo, cxx_driver, store, snapshot, summary, decision_set)?;
         summary
             .phase_timings
             .push(("cxx extraction", cxx_started.elapsed()));
     }
     if let Some(decision_set) = rust_decision {
-        materialize_rust(
-            repo,
-            ra_worker,
-            store,
-            snapshot,
-            offsets,
-            summary,
-            decision_set,
-        )?;
+        materialize_rust(repo, ra_worker, store, snapshot, summary, decision_set)?;
         summary
             .phase_timings
             .push(("rust extraction (incl. discovery)", rust_started.elapsed()));
     }
 
     let scip_started = std::time::Instant::now();
-    extract_scip(repo, config, store, snapshot, offsets, summary)?;
+    extract_scip(repo, config, store, snapshot, summary)?;
     if !config.scip.indexes.is_empty() {
         summary
             .phase_timings
@@ -1522,7 +1502,6 @@ fn materialize_cxx(
     cxx_driver: Option<&DriverConfig>,
     store: &Store,
     snapshot: SnapshotId,
-    offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
     decision_set: CxxDecisionSet,
 ) -> Result<(), CliError> {
@@ -1549,7 +1528,6 @@ fn materialize_cxx(
                     &mut IngestSink {
                         store,
                         snapshot,
-                        offsets,
                         summary,
                     },
                 )?;
@@ -1571,7 +1549,6 @@ fn materialize_cxx(
                         &mut IngestSink {
                             store,
                             snapshot,
-                            offsets,
                             summary,
                         },
                     )?;
@@ -1583,26 +1560,32 @@ fn materialize_cxx(
 }
 
 /// Bundles the per-snapshot state one extractor shard's ingestion updates:
-/// the store to ingest into, which snapshot, the running per-fact-family id
-/// offsets (see [`codekb_store::FactOffsets`]'s module docs), and the
-/// [`UpdateSummary`] counters to update. Exists only to keep
+/// the store to ingest into, which snapshot, and the [`UpdateSummary`]
+/// counters to update. Exists only to keep
 /// [`extract_cxx_shard`]/[`extract_rust_shard`] under clippy's
 /// too-many-arguments limit; it carries no state of its own beyond what its
 /// caller already owns.
+///
+/// Used to carry the running per-fact-family id offsets
+/// (`codekb_store::FactOffsets`) too, before `plan/codekb.md`'s O-3
+/// shard-sharing redesign, commit 1 moved that bookkeeping into
+/// [`codekb_store::Store::ingest_session`]/[`codekb_store::Store::reuse_session`]:
+/// every ingestion this sink is passed to now calls one of those instead of
+/// threading an offset through this struct.
 struct IngestSink<'a> {
     store: &'a Store,
     snapshot: SnapshotId,
-    offsets: &'a mut FactOffsets,
     summary: &'a mut UpdateSummary,
 }
 
 /// Runs `codekb-clang-driver` for `main_file` (part of the `build_context`
 /// interned from `compile_commands`), ingests every fact batch it streams
-/// back (after shifting its ids past `sink.offsets`, so it cannot collide
-/// with a batch already ingested into `sink.snapshot`), records every file
-/// the batch's extractor session referenced ([`record_shard_files`]), and
-/// records the run's outcome. See [`materialize_cxx`]'s doc comment for the
-/// driver-error-vs-failed-shard distinction.
+/// back ([`codekb_store::Store::ingest_session`] shifts its ids past
+/// whatever `sink.snapshot` already holds for each fact family, so it
+/// cannot collide with a batch already ingested into it), records every
+/// file the batch's extractor session referenced ([`record_shard_files`]),
+/// and records the run's outcome. See [`materialize_cxx`]'s doc comment for
+/// the driver-error-vs-failed-shard distinction.
 fn extract_cxx_shard(
     repo: &RepoRoot,
     driver: &DriverConfig,
@@ -1611,12 +1594,11 @@ fn extract_cxx_shard(
     build_context: BuildContextId,
     sink: &mut IngestSink<'_>,
 ) -> Result<(), CliError> {
-    let mut extraction =
+    let extraction =
         codekb_extract_cxx::run_driver(driver, compile_commands, main_file, build_context)?;
 
-    for batch in &mut extraction.batches {
-        sink.offsets.shift(batch)?;
-        let stats = sink.store.ingest_batch(sink.snapshot, batch)?;
+    for batch in &extraction.batches {
+        let stats = sink.store.ingest_session(sink.snapshot, batch)?;
         let batch_facts = stats
             .symbols
             .checked_add(stats.relations)
@@ -1741,7 +1723,6 @@ struct PendingRustExtraction<'a> {
 fn reuse_rust_shard(
     store: &Store,
     snapshot: SnapshotId,
-    offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
     prev_snapshot: SnapshotId,
     prev_context: codekb_schema::BuildContextId,
@@ -1758,7 +1739,6 @@ fn reuse_rust_shard(
         &mut IngestSink {
             store,
             snapshot,
-            offsets,
             summary,
         },
     )?;
@@ -1921,13 +1901,15 @@ fn decide_rust(
 /// ingesting the resulting facts.
 ///
 /// Preserving [`decide_rust`]'s per-context order here (rather than, say,
-/// materializing all `Reuse` entries first) matters for `FactOffsets` id
-/// assignment: a reused shard's ids are assigned inline as this loop visits
-/// it, while an extract-bound shard's ids are assigned later, when its
-/// group's batch is ingested -- so the *interleaving* of reuse copies and
-/// extract-queue insertions must match [`decide_rust`]'s original
-/// interleaving exactly for a golden fixture's ids to come out the same as
-/// before this decide/materialize split existed.
+/// materializing all `Reuse` entries first) matters for id assignment: a
+/// reused shard's ids are assigned inline as this loop visits it (each
+/// [`reuse_rust_shard`] call's [`codekb_store::Store::reuse_session`] derives
+/// its offset from whatever `snapshot` already holds at that moment), while
+/// an extract-bound shard's ids are assigned later, when its group's batch
+/// is ingested -- so the *interleaving* of reuse copies and extract-queue
+/// insertions must match [`decide_rust`]'s original interleaving exactly for
+/// a golden fixture's ids to come out the same as before this
+/// decide/materialize split existed.
 ///
 /// A worker-level error ([`codekb_extract_rust::ExtractRustError`]: the
 /// worker could not be spawned, its output violated the wire protocol, or
@@ -1950,7 +1932,6 @@ fn materialize_rust(
     ra_worker: Option<&RaWorkerConfig>,
     store: &Store,
     snapshot: SnapshotId,
-    offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
     decision_set: RustDecisionSet,
 ) -> Result<(), CliError> {
@@ -1982,7 +1963,6 @@ fn materialize_rust(
                 reuse_rust_shard(
                     store,
                     snapshot,
-                    offsets,
                     summary,
                     prev_snapshot,
                     prev_context,
@@ -2021,7 +2001,6 @@ fn materialize_rust(
             &mut IngestSink {
                 store,
                 snapshot,
-                offsets,
                 summary,
             },
         )?;
@@ -2105,9 +2084,10 @@ fn rebase_rust_file_paths(repo: &RepoRoot, workspace_root: &Path, batch: &mut Fa
 
 /// Ingests one already-obtained `codekb-ra-worker` extraction result for
 /// `build_context`: every fact batch it carries (after rebasing its file
-/// paths onto `repo`'s root -- [`rebase_rust_file_paths`] -- and shifting
-/// its ids past `sink.offsets`, so it cannot collide with a batch already
-/// ingested into `sink.snapshot`), records every file its session
+/// paths onto `repo`'s root -- [`rebase_rust_file_paths`] --
+/// [`codekb_store::Store::ingest_session`] shifts its ids past whatever
+/// `sink.snapshot` already holds for each fact family, so it cannot collide
+/// with a batch already ingested into it), records every file its session
 /// referenced ([`record_shard_files`]), and records the run's outcome. See
 /// [`materialize_rust`]'s doc comment for the worker-error-vs-failed-shard
 /// distinction.
@@ -2126,8 +2106,7 @@ fn ingest_rust_extraction(
 ) -> Result<(), CliError> {
     for batch in &mut extraction.batches {
         rebase_rust_file_paths(repo, workspace_root, batch);
-        sink.offsets.shift(batch)?;
-        let stats = sink.store.ingest_batch(sink.snapshot, batch)?;
+        let stats = sink.store.ingest_session(sink.snapshot, batch)?;
         let batch_facts = stats
             .symbols
             .checked_add(stats.relations)
@@ -2205,7 +2184,6 @@ fn extract_scip(
     config: &Config,
     store: &Store,
     snapshot: SnapshotId,
-    offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
 ) -> Result<(), CliError> {
     for configured_path in &config.scip.indexes {
@@ -2235,7 +2213,7 @@ fn extract_scip(
                 store,
                 snapshot,
             };
-            let mut import = index.import(language, build_context, &mut resolver)?;
+            let import = index.import(language, build_context, &mut resolver)?;
 
             if !skipped_documents_recorded {
                 summary.scip_skipped_documents = summary
@@ -2245,8 +2223,7 @@ fn extract_scip(
                 skipped_documents_recorded = true;
             }
 
-            offsets.shift(&mut import.batch)?;
-            let stats = store.ingest_batch(snapshot, &import.batch)?;
+            let stats = store.ingest_session(snapshot, &import.batch)?;
             summary.scip_symbols = summary
                 .scip_symbols
                 .checked_add(stats.symbols)

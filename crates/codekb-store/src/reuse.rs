@@ -5,10 +5,12 @@
 //! translation unit or Rust crate instance that context represents
 //! ([`codekb_schema::SemanticShardKey`]). [`Store::shard_batch`]
 //! reconstructs one shard's [`FactBatch`] from an already-ingested snapshot;
-//! [`Store::copy_shard`] copies one shard's facts into a new snapshot
-//! entirely inside SQLite, without ever materializing them as Rust structs.
-//! `codekb update` uses `copy_shard` to carry an unchanged shard's facts
-//! forward into the new snapshot instead of re-running the extractor.
+//! `copy_shard` copies one shard's facts into a new snapshot entirely inside
+//! SQLite, without ever materializing them as Rust structs. `codekb update`
+//! calls [`Store::reuse_session`] (the offset-deriving wrapper `copy_shard`
+//! itself no longer needs to be `pub` for -- see that method's doc comment)
+//! to carry an unchanged shard's facts forward into the new snapshot instead
+//! of re-running the extractor.
 //!
 //! # Which facts belong to a shard
 //!
@@ -237,7 +239,8 @@ impl Store {
     }
 }
 
-/// Counts of rows copied by one [`Store::copy_shard`] call, one field per
+/// Counts of rows copied by one shard copy (`copy_shard_in_tx`, the shared
+/// body of [`Store::copy_shard`]/[`Store::reuse_session`]), one field per
 /// fact family, mirroring [`crate::IngestStats`]'s field set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CopyStats {
@@ -255,6 +258,31 @@ pub struct CopyStats {
     pub call_targets: usize,
     /// Number of evidence records copied.
     pub evidence: usize,
+}
+
+/// Result of one [`Store::reuse_session`] call: [`CopyStats`] plus the
+/// half-open `[file_id_start, file_id_end)` range of [`FileId`]s this call
+/// wrote into the destination snapshot's `fact_files` table.
+///
+/// A shard copy's file ids always land in one compact range
+/// (`Store::copy_shard`'s doc comment: dense per-generation renumbering), so
+/// every row [`Store::fact_files`] returns for the destination snapshot
+/// whose id falls in `[file_id_start, file_id_end)` is exactly -- and only
+/// -- a file this call's copy just wrote. `codekb-cli`'s
+/// `incremental::reuse_shard` uses this range to look up which file rows to
+/// record a content hash against, replacing the old
+/// `old_offset`/`new_offset` snapshot it used to take of a caller-threaded
+/// `crate::FactOffsets` before and after its own `copy_shard` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReuseStats {
+    /// Row counts copied, one field per fact family.
+    pub copy: CopyStats,
+    /// The first [`FileId`] (inclusive) this call wrote into the
+    /// destination snapshot's `fact_files` table.
+    pub file_id_start: FileId,
+    /// One past the last [`FileId`] this call wrote (exclusive) -- equal to
+    /// `file_id_start` when this shard referenced no files.
+    pub file_id_end: FileId,
 }
 
 /// Snapshot/build-context identifiers shared by every per-family copy helper
@@ -328,7 +356,19 @@ impl Store {
     /// transaction is rolled back, so nothing from this call is committed),
     /// and [`StoreError::IdOverflow`] if a copied id or an advanced offset
     /// does not fit its storage width.
-    pub fn copy_shard(
+    ///
+    /// `pub(crate)` as of the `Store::ingest_session`/`Store::reuse_session`
+    /// seam (`plan/codekb.md`'s O-3 shard-sharing redesign, commit 1): both
+    /// callers outside this crate that used to call `copy_shard` directly
+    /// (`codekb-cli`'s `incremental::reuse_shard`, and `codekb-bench`'s
+    /// `bench_shard_reuse`, each threading a [`FactOffsets`] it maintained
+    /// itself) now call [`Store::reuse_session`] instead, which derives the
+    /// offset this method still needs and then calls this same method --
+    /// see that method's doc comment. Kept as its own method (rather than
+    /// folded entirely into `reuse_session`) so this crate's own tests below
+    /// can still probe the plain copy in isolation, with a hand-built
+    /// [`FactOffsets`] of their choosing.
+    pub(crate) fn copy_shard(
         &self,
         from_snapshot: SnapshotId,
         from_context: BuildContextId,
@@ -398,6 +438,82 @@ impl Store {
             call_sites,
             call_targets,
             evidence,
+        })
+    }
+
+    /// Copies `from_context`'s shard from `from_snapshot` into `to_snapshot`
+    /// under `to_context`, like [`Store::copy_shard`], but derives the
+    /// per-family id offset it needs from `to_snapshot`'s own stored state
+    /// (via [`crate::offsets::derive_offsets`]) instead of requiring the
+    /// caller to thread a [`FactOffsets`] itself -- the `reuse`-side half of
+    /// the `Store::ingest_session`/`Store::reuse_session` seam
+    /// (`plan/codekb.md`'s O-3 shard-sharing redesign, commit 1: "move
+    /// fact-id offset management from callers into `codekb-store`").
+    ///
+    /// # Why deriving the offset here is equivalent to the value a
+    /// threaded `FactOffsets` would hold
+    ///
+    /// See [`crate::offsets::derive_offsets`]'s doc comment for the full
+    /// argument: `copy_shard`'s own count-based advance always leaves each
+    /// family's offset at exactly `MAX(id) + 1` over what `to_snapshot`
+    /// holds for that family, the same invariant [`crate::offsets::FactOffsets::shift`]
+    /// preserves for a freshly extracted batch, so reading it back directly
+    /// from `to_snapshot`'s rows recovers exactly what a threaded
+    /// `FactOffsets` would hold at this point.
+    ///
+    /// The offset is derived in its own short-lived read (via
+    /// [`Store::lock`]), then `copy_shard` opens its own transaction to
+    /// perform the copy: `codekb update` is already
+    /// single-writer-per-repository via `.codekb/update.lock`, so nothing
+    /// can concurrently add a row to `to_snapshot` between the two steps in
+    /// practice -- unlike [`Store::ingest_session`], this does not need the
+    /// derivation and the write in one transaction to make that a *local*
+    /// invariant, since `copy_shard` already re-validates `to_snapshot`'s
+    /// mutability itself before writing anything.
+    ///
+    /// [`ReuseStats::file_id_start`]/[`ReuseStats::file_id_end`] name the
+    /// half-open range of [`FileId`]s this call wrote into `to_snapshot`'s
+    /// `fact_files` table -- exactly what `copy_shard`'s caller used to
+    /// compute itself from the `FactOffsets` value before and after its own
+    /// `copy_shard` call (`codekb-cli`'s `incremental::reuse_shard` reads
+    /// this range back to know which of `to_snapshot`'s file rows are this
+    /// shard's, without decoding the whole shard -- see
+    /// [`Store::shard_file_paths`]'s doc comment for the cost that avoids).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Store::copy_shard`], plus whatever
+    /// [`StoreError`] deriving the offset can produce.
+    pub fn reuse_session(
+        &self,
+        from_snapshot: SnapshotId,
+        from_context: BuildContextId,
+        to_snapshot: SnapshotId,
+        to_context: BuildContextId,
+    ) -> Result<ReuseStats, StoreError> {
+        if from_snapshot == to_snapshot {
+            return Err(StoreError::SameSnapshotCopy {
+                snapshot: from_snapshot,
+            });
+        }
+
+        let mut offsets = {
+            let guard = self.lock()?;
+            crate::offsets::derive_offsets(&guard, to_snapshot)?
+        };
+        let file_id_start = FileId(offsets.files);
+        let copy = self.copy_shard(
+            from_snapshot,
+            from_context,
+            to_snapshot,
+            to_context,
+            &mut offsets,
+        )?;
+        let file_id_end = FileId(offsets.files);
+        Ok(ReuseStats {
+            copy,
+            file_id_start,
+            file_id_end,
         })
     }
 }
@@ -803,7 +919,7 @@ pub fn retag_context(batch: &mut FactBatch, new_context: BuildContextId) {
 mod tests {
     use codekb_schema::{
         CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
-        EdgeModality, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, Language,
+        EdgeModality, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language,
         RelationFact, RelationKind, Resolution, SemanticAuthority, SnapshotState, SourceSpan,
         StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeFact, TypeId, Visibility,
     };
@@ -1283,6 +1399,161 @@ mod tests {
         // No cross-shard leakage: only `context_a`'s one symbol, never
         // `context_b`'s.
         assert_eq!(store.all_symbols(new_dest).expect("symbols").len(), 1);
+    }
+
+    /// The seam this commit adds (`plan/codekb.md`'s O-3 shard-sharing
+    /// redesign, commit 1): `Store::reuse_session` must derive exactly the
+    /// offset a caller-threaded [`FactOffsets`] would have held (see that
+    /// method's doc comment for the equivalence argument), on a
+    /// destination snapshot that already holds an unrelated shard (so the
+    /// offset is genuinely nonzero, not the trivial zero case). Copying the
+    /// same source shard into two otherwise-identical destination snapshots
+    /// -- one via the old `FactOffsets` threaded by hand through
+    /// `copy_shard`, one via `reuse_session` alone -- must produce
+    /// byte-identical stored facts, and `ReuseStats`'s file-id range must
+    /// match exactly what the threaded offset advanced through.
+    #[test]
+    fn reuse_session_matches_copy_shard_with_the_threaded_offset() {
+        let store = open("reuse-session-equivalence");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let context = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern source ctx");
+        let mut batch = one_shard_batch(context, "a");
+        let mut source_offsets = FactOffsets::default();
+        source_offsets
+            .shift(&mut batch)
+            .expect("shift source batch");
+        store
+            .ingest_batch(source, &batch)
+            .expect("ingest source batch");
+
+        // Old path: an unrelated prior shard already occupies the
+        // destination snapshot's low ids, then `copy_shard` is called with
+        // an offset threaded by hand.
+        let old_dest = store.create_snapshot(1, "t").expect("create old dest");
+        let old_prior_ctx = store
+            .intern_build_context(old_dest, Language::Cxx, "prior", "{}")
+            .expect("intern old prior ctx");
+        let mut old_offsets = FactOffsets::default();
+        let mut old_prior_batch = one_shard_batch(old_prior_ctx, "prior");
+        old_offsets
+            .shift(&mut old_prior_batch)
+            .expect("shift old prior batch");
+        store
+            .ingest_batch(old_dest, &old_prior_batch)
+            .expect("ingest old prior batch");
+        let old_reuse_ctx = store
+            .intern_build_context(old_dest, Language::Cxx, "reused", "{}")
+            .expect("intern old reuse ctx");
+        let file_id_start_expected = FileId(old_offsets.files);
+        let old_stats = store
+            .copy_shard(source, context, old_dest, old_reuse_ctx, &mut old_offsets)
+            .expect("copy_shard");
+        let file_id_end_expected = FileId(old_offsets.files);
+
+        // New path: an identical destination snapshot, but `reuse_session`
+        // derives the offset itself instead of being handed one.
+        let new_dest = store.create_snapshot(1, "t").expect("create new dest");
+        let new_prior_ctx = store
+            .intern_build_context(new_dest, Language::Cxx, "prior", "{}")
+            .expect("intern new prior ctx");
+        let mut new_offsets = FactOffsets::default();
+        let mut new_prior_batch = one_shard_batch(new_prior_ctx, "prior");
+        new_offsets
+            .shift(&mut new_prior_batch)
+            .expect("shift new prior batch");
+        store
+            .ingest_batch(new_dest, &new_prior_batch)
+            .expect("ingest new prior batch");
+        let new_reuse_ctx = store
+            .intern_build_context(new_dest, Language::Cxx, "reused", "{}")
+            .expect("intern new reuse ctx");
+        let reuse_stats = store
+            .reuse_session(source, context, new_dest, new_reuse_ctx)
+            .expect("reuse_session");
+
+        assert_eq!(reuse_stats.copy, old_stats);
+        assert_eq!(reuse_stats.file_id_start, file_id_start_expected);
+        assert_eq!(reuse_stats.file_id_end, file_id_end_expected);
+        assert_eq!(
+            store.all_symbols(old_dest).expect("old symbols"),
+            store.all_symbols(new_dest).expect("new symbols")
+        );
+        assert_eq!(
+            store.all_relations(old_dest).expect("old relations"),
+            store.all_relations(new_dest).expect("new relations")
+        );
+        assert_eq!(
+            store.all_call_sites(old_dest).expect("old call sites"),
+            store.all_call_sites(new_dest).expect("new call sites")
+        );
+        assert_eq!(
+            store.all_call_targets(old_dest).expect("old call targets"),
+            store.all_call_targets(new_dest).expect("new call targets")
+        );
+        assert_eq!(
+            store.all_evidence(old_dest).expect("old evidence"),
+            store.all_evidence(new_dest).expect("new evidence")
+        );
+        assert_eq!(
+            store.fact_files(old_dest).expect("old files"),
+            store.fact_files(new_dest).expect("new files")
+        );
+        assert_eq!(
+            store.fact_types(old_dest).expect("old types"),
+            store.fact_types(new_dest).expect("new types")
+        );
+    }
+
+    #[test]
+    fn reuse_session_rejects_copying_a_snapshot_into_itself() {
+        let store = open("reuse-session-same-snapshot");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+
+        let err = store
+            .reuse_session(snapshot, context, snapshot, context)
+            .expect_err("reuse_session into the same snapshot must fail");
+        assert!(matches!(
+            err,
+            StoreError::SameSnapshotCopy { snapshot: s } if s == snapshot
+        ));
+    }
+
+    #[test]
+    fn reuse_session_rejects_a_frozen_destination_snapshot() {
+        let store = open("reuse-session-frozen-dest");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let context = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+        let batch = one_shard_batch(context, "solo");
+        store.ingest_batch(source, &batch).expect("ingest");
+
+        let dest = store.create_snapshot(1, "t").expect("create dest");
+        store
+            .advance_snapshot(dest, SnapshotState::Extracting)
+            .expect("creating -> extracting");
+        store
+            .advance_snapshot(dest, SnapshotState::Normalizing)
+            .expect("extracting -> normalizing");
+        store
+            .advance_snapshot(dest, SnapshotState::Validating)
+            .expect("normalizing -> validating");
+        store
+            .advance_snapshot(dest, SnapshotState::Ready)
+            .expect("validating -> ready");
+
+        let err = store
+            .reuse_session(source, context, dest, codekb_schema::BuildContextId(0))
+            .expect_err("reuse_session into a Ready snapshot must fail");
+        assert!(matches!(
+            err,
+            StoreError::FrozenSnapshot { snapshot: s, state: SnapshotState::Ready } if s == dest
+        ));
     }
 
     #[test]

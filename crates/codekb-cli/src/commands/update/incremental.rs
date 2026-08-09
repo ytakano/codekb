@@ -204,26 +204,28 @@ pub(super) fn decide_shard(
 /// [`super::UpdateSummary::rust_facts`]).
 ///
 /// Steps: copy the shard entirely inside SQLite
-/// ([`codekb_store::Store::copy_shard`], id-shifting through `sink.offsets`
-/// as it goes), record every file it referenced, and record a
-/// `"shard-reuse"` extractor run. This used to reconstruct the shard as a
-/// [`codekb_schema::FactBatch`] ([`Store::shard_batch`]), retag its build
-/// context, shift it, and re-`ingest_batch` it -- a full decode/re-encode of
-/// every fact row through Rust, and `shard_batch` alone rescans the whole
-/// snapshot every time it is called (dogfooding on this repository found
-/// this was the dominant cost of a no-op `codekb update`: dozens of shards,
-/// each rescanning every fact already in the previous snapshot).
-/// `copy_shard` does the same copy as one `INSERT ... SELECT` per fact
-/// family, so no fact from this shard ever crosses into Rust here.
+/// ([`codekb_store::Store::reuse_session`], which derives the id offset it
+/// needs itself instead of this caller threading one -- plan/codekb.md's
+/// O-3 shard-sharing redesign, commit 1), record every file it referenced,
+/// and record a `"shard-reuse"` extractor run. This used to reconstruct the
+/// shard as a [`codekb_schema::FactBatch`] ([`Store::shard_batch`]), retag
+/// its build context, shift it, and re-`ingest_batch` it -- a full
+/// decode/re-encode of every fact row through Rust, and `shard_batch` alone
+/// rescans the whole snapshot every time it is called (dogfooding on this
+/// repository found this was the dominant cost of a no-op `codekb update`:
+/// dozens of shards, each rescanning every fact already in the previous
+/// snapshot). `reuse_session` does the same copy as one `INSERT ... SELECT`
+/// per fact family, so no fact from this shard ever crosses into Rust here.
 ///
 /// [`Store::fact_files`] (not [`Store::shard_batch`]) supplies the file list
-/// to record: `copy_shard` advances `sink.offsets.files` past exactly the
-/// file ids this shard copied, so the files whose id falls in
-/// `[old_file_offset, new_file_offset)` in `sink.snapshot`'s `fact_files`
-/// table are exactly (and only) this shard's -- no other call ever writes
-/// into that range, since offsets only ever advance. `fact_files` reads
-/// `sink.snapshot`'s session-wide file table (bounded by the repository's
-/// file count), not the whole fact set, so this stays cheap.
+/// to record: [`codekb_store::ReuseStats::file_id_start`]/
+/// [`codekb_store::ReuseStats::file_id_end`] name exactly the file ids this
+/// shard's copy wrote, so the files whose id falls in that half-open range
+/// in `sink.snapshot`'s `fact_files` table are exactly (and only) this
+/// shard's -- no other call ever writes into that range, since a snapshot's
+/// file ids only ever advance across the calls made into it. `fact_files`
+/// reads `sink.snapshot`'s session-wide file table (bounded by the
+/// repository's file count), not the whole fact set, so this stays cheap.
 ///
 /// Each file's hash is recorded using the value [`decide_shard`] already
 /// read from `prev_snapshot` -- *not* re-read and re-hashed from disk here.
@@ -254,23 +256,18 @@ pub(super) fn reuse_shard(
     protocol_version: Option<u32>,
     sink: &mut IngestSink<'_>,
 ) -> Result<usize, CliError> {
-    let old_file_offset = sink.offsets.files;
-    let stats = sink.store.copy_shard(
-        prev_snapshot,
-        prev_context,
-        sink.snapshot,
-        new_context,
-        sink.offsets,
-    )?;
-    let new_file_offset = sink.offsets.files;
-    let facts = stats
+    let reuse =
+        sink.store
+            .reuse_session(prev_snapshot, prev_context, sink.snapshot, new_context)?;
+    let facts = reuse
+        .copy
         .symbols
-        .checked_add(stats.relations)
-        .and_then(|total| total.checked_add(stats.call_sites))
+        .checked_add(reuse.copy.relations)
+        .and_then(|total| total.checked_add(reuse.copy.call_sites))
         .ok_or(CliError::CountOverflow)?;
 
     for file in sink.store.fact_files(sink.snapshot)? {
-        if file.id.0 < old_file_offset || file.id.0 >= new_file_offset {
+        if file.id.0 < reuse.file_id_start.0 || file.id.0 >= reuse.file_id_end.0 {
             continue;
         }
         if let Some(hash) = sink.store.file_hash(prev_snapshot, &file.relative_path)? {

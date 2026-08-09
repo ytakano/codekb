@@ -17,6 +17,14 @@
 //! guarantee that) is Phase 5's job (semantic normalization), not this
 //! crate's.
 //!
+//! [`Store::ingest_session`] is the offset-deriving counterpart callers use
+//! instead of [`Store::ingest_batch`] when more than one extractor
+//! session's batch is ingested into the same snapshot: it shifts `batch`'s
+//! ids past whatever that fact family already holds in `snapshot`, deriving
+//! that offset from the snapshot's own stored state instead of requiring
+//! the caller to track it (see that method's doc comment for the
+//! equivalence argument).
+//!
 //! # Enum-to-`TEXT` encoding
 //!
 //! Two different techniques are used for the enums stored as `TEXT` columns,
@@ -83,6 +91,7 @@ use serde::de::DeserializeOwned;
 
 use crate::contexts::{ensure_mutable, language_from_text, language_to_text};
 use crate::error::StoreError;
+use crate::offsets::{derive_offsets, offset_batch};
 use crate::store::{
     Store, build_context_id_to_sql, i64_to_u32, snapshot_id_to_sql, snapshot_state_conn,
     sql_to_build_context_id, sql_to_file_id,
@@ -149,40 +158,77 @@ impl Store {
         let mut guard = self.lock()?;
         let tx = guard.transaction()?;
         ensure_mutable(&tx, snapshot)?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-
-        for file in &batch.files {
-            insert_fact_file(&tx, snapshot_sql, snapshot, file)?;
-        }
-        for ty in &batch.types {
-            insert_fact_type(&tx, snapshot_sql, snapshot, ty)?;
-        }
-        for evidence in &batch.evidence {
-            insert_evidence(&tx, snapshot_sql, snapshot, evidence)?;
-        }
-        for symbol in &batch.symbols {
-            insert_symbol(&tx, snapshot_sql, snapshot, symbol)?;
-        }
-        for relation in &batch.relations {
-            insert_relation(&tx, snapshot_sql, snapshot, relation)?;
-        }
-        for call_site in &batch.call_sites {
-            insert_call_site(&tx, snapshot_sql, snapshot, call_site)?;
-        }
-        for call_target in &batch.call_targets {
-            insert_call_target(&tx, snapshot_sql, snapshot, call_target)?;
-        }
-
+        let stats = ingest_batch_in_tx(&tx, snapshot, batch)?;
         tx.commit()?;
-        Ok(IngestStats {
-            files: batch.files.len(),
-            types: batch.types.len(),
-            symbols: batch.symbols.len(),
-            relations: batch.relations.len(),
-            call_sites: batch.call_sites.len(),
-            call_targets: batch.call_targets.len(),
-            evidence: batch.evidence.len(),
-        })
+        Ok(stats)
+    }
+
+    /// Ingests `batch` into `snapshot` after shifting its ids past whatever
+    /// that fact family already holds in `snapshot` -- the offset-management
+    /// seam that lets a caller ingest more than one extractor session's
+    /// batch into the same snapshot without tracking the offsets itself
+    /// (`plan/codekb.md`'s O-3 shard-sharing redesign, commit 1: "move
+    /// fact-id offset management from callers into `codekb-store`").
+    ///
+    /// Before this method existed, a caller ingesting several sessions'
+    /// batches into one snapshot (`codekb-cli`'s update orchestration) had
+    /// to thread a `crate::offsets::FactOffsets` value through every
+    /// [`Store::ingest_batch`] call itself, shifting each batch with
+    /// [`crate::offsets::FactOffsets::shift`] before ingesting it.
+    /// `ingest_session` does the same shift, but derives the offsets it
+    /// needs from `snapshot`'s own stored state
+    /// ([`derive_offsets`]) instead of requiring the caller to have
+    /// replayed every previous call to arrive at the same numbers.
+    ///
+    /// # Why deriving offsets from `MAX(id) + 1` is equivalent to the
+    /// value a threaded `FactOffsets` would hold
+    ///
+    /// See [`derive_offsets`]'s own doc comment for the full argument: in
+    /// short, every producer of a threaded `FactOffsets` value (`shift`
+    /// itself, and [`Store::copy_shard`]'s count-based advance) always
+    /// leaves each family's offset at exactly `MAX(id) + 1` over what that
+    /// family holds in the snapshot so far, and `FactOffsets::default()`
+    /// (all zero) already equals that over an empty snapshot -- so by
+    /// induction, the value `derive_offsets` reads directly from
+    /// `snapshot`'s rows is, at any point in an update, identical to
+    /// whatever a threaded `FactOffsets` would hold at that same point.
+    ///
+    /// The offsets are derived and `batch` is ingested inside one
+    /// transaction (mutability is checked first, inside the same
+    /// transaction, exactly as [`Store::ingest_batch`] does): `codekb
+    /// update` is already single-writer-per-repository via
+    /// `.codekb/update.lock`, so nothing can concurrently add a row to
+    /// `snapshot` between the two steps in practice, but keeping them in
+    /// one transaction makes that a local, checkable invariant rather than
+    /// a fact about a lock this crate cannot see.
+    ///
+    /// `batch` itself is never mutated: its ids are copied into a shifted
+    /// clone before ingestion, so a caller that still holds `batch` after
+    /// this call sees its original, unshifted ids (unlike the old
+    /// `FactOffsets::shift`-then-`ingest_batch` sequence, which shifted the
+    /// caller's own batch in place).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, [`StoreError::DuplicateFact`] if any shifted fact
+    /// collides with an existing primary key, and [`StoreError::IdOverflow`]
+    /// if deriving an offset or shifting an id would not fit its storage
+    /// width. In every error case, nothing from `batch` is committed.
+    pub fn ingest_session(
+        &self,
+        snapshot: SnapshotId,
+        batch: &FactBatch,
+    ) -> Result<IngestStats, StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+        let offsets = derive_offsets(&tx, snapshot)?;
+        let mut shifted = batch.clone();
+        offset_batch(&mut shifted, &offsets)?;
+        let stats = ingest_batch_in_tx(&tx, snapshot, &shifted)?;
+        tx.commit()?;
+        Ok(stats)
     }
 
     /// Count the fact rows currently stored for `snapshot`.
@@ -597,6 +643,53 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+/// Inserts every fact in `batch` into `snapshot`'s fact tables, in an
+/// already-open transaction, without opening its own transaction or
+/// checking `snapshot`'s mutability -- the body [`Store::ingest_batch`] and
+/// [`Store::ingest_session`] share, so mutability is checked exactly once
+/// per call and the offset derivation `ingest_session` adds runs inside the
+/// same transaction as the insert it justifies (see that method's doc
+/// comment).
+fn ingest_batch_in_tx(
+    tx: &Connection,
+    snapshot: SnapshotId,
+    batch: &FactBatch,
+) -> Result<IngestStats, StoreError> {
+    let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+
+    for file in &batch.files {
+        insert_fact_file(tx, snapshot_sql, snapshot, file)?;
+    }
+    for ty in &batch.types {
+        insert_fact_type(tx, snapshot_sql, snapshot, ty)?;
+    }
+    for evidence in &batch.evidence {
+        insert_evidence(tx, snapshot_sql, snapshot, evidence)?;
+    }
+    for symbol in &batch.symbols {
+        insert_symbol(tx, snapshot_sql, snapshot, symbol)?;
+    }
+    for relation in &batch.relations {
+        insert_relation(tx, snapshot_sql, snapshot, relation)?;
+    }
+    for call_site in &batch.call_sites {
+        insert_call_site(tx, snapshot_sql, snapshot, call_site)?;
+    }
+    for call_target in &batch.call_targets {
+        insert_call_target(tx, snapshot_sql, snapshot, call_target)?;
+    }
+
+    Ok(IngestStats {
+        files: batch.files.len(),
+        types: batch.types.len(),
+        symbols: batch.symbols.len(),
+        relations: batch.relations.len(),
+        call_sites: batch.call_sites.len(),
+        call_targets: batch.call_targets.len(),
+        evidence: batch.evidence.len(),
+    })
 }
 
 fn count_rows(

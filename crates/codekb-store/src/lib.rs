@@ -20,11 +20,14 @@
 //!   [`Store::fact_counts`], [`Store::symbol_by_qualified_name`],
 //!   [`Store::call_sites_by_caller`], [`Store::call_targets_of`],
 //!   [`Store::relations_of`], and the unfiltered `Store::all_*` readers
-//!   (`plan/codekb.md` Phase 2);
-//! * [`FactOffsets`]/[`offset_batch`], for callers that ingest more than one
-//!   extractor session's batches into the same snapshot and must keep their
-//!   independently-numbered ids from colliding (see the `offsets` module
-//!   docs);
+//!   (`plan/codekb.md` Phase 2); [`Store::ingest_session`] is the
+//!   offset-deriving counterpart for callers that ingest more than one
+//!   extractor session's batches into the same snapshot, so their
+//!   independently-numbered ids never collide, without the caller tracking
+//!   an offset itself (`plan/codekb.md`'s O-3 shard-sharing redesign,
+//!   commit 1) -- [`FactOffsets`] is the offset type that scheme used to
+//!   require callers to thread themselves, kept only for one pre-existing
+//!   external test fixture (see its own doc comment);
 //! * the Phase 5 normalization identity overlay
 //!   ([`Store::write_normalization`], [`Store::norm_symbols`],
 //!   [`Store::norm_id_of`], [`Store::session_symbols_of`],
@@ -40,15 +43,15 @@
 //! * Phase 11 shard-level fact reconstruction
 //!   ([`Store::shard_batch`]/[`retag_context`]; see the `reuse` module docs
 //!   for why these are kept even though no production caller uses them
-//!   anymore), [`Store::copy_shard`], the in-SQLite `INSERT ... SELECT` copy
-//!   `codekb-cli`'s incremental update path uses to copy an unchanged
-//!   shard's facts into a new snapshot instead of re-extracting it,
-//!   [`Store::shard_file_paths`], the lightweight file-path-only projection
-//!   `codekb status`'s staleness check and the incremental update path's own
-//!   invalidation decision use instead of decoding a whole shard just to
-//!   read its file list, and [`Store::file_hash`], the discovery-time
-//!   file-hash lookup those same invalidation decisions compare a fresh
-//!   read against.
+//!   anymore), [`Store::reuse_session`], the offset-deriving, in-SQLite
+//!   `INSERT ... SELECT` copy `codekb-cli`'s incremental update path uses to
+//!   copy an unchanged shard's facts into a new snapshot instead of
+//!   re-extracting it, [`Store::shard_file_paths`], the lightweight
+//!   file-path-only projection `codekb status`'s staleness check and the
+//!   incremental update path's own invalidation decision use instead of
+//!   decoding a whole shard just to read its file list, and
+//!   [`Store::file_hash`], the discovery-time file-hash lookup those same
+//!   invalidation decisions compare a fresh read against.
 
 mod contexts;
 mod error;
@@ -67,6 +70,6 @@ pub use contexts::{ExtractorRun, ExtractorRunStatus};
 pub use error::StoreError;
 pub use facts::{FactCounts, IngestStats};
 pub use norm::NormSymbol;
-pub use offsets::{FactOffsets, offset_batch};
-pub use reuse::{CopyStats, retag_context};
+pub use offsets::FactOffsets;
+pub use reuse::{CopyStats, ReuseStats, retag_context};
 pub use store::{SnapshotMeta, Store};
