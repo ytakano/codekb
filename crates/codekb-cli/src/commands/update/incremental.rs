@@ -41,6 +41,48 @@ pub(super) enum ShardDecision {
     Extract { reason: String },
 }
 
+/// Per-update cache of [`hash_repo_relative_file`]'s results, keyed by the
+/// repo-relative path passed to it (plan/codekb.md Phase 11 O-2).
+///
+/// [`decide_shard`] is called once per discovered build context, and two
+/// contexts can reference the same file (a shared header, a shared module,
+/// or simply the same crate root read by more than one shard's file list).
+/// Without this cache, such a file is re-read and re-hashed from disk once
+/// per context that references it within the *same* `codekb update` run,
+/// even though its content cannot change between those reads: this is the
+/// same single-read TOCTOU stance [`reuse_shard`]'s doc comment already
+/// gives for not re-hashing a reused shard's files a second time, applied
+/// one level up (across shards, not just within one).
+///
+/// One instance is created per [`super::extract_into_snapshot`] call and
+/// threaded `&mut` through every [`decide_shard`] call for both languages
+/// (`decide_cxx`/`decide_rust`), so a file's hash is read from disk at most
+/// once across the whole update, however many shards' decisions touch it.
+///
+/// A file that fails to hash (`hash_repo_relative_file` returns `None`) is
+/// cached as `None`: a file unreadable once is unreadable for the rest of
+/// this update (matching [`hash_repo_relative_file`]'s own documented
+/// single-read TOCTOU stance), so re-attempting the read would not learn
+/// anything a second decision could act on differently.
+#[derive(Debug, Default)]
+pub(super) struct FileHashCache(std::collections::HashMap<String, Option<String>>);
+
+impl FileHashCache {
+    /// Returns `repo`-relative `path`'s content hash, reading and hashing
+    /// it from disk at most once per cache instance; every subsequent call
+    /// for the same `path` (through this same cache) returns the stored
+    /// value without touching the filesystem again -- see this type's doc
+    /// comment.
+    fn get_or_hash(&mut self, repo: &RepoRoot, path: &str) -> Option<String> {
+        if let Some(cached) = self.0.get(path) {
+            return cached.clone();
+        }
+        let hash = hash_repo_relative_file(repo, path);
+        self.0.insert(path.to_owned(), hash.clone());
+        hash
+    }
+}
+
 /// The running tally of shard-level decisions across one `codekb update`
 /// run, folded into [`super::UpdateSummary`] once extraction finishes.
 #[derive(Debug, Default)]
@@ -69,6 +111,12 @@ pub(super) struct ShardPlan {
 /// and a from-scratch path available on demand, not merely as an emergent
 /// property of an empty repository.
 ///
+/// `cache` memoizes every file hash this call reads (plan/codekb.md Phase
+/// 11 O-2): pass the same [`FileHashCache`] instance across every
+/// `decide_shard` call within one `codekb update` run so a file referenced
+/// by more than one shard is hashed from disk at most once -- see that
+/// type's doc comment.
+///
 /// # Errors
 ///
 /// Propagates any [`CliError`] the underlying store reads can produce.
@@ -79,6 +127,7 @@ pub(super) fn decide_shard(
     language: Language,
     identity_hash: &str,
     full: bool,
+    cache: &mut FileHashCache,
 ) -> Result<ShardDecision, CliError> {
     if full {
         return Ok(ShardDecision::Extract {
@@ -126,7 +175,7 @@ pub(super) fn decide_shard(
                 reason: format!("unreadable file {relative_path}"),
             });
         };
-        match hash_repo_relative_file(repo, relative_path) {
+        match cache.get_or_hash(repo, relative_path) {
             Some(current_hash) if current_hash == prev_hash => {}
             Some(_) => {
                 return Ok(ShardDecision::Extract {
@@ -242,4 +291,239 @@ pub(super) fn reuse_shard(
     )?;
 
     Ok(facts)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test code"
+)]
+mod tests {
+    use std::fs;
+
+    use codekb_core::{Config, init_repository};
+    use codekb_schema::{
+        Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, SemanticAuthority,
+        SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, Visibility,
+    };
+    use codekb_store::FactOffsets;
+
+    use super::*;
+
+    fn temp_repo(tag: &str) -> RepoRoot {
+        let root = std::env::temp_dir().join(format!(
+            "codekb-cli-incremental-test-{tag}-{}",
+            std::process::id()
+        ));
+        if fs::remove_dir_all(&root).is_err() {
+            // first run: nothing to clean up
+        }
+        fs::create_dir_all(&root).unwrap();
+        init_repository(&root, &Config::default_for(tag)).unwrap();
+        RepoRoot::discover(&root).unwrap()
+    }
+
+    fn open_store(repo: &RepoRoot) -> Store {
+        Store::open(&repo.db_path()).unwrap()
+    }
+
+    fn stable_key(path: &str) -> StableSymbolKey {
+        StableSymbolKey {
+            schema_version: 1,
+            language: Language::Cxx,
+            package_or_crate: "app".to_owned(),
+            semantic_path: path.to_owned(),
+            kind: SymbolKind::Function,
+            signature_fingerprint: u128::try_from(path.len()).unwrap_or(0),
+        }
+    }
+
+    /// A minimal one-file, one-symbol [`FactBatch`] for `build_context`,
+    /// whose single tracked file is `relative_path`. The symbol's
+    /// definition span points into that file: [`Store::shard_file_paths`]
+    /// (which [`decide_shard`] reads) determines a shard's tracked files
+    /// from symbol-definition/evidence/call-site span file ids, not merely
+    /// from `FactBatch::files`, so a symbol with no definition span would
+    /// leave this shard with no tracked files at all.
+    fn one_file_batch(
+        build_context: BuildContextId,
+        relative_path: &str,
+        symbol_path: &str,
+    ) -> FactBatch {
+        let file = FileFact {
+            id: FileId(0),
+            relative_path: relative_path.to_owned(),
+        };
+        let definition = SourceSpan {
+            file: FileId(0),
+            start_line: 1,
+            start_col: 1,
+            end_line: 1,
+            end_col: 2,
+        };
+        let symbol = SymbolFact {
+            id: SymbolId(0),
+            stable_key: stable_key(symbol_path),
+            language: Language::Cxx,
+            kind: SymbolKind::Function,
+            display_name: symbol_path.to_owned(),
+            qualified_name: symbol_path.to_owned(),
+            definition: Some(definition),
+            build_context,
+            visibility: Visibility::Public,
+            evidence: EvidenceId(0),
+        };
+        let evidence = Evidence {
+            id: EvidenceId(0),
+            source_span: Some(definition),
+            expansion_span: None,
+            origin: FactOrigin::Clang,
+            extractor_version: "1.0.0".to_owned(),
+            build_context,
+            semantic_authority: SemanticAuthority::CompilerResolved,
+        };
+        FactBatch {
+            files: vec![file],
+            types: Vec::new(),
+            symbols: vec![symbol],
+            relations: Vec::new(),
+            call_sites: Vec::new(),
+            call_targets: Vec::new(),
+            evidence: vec![evidence],
+        }
+    }
+
+    #[test]
+    fn file_hash_cache_returns_the_stored_hash_without_re_reading() {
+        let repo = temp_repo("cache-no-reread");
+        let path = repo.path().join("watched.txt");
+        fs::write(&path, b"version one").unwrap();
+
+        let mut cache = FileHashCache::default();
+        let first = cache.get_or_hash(&repo, "watched.txt");
+        assert!(first.is_some());
+
+        fs::write(&path, b"version two, a longer replacement body").unwrap();
+
+        // Same cache instance: still the stale, cached value -- the whole
+        // point of the cache is that this does not re-read the file.
+        let second = cache.get_or_hash(&repo, "watched.txt");
+        assert_eq!(second, first, "a cache hit must not re-read the file");
+
+        // A fresh cache has never seen this path, so it reads the current
+        // (changed) content.
+        let mut fresh_cache = FileHashCache::default();
+        let third = fresh_cache.get_or_hash(&repo, "watched.txt");
+        assert_ne!(
+            third, first,
+            "a fresh cache must see the file's current content"
+        );
+    }
+
+    #[test]
+    fn file_hash_cache_caches_an_unreadable_file_as_none() {
+        let repo = temp_repo("cache-unreadable");
+        // Never written: `hash_repo_relative_file` returns `None`.
+        let mut cache = FileHashCache::default();
+        assert_eq!(cache.get_or_hash(&repo, "does/not/exist.txt"), None);
+        // A second lookup through the same cache is still `None`, served
+        // from the cache rather than re-attempting the read.
+        assert_eq!(cache.get_or_hash(&repo, "does/not/exist.txt"), None);
+    }
+
+    /// plan/codekb.md Phase 11 O-2's acceptance case: a file shared by two
+    /// build contexts changes on disk. Both contexts' `decide_shard` calls
+    /// -- sharing one [`FileHashCache`] -- must independently decide
+    /// `Extract` for the changed file: the cache must share the file's
+    /// freshly-read *content hash*, never a *comparison verdict*, so a
+    /// "changed" result for one context's `prev_hash` can never mask a
+    /// different (or the same) verdict for another context checking the
+    /// same path against its own recorded `prev_hash`.
+    #[test]
+    fn decide_shard_detects_a_changed_shared_file_for_both_contexts_through_one_cache() {
+        let repo = temp_repo("cache-shared-changed");
+        let shared_path = "shared.txt";
+        let absolute = repo.path().join(shared_path);
+        fs::write(&absolute, b"original content").unwrap();
+        let original_hash = hash_repo_relative_file(&repo, shared_path)
+            .expect("the file was just written and must hash");
+
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context_a = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-a", "{}")
+            .unwrap();
+        let context_b = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-b", "{}")
+            .unwrap();
+
+        let mut offsets = FactOffsets::default();
+        let mut batch_a = one_file_batch(context_a, shared_path, "app::a");
+        offsets.shift(&mut batch_a).unwrap();
+        store.ingest_batch(prev_snapshot, &batch_a).unwrap();
+        let mut batch_b = one_file_batch(context_b, shared_path, "app::b");
+        offsets.shift(&mut batch_b).unwrap();
+        store.ingest_batch(prev_snapshot, &batch_b).unwrap();
+
+        store
+            .record_file(prev_snapshot, shared_path, &original_hash)
+            .unwrap();
+        for context in [context_a, context_b] {
+            store
+                .record_extractor_run(
+                    prev_snapshot,
+                    Some(context),
+                    "test-extractor",
+                    "1.0.0",
+                    None,
+                    ExtractorRunStatus::Succeeded,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Change the shared file on disk after both shards were recorded.
+        fs::write(&absolute, b"changed content, definitely different now").unwrap();
+
+        let mut cache = FileHashCache::default();
+
+        let decision_a = decide_shard(
+            &store,
+            &repo,
+            Some(prev_snapshot),
+            Language::Cxx,
+            "hash-a",
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        match decision_a {
+            ShardDecision::Extract { reason } => {
+                assert!(reason.starts_with("changed file"), "{reason}");
+            }
+            ShardDecision::Reuse { .. } => panic!("context_a must detect the changed file"),
+        }
+
+        let decision_b = decide_shard(
+            &store,
+            &repo,
+            Some(prev_snapshot),
+            Language::Cxx,
+            "hash-b",
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        match decision_b {
+            ShardDecision::Extract { reason } => {
+                assert!(reason.starts_with("changed file"), "{reason}");
+            }
+            ShardDecision::Reuse { .. } => {
+                panic!("context_b must also detect the changed file through the shared cache")
+            }
+        }
+    }
 }

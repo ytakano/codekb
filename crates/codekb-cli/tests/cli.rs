@@ -176,6 +176,42 @@ fn init_update_status_report_an_active_snapshot() {
     assert!(status_text.contains("Active snapshot"));
 }
 
+/// Phase 11 O-1 (plan/codekb.md): a second `codekb update` over a
+/// repository that has not changed at all since the first short-circuits
+/// instead of materializing another empty extraction pass, and says so.
+#[test]
+fn update_twice_reports_unchanged_on_the_second_run() {
+    let dir = temp_dir("update-twice-unchanged");
+
+    let init_output = codekb(&["init", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(init_output.status.success(), "init failed");
+    disable_rust(&dir);
+
+    let first_output = codekb(&["update", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        first_output.status.success(),
+        "first update failed: {}",
+        stderr_of(&first_output)
+    );
+    assert!(stdout_of(&first_output).contains("activated"));
+
+    let second_output = codekb(&["update", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(
+        second_output.status.success(),
+        "second update failed: {}",
+        stderr_of(&second_output)
+    );
+    let second_text = stdout_of(&second_output);
+    assert!(
+        second_text.contains("remains active (no changes detected)"),
+        "expected the O-1 no-change short-circuit to report, got: {second_text}"
+    );
+
+    let status_output = codekb(&["status", "--dir", dir.to_str().unwrap()], &dir);
+    assert!(status_output.status.success());
+    assert!(stdout_of(&status_output).contains("Active snapshot"));
+}
+
 #[test]
 fn init_twice_errors_with_nonzero_exit() {
     let dir = temp_dir("init-twice");

@@ -40,9 +40,31 @@ use crate::error::CliError;
 /// Summary of one `codekb update` run, returned by [`run_update`] and
 /// printed by [`run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent, non-exclusive coverage/outcome flag reported \
+              straight from the pipeline (a skip reason, a degraded-extraction signal, the \
+              O-1 no-change outcome); they are not a state machine, so folding them into an \
+              enum would fragment this flat summary API for no clarity gain, and every field \
+              is read independently by render_summary's helpers"
+)]
 pub struct UpdateSummary {
-    /// The snapshot this update created and (on success) activated.
+    /// The snapshot this update created and (on success) activated -- or,
+    /// when [`Self::unchanged`] is `true`, the snapshot that was already
+    /// active and remains so (plan/codekb.md Phase 11 O-1: the no-change
+    /// short-circuit demotes the new, never-activated snapshot it created
+    /// instead, so naming it here would point callers at a snapshot that no
+    /// longer exists by the time this summary is returned -- see
+    /// [`extract_into_snapshot`]'s "No-change short-circuit" doc section).
     pub snapshot: SnapshotId,
+    /// True when this update found nothing to do and short-circuited before
+    /// normalization, validation, or activation ever ran (plan/codekb.md
+    /// Phase 11 O-1): every discovered build context reused its previous
+    /// shard unchanged, the previous snapshot's context set was identical,
+    /// and no SCIP indexes are configured. [`Self::snapshot`] is the
+    /// previously active snapshot in this case, not a new one -- see
+    /// [`extract_into_snapshot`]'s "No-change short-circuit" doc section.
+    pub unchanged: bool,
     /// Number of C++ build contexts interned.
     pub cxx_contexts: usize,
     /// Number of Rust build contexts interned.
@@ -101,7 +123,7 @@ pub struct UpdateSummary {
     /// Number of C++ translation units whose driver invocation completed a
     /// protocol session but reported `summary.failed` (a parse/compile
     /// failure in that shard). Recorded as coverage, not an update failure:
-    /// see [`extract_cxx`]'s doc comment.
+    /// see [`materialize_cxx`]'s doc comment.
     pub cxx_failed_shards: usize,
     /// True when C++ build contexts were discovered but
     /// `codekb-clang-driver` could not be located, so no C++ semantic
@@ -116,7 +138,7 @@ pub struct UpdateSummary {
     /// Number of Rust crate instances whose worker invocation completed a
     /// protocol session but reported `summary.failed` (that crate instance
     /// could not be fully extracted). Recorded as coverage, not an update
-    /// failure: see [`extract_rust`]'s doc comment.
+    /// failure: see [`materialize_rust`]'s doc comment.
     pub rust_failed_shards: usize,
     /// True when Rust build contexts were discovered but
     /// `codekb-ra-worker` could not be located, so no Rust semantic
@@ -326,6 +348,10 @@ pub(crate) fn run_update_and_render(target: &Path, full: bool) -> Result<String,
 /// this project's hardening rules.
 fn render_summary(config: &Config, summary: &UpdateSummary) -> Result<String, CliError> {
     let mut out = String::new();
+    if summary.unchanged {
+        write_unchanged_summary(&mut out, summary)?;
+        return Ok(out);
+    }
     write_summary_head(&mut out, summary)?;
     if !config.scip.indexes.is_empty() {
         writeln!(out, "  SCIP symbols imported: {}", summary.scip_symbols)
@@ -342,6 +368,52 @@ fn render_summary(config: &Config, summary: &UpdateSummary) -> Result<String, Cl
     write_extraction_summary(&mut out, config, summary)?;
     write_summary_tail(&mut out, summary)?;
     Ok(out)
+}
+
+/// [`render_summary`]'s short-form output for a no-change update
+/// (plan/codekb.md Phase 11 O-1, [`UpdateSummary::unchanged`]): just the
+/// still-active snapshot id, the (trivial) shards-reused/extracted line,
+/// orphaned/gc lines when nonzero, and phase timings -- never the
+/// extraction/normalization/validation sections, since none of those
+/// stages ran.
+///
+/// # Errors
+///
+/// Returns [`CliError::SummaryRender`] -- see [`render_summary`]'s doc
+/// comment.
+fn write_unchanged_summary(out: &mut String, summary: &UpdateSummary) -> Result<(), CliError> {
+    writeln!(
+        out,
+        "Snapshot {} remains active (no changes detected)",
+        summary.snapshot.0
+    )
+    .map_err(CliError::SummaryRender)?;
+    writeln!(
+        out,
+        "  Shards reused: {} extracted: {}",
+        summary.shards_reused, summary.shards_extracted
+    )
+    .map_err(CliError::SummaryRender)?;
+    if summary.orphaned_snapshots > 0 {
+        writeln!(
+            out,
+            "  Orphaned snapshots demoted to failed: {}",
+            summary.orphaned_snapshots
+        )
+        .map_err(CliError::SummaryRender)?;
+    }
+    if summary.gc_removed > 0 {
+        writeln!(out, "  Garbage-collected snapshots: {}", summary.gc_removed)
+            .map_err(CliError::SummaryRender)?;
+    }
+    if !summary.phase_timings.is_empty() {
+        writeln!(out, "  Phase timings:").map_err(CliError::SummaryRender)?;
+        for (label, duration) in &summary.phase_timings {
+            writeln!(out, "    {label}: {:.2}s", duration.as_secs_f64())
+                .map_err(CliError::SummaryRender)?;
+        }
+    }
+    Ok(())
 }
 
 /// The first half of [`render_summary`]'s output (everything before the
@@ -605,6 +677,22 @@ fn locate_ra_worker(repo: &RepoRoot, config: &Config) -> Option<RaWorkerConfig> 
 /// the path the plan's Phase 6 full-vs-incremental equivalence gate needs
 /// alongside the default incremental path.
 ///
+/// # No-change short-circuit (plan/codekb.md Phase 11 O-1)
+///
+/// Every discovered context is interned and decided (reuse vs. extract) for
+/// both languages *before* anything is materialized -- see
+/// [`extract_into_snapshot`]'s own doc comment for the decide/materialize
+/// split and the exact trigger conditions. When nothing changed at all
+/// (every context reused, the context set identical to the previous
+/// snapshot's, no SCIP indexes configured, and not `--full`), the new
+/// snapshot this call created is demoted and discarded before
+/// normalization, validation, or activation ever run, and
+/// [`UpdateSummary::snapshot`] names the previous snapshot, which simply
+/// remains active ([`UpdateSummary::unchanged`] is `true`). This is what
+/// makes a repeated `codekb update` over an unmodified repository cheap: on
+/// a large repository, copying every reused shard's facts into a snapshot
+/// that (by definition) matches the one already active is pure waste.
+///
 /// # Failure semantics
 ///
 /// If any step after [`Store::create_snapshot`] fails, the new snapshot is
@@ -646,9 +734,9 @@ fn locate_ra_worker(repo: &RepoRoot, config: &Config) -> Option<RaWorkerConfig> 
 /// C++ driver-level error (it could not be spawned, its output violated the
 /// wire protocol, or it timed out) fails the update the same way; a shard
 /// that merely reports a parse/compile failure does not (see
-/// [`extract_cxx`]). `ra_worker`, when `Some`, is used to run
+/// [`materialize_cxx`]). `ra_worker`, when `Some`, is used to run
 /// `codekb-ra-worker` once per discovered Rust build context, with the same
-/// error-vs-failed-shard distinction (see [`extract_rust`]).
+/// error-vs-failed-shard distinction (see [`materialize_rust`]).
 pub fn run_update(
     repo: &RepoRoot,
     config: &Config,
@@ -817,6 +905,37 @@ fn demote_failed_snapshot(store: &Store, snapshot: SnapshotId) {
 /// The extraction-through-activation body of [`run_update`], factored out
 /// so `run_update` can uniformly demote `snapshot` on any error this
 /// function returns.
+///
+/// # Decide, then materialize (plan/codekb.md Phase 11 O-1)
+///
+/// Extraction happens in two passes per language, not one:
+///
+/// 1. **Decide** ([`decide_cxx`]/[`decide_rust`]): every discovered context
+///    is interned into `snapshot` and run through
+///    [`incremental::decide_shard`], in the same per-context order
+///    discovery produced -- but nothing is copied or extracted yet. Both
+///    languages' decisions are known before either one materializes
+///    anything.
+/// 2. **Short-circuit check**: with every decision in hand, [`run_update`]'s
+///    "No-change short-circuit" doc section's conditions are evaluated
+///    ([`compute_unchanged_snapshot`]). If they hold, `snapshot` (still
+///    `Extracting`, holding only freshly interned build-context rows) is
+///    demoted and this function returns early -- see below.
+/// 3. **Materialize** ([`materialize_cxx`]/[`materialize_rust`]): only
+///    reached when the short-circuit did not trigger. Each decision is
+///    acted on -- a previous shard's facts are copied
+///    ([`incremental::reuse_shard`]) or the context is queued for/run
+///    through fresh extraction -- in the *same* per-context order the
+///    decide pass used. This ordering is required, not incidental: Rust's
+///    reuse copies advance [`FactOffsets`] inline while extract-bound
+///    contexts are queued for batch extraction afterward, so preserving
+///    the order preserves the exact id assignment the golden fixtures pin
+///    (see [`materialize_rust`]'s doc comment).
+///
+/// Splitting the pass this way is what makes the short-circuit possible at
+/// all: the decide pass alone is enough to know whether *anything* needs
+/// materializing, across both languages, before either language's
+/// (comparatively expensive) reuse-copy or extraction work begins.
 fn extract_into_snapshot(
     repo: &RepoRoot,
     config: &Config,
@@ -835,8 +954,110 @@ fn extract_into_snapshot(
     // snapshots remain available until activation succeeds").
     let prev_snapshot = store.active_snapshot()?;
 
-    let mut summary = UpdateSummary {
+    let mut summary = new_update_summary(snapshot);
+
+    // One running set of per-family id offsets, shared across every batch
+    // ingested into this snapshot regardless of which extractor produced
+    // it: each C++ translation unit and each Rust crate instance is its own
+    // extractor session with its own zero-based id counters (see
+    // `codekb_store::FactOffsets`'s module docs), so every `ingest_batch`
+    // call below goes through `offsets.shift` first.
+    let mut offsets = FactOffsets::default();
+
+    // The running tally of shard-level reuse/extraction decisions,
+    // accumulated across both languages (plan/codekb.md Phase 11); folded
+    // into `summary` once extraction finishes below.
+    let mut plan = incremental::ShardPlan::default();
+
+    // One file-hash cache, shared across every `decide_shard` call for
+    // both languages this update makes (plan/codekb.md Phase 11 O-2): a
+    // file referenced by more than one shard's file list is hashed from
+    // disk at most once per update instead of once per shard that
+    // references it (see [`incremental::FileHashCache`]'s doc comment).
+    let mut file_hash_cache = incremental::FileHashCache::default();
+
+    // --- Decide pass: intern + decide every context, both languages,
+    // before anything is materialized (see this function's doc comment).
+    let cxx_started = std::time::Instant::now();
+    let cxx_decision = match &config.cxx.compile_commands {
+        Some(compile_commands) => Some(decide_cxx(
+            repo,
+            compile_commands,
+            store,
+            snapshot,
+            cxx_driver,
+            &mut summary,
+            prev_snapshot,
+            full,
+            &mut plan,
+            &mut file_hash_cache,
+        )?),
+        None => None,
+    };
+
+    let rust_started = std::time::Instant::now();
+    let rust_decision = if config.rust.enabled {
+        decide_rust(
+            repo,
+            config,
+            store,
+            snapshot,
+            ra_worker,
+            &mut summary,
+            prev_snapshot,
+            full,
+            &mut plan,
+            &mut file_hash_cache,
+        )?
+    } else {
+        None
+    };
+
+    // --- Short-circuit check (see `run_update`'s "No-change short-circuit"
+    // doc section for the exact trigger conditions).
+    let unchanged_active =
+        compute_unchanged_snapshot(store, config, prev_snapshot, snapshot, full, &plan)?;
+    if let Some(prev) = unchanged_active {
+        if cxx_decision.is_some() {
+            summary
+                .phase_timings
+                .push(("cxx extraction", cxx_started.elapsed()));
+        }
+        if rust_decision.is_some() {
+            summary
+                .phase_timings
+                .push(("rust extraction (incl. discovery)", rust_started.elapsed()));
+        }
+        return Ok(finish_unchanged(store, snapshot, prev, plan, summary));
+    }
+
+    materialize_and_activate(
+        repo,
+        config,
+        store,
         snapshot,
+        cxx_driver,
+        ra_worker,
+        &mut offsets,
+        &mut summary,
+        plan,
+        cxx_decision,
+        cxx_started,
+        rust_decision,
+        rust_started,
+    )?;
+
+    Ok(summary)
+}
+
+/// Builds the all-zero [`UpdateSummary`] [`extract_into_snapshot`] starts
+/// each update from. Factored out purely to keep that function under the
+/// workspace's function-length lint; it carries no logic of its own beyond
+/// the field-by-field literal.
+fn new_update_summary(snapshot: SnapshotId) -> UpdateSummary {
+    UpdateSummary {
+        snapshot,
+        unchanged: false,
         cxx_contexts: 0,
         rust_contexts: 0,
         files_recorded: 0,
@@ -873,59 +1094,103 @@ fn extract_into_snapshot(
         shards_extracted: 0,
         invalidation_reasons: BTreeMap::new(),
         touched_files_unreadable: 0,
-    };
+    }
+}
 
-    // One running set of per-family id offsets, shared across every batch
-    // ingested into this snapshot regardless of which extractor produced
-    // it: each C++ translation unit and each Rust crate instance is its own
-    // extractor session with its own zero-based id counters (see
-    // `codekb_store::FactOffsets`'s module docs), so every `ingest_batch`
-    // call below goes through `offsets.shift` first.
-    let mut offsets = FactOffsets::default();
+/// Finishes an [`extract_into_snapshot`] call whose decide pass triggered
+/// the O-1 no-change short-circuit: `prev` (from
+/// [`compute_unchanged_snapshot`]) is the previous active snapshot that
+/// remains active. `snapshot` holds nothing but freshly interned
+/// build-context rows (no facts, no recorded files) and is demoted exactly
+/// as a failed update would be ([`demote_failed_snapshot`]); `run_update`'s
+/// own `promote_stale_snapshots_to_gc` + `collect_garbage` +
+/// `remove_graph_caches` tail -- run unconditionally on any `Ok` return
+/// from `extract_into_snapshot` -- then removes it immediately, so it never
+/// lingers as a visible `Failed` snapshot. Factored out purely to keep
+/// `extract_into_snapshot` under the workspace's function-length lint.
+fn finish_unchanged(
+    store: &Store,
+    snapshot: SnapshotId,
+    prev: SnapshotId,
+    plan: incremental::ShardPlan,
+    mut summary: UpdateSummary,
+) -> UpdateSummary {
+    demote_failed_snapshot(store, snapshot);
+    summary.unchanged = true;
+    summary.snapshot = prev;
+    summary.shards_reused = plan.reused.len();
+    summary.shards_extracted = plan.extracted.len();
+    summary.invalidation_reasons = plan.invalidation_reasons;
+    summary
+}
 
-    // The running tally of shard-level reuse/extraction decisions,
-    // accumulated across both languages (plan/codekb.md Phase 11); folded
-    // into `summary` once extraction finishes below.
-    let mut plan = incremental::ShardPlan::default();
-
-    if let Some(compile_commands) = &config.cxx.compile_commands {
-        let started = std::time::Instant::now();
-        extract_cxx(
+/// The non-short-circuited continuation of [`extract_into_snapshot`]:
+/// materializes `cxx_decision`/`rust_decision` (in that order),
+/// [`extract_scip`], folds `plan`'s tallies into `summary`, and drives
+/// normalization, validation, and activation. `cxx_started`/`rust_started`
+/// are the decide pass's own start times, so the "cxx extraction"/"rust
+/// extraction (incl. discovery)" phase-timing entries this function
+/// appends cover the *whole* decide-plus-materialize span for each
+/// language, matching what they covered before the decide/materialize
+/// split existed. Factored out purely to keep `extract_into_snapshot`
+/// under the workspace's function-length lint.
+///
+/// # Errors
+///
+/// Propagates [`CliError`] from [`materialize_cxx`], [`materialize_rust`],
+/// [`extract_scip`], or [`normalize_and_validate`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the decide pass's already-computed decisions/timers into the \
+              materialize-and-activate tail; splitting further would need its own bundling \
+              struct for no real gain over the existing IngestSink pattern"
+)]
+fn materialize_and_activate(
+    repo: &RepoRoot,
+    config: &Config,
+    store: &Store,
+    snapshot: SnapshotId,
+    cxx_driver: Option<&DriverConfig>,
+    ra_worker: Option<&RaWorkerConfig>,
+    offsets: &mut FactOffsets,
+    summary: &mut UpdateSummary,
+    plan: incremental::ShardPlan,
+    cxx_decision: Option<CxxDecisionSet>,
+    cxx_started: std::time::Instant,
+    rust_decision: Option<RustDecisionSet>,
+    rust_started: std::time::Instant,
+) -> Result<(), CliError> {
+    if let Some(decision_set) = cxx_decision {
+        materialize_cxx(
             repo,
-            compile_commands,
-            store,
-            snapshot,
             cxx_driver,
-            &mut offsets,
-            &mut summary,
-            prev_snapshot,
-            full,
-            &mut plan,
-        )?;
-        summary
-            .phase_timings
-            .push(("cxx extraction", started.elapsed()));
-    }
-    if config.rust.enabled {
-        let started = std::time::Instant::now();
-        extract_rust(
-            repo,
-            config,
             store,
             snapshot,
-            ra_worker,
-            &mut offsets,
-            &mut summary,
-            prev_snapshot,
-            full,
-            &mut plan,
+            offsets,
+            summary,
+            decision_set,
         )?;
         summary
             .phase_timings
-            .push(("rust extraction (incl. discovery)", started.elapsed()));
+            .push(("cxx extraction", cxx_started.elapsed()));
     }
+    if let Some(decision_set) = rust_decision {
+        materialize_rust(
+            repo,
+            ra_worker,
+            store,
+            snapshot,
+            offsets,
+            summary,
+            decision_set,
+        )?;
+        summary
+            .phase_timings
+            .push(("rust extraction (incl. discovery)", rust_started.elapsed()));
+    }
+
     let scip_started = std::time::Instant::now();
-    extract_scip(repo, config, store, snapshot, &mut offsets, &mut summary)?;
+    extract_scip(repo, config, store, snapshot, offsets, summary)?;
     if !config.scip.indexes.is_empty() {
         summary
             .phase_timings
@@ -936,12 +1201,101 @@ fn extract_into_snapshot(
     summary.shards_extracted = plan.extracted.len();
     summary.invalidation_reasons = plan.invalidation_reasons;
 
-    normalize_and_validate(store, snapshot, &mut summary)?;
+    normalize_and_validate(store, snapshot, summary)?;
 
     store.advance_snapshot(snapshot, SnapshotState::Ready)?;
     store.activate_snapshot(snapshot)?;
+    Ok(())
+}
 
-    Ok(summary)
+/// The O-1 no-change short-circuit's trigger check (plan/codekb.md Phase
+/// 11; see [`run_update`]'s "No-change short-circuit" doc section):
+/// `Some(prev)` -- naming the previous active snapshot that should remain
+/// active -- when *all* of the following hold, `None` otherwise (meaning
+/// [`extract_into_snapshot`] must materialize normally):
+///
+/// - not `--full` (which always forces at least one `Extract` decision
+///   when there is anything to decide on, and must still produce a real
+///   snapshot even over a context-free repository, so it is checked
+///   directly rather than relying solely on `plan.extracted` staying
+///   empty);
+/// - `plan.extracted` is empty: zero `Extract` decisions across both
+///   languages;
+/// - `config.scip.indexes` is empty. SCIP indexes are imported
+///   unconditionally on every update ([`extract_scip`]) and this update
+///   never diffs a configured index's content against what was imported
+///   before, so it cannot know whether one changed -- the short-circuit
+///   simply never applies when one is configured (a documented limitation;
+///   diffing SCIP imports the way shards are diffed is unimplemented, see
+///   plan/codekb.md's remaining-work list);
+/// - a previous active snapshot exists;
+/// - and that previous snapshot's interned `(language, identity_hash)`
+///   multiset is identical to this snapshot's ([`context_sets_equal`]).
+///   [`incremental::decide_shard`] alone cannot see a context that was
+///   *removed* since the previous update (nothing discovers it, so nothing
+///   ever calls `decide_shard` on it), so this direct set comparison is
+///   the only way to catch that case.
+///
+/// # Errors
+///
+/// Propagates any [`CliError`] [`context_sets_equal`]'s store reads can
+/// produce.
+fn compute_unchanged_snapshot(
+    store: &Store,
+    config: &Config,
+    prev_snapshot: Option<SnapshotId>,
+    snapshot: SnapshotId,
+    full: bool,
+    plan: &incremental::ShardPlan,
+) -> Result<Option<SnapshotId>, CliError> {
+    if full || !plan.extracted.is_empty() || !config.scip.indexes.is_empty() {
+        return Ok(None);
+    }
+    let Some(prev) = prev_snapshot else {
+        return Ok(None);
+    };
+    if context_sets_equal(store, prev, snapshot)? {
+        Ok(Some(prev))
+    } else {
+        Ok(None)
+    }
+}
+
+/// True when `left` and `right` interned exactly the same multiset of
+/// `(language, identity_hash)` pairs -- the context-identity half of
+/// [`compute_unchanged_snapshot`]'s trigger check.
+///
+/// # Errors
+///
+/// Propagates any [`CliError::Store`] failure from reading either
+/// snapshot's build contexts.
+fn context_sets_equal(
+    store: &Store,
+    left: SnapshotId,
+    right: SnapshotId,
+) -> Result<bool, CliError> {
+    Ok(context_identity_multiset(store, left)? == context_identity_multiset(store, right)?)
+}
+
+/// Every build context interned into `snapshot`, counted by
+/// `(language, identity_hash)` (a multiset, not a set: two contexts could
+/// in principle share an identity hash within one snapshot, though nothing
+/// else in this pipeline currently produces that). `language` is rendered
+/// through [`scip_language_tag`] rather than used as a `Language` directly,
+/// since `Language` has no `Ord` impl of its own to give this a `BTreeMap`
+/// key.
+fn context_identity_multiset(
+    store: &Store,
+    snapshot: SnapshotId,
+) -> Result<BTreeMap<(&'static str, String), usize>, CliError> {
+    let mut counts: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
+    for (_, language, identity_hash) in store.build_contexts(snapshot)? {
+        let counter = counts
+            .entry((scip_language_tag(language), identity_hash))
+            .or_insert(0usize);
+        *counter = counter.checked_add(1).ok_or(CliError::CountOverflow)?;
+    }
+    Ok(counts)
 }
 
 /// The normalization and validation stages of [`extract_into_snapshot`],
@@ -1044,12 +1398,107 @@ fn summarize_violations(violations: &[codekb_validate::Violation]) -> String {
     }
 }
 
+/// One discovered C++ context's shard decision from [`decide_cxx`],
+/// carrying the [`BuildContextId`] it was already interned under (so
+/// [`materialize_cxx`] never needs to intern or decide anything itself).
+struct CxxDecisionEntry {
+    build_context: BuildContextId,
+    decision: incremental::ShardDecision,
+}
+
+/// [`decide_cxx`]'s result: the loaded compilation database (kept alive so
+/// [`materialize_cxx`] can read each context's `main_file` without
+/// reloading it), the resolved `compile_commands.json` path (needed again
+/// to run the driver), and one [`CxxDecisionEntry`] per context, in
+/// discovery order.
+struct CxxDecisionSet {
+    resolved: PathBuf,
+    contexts: Vec<codekb_build_cxx::CxxBuildContext>,
+    entries: Vec<CxxDecisionEntry>,
+}
+
 /// Loads `compile_commands` (resolved against `repo`), interns each
-/// resulting C++ build context, and either reuses that context's shard from
-/// `prev_snapshot` (plan/codekb.md Phase 11; see [`incremental::decide_shard`])
-/// or records its main file's content hash and -- when `cxx_driver` is
-/// `Some` -- runs `codekb-clang-driver` against it and ingests the
-/// resulting facts.
+/// resulting C++ build context, and decides -- without copying any facts or
+/// recording any files yet (plan/codekb.md Phase 11 O-1; see
+/// [`extract_into_snapshot`]'s doc comment) -- whether it reuses its shard
+/// from `prev_snapshot` or needs fresh extraction
+/// ([`incremental::decide_shard`]). [`materialize_cxx`] does the actual
+/// copying/extraction, from this function's result, once the caller knows
+/// the update as a whole is not short-circuiting.
+///
+/// # Errors
+///
+/// Propagates [`CliError`] from resolving/loading `compile_commands`,
+/// interning a build context, computing a context's identity/payload, or
+/// [`incremental::decide_shard`]'s own store reads.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan) through \
+              the existing per-context decision loop; splitting further would need its \
+              own bundling struct for no real gain over the existing IngestSink pattern"
+)]
+fn decide_cxx(
+    repo: &RepoRoot,
+    compile_commands: &Path,
+    store: &Store,
+    snapshot: SnapshotId,
+    cxx_driver: Option<&DriverConfig>,
+    summary: &mut UpdateSummary,
+    prev_snapshot: Option<SnapshotId>,
+    full: bool,
+    plan: &mut incremental::ShardPlan,
+    cache: &mut incremental::FileHashCache,
+) -> Result<CxxDecisionSet, CliError> {
+    let resolved = resolve_repo_relative(repo, compile_commands, "cxx.compile_commands")?;
+    let contexts = codekb_build_cxx::load_compilation_database(&resolved)?;
+
+    if cxx_driver.is_none() {
+        summary.cxx_extraction_skipped = true;
+    }
+
+    let mut entries = Vec::with_capacity(contexts.len());
+    for context in &contexts {
+        let identity_hash = context.identity_hash();
+        let payload = context.payload_json()?;
+        let build_context =
+            store.intern_build_context(snapshot, Language::Cxx, &identity_hash, &payload)?;
+        increment(&mut summary.cxx_contexts)?;
+
+        let decision = incremental::decide_shard(
+            store,
+            repo,
+            prev_snapshot,
+            Language::Cxx,
+            &identity_hash,
+            full,
+            cache,
+        )?;
+        match &decision {
+            incremental::ShardDecision::Reuse { .. } => plan.reused.push(build_context),
+            incremental::ShardDecision::Extract { reason } => {
+                plan.extracted.push(build_context);
+                plan.invalidation_reasons
+                    .insert(build_context.0, reason.clone());
+            }
+        }
+        entries.push(CxxDecisionEntry {
+            build_context,
+            decision,
+        });
+    }
+    Ok(CxxDecisionSet {
+        resolved,
+        contexts,
+        entries,
+    })
+}
+
+/// Acts on every decision [`decide_cxx`] made, in the same per-context
+/// order: copies a reused shard's facts across
+/// ([`incremental::reuse_shard`]), or records the context's main file
+/// content hash and -- when `cxx_driver` is `Some` -- runs
+/// `codekb-clang-driver` against it and ingests the resulting facts
+/// ([`extract_cxx_shard`]).
 ///
 /// A driver-level error ([`codekb_extract_cxx::ExtractCxxError`]: the
 /// driver could not be spawned, its output violated the wire protocol, or
@@ -1063,46 +1512,28 @@ fn summarize_violations(violations: &[codekb_validate::Violation]) -> String {
 /// the next context, so one bad translation unit does not take down an
 /// otherwise-successful update (`plan/codekb.md` Phase 3: "Preserve
 /// diagnostics from failed translation units").
-#[expect(
-    clippy::too_many_arguments,
-    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan) through \
-              the existing per-context extraction loop; splitting further would need its \
-              own bundling struct for no real gain over the existing IngestSink pattern"
-)]
-fn extract_cxx(
+///
+/// # Errors
+///
+/// Propagates [`CliError`] from [`incremental::reuse_shard`],
+/// [`record_main_file`], or [`extract_cxx_shard`].
+fn materialize_cxx(
     repo: &RepoRoot,
-    compile_commands: &Path,
+    cxx_driver: Option<&DriverConfig>,
     store: &Store,
     snapshot: SnapshotId,
-    cxx_driver: Option<&DriverConfig>,
     offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
-    prev_snapshot: Option<SnapshotId>,
-    full: bool,
-    plan: &mut incremental::ShardPlan,
+    decision_set: CxxDecisionSet,
 ) -> Result<(), CliError> {
-    let resolved = resolve_repo_relative(repo, compile_commands, "cxx.compile_commands")?;
-    let contexts = codekb_build_cxx::load_compilation_database(&resolved)?;
+    let CxxDecisionSet {
+        resolved,
+        contexts,
+        entries,
+    } = decision_set;
 
-    if cxx_driver.is_none() {
-        summary.cxx_extraction_skipped = true;
-    }
-
-    for context in &contexts {
-        let identity_hash = context.identity_hash();
-        let payload = context.payload_json()?;
-        let build_context =
-            store.intern_build_context(snapshot, Language::Cxx, &identity_hash, &payload)?;
-        increment(&mut summary.cxx_contexts)?;
-
-        match incremental::decide_shard(
-            store,
-            repo,
-            prev_snapshot,
-            Language::Cxx,
-            &identity_hash,
-            full,
-        )? {
+    for (context, entry) in contexts.iter().zip(entries) {
+        match entry.decision {
             incremental::ShardDecision::Reuse {
                 prev_snapshot,
                 prev_context,
@@ -1112,7 +1543,7 @@ fn extract_cxx(
                 let facts = incremental::reuse_shard(
                     prev_snapshot,
                     prev_context,
-                    build_context,
+                    entry.build_context,
                     &extractor_version,
                     protocol_version,
                     &mut IngestSink {
@@ -1126,11 +1557,8 @@ fn extract_cxx(
                     .cxx_facts
                     .checked_add(facts)
                     .ok_or(CliError::CountOverflow)?;
-                plan.reused.push(build_context);
             }
-            incremental::ShardDecision::Extract { reason } => {
-                plan.extracted.push(build_context);
-                plan.invalidation_reasons.insert(build_context.0, reason);
+            incremental::ShardDecision::Extract { .. } => {
                 record_main_file(repo, &context.main_file, store, snapshot, summary)?;
 
                 if let Some(driver) = cxx_driver {
@@ -1139,7 +1567,7 @@ fn extract_cxx(
                         driver,
                         &resolved,
                         &context.main_file,
-                        build_context,
+                        entry.build_context,
                         &mut IngestSink {
                             store,
                             snapshot,
@@ -1173,7 +1601,7 @@ struct IngestSink<'a> {
 /// back (after shifting its ids past `sink.offsets`, so it cannot collide
 /// with a batch already ingested into `sink.snapshot`), records every file
 /// the batch's extractor session referenced ([`record_shard_files`]), and
-/// records the run's outcome. See [`extract_cxx`]'s doc comment for the
+/// records the run's outcome. See [`materialize_cxx`]'s doc comment for the
 /// driver-error-vs-failed-shard distinction.
 fn extract_cxx_shard(
     repo: &RepoRoot,
@@ -1296,10 +1724,11 @@ struct PendingRustExtraction<'a> {
     build_context: BuildContextId,
     context: &'a RustBuildContext,
 }
-/// The `Reuse` arm of [`extract_rust`]'s shard-decision loop: copies the
-/// previous snapshot's shard into this one ([`incremental::reuse_shard`])
-/// and adds its fact count to the summary. Factored out to keep
-/// [`extract_rust`] under the workspace's function-length lint.
+/// The `Reuse` arm of [`materialize_rust`]'s shard-materialization loop:
+/// copies the previous snapshot's shard into this one
+/// ([`incremental::reuse_shard`]) and adds its fact count to the summary.
+/// Factored out to keep [`materialize_rust`] under the workspace's
+/// function-length lint.
 ///
 /// # Errors
 ///
@@ -1341,7 +1770,7 @@ fn reuse_rust_shard(
 }
 
 /// Maps the configuration's `[[rust.contexts]]` entries into
-/// `codekb-build-rust`'s spec type. Factored out of [`extract_rust`] purely
+/// `codekb-build-rust`'s spec type. Factored out of [`decide_rust`] purely
 /// to keep that function under the workspace's function-length lint.
 fn rust_context_specs(config: &Config) -> Vec<codekb_build_rust::RustContextSpec> {
     config
@@ -1358,46 +1787,67 @@ fn rust_context_specs(config: &Config) -> Vec<codekb_build_rust::RustContextSpec
         .collect()
 }
 
+/// One discovered Rust context's shard decision from [`decide_rust`],
+/// carrying the [`BuildContextId`] it was already interned under (assigned
+/// during the decide pass, in discovery order, exactly as it always was).
+struct RustDecisionEntry {
+    build_context: BuildContextId,
+    decision: incremental::ShardDecision,
+}
+
+/// [`decide_rust`]'s result: the resolved workspace root (needed again to
+/// run the worker), the discovered contexts (kept alive so
+/// [`materialize_rust`] can read each context's fields without
+/// rediscovering them), and one [`RustDecisionEntry`] per context, in
+/// discovery order.
+struct RustDecisionSet {
+    workspace_root: PathBuf,
+    contexts: Vec<RustBuildContext>,
+    entries: Vec<RustDecisionEntry>,
+}
+
 /// Probes the Rust toolchain, discovers this workspace's default build
-/// contexts, interns each, records its crate root's content hash, and --
-/// when `ra_worker` is `Some` -- groups every context that needs fresh
-/// extraction by [`RustBatchGroupKey`] and runs one
-/// [`codekb_extract_rust::run_worker_batch`] call per group (plan/
-/// codekb.md Remaining-work #12), ingesting the resulting facts.
+/// contexts, interns each, and decides -- without copying any facts or
+/// recording any files yet (plan/codekb.md Phase 11 O-1; see
+/// [`extract_into_snapshot`]'s doc comment) -- whether it reuses its shard
+/// from `prev_snapshot` or needs fresh extraction
+/// ([`incremental::decide_shard`]). [`materialize_rust`] does the actual
+/// copying/extraction, from this function's result, once the caller knows
+/// the update as a whole is not short-circuiting.
 ///
-/// A worker-level error ([`codekb_extract_rust::ExtractRustError`]: the
-/// worker could not be spawned, its output violated the wire protocol, or
-/// it timed out) is propagated with `?`, which fails the whole update the
-/// same way any other extraction failure does. A worker session that
-/// completes but reports `summary.failed` (the crate instance itself could
-/// not be fully extracted) is *not* an error: it is recorded as a
-/// [`codekb_store::ExtractorRunStatus::Failed`] extractor run and counted
-/// in [`UpdateSummary::rust_failed_shards`], and extraction continues with
-/// the next context, so one bad crate instance does not take down an
-/// otherwise-successful update (mirrors [`extract_cxx`]'s treatment of a
-/// failed translation unit).
+/// Returns `Ok(None)` (rather than an empty [`RustDecisionSet`]) when
+/// `rust.workspace_root` has no `Cargo.toml`
+/// ([`UpdateSummary::rust_skipped_no_manifest`]): there is nothing to
+/// decide, and no toolchain probe or discovery ever runs.
+///
+/// # Errors
+///
+/// Propagates [`CliError`] from resolving `rust.workspace_root`, probing
+/// the toolchain, discovering contexts, interning a build context,
+/// computing a context's identity/payload, or
+/// [`incremental::decide_shard`]'s own store reads.
 #[expect(
     clippy::too_many_arguments,
     reason = "threads the incremental-update plumbing (prev_snapshot/full/plan) through \
-              the existing per-context extraction loop; mirrors extract_cxx"
+              the existing per-context decision loop; mirrors decide_cxx"
 )]
-fn extract_rust(
+fn decide_rust(
     repo: &RepoRoot,
     config: &Config,
     store: &Store,
     snapshot: SnapshotId,
     ra_worker: Option<&RaWorkerConfig>,
-    offsets: &mut FactOffsets,
     summary: &mut UpdateSummary,
     prev_snapshot: Option<SnapshotId>,
     full: bool,
     plan: &mut incremental::ShardPlan,
-) -> Result<(), CliError> {
+    cache: &mut incremental::FileHashCache,
+) -> Result<Option<RustDecisionSet>, CliError> {
     let workspace_root =
         resolve_repo_relative(repo, &config.rust.workspace_root, "rust.workspace_root")?;
     if !workspace_root.join("Cargo.toml").is_file() {
         summary.rust_skipped_no_manifest = true;
-        return Ok(());
+        return Ok(None);
     }
     let discovery_started = std::time::Instant::now();
     let toolchain = codekb_build_rust::probe_toolchain(&SystemRunner)?;
@@ -1417,17 +1867,8 @@ fn extract_rust(
         summary.rust_extraction_skipped = true;
     }
 
-    // Contexts needing fresh extraction are grouped by which
-    // `codekb-ra-worker` invocation their shard belongs to; only populated
-    // when `ra_worker` is `Some`, since nothing is queued to run through it
-    // otherwise. Iterated in key order below (a `BTreeMap`), which is
-    // simply *a* deterministic order -- not one this update's correctness
-    // depends on, since every context's `build_context` was already
-    // assigned above, before grouping.
-    let mut groups: BTreeMap<RustBatchGroupKey, Vec<PendingRustExtraction<'_>>> = BTreeMap::new();
-
+    let mut entries = Vec::with_capacity(contexts.len());
     let mut decide_total = std::time::Duration::ZERO;
-    let mut reuse_total = std::time::Duration::ZERO;
     for context in &contexts {
         let identity_hash = context.identity_hash();
         let payload = context.payload_json()?;
@@ -1443,9 +1884,94 @@ fn extract_rust(
             Language::Rust,
             &identity_hash,
             full,
+            cache,
         )?;
         decide_total = decide_total.saturating_add(decide_started.elapsed());
-        match decision {
+        match &decision {
+            incremental::ShardDecision::Reuse { .. } => plan.reused.push(build_context),
+            incremental::ShardDecision::Extract { reason } => {
+                plan.extracted.push(build_context);
+                plan.invalidation_reasons
+                    .insert(build_context.0, reason.clone());
+            }
+        }
+        entries.push(RustDecisionEntry {
+            build_context,
+            decision,
+        });
+    }
+    summary
+        .phase_timings
+        .push(("rust shard decide (file hashing)", decide_total));
+
+    Ok(Some(RustDecisionSet {
+        workspace_root,
+        contexts,
+        entries,
+    }))
+}
+
+/// Acts on every decision [`decide_rust`] made, in the same per-context
+/// order: copies a reused shard's facts across
+/// ([`reuse_rust_shard`]/[`incremental::reuse_shard`]), or records the
+/// context's crate-root content hash and queues it for fresh extraction,
+/// grouping every context that needs it by [`RustBatchGroupKey`] and
+/// running one [`codekb_extract_rust::run_worker_batch`] call per group
+/// (plan/codekb.md Remaining-work #12) once every context has been visited,
+/// ingesting the resulting facts.
+///
+/// Preserving [`decide_rust`]'s per-context order here (rather than, say,
+/// materializing all `Reuse` entries first) matters for `FactOffsets` id
+/// assignment: a reused shard's ids are assigned inline as this loop visits
+/// it, while an extract-bound shard's ids are assigned later, when its
+/// group's batch is ingested -- so the *interleaving* of reuse copies and
+/// extract-queue insertions must match [`decide_rust`]'s original
+/// interleaving exactly for a golden fixture's ids to come out the same as
+/// before this decide/materialize split existed.
+///
+/// A worker-level error ([`codekb_extract_rust::ExtractRustError`]: the
+/// worker could not be spawned, its output violated the wire protocol, or
+/// it timed out) is propagated with `?`, which fails the whole update the
+/// same way any other extraction failure does. A worker session that
+/// completes but reports `summary.failed` (the crate instance itself could
+/// not be fully extracted) is *not* an error: it is recorded as a
+/// [`codekb_store::ExtractorRunStatus::Failed`] extractor run and counted
+/// in [`UpdateSummary::rust_failed_shards`], and extraction continues with
+/// the next context, so one bad crate instance does not take down an
+/// otherwise-successful update (mirrors [`materialize_cxx`]'s treatment of
+/// a failed translation unit).
+///
+/// # Errors
+///
+/// Propagates [`CliError`] from [`reuse_rust_shard`], [`record_main_file`],
+/// or [`run_rust_batch_groups`].
+fn materialize_rust(
+    repo: &RepoRoot,
+    ra_worker: Option<&RaWorkerConfig>,
+    store: &Store,
+    snapshot: SnapshotId,
+    offsets: &mut FactOffsets,
+    summary: &mut UpdateSummary,
+    decision_set: RustDecisionSet,
+) -> Result<(), CliError> {
+    let RustDecisionSet {
+        workspace_root,
+        contexts,
+        entries,
+    } = decision_set;
+
+    // Contexts needing fresh extraction are grouped by which
+    // `codekb-ra-worker` invocation their shard belongs to; only populated
+    // when `ra_worker` is `Some`, since nothing is queued to run through it
+    // otherwise. Iterated in key order below (a `BTreeMap`), which is
+    // simply *a* deterministic order -- not one this update's correctness
+    // depends on, since every context's `build_context` was already
+    // assigned during the decide pass, before grouping.
+    let mut groups: BTreeMap<RustBatchGroupKey, Vec<PendingRustExtraction<'_>>> = BTreeMap::new();
+    let mut reuse_total = std::time::Duration::ZERO;
+
+    for (context, entry) in contexts.iter().zip(entries) {
+        match entry.decision {
             incremental::ShardDecision::Reuse {
                 prev_snapshot,
                 prev_context,
@@ -1460,16 +1986,13 @@ fn extract_rust(
                     summary,
                     prev_snapshot,
                     prev_context,
-                    build_context,
+                    entry.build_context,
                     &extractor_version,
                     protocol_version,
                 )?;
                 reuse_total = reuse_total.saturating_add(reuse_started.elapsed());
-                plan.reused.push(build_context);
             }
-            incremental::ShardDecision::Extract { reason } => {
-                plan.extracted.push(build_context);
-                plan.invalidation_reasons.insert(build_context.0, reason);
+            incremental::ShardDecision::Extract { .. } => {
                 record_main_file(repo, &context.crate_root, store, snapshot, summary)?;
 
                 if ra_worker.is_some() {
@@ -1477,7 +2000,7 @@ fn extract_rust(
                         .entry(RustBatchGroupKey::for_context(context))
                         .or_default()
                         .push(PendingRustExtraction {
-                            build_context,
+                            build_context: entry.build_context,
                             context,
                         });
                 }
@@ -1485,9 +2008,6 @@ fn extract_rust(
         }
     }
 
-    summary
-        .phase_timings
-        .push(("rust shard decide (file hashing)", decide_total));
     summary
         .phase_timings
         .push(("rust shard reuse (in-store copy)", reuse_total));
@@ -1511,8 +2031,8 @@ fn extract_rust(
 
 /// Runs one [`codekb_extract_rust::run_worker_batch`] call per entry of
 /// `groups` and ingests every resulting extraction, in group order.
-/// Factored out of [`extract_rust`] purely to keep that function under the
-/// workspace's function-length lint; carries no state of its own beyond
+/// Factored out of [`materialize_rust`] purely to keep that function under
+/// the workspace's function-length lint; carries no state of its own beyond
 /// what its caller already owns.
 fn run_rust_batch_groups(
     repo: &RepoRoot,
@@ -1541,18 +2061,55 @@ fn run_rust_batch_groups(
             &key.spec_packages,
         )?;
         for (extraction, entry) in extractions.into_iter().zip(pending.iter()) {
-            ingest_rust_extraction(repo, entry.build_context, extraction, sink)?;
+            ingest_rust_extraction(repo, workspace_root, entry.build_context, extraction, sink)?;
         }
     }
     Ok(())
 }
 
+/// Rewrites every file `batch` references from
+/// `codekb-ra-worker`'s own workspace-root-relative form (or, for a file
+/// outside the workspace, an absolute path -- see that crate's
+/// `emit::Emitter::intern_file`) into repo-root-relative form, matching
+/// every other file path this pipeline stores
+/// ([`record_main_file`]/[`resolve_repo_relative`] already relativize
+/// against `repo`, never against a crate's own workspace root).
+///
+/// Without this, [`record_shard_files`]/[`incremental::decide_shard`]
+/// would resolve a workspace-relative path like `"src/lib.rs"` against
+/// `repo`'s root instead of `workspace_root`'s -- silently missing the file
+/// on disk (`repo.path().join("src/lib.rs")` is not
+/// `workspace_root.join("src/lib.rs")` whenever `rust.workspace_root` is a
+/// subdirectory of the repository, which is the common case; this
+/// repository's own `workspace_root = "."` configuration happened to mask
+/// the mismatch) -- forcing every Rust shard to a spurious `"unreadable
+/// file"` [`incremental::ShardDecision::Extract`] on every update, and
+/// leaving [`codekb_normalize`]'s file-table reconciliation permanently
+/// unable to match a Rust extractor's files against the snapshot's
+/// discovery-time file table.
+///
+/// `Path::join` on an already-absolute `relative_path` argument replaces
+/// the receiver entirely (a documented [`std::path::PathBuf::join`]
+/// property), so this same expression is correct for both cases without
+/// having to detect which one applies: joining `workspace_root` onto a
+/// workspace-relative path resolves it, and joining onto an already-
+/// absolute path is a no-op before [`repo_relative_string`] relativizes it
+/// (or falls back to the absolute string) exactly as [`record_main_file`]
+/// already does for a context's own crate root.
+fn rebase_rust_file_paths(repo: &RepoRoot, workspace_root: &Path, batch: &mut FactBatch) {
+    for file in &mut batch.files {
+        let absolute = workspace_root.join(&file.relative_path);
+        file.relative_path = repo_relative_string(repo, &absolute);
+    }
+}
+
 /// Ingests one already-obtained `codekb-ra-worker` extraction result for
-/// `build_context`: every fact batch it carries (after shifting its ids
-/// past `sink.offsets`, so it cannot collide with a batch already ingested
-/// into `sink.snapshot`), records every file its session referenced
-/// ([`record_shard_files`]), and records the run's outcome. See
-/// [`extract_rust`]'s doc comment for the worker-error-vs-failed-shard
+/// `build_context`: every fact batch it carries (after rebasing its file
+/// paths onto `repo`'s root -- [`rebase_rust_file_paths`] -- and shifting
+/// its ids past `sink.offsets`, so it cannot collide with a batch already
+/// ingested into `sink.snapshot`), records every file its session
+/// referenced ([`record_shard_files`]), and records the run's outcome. See
+/// [`materialize_rust`]'s doc comment for the worker-error-vs-failed-shard
 /// distinction.
 ///
 /// Factored out of what used to be one "run the worker, then ingest its
@@ -1562,11 +2119,13 @@ fn run_rust_batch_groups(
 /// ingested here.
 fn ingest_rust_extraction(
     repo: &RepoRoot,
+    workspace_root: &Path,
     build_context: BuildContextId,
     mut extraction: codekb_extract_rust::RustExtraction,
     sink: &mut IngestSink<'_>,
 ) -> Result<(), CliError> {
     for batch in &mut extraction.batches {
+        rebase_rust_file_paths(repo, workspace_root, batch);
         sink.offsets.shift(batch)?;
         let stats = sink.store.ingest_batch(sink.snapshot, batch)?;
         let batch_facts = stats
@@ -1757,6 +2316,21 @@ impl FileResolver for SnapshotFileResolver<'_> {
 ///
 /// A missing file increments [`UpdateSummary::missing_files`] instead of
 /// failing the update; any other read failure is a genuine error.
+///
+/// This does *not* go through [`incremental::FileHashCache`] (plan/codekb.md
+/// Phase 11 O-2), unlike [`incremental::decide_shard`]'s own file-hash
+/// reads: this call happens during the *materialize* pass, for a context
+/// that is already known to need fresh extraction, so its main file's hash
+/// is being *recorded* (a write, always needed) rather than *compared*
+/// against a previous value (the cache's actual use case, and the decide
+/// pass's alone). Its hit rate against the decide pass's cache would in any
+/// case be low: `decide_shard` only ever populates the cache with a
+/// *previously reused-or-considered* shard's tracked files, which rarely
+/// coincides with a brand-new `Extract`-decided context's own main file
+/// -- and this function's distinct NotFound-vs-other-I/O-error handling
+/// doesn't fit `hash_repo_relative_file`'s tolerant `Option`-returning
+/// contract that the cache is built on, so wiring this in would blur two
+/// different error-handling contracts for a narrow benefit.
 fn record_main_file(
     repo: &RepoRoot,
     path: &Path,
@@ -2816,29 +3390,34 @@ mod tests {
         let changed_shard_span_before = definition_span(&store, first.snapshot, "helper_a");
         let reused_shard_span_before = definition_span(&store, first.snapshot, "helper_b");
 
-        // (b) Second update, nothing changed on disk: both shards are
-        // reused, none extracted.
+        // (b) Second update, nothing changed on disk: every shard would
+        // reuse its previous facts and nothing would be extracted, so the
+        // O-1 no-change short-circuit (plan/codekb.md Phase 11) triggers
+        // instead of materializing anything at all -- the previously
+        // active snapshot simply remains active.
         let second = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        assert!(
+            second.unchanged,
+            "a genuinely unchanged repo must short-circuit"
+        );
+        assert_eq!(second.snapshot, first.snapshot);
         assert_eq!(second.shards_reused, 2);
         assert_eq!(second.shards_extracted, 0);
         assert!(second.invalidation_reasons.is_empty());
+        assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
-        let runs_second = store.extractor_runs(second.snapshot).unwrap();
-        assert_eq!(runs_second.len(), 2);
-        assert!(runs_second.iter().all(|run| {
-            run.extractor_name == "shard-reuse"
-                && run.status == ExtractorRunStatus::Succeeded
-                && run
-                    .diagnostics
-                    .as_deref()
-                    .is_some_and(|text| text.starts_with("reused from snapshot"))
-        }));
-
-        // fact_counts and the stable-key set are unchanged (ids may have
-        // shifted through `FactOffsets`; stable keys and counts do not
-        // depend on ids).
-        assert_eq!(store.fact_counts(second.snapshot).unwrap(), counts_first);
-        assert_eq!(stable_symbol_keys(&store, second.snapshot), keys_first);
+        // Nothing materialized: `first`'s own extractor runs, fact counts,
+        // and stable-key set are exactly as they were, and the aborted
+        // snapshot the short-circuit demoted was garbage-collected away
+        // immediately -- only the still-active `first.snapshot` remains.
+        assert_eq!(store.extractor_runs(first.snapshot).unwrap(), runs_first);
+        assert_eq!(store.fact_counts(first.snapshot).unwrap(), counts_first);
+        assert_eq!(stable_symbol_keys(&store, first.snapshot), keys_first);
+        assert_eq!(
+            store.list_snapshots().unwrap(),
+            vec![(first.snapshot, SnapshotState::Active)],
+            "the short-circuited snapshot must be gc'd away immediately"
+        );
 
         // (c) Third update: `shard_a.cpp`'s body changes. Exactly one shard
         // is extracted (the changed one), the other reused.
@@ -2992,6 +3571,129 @@ mod tests {
                 panic!("this snapshot's file count must be well under the bound")
             }
         }
+    }
+
+    // --- Phase 11 O-1: the no-change short-circuit (plan/codekb.md Phase
+    // 11) over a real Rust fixture ---
+
+    #[test]
+    fn rust_two_consecutive_updates_short_circuit_on_the_second() {
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-unchanged-short-circuit");
+        let config = config_with_rust_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        assert!(!first.unchanged);
+        assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
+
+        let second = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        assert!(
+            second.unchanged,
+            "an unmodified rust fixture must short-circuit on the second update"
+        );
+        assert_eq!(second.snapshot, first.snapshot);
+        assert_eq!(second.shards_reused, first.rust_contexts);
+        assert_eq!(second.shards_extracted, 0);
+        assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
+        assert_eq!(
+            store.list_snapshots().unwrap(),
+            vec![(first.snapshot, SnapshotState::Active)],
+            "the short-circuited snapshot must be gc'd away immediately, \
+             leaving only the still-active first snapshot"
+        );
+    }
+
+    #[test]
+    fn rust_editing_a_source_file_prevents_the_short_circuit() {
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-edit-prevents-short-circuit");
+        let config = config_with_rust_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+
+        fs::write(
+            repo.path().join("rustproj").join("src").join("lib.rs"),
+            "pub fn f() -> i32 { g() }\npub fn g() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let second = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        assert!(
+            !second.unchanged,
+            "an edited source file must prevent the short-circuit"
+        );
+        assert_ne!(second.snapshot, first.snapshot);
+        assert_eq!(store.active_snapshot().unwrap(), Some(second.snapshot));
+    }
+
+    /// As [`config_with_rust_fixture`], but the crate also has a
+    /// `src/bin/tool.rs` binary target alongside its library, so discovery
+    /// produces two build contexts (Cargo's autobin discovery turns any
+    /// `.rs` file directly under `src/bin/` into its own binary target).
+    fn config_with_rust_fixture_two_targets(repo: &RepoRoot) -> Config {
+        let crate_dir = repo.path().join("rustproj");
+        fs::create_dir_all(crate_dir.join("src").join("bin")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"rustproj\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src").join("lib.rs"),
+            "pub fn f() -> i32 { g() }\npub fn g() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src").join("bin").join("tool.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+
+        Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection::default(),
+            rust: RustSection {
+                enabled: true,
+                workspace_root: PathBuf::from("rustproj"),
+                run_build_scripts: false,
+                contexts: Vec::new(),
+            },
+            scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
+        }
+    }
+
+    #[test]
+    fn rust_removing_a_context_prevents_the_short_circuit() {
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-remove-context-prevents-short-circuit");
+        let config = config_with_rust_fixture_two_targets(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        assert_eq!(first.rust_contexts, 2);
+
+        fs::remove_file(
+            repo.path()
+                .join("rustproj")
+                .join("src")
+                .join("bin")
+                .join("tool.rs"),
+        )
+        .unwrap();
+
+        let second = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        assert!(
+            !second.unchanged,
+            "removing a context must prevent the short-circuit even though the \
+             remaining context is itself unchanged"
+        );
+        assert_eq!(second.rust_contexts, 1);
+        assert_ne!(second.snapshot, first.snapshot);
+        assert_eq!(store.active_snapshot().unwrap(), Some(second.snapshot));
     }
 
     // --- Dogfooding fixes: orphaned building snapshots, stale-snapshot GC,
