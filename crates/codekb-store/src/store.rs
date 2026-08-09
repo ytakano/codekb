@@ -76,8 +76,27 @@ impl Store {
     /// Open (creating if necessary) the snapshot database at `path`,
     /// applying every migration needed to bring it to the current schema.
     ///
-    /// Sets `PRAGMA journal_mode = WAL` and `PRAGMA foreign_keys = ON` on
-    /// the connection. Reopening an up-to-date database runs no migration.
+    /// Sets `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`,
+    /// `PRAGMA synchronous = NORMAL`, and `PRAGMA busy_timeout = 5000` on
+    /// the connection (plan/codekb.md item 18, Phase C-1: durability
+    /// pragmas). Reopening an up-to-date database runs no migration.
+    ///
+    /// `synchronous = NORMAL` is safe specifically *because* WAL mode is
+    /// already on: under WAL, `NORMAL` still fsyncs at every checkpoint, so
+    /// the database itself is never left corrupt -- only the most recent
+    /// transactions committed since the last checkpoint can be lost on a
+    /// power loss or OS crash, which is acceptable for a snapshot store
+    /// `codekb update` can always rebuild from source. `journal_mode =
+    /// MEMORY` and `synchronous = OFF` were considered and *rejected*:
+    /// both can corrupt the database file itself (not just lose recent
+    /// transactions) on an unclean shutdown, a guarantee WAL's own fsync
+    /// discipline does not extend to.
+    ///
+    /// `busy_timeout = 5000` makes a connection that finds the database
+    /// locked by another writer wait up to 5 seconds for the lock to clear,
+    /// rather than failing immediately with `SQLITE_BUSY` -- relevant now
+    /// that the resident daemon and a directly-invoked `codekb` CLI can
+    /// both hold a connection to the same database at once.
     ///
     /// # Errors
     ///
@@ -89,6 +108,8 @@ impl Store {
         let mut conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         run_migrations(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),

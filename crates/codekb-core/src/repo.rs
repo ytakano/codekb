@@ -29,6 +29,14 @@ pub const DAEMON_SOCKET_FILE_NAME: &str = "codekb.sock";
 /// its process id to while running (plan/codekb.md item 17, Phase B'-2).
 pub const DAEMON_PID_FILE_NAME: &str = "daemon.pid";
 
+/// Name of the directory inside [`CODEKB_DIR_NAME`] that holds derived,
+/// disposable caches -- currently just `codekb-graph`'s per-snapshot
+/// on-disk `CallGraph` cache (plan/codekb.md item 18, Phase C-1). Nothing
+/// under this directory is authoritative: it may be deleted at any time
+/// (the next reader simply rebuilds whatever it needed) and `codekb update`
+/// removes each entry belonging to a garbage-collected snapshot.
+pub const GRAPH_CACHE_DIR_NAME: &str = "cache";
+
 /// The root directory of an initialized `codekb` repository.
 ///
 /// A `RepoRoot` is a validated (or, via [`RepoRoot::new_unchecked`],
@@ -124,6 +132,16 @@ impl RepoRoot {
     #[must_use]
     pub fn daemon_pid_path(&self) -> PathBuf {
         self.codekb_dir().join(DAEMON_PID_FILE_NAME)
+    }
+
+    /// The repository's `.codekb/cache` directory (plan/codekb.md item 18,
+    /// Phase C-1): where `codekb-graph`'s per-snapshot on-disk `CallGraph`
+    /// cache lives. The directory is created lazily by the first cache
+    /// write, not by this accessor -- callers that need it to exist ahead
+    /// of time must create it themselves.
+    #[must_use]
+    pub fn graph_cache_dir(&self) -> PathBuf {
+        self.codekb_dir().join(GRAPH_CACHE_DIR_NAME)
     }
 
     /// Returns `true` iff `candidate`, after lexical normalization, stays
@@ -243,6 +261,7 @@ mod tests {
             repo.daemon_pid_path(),
             root.join(".codekb").join("daemon.pid")
         );
+        assert_eq!(repo.graph_cache_dir(), root.join(".codekb").join("cache"));
     }
 
     #[test]

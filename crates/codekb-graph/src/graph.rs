@@ -15,6 +15,7 @@ use codekb_schema::{
     Resolution, SnapshotId, SymbolId,
 };
 use codekb_store::Store;
+use serde::{Deserialize, Serialize};
 
 use crate::edge::{CallEdge, EmptyCandidateSite, UnresolvedSite};
 use crate::error::GraphError;
@@ -22,8 +23,12 @@ use crate::error::GraphError;
 /// A bounded semantic call graph over one snapshot's norm-id symbol space.
 ///
 /// Built by [`load_call_graph`] from a [`Store`], or (in tests) directly via
-/// [`CallGraph::from_parts`].
-#[derive(Debug, Clone, Default)]
+/// [`CallGraph::from_parts`]. `Serialize`/`Deserialize` back
+/// [`crate::load_call_graph_cached`]'s on-disk cache (plan/codekb.md item
+/// 18, Phase C-1) -- see that function's module for the cache file format.
+/// `PartialEq`/`Eq` let tests compare a rebuilt graph against a cached one
+/// directly rather than through a hand-picked projection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallGraph {
     nodes: BTreeSet<u32>,
     forward: HashMap<u32, Vec<CallEdge>>,

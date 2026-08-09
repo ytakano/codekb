@@ -344,7 +344,10 @@ impl DaemonState {
         {
             return Ok(Arc::clone(service));
         }
-        let service = Arc::new(QueryService::open(Arc::clone(&self.store), snapshot)?);
+        let service = Arc::new(
+            QueryService::open(Arc::clone(&self.store), snapshot)?
+                .with_graph_cache_dir(self.repo.graph_cache_dir()),
+        );
         *cache = Some((snapshot, Arc::clone(&service)));
         Ok(service)
     }

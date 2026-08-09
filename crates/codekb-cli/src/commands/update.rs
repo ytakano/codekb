@@ -606,7 +606,10 @@ fn locate_ra_worker(repo: &RepoRoot, config: &Config) -> Option<RaWorkerConfig> 
 /// failed update with a secondary bookkeeping error would only obscure it.
 ///
 /// On success, [`Store::collect_garbage`] runs once, after activation, and
-/// its result is reported in [`UpdateSummary::gc_removed`].
+/// its result is reported in [`UpdateSummary::gc_removed`]; each removed
+/// snapshot's on-disk `CallGraph` cache file is then deleted too (see
+/// `remove_graph_caches`, plan/codekb.md item 18, Phase C-1) so a stale
+/// cache entry never outlives the snapshot it was built from.
 ///
 /// # Errors
 ///
@@ -650,6 +653,7 @@ pub fn run_update(
             promote_stale_snapshots_to_gc(store)?;
             let removed = store.collect_garbage()?;
             summary.gc_removed = removed.len();
+            remove_graph_caches(repo, &removed)?;
             Ok(summary)
         }
         Err(err) => {
@@ -735,6 +739,38 @@ fn promote_stale_snapshots_to_gc(store: &Store) -> Result<(), CliError> {
     for (id, state) in store.list_snapshots()? {
         if matches!(state, SnapshotState::Failed | SnapshotState::Ready) {
             store.advance_snapshot(id, SnapshotState::GarbageCollectable)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes each garbage-collected snapshot's on-disk `CallGraph` cache file
+/// (`repo.graph_cache_dir()`'s `graph-<id>.rmp`, plan/codekb.md item 18,
+/// Phase C-1), so a stale entry never lingers for a snapshot id
+/// [`Store::collect_garbage`] has already deleted from the store.
+///
+/// A missing cache file is not an error: nothing was ever cached for that
+/// snapshot, `codekb_graph::load_call_graph_cached` was never pointed at
+/// `repo.graph_cache_dir()`, or a previous cleanup already removed it. Any
+/// other I/O failure propagates.
+///
+/// # Errors
+///
+/// Returns [`CliError::GraphCacheCleanup`] if removing a cache file fails
+/// for a reason other than the file already being absent.
+fn remove_graph_caches(repo: &RepoRoot, removed: &[SnapshotId]) -> Result<(), CliError> {
+    let cache_dir = repo.graph_cache_dir();
+    for id in removed {
+        let cache_file = cache_dir.join(format!("graph-{}.rmp", id.0));
+        match fs::remove_file(&cache_file) {
+            Ok(()) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(CliError::GraphCacheCleanup {
+                    path: cache_file,
+                    source,
+                });
+            }
         }
     }
     Ok(())
@@ -2965,6 +3001,49 @@ mod tests {
             snapshots,
             vec![(summary.snapshot, SnapshotState::Active)],
             "the earlier Failed snapshot must be gc'd away by the successful update"
+        );
+    }
+
+    /// A snapshot garbage-collected by `run_update` must also lose its
+    /// on-disk `CallGraph` cache file, if it had one (plan/codekb.md item
+    /// 18, Phase C-1): `remove_graph_caches` must delete
+    /// `graph-<gcd-id>.rmp` from `repo.graph_cache_dir()` once
+    /// `Store::collect_garbage` has removed the snapshot itself, so a
+    /// future reader can never mistake a stale cache file for a live one.
+    #[test]
+    fn gc_d_snapshot_loses_its_graph_cache_file() {
+        let repo = temp_repo("gc-removes-graph-cache");
+        let config = config_with_cxx_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        // An orphaned `Extracting` snapshot: the next `run_update` demotes
+        // it to `Failed` and garbage-collects it away (same setup as
+        // `orphaned_building_snapshot_is_demoted_and_gc_d_by_the_next_update`).
+        let orphan = store
+            .create_snapshot(codekb_schema::SCHEMA_VERSION, "test")
+            .unwrap();
+        store
+            .advance_snapshot(orphan, SnapshotState::Extracting)
+            .unwrap();
+
+        // Plant a fake cache file for the orphan snapshot, as if a query
+        // had cached its graph before the process was killed.
+        let cache_dir = repo.graph_cache_dir();
+        fs::create_dir_all(&cache_dir).unwrap();
+        let orphan_cache_file = cache_dir.join(format!("graph-{}.rmp", orphan.0));
+        fs::write(
+            &orphan_cache_file,
+            b"not a real cache payload, just a marker",
+        )
+        .unwrap();
+        assert!(orphan_cache_file.is_file());
+
+        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        assert_eq!(summary.gc_removed, 1, "the orphan must be gc'd away");
+
+        assert!(
+            !orphan_cache_file.exists(),
+            "the gc'd snapshot's graph cache file must be removed too"
         );
     }
 

@@ -466,6 +466,8 @@ dependencies = [
  "codekb-normalize",
  "codekb-schema",
  "codekb-store",
+ "rmp-serde",
+ "serde",
  "thiserror 2.0.19",
 ]
 

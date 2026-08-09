@@ -7,6 +7,8 @@
 //! * `scc` -- [`crate::tarjan_scc`]/[`crate::topological_order`].
 //! * `store_backed` -- one end-to-end test through a real `codekb-store`
 //!   snapshot, normalized via `codekb-normalize`.
+//! * `cache` -- [`crate::load_call_graph_cached`]'s on-disk cache (plan/codekb.md
+//!   item 18, Phase C-1): hit, corrupt-file, and wrong-snapshot cases.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,6 +18,7 @@
     reason = "test code"
 )]
 
+mod cache;
 mod graph;
 mod helpers;
 mod query;

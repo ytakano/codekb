@@ -20,6 +20,7 @@
 //! symbol name or [`codekb_schema::StableSymbolKey`] to a norm id is the
 //! query layer's job (plan Phase 11), not this crate's.
 
+mod cache;
 mod completeness;
 mod edge;
 mod error;
@@ -31,6 +32,7 @@ mod scc;
 #[cfg(test)]
 mod tests;
 
+pub use cache::{GRAPH_CACHE_FORMAT_VERSION, load_call_graph_cached};
 pub use completeness::CandidateCompletenessExt;
 pub use edge::{CallEdge, EdgeFilters, EmptyCandidateSite, UnresolvedSite};
 pub use error::GraphError;

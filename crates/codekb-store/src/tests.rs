@@ -550,6 +550,36 @@ fn reopen_preserves_state_and_runs_no_migration() {
     assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
 }
 
+/// `Store::open` sets the durability pragmas documented on its own doc
+/// comment (plan/codekb.md item 18, Phase C-1): WAL, foreign keys on,
+/// `synchronous = NORMAL`, and a 5-second `busy_timeout`.
+#[test]
+fn open_sets_the_documented_durability_pragmas() {
+    let (store, _path) = open_store("pragmas");
+    let guard = store.lock().expect("lock connection");
+
+    let journal_mode: String = guard
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .expect("read journal_mode");
+    assert_eq!(journal_mode.to_ascii_uppercase(), "WAL");
+
+    let foreign_keys: i64 = guard
+        .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+        .expect("read foreign_keys");
+    assert_eq!(foreign_keys, 1);
+
+    let synchronous: i64 = guard
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .expect("read synchronous");
+    // SQLite reports `synchronous` back as its numeric level: 1 == NORMAL.
+    assert_eq!(synchronous, 1);
+
+    let busy_timeout: i64 = guard
+        .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+        .expect("read busy_timeout");
+    assert_eq!(busy_timeout, 5000);
+}
+
 #[test]
 fn newer_schema_version_is_rejected_without_downgrading() {
     let path = temp_db_path("newer-schema");

@@ -11,9 +11,10 @@
 //! per `QueryService`, the first time a query actually needs them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use codekb_graph::{CallEdge, CallGraph, load_call_graph};
+use codekb_graph::{CallEdge, CallGraph, load_call_graph_cached};
 use codekb_logic::{LogicInputs, load_inputs};
 use codekb_schema::{
     CallSiteFact, CallSiteId, CandidateCompleteness, FileId, RelationKind, Resolution, SnapshotId,
@@ -70,6 +71,13 @@ pub struct QueryService {
     pub(crate) overridden_by_subject: HashMap<u32, BTreeSet<u32>>,
     graph: OnceCell<CallGraph>,
     logic_inputs: OnceCell<LogicInputs>,
+    /// Directory [`QueryService::graph`] passes to
+    /// [`codekb_graph::load_call_graph_cached`] as its per-snapshot
+    /// on-disk `CallGraph` cache (plan/codekb.md item 18, Phase C-1).
+    /// `None` (the default -- set via [`QueryService::with_graph_cache_dir`])
+    /// disables the cache, matching [`codekb_graph::load_call_graph`]'s
+    /// behavior exactly.
+    graph_cache_dir: Option<PathBuf>,
 }
 
 impl QueryService {
@@ -190,7 +198,23 @@ impl QueryService {
             overridden_by_subject,
             graph: OnceCell::new(),
             logic_inputs: OnceCell::new(),
+            graph_cache_dir: None,
         })
+    }
+
+    /// Enables the on-disk `CallGraph` cache under `dir` for this service's
+    /// lazily-built [`QueryService::graph`] (plan/codekb.md item 18, Phase
+    /// C-1). A builder-style method rather than a `QueryService::open`
+    /// parameter so existing callers that do not care about the cache are
+    /// unaffected.
+    ///
+    /// Must be called before the first call that touches the graph (any
+    /// call/path/reachability query); [`OnceCell`] means a graph already
+    /// built without a cache directory is not retroactively cached.
+    #[must_use]
+    pub fn with_graph_cache_dir(mut self, dir: PathBuf) -> Self {
+        self.graph_cache_dir = Some(dir);
+        self
     }
 
     /// Looks up a [`NormSymbol`] by its norm id.
@@ -309,7 +333,9 @@ impl QueryService {
     /// Returns [`QueryError::Graph`] if loading fails.
     pub(crate) fn graph(&self) -> Result<&CallGraph, QueryError> {
         self.graph
-            .get_or_try_init(|| load_call_graph(&self.store, self.snapshot))
+            .get_or_try_init(|| {
+                load_call_graph_cached(&self.store, self.snapshot, self.graph_cache_dir.as_deref())
+            })
             .map_err(QueryError::from)
     }
 

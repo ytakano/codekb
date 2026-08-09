@@ -7,6 +7,7 @@ use codekb_schema::{
     BuildContextId, CallSiteId, CandidateCompleteness, DispatchKind, EdgeModality, EdgeProvenance,
     EvidenceId, ResolutionFailure, SourceSpan,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::completeness::CandidateCompletenessExt;
 
@@ -21,7 +22,7 @@ use crate::completeness::CandidateCompletenessExt;
 /// base [`codekb_schema::Resolution::CandidateSet`] completeness); it is
 /// `None` exactly when `modality` is [`EdgeModality::Must`] (the call site
 /// resolved `Exact`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallEdge {
     /// Caller node (norm id).
     pub caller: u32,
@@ -54,7 +55,7 @@ pub struct CallEdge {
 /// One call site whose resolution is [`codekb_schema::Resolution::Unresolved`]
 /// (docs/semantic-model.md section 3.5): it contributes no edge to the call
 /// graph, but is kept so queries can report it on the unresolved frontier.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnresolvedSite {
     /// The unresolved call site.
     pub call_site: CallSiteId,
@@ -74,7 +75,7 @@ pub struct UnresolvedSite {
 /// none), not a resolution failure. Kept separately so queries can report it
 /// distinctly from the unresolved frontier rather than conflating the two
 /// (docs/semantic-model.md section 3.1's explicit warning against that).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmptyCandidateSite {
     /// The candidate-set call site.
     pub call_site: CallSiteId,

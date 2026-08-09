@@ -322,7 +322,7 @@ where
     let repo = RepoRoot::discover(&target)?;
     let store = Arc::new(Store::open(&repo.db_path())?);
     let snapshot = store.active_snapshot()?.ok_or(CliError::NoActiveSnapshot)?;
-    let service = QueryService::open(store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?.with_graph_cache_dir(repo.graph_cache_dir());
     let limits = limits_from(args);
     body(&service, &repo, limits)
 }

@@ -333,6 +333,19 @@ pub enum CliError {
     /// produced inside the daemon's job thread.
     #[error("update failed: {0}")]
     RemoteUpdateFailed(String),
+
+    /// After a successful `codekb update` garbage-collected one or more
+    /// snapshots, removing a corresponding `graph-<id>.rmp` on-disk
+    /// `CallGraph` cache file (plan/codekb.md item 18, Phase C-1) failed
+    /// for a reason other than the file already being absent (that case is
+    /// not an error -- see `commands::update::remove_graph_caches`).
+    #[error("failed to remove graph cache file {path}: {source}")]
+    GraphCacheCleanup {
+        /// The cache file that could not be removed.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        source: std::io::Error,
+    },
 }
 
 /// Maps `codekb_query::QueryService::resolve_symbol`'s error into the two
