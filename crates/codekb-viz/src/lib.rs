@@ -50,6 +50,8 @@ mod tests;
 
 pub use error::VizError;
 
+use std::sync::Arc;
+
 use codekb_core::RepoRoot;
 use codekb_store::Store;
 
@@ -149,6 +151,7 @@ fn handle_one(request: tiny_http::Request, repo: &RepoRoot) {
     } else {
         match Store::open(&repo.db_path()) {
             Ok(store) => {
+                let store = Arc::new(store);
                 let (status, body) = routes::handle(path, query, &store);
                 (status, body, "application/json")
             }

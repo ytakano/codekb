@@ -3,6 +3,8 @@
 //! [`codekb_store::Store`] plus a hand-built [`FactBatch`], ingested and
 //! then normalized through [`normalize_snapshot`].
 
+use std::sync::Arc;
+
 use codekb_normalize::normalize_snapshot;
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
@@ -87,7 +89,7 @@ fn evidence(id: u64, build_context: BuildContextId, file: FileId) -> Evidence {
 /// `bc0` succeeded, `bc1` failed, so `/api/status` has a partial-coverage
 /// story to report.
 pub(crate) struct RouteFixture {
-    pub(crate) store: Store,
+    pub(crate) store: Arc<Store>,
     pub(crate) snapshot: SnapshotId,
     pub(crate) caller: u32,
     pub(crate) derived_method: u32,
@@ -237,7 +239,7 @@ pub(crate) fn build_route_fixture(tag: &str) -> RouteFixture {
         derived_method: norm_of(DERIVED_METHOD),
         base_method: norm_of(BASE_METHOD),
         private_helper: norm_of(PRIVATE_HELPER),
-        store,
+        store: Arc::new(store),
         snapshot,
     }
 }

@@ -1,6 +1,8 @@
 //! [`crate::plan_bundle`] behavior tests against [`super::fixture`]'s
 //! store- and filesystem-backed scenario.
 
+use std::sync::Arc;
+
 use codekb_query::QueryService;
 
 use super::fixture::{FILE_REL_PATH, build_fixture};
@@ -13,7 +15,7 @@ const AMPLE_BUDGET: usize = 1_000_000;
 #[test]
 fn target_is_first_and_primary_and_every_snippet_has_a_reason() {
     let fixture = build_fixture("target-first");
-    let service = QueryService::open(&fixture.store, fixture.snapshot).unwrap();
+    let service = QueryService::open(Arc::clone(&fixture.store), fixture.snapshot).unwrap();
     let request = BundleRequest::new(fixture.target, ContextPurpose::Understand)
         .with_budget_tokens(AMPLE_BUDGET);
 
@@ -86,7 +88,7 @@ fn target_is_first_and_primary_and_every_snippet_has_a_reason() {
 #[test]
 fn budget_forces_the_lowest_ranked_candidate_out_with_an_over_budget_reason() {
     let fixture = build_fixture("budget");
-    let service = QueryService::open(&fixture.store, fixture.snapshot).unwrap();
+    let service = QueryService::open(Arc::clone(&fixture.store), fixture.snapshot).unwrap();
     let baseline_request = BundleRequest::new(fixture.target, ContextPurpose::Understand)
         .with_budget_tokens(AMPLE_BUDGET);
     let baseline = plan_bundle(&service, &fixture.repo, &baseline_request).unwrap();
@@ -146,7 +148,7 @@ fn budget_forces_the_lowest_ranked_candidate_out_with_an_over_budget_reason() {
 #[test]
 fn duplicate_span_is_silently_removed_not_omitted() {
     let fixture = build_fixture("duplicate");
-    let service = QueryService::open(&fixture.store, fixture.snapshot).unwrap();
+    let service = QueryService::open(Arc::clone(&fixture.store), fixture.snapshot).unwrap();
     let request = BundleRequest::new(fixture.target, ContextPurpose::Understand)
         .with_budget_tokens(AMPLE_BUDGET);
     let bundle = plan_bundle(&service, &fixture.repo, &request).unwrap();
@@ -187,7 +189,7 @@ fn duplicate_span_is_silently_removed_not_omitted() {
 #[test]
 fn plan_bundle_is_deterministic_across_repeated_runs() {
     let fixture = build_fixture("deterministic");
-    let service = QueryService::open(&fixture.store, fixture.snapshot).unwrap();
+    let service = QueryService::open(Arc::clone(&fixture.store), fixture.snapshot).unwrap();
     let request = BundleRequest::new(fixture.target, ContextPurpose::Modify);
 
     let first = plan_bundle(&service, &fixture.repo, &request).unwrap();
@@ -198,7 +200,7 @@ fn plan_bundle_is_deterministic_across_repeated_runs() {
 #[test]
 fn unreadable_definition_is_omitted_with_the_documented_reason() {
     let fixture = build_fixture("unreadable");
-    let service = QueryService::open(&fixture.store, fixture.snapshot).unwrap();
+    let service = QueryService::open(Arc::clone(&fixture.store), fixture.snapshot).unwrap();
     let request = BundleRequest::new(fixture.target, ContextPurpose::Understand);
     let bundle = plan_bundle(&service, &fixture.repo, &request).unwrap();
 
@@ -213,7 +215,7 @@ fn unreadable_definition_is_omitted_with_the_documented_reason() {
 #[test]
 fn purpose_reorders_an_exact_caller_and_an_exact_callee() {
     let fixture = build_fixture("purpose-order");
-    let service = QueryService::open(&fixture.store, fixture.snapshot).unwrap();
+    let service = QueryService::open(Arc::clone(&fixture.store), fixture.snapshot).unwrap();
 
     let modify = plan_bundle(
         &service,

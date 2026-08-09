@@ -5,7 +5,7 @@ use crate::response::Response;
 use crate::service::QueryService;
 use crate::symbol::{SessionSymbol, SymbolDetails};
 
-impl QueryService<'_> {
+impl QueryService {
     /// Returns full detail for one norm symbol: its [`crate::SymbolRef`],
     /// stable key, and every per-build-context session symbol backing it.
     ///

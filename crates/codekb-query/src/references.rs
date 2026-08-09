@@ -7,7 +7,7 @@ use crate::response::Response;
 use crate::service::QueryService;
 use crate::symbol::SymbolRef;
 
-impl QueryService<'_> {
+impl QueryService {
     /// Every symbol with a `references` **or** `constructs` relation to
     /// `norm_id`, i.e. every direct user of it: "uses" is `references` ∪
     /// `constructs` (docs/semantic-model.md 5.1), since a struct literal

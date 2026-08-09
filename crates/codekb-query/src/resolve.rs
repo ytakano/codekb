@@ -40,7 +40,7 @@ pub enum ResolveError {
     },
 }
 
-impl QueryService<'_> {
+impl QueryService {
     /// Resolves `arg` to a norm id: if `arg` parses as a `u32`, it is used
     /// directly (its existence in this snapshot is left for the caller's
     /// subsequent query to check, via [`QueryError::UnknownNormId`]).

@@ -25,6 +25,7 @@
 //! Every error body is `{"error": "<message>"}`.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use codekb_query::{Coverage, QueryLimits};
 use codekb_schema::{SnapshotId, SnapshotState};
@@ -40,7 +41,7 @@ use crate::support::{
 
 /// Dispatches one `/api/*` request. `query` is the request's raw (not yet
 /// decoded) query string, e.g. `"q=foo%20bar"`, or `""` when it had none.
-pub(crate) fn handle(path: &str, query: &str, store: &Store) -> (u16, String) {
+pub(crate) fn handle(path: &str, query: &str, store: &Arc<Store>) -> (u16, String) {
     let pairs = parse_query(query);
     match path {
         "/api/status" => status(store),
@@ -133,7 +134,7 @@ fn status(store: &Store) -> (u16, String) {
     respond(&payload)
 }
 
-fn search(store: &Store, pairs: &[(String, String)]) -> (u16, String) {
+fn search(store: &Arc<Store>, pairs: &[(String, String)]) -> (u16, String) {
     let Some(pattern) = query_param(pairs, "q").filter(|pattern| !pattern.is_empty()) else {
         return error_json(400, "missing required query parameter 'q'");
     };
@@ -147,7 +148,7 @@ fn search(store: &Store, pairs: &[(String, String)]) -> (u16, String) {
     }
 }
 
-fn symbol(store: &Store, id_text: &str) -> (u16, String) {
+fn symbol(store: &Arc<Store>, id_text: &str) -> (u16, String) {
     let Ok(norm_id) = id_text.parse::<u32>() else {
         return error_json(400, &format!("invalid symbol id '{id_text}'"));
     };
@@ -161,7 +162,7 @@ fn symbol(store: &Store, id_text: &str) -> (u16, String) {
     }
 }
 
-fn impact(store: &Store, pairs: &[(String, String)]) -> (u16, String) {
+fn impact(store: &Arc<Store>, pairs: &[(String, String)]) -> (u16, String) {
     let Some(raw) = query_param(pairs, "changed").filter(|raw| !raw.is_empty()) else {
         return error_json(400, "missing required query parameter 'changed'");
     };
@@ -184,7 +185,7 @@ fn impact(store: &Store, pairs: &[(String, String)]) -> (u16, String) {
     }
 }
 
-fn effects(store: &Store, pairs: &[(String, String)]) -> (u16, String) {
+fn effects(store: &Arc<Store>, pairs: &[(String, String)]) -> (u16, String) {
     let Some(effect) = query_param(pairs, "effect").filter(|effect| !effect.is_empty()) else {
         return error_json(400, "missing required query parameter 'effect'");
     };
@@ -198,7 +199,7 @@ fn effects(store: &Store, pairs: &[(String, String)]) -> (u16, String) {
     }
 }
 
-fn explain(store: &Store, pairs: &[(String, String)]) -> (u16, String) {
+fn explain(store: &Arc<Store>, pairs: &[(String, String)]) -> (u16, String) {
     let root_text = query_param(pairs, "root");
     let affected_text = query_param(pairs, "affected");
     let (Some(root_text), Some(affected_text)) = (root_text, affected_text) else {

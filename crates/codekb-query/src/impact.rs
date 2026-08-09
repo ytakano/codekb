@@ -42,7 +42,7 @@ pub struct ImpactResponse {
     pub affected_tests: Vec<ImpactPair>,
 }
 
-impl QueryService<'_> {
+impl QueryService {
     /// Runs [`codekb_logic::change_impact`] seeded with `changed`, and
     /// renders the result.
     ///

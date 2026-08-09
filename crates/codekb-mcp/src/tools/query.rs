@@ -27,7 +27,7 @@ pub(crate) fn tool_search_symbols(
     params: &SearchSymbolsParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = clamp(params.limit, None, None);
     let response = service.search_symbols(&params.pattern, &limits)?;
     Ok(serde_json::to_value(response)?)
@@ -38,7 +38,7 @@ pub(crate) fn tool_get_symbol(
     params: &GetSymbolParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let norm_id = service.resolve_symbol(&params.symbol, &default_limits())?;
     let response = service.get_symbol(norm_id)?;
     Ok(serde_json::to_value(response)?)
@@ -49,7 +49,7 @@ pub(crate) fn tool_find_references(
     params: &FindReferencesParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = clamp(params.limit, None, None);
     let norm_id = service.resolve_symbol(&params.symbol, &limits)?;
     let response = service.find_references(norm_id, &limits)?;
@@ -61,7 +61,7 @@ pub(crate) fn tool_find_callers(
     params: &FindCallsParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = clamp(params.limit, None, None);
     let norm_id = service.resolve_symbol(&params.symbol, &limits)?;
     let response = service.find_callers(norm_id, params.include_candidates, &limits)?;
@@ -73,7 +73,7 @@ pub(crate) fn tool_find_callees(
     params: &FindCallsParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = clamp(params.limit, None, None);
     let norm_id = service.resolve_symbol(&params.symbol, &limits)?;
     let response = service.find_callees(norm_id, params.include_candidates, &limits)?;
@@ -85,7 +85,7 @@ pub(crate) fn tool_find_implementations(
     params: &FindRelationParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = default_limits();
     let norm_id = service.resolve_symbol(&params.symbol, &limits)?;
     let response = service.find_implementations(norm_id, &limits)?;
@@ -97,7 +97,7 @@ pub(crate) fn tool_find_overrides(
     params: &FindRelationParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = default_limits();
     let norm_id = service.resolve_symbol(&params.symbol, &limits)?;
     let response = service.find_overrides(norm_id, &limits)?;
@@ -114,7 +114,7 @@ pub(crate) fn tool_find_paths(
         .map(parse_candidate_completeness)
         .transpose()?;
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = clamp(None, params.max_depth, params.max_paths);
     let from_id = service.resolve_symbol(&params.from, &limits)?;
     let to_id = service.resolve_symbol(&params.to, &limits)?;
@@ -133,7 +133,7 @@ pub(crate) fn tool_change_impact(
     params: &ChangeImpactParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = clamp(params.limit, None, None);
     let mut changed_ids = Vec::with_capacity(params.changed.len());
     for arg in &params.changed {
@@ -148,7 +148,7 @@ pub(crate) fn tool_explain_relation(
     params: &ExplainRelationParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = default_limits();
     let root_id = service.resolve_symbol(&params.root, &limits)?;
     let affected_id = service.resolve_symbol(&params.affected, &limits)?;
@@ -161,7 +161,7 @@ pub(crate) fn tool_find_effects(
     params: &FindEffectsParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = clamp(params.limit, None, None);
     let response = service.effects(&params.effect, &limits)?;
     Ok(serde_json::to_value(response)?)
@@ -172,7 +172,7 @@ pub(crate) fn tool_explain_effect(
     params: &ExplainEffectParams,
 ) -> Result<Value, McpError> {
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = default_limits();
     let symbol_id = service.resolve_symbol(&params.symbol, &limits)?;
     let response = service.explain_effect(&params.effect, symbol_id)?;

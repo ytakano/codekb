@@ -11,6 +11,7 @@
 //! `has_unresolved` so the frontend can mark it a warning node.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use codekb_query::{CallRef, EmptyCandidateSite, FrontierSite, QueryLimits, Response, SymbolRef};
 use codekb_schema::{CandidateCompleteness, DispatchKind, EdgeModality};
@@ -187,7 +188,11 @@ fn merge_empty_candidates(
 }
 
 /// Handles `GET /api/neighborhood/<id_text>?candidates=bool`.
-pub(crate) fn handle(store: &Store, id_text: &str, pairs: &[(String, String)]) -> (u16, String) {
+pub(crate) fn handle(
+    store: &Arc<Store>,
+    id_text: &str,
+    pairs: &[(String, String)],
+) -> (u16, String) {
     let Ok(norm_id) = id_text.parse::<u32>() else {
         return error_json(400, &format!("invalid symbol id '{id_text}'"));
     };

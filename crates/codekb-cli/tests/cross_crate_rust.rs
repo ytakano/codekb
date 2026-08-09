@@ -180,7 +180,7 @@ fn write_workspace(dir: &Path) {
 
 /// Resolves `qualified_path` against `service` and returns the qualified
 /// names of every direct (non-candidate) caller `find_callers` reports.
-fn caller_names(service: &QueryService<'_>, qualified_path: &str) -> Vec<String> {
+fn caller_names(service: &QueryService, qualified_path: &str) -> Vec<String> {
     let limits = QueryLimits::default();
     let norm_id = service
         .resolve_symbol(qualified_path, &limits)
@@ -216,12 +216,12 @@ fn cross_crate_callers_are_visible_through_the_real_update_pipeline() {
     );
 
     let repo = RepoRoot::discover(&dir).expect("discover the repo just initialized");
-    let store = Store::open(&repo.db_path()).expect("open the snapshot store");
+    let store = std::sync::Arc::new(Store::open(&repo.db_path()).expect("open the snapshot store"));
     let snapshot = store
         .active_snapshot()
         .expect("read active snapshot")
         .expect("an active snapshot must exist after a successful update");
-    let service = QueryService::open(&store, snapshot).expect("open the query service");
+    let service = QueryService::open(store, snapshot).expect("open the query service");
 
     // Before the fix, every one of these three `find_callers` calls
     // returned an empty result: the worker never emitted a call-target

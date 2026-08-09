@@ -2,6 +2,8 @@
 //! `change_impact`/`explain_impact` (covered in `tests/impact.rs`) and the
 //! full-`Response` JSON snapshot (covered in `tests/snapshot_json.rs`).
 
+use std::sync::Arc;
+
 use codekb_schema::{CandidateCompleteness, EdgeModality, SymbolKind, Visibility};
 
 use crate::limits::QueryLimits;
@@ -15,7 +17,7 @@ fn limits() -> QueryLimits {
 #[test]
 fn search_symbols_matches_by_qualified_name_substring() {
     let fx = build_fixture("search-match");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .search_symbols("Base", &limits())
         .expect("search_symbols");
@@ -40,7 +42,7 @@ fn search_symbols_matches_by_qualified_name_substring() {
 #[test]
 fn search_symbols_no_match_is_empty_and_not_truncated() {
     let fx = build_fixture("search-no-match");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .search_symbols("Zzz_no_such_symbol", &limits())
         .expect("search_symbols");
@@ -51,7 +53,7 @@ fn search_symbols_no_match_is_empty_and_not_truncated() {
 #[test]
 fn search_symbols_caps_and_reports_truncated() {
     let fx = build_fixture("search-cap");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let mut small_limits = limits();
     small_limits.max_results = 1;
     // "app::" matches every symbol in the fixture.
@@ -65,7 +67,7 @@ fn search_symbols_caps_and_reports_truncated() {
 #[test]
 fn get_symbol_reports_cross_context_sessions() {
     let fx = build_fixture("get-symbol");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service.get_symbol(fx.shared_util).expect("get_symbol");
     assert_eq!(response.results.symbol.qualified_name, "app::shared_util");
     assert_eq!(response.results.symbol.kind, SymbolKind::Function);
@@ -88,14 +90,14 @@ fn get_symbol_reports_cross_context_sessions() {
 #[test]
 fn get_symbol_unknown_norm_id_is_an_error() {
     let fx = build_fixture("get-symbol-unknown");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     assert!(service.get_symbol(u32::MAX).is_err());
 }
 
 #[test]
 fn find_references_groups_and_dedups_by_subject() {
     let fx = build_fixture("references");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .find_references(fx.shared_util, &limits())
         .expect("find_references");
@@ -110,7 +112,7 @@ fn find_references_unions_references_and_constructs_subjects() {
     // edge (`Caller`) and a `constructs` edge (`PrivateHelper`); both
     // subjects must come back from one `find_references(Derived)` call.
     let fx = build_fixture("references-union-constructs");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .find_references(fx.derived, &limits())
         .expect("find_references");
@@ -125,7 +127,7 @@ fn find_references_unions_references_and_constructs_subjects() {
 #[test]
 fn find_implementations_returns_implementing_types() {
     let fx = build_fixture("implementations");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .find_implementations(fx.iface, &limits())
         .expect("find_implementations");
@@ -136,7 +138,7 @@ fn find_implementations_returns_implementing_types() {
 #[test]
 fn find_overrides_reports_both_directions() {
     let fx = build_fixture("overrides");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
 
     let base_side = service
         .find_overrides(fx.base_method, &limits())
@@ -156,7 +158,7 @@ fn find_overrides_reports_both_directions() {
 #[test]
 fn find_callers_without_candidates_excludes_may_edges() {
     let fx = build_fixture("callers-exact-only");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .find_callers(fx.base_method, false, &limits())
         .expect("find_callers");
@@ -168,7 +170,7 @@ fn find_callers_without_candidates_excludes_may_edges() {
 #[test]
 fn find_callers_with_candidates_includes_may_edges_and_dispatch() {
     let fx = build_fixture("callers-with-candidates");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .find_callers(fx.base_method, true, &limits())
         .expect("find_callers");
@@ -205,7 +207,7 @@ fn find_callers_with_candidates_includes_may_edges_and_dispatch() {
 #[test]
 fn find_callees_frontier_reports_unresolved_site_on_caller() {
     let fx = build_fixture("callees-frontier");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .find_callees(fx.caller, true, &limits())
         .expect("find_callees");
@@ -229,7 +231,7 @@ fn find_callees_reports_empty_candidate_site_on_caller_separately_from_unresolve
     // keep them in their own lists -- an empty candidate set is not a
     // resolution failure.
     let fx = build_fixture("callees-empty-candidates");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .find_callees(fx.caller, true, &limits())
         .expect("find_callees");
@@ -267,7 +269,7 @@ fn find_callees_reports_empty_candidate_site_on_caller_separately_from_unresolve
 #[test]
 fn find_paths_folds_modality_across_a_two_hop_candidate_edge() {
     let fx = build_fixture("paths-fold");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .find_paths(fx.caller, fx.base_method, true, None, &limits())
         .expect("find_paths");
@@ -307,7 +309,7 @@ fn find_paths_folds_modality_across_a_two_hop_candidate_edge() {
 #[test]
 fn find_paths_truncates_at_max_paths() {
     let fx = build_fixture("paths-truncate");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
 
     let full = service
         .find_paths(fx.private_helper, fx.base_method, true, None, &limits())
@@ -342,7 +344,7 @@ fn find_callers_reports_a_merge_time_widened_edges_provenance() {
     // `Derived::method` must show it as a `CrossContext` edge, alongside
     // `Caller`'s pre-existing `Base` exact edge to the same target.
     let fx = build_fixture("callers-cross-context-provenance");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .find_callers(fx.derived_method, true, &limits())
         .expect("find_callers");
@@ -377,7 +379,7 @@ fn non_traversal_queries_never_populate_empty_candidates() {
     // stay empty for all three -- mirrors [`Response::unresolved_frontier`]'s
     // documented "every other query" guarantee.
     let fx = build_fixture("non-traversal-empty-candidates");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
 
     let search = service
         .search_symbols("app::Caller", &limits())
@@ -396,7 +398,7 @@ fn non_traversal_queries_never_populate_empty_candidates() {
 #[test]
 fn coverage_reports_requested_indexed_and_failed_contexts() {
     let fx = build_fixture("coverage");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .search_symbols("app::Caller", &limits())
         .expect("search_symbols");

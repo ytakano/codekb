@@ -12,6 +12,7 @@
 //! nothing stronger, since `main` is already definite.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use codekb_normalize::normalize_snapshot;
 use codekb_schema::{
@@ -27,7 +28,7 @@ use crate::limits::QueryLimits;
 use crate::service::QueryService;
 
 struct EffectsFixture {
-    store: Store,
+    store: Arc<Store>,
     snapshot: SnapshotId,
     main: u32,
     helper: u32,
@@ -248,7 +249,7 @@ fn build_effects_fixture(tag: &str) -> EffectsFixture {
         helper: norm_of(HELPER),
         panicker: norm_of(PANICKER),
         another_panicker: norm_of(ANOTHER_PANICKER),
-        store,
+        store: Arc::new(store),
         snapshot,
     }
 }
@@ -260,7 +261,7 @@ fn limits() -> QueryLimits {
 #[test]
 fn effects_reports_direct_definite_and_possible_tiers() {
     let fx = build_effects_fixture("basic");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service.effects("panics", &limits()).expect("effects");
 
     assert_eq!(response.results.effect, "panics");
@@ -293,7 +294,7 @@ fn effects_reports_direct_definite_and_possible_tiers() {
 #[test]
 fn effects_unknown_name_is_an_explicit_error() {
     let fx = build_effects_fixture("unknown-name");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let err = service
         .effects("not_a_real_effect", &limits())
         .expect_err("unknown effect name");
@@ -309,7 +310,7 @@ fn effects_unknown_name_is_an_explicit_error() {
 #[test]
 fn effects_caps_each_list_independently() {
     let fx = build_effects_fixture("cap");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let mut capped = limits();
     capped.max_results = 1;
     let response = service.effects("panics", &capped).expect("effects");
@@ -320,7 +321,7 @@ fn effects_caps_each_list_independently() {
 #[test]
 fn explain_effect_definite_symbol_returns_an_all_must_chain() {
     let fx = build_effects_fixture("explain-definite");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .explain_effect("panics", fx.main)
         .expect("explain_effect");
@@ -346,7 +347,7 @@ fn explain_effect_definite_symbol_returns_an_all_must_chain() {
 #[test]
 fn explain_effect_direct_source_is_a_trivial_derivation() {
     let fx = build_effects_fixture("explain-trivial");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .explain_effect("panics", fx.panicker)
         .expect("explain_effect");
@@ -359,7 +360,7 @@ fn explain_effect_direct_source_is_a_trivial_derivation() {
 #[test]
 fn explain_effect_unrelated_symbol_is_not_derivable() {
     let fx = build_effects_fixture("explain-not-derivable");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     // `another_panicker` is a direct source of its own effect, but has no
     // relation to whether it "reaches" something unrelated -- use a norm id
     // known to exist but with no membership in a different, empty-sourced
@@ -377,7 +378,7 @@ fn explain_effect_unrelated_symbol_is_not_derivable() {
 #[test]
 fn explain_effect_unknown_name_is_an_explicit_error() {
     let fx = build_effects_fixture("explain-unknown-name");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let err = service
         .explain_effect("not_a_real_effect", fx.main)
         .expect_err("unknown effect name");

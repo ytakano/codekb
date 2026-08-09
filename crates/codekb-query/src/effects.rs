@@ -49,7 +49,7 @@ fn parse_effect(effect: &str) -> Result<EffectKind, QueryError> {
     })
 }
 
-impl QueryService<'_> {
+impl QueryService {
     /// Parses `effect`, runs [`codekb_logic::effect_reachability`], and
     /// renders the result.
     ///

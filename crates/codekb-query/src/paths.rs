@@ -10,7 +10,7 @@ use crate::limits::QueryLimits;
 use crate::response::Response;
 use crate::service::QueryService;
 
-impl QueryService<'_> {
+impl QueryService {
     /// Enumerates up to `limits.max_paths` simple paths of at most
     /// `limits.max_depth` edges from `from` to `to`.
     ///

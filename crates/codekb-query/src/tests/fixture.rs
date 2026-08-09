@@ -53,6 +53,7 @@
 //!   so is unaffected.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use codekb_normalize::normalize_snapshot;
 use codekb_schema::{
@@ -65,7 +66,7 @@ use codekb_store::{ExtractorRunStatus, Store};
 
 /// The fixture snapshot plus every norm id a test needs to name a symbol.
 pub(crate) struct Fixture {
-    pub(crate) store: Store,
+    pub(crate) store: Arc<Store>,
     pub(crate) snapshot: SnapshotId,
     pub(crate) iface: u32,
     pub(crate) base: u32,
@@ -453,7 +454,7 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
         caller: norm_of(CALLER),
         private_helper: norm_of(PRIVATE_HELPER),
         shared_util: norm_of(SHARED_UTIL_A),
-        store,
+        store: Arc::new(store),
         snapshot,
         bc0,
         bc1,

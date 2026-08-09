@@ -40,6 +40,8 @@ pub(crate) use query::{
     tool_find_paths, tool_find_references, tool_get_symbol, tool_search_symbols,
 };
 
+use std::sync::Arc;
+
 use codekb_core::RepoRoot;
 use codekb_query::QueryLimits;
 use codekb_schema::SnapshotId;
@@ -49,8 +51,8 @@ use crate::error::McpError;
 
 /// Opens `repo`'s store and looks up its active snapshot, or
 /// [`McpError::NoActiveSnapshot`] if there is none.
-pub(crate) fn open_active_store(repo: &RepoRoot) -> Result<(Store, SnapshotId), McpError> {
-    let store = Store::open(&repo.db_path())?;
+pub(crate) fn open_active_store(repo: &RepoRoot) -> Result<(Arc<Store>, SnapshotId), McpError> {
+    let store = Arc::new(Store::open(&repo.db_path())?);
     let snapshot = store.active_snapshot()?.ok_or(McpError::NoActiveSnapshot)?;
     Ok((store, snapshot))
 }

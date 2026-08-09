@@ -4,6 +4,8 @@
 //! See [`crate::routes`]'s module docs for the HTTP status-code convention
 //! these helpers implement.
 
+use std::sync::Arc;
+
 use codekb_query::{QueryError, QueryService};
 use codekb_schema::SnapshotId;
 use codekb_store::{Store, StoreError};
@@ -66,12 +68,13 @@ pub(crate) fn query_error_response(err: &QueryError) -> (u16, String) {
 /// body if there is none (`codekb update` has never run) -- every route
 /// except `/api/diff` needs one.
 pub(crate) fn active_service(
-    store: &Store,
-) -> Result<(SnapshotId, QueryService<'_>), (u16, String)> {
+    store: &Arc<Store>,
+) -> Result<(SnapshotId, QueryService), (u16, String)> {
     let snapshot = store
         .active_snapshot()
         .map_err(|err| store_error_response(&err))?
         .ok_or_else(|| error_json(409, "no active snapshot; run `codekb update` first"))?;
-    let service = QueryService::open(store, snapshot).map_err(|err| query_error_response(&err))?;
+    let service = QueryService::open(Arc::clone(store), snapshot)
+        .map_err(|err| query_error_response(&err))?;
     Ok((snapshot, service))
 }

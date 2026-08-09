@@ -84,7 +84,7 @@ pub struct DerivationStep {
     pub build_context: Option<u32>,
 }
 
-impl QueryService<'_> {
+impl QueryService {
     /// Explains why `affected` is (definitely or possibly) affected by a
     /// change to `root` (plan/codekb.md "Phase 9: Explanation and
     /// Provenance Engine").

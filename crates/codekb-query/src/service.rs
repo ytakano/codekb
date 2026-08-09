@@ -11,6 +11,7 @@
 //! per `QueryService`, the first time a query actually needs them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use codekb_graph::{CallEdge, CallGraph, load_call_graph};
 use codekb_logic::{LogicInputs, load_inputs};
@@ -28,13 +29,16 @@ use crate::symbol::{SourceLocation, SymbolRef, resolution_failure_text};
 
 /// The typed semantic query service (plan/codekb.md Phase 10).
 ///
-/// Borrows the [`Store`] and answers every query against one fixed
-/// snapshot. Construction ([`QueryService::open`]) eagerly reads the
-/// snapshot's norm symbols, session symbols, call sites, fact files, and
-/// the subset of relations this crate's queries need; the call graph and
-/// Ascent logic inputs are built lazily on first use (see the module docs).
-pub struct QueryService<'a> {
-    pub(crate) store: &'a Store,
+/// Owns a shared handle to the [`Store`] (an [`Arc`], so it can be cheaply
+/// cloned and shared across threads -- `Store` is `Send + Sync` because its
+/// only field is a `Mutex` around a `rusqlite::Connection`, which is itself
+/// `Send`) and answers every query against one fixed snapshot. Construction
+/// ([`QueryService::open`]) eagerly reads the snapshot's norm symbols,
+/// session symbols, call sites, fact files, and the subset of relations
+/// this crate's queries need; the call graph and Ascent logic inputs are
+/// built lazily on first use (see the module docs).
+pub struct QueryService {
+    pub(crate) store: Arc<Store>,
     pub(crate) snapshot: SnapshotId,
     pub(crate) coverage: Coverage,
     pub(crate) norm_symbols: Vec<NormSymbol>,
@@ -68,7 +72,7 @@ pub struct QueryService<'a> {
     logic_inputs: OnceCell<LogicInputs>,
 }
 
-impl<'a> QueryService<'a> {
+impl QueryService {
     /// Opens a query service over `snapshot` in `store`.
     ///
     /// # Errors
@@ -78,7 +82,7 @@ impl<'a> QueryService<'a> {
     /// a session symbol with no norm-id mapping -- `codekb-validate`
     /// guarantees a validated snapshot has none, so this indicates
     /// normalization has not (yet, or successfully) run for `snapshot`.
-    pub fn open(store: &'a Store, snapshot: SnapshotId) -> Result<Self, QueryError> {
+    pub fn open(store: Arc<Store>, snapshot: SnapshotId) -> Result<Self, QueryError> {
         let norm_symbols = store.norm_symbols(snapshot)?;
         let mut norm_by_id = HashMap::with_capacity(norm_symbols.len());
         for (index, norm) in norm_symbols.iter().enumerate() {
@@ -118,7 +122,7 @@ impl<'a> QueryService<'a> {
             .collect();
 
         let (call_sites_by_id, unresolved_by_caller_norm, empty_candidates_by_caller_norm) =
-            scan_call_sites(store, snapshot, &widened_sites, norm_of)?;
+            scan_call_sites(&store, snapshot, &widened_sites, norm_of)?;
 
         let fact_files: HashMap<FileId, String> = store
             .fact_files(snapshot)?
@@ -164,7 +168,7 @@ impl<'a> QueryService<'a> {
             }
         }
 
-        let coverage = compute_coverage(store, snapshot)?;
+        let coverage = compute_coverage(&store, snapshot)?;
 
         Ok(Self {
             store,
@@ -305,7 +309,7 @@ impl<'a> QueryService<'a> {
     /// Returns [`QueryError::Graph`] if loading fails.
     pub(crate) fn graph(&self) -> Result<&CallGraph, QueryError> {
         self.graph
-            .get_or_try_init(|| load_call_graph(self.store, self.snapshot))
+            .get_or_try_init(|| load_call_graph(&self.store, self.snapshot))
             .map_err(QueryError::from)
     }
 
@@ -317,7 +321,7 @@ impl<'a> QueryService<'a> {
     /// Returns [`QueryError::Logic`] if loading fails.
     pub(crate) fn logic_inputs(&self) -> Result<&LogicInputs, QueryError> {
         self.logic_inputs
-            .get_or_try_init(|| load_inputs(self.store, self.snapshot))
+            .get_or_try_init(|| load_inputs(&self.store, self.snapshot))
             .map_err(QueryError::from)
     }
 

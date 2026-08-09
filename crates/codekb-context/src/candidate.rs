@@ -72,7 +72,7 @@ pub(crate) struct Gathered {
 /// Returns [`ContextError::Query`] if `target` does not exist in the
 /// service's snapshot, or if any underlying query fails.
 pub(crate) fn gather(
-    service: &QueryService<'_>,
+    service: &QueryService,
     target: u32,
     purpose: ContextPurpose,
 ) -> Result<Gathered, ContextError> {

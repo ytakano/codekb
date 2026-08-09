@@ -27,6 +27,7 @@ mod render;
 mod resolve;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
@@ -297,7 +298,7 @@ pub fn run(command: QueryCommand) -> Result<(), CliError> {
 /// snapshot, or whatever error `body` returns.
 fn with_service<F>(args: &QueryArgs, body: F) -> Result<(), CliError>
 where
-    F: FnOnce(&QueryService<'_>, QueryLimits) -> Result<(), CliError>,
+    F: FnOnce(&QueryService, QueryLimits) -> Result<(), CliError>,
 {
     with_service_and_repo(args, |service, _repo, limits| body(service, limits))
 }
@@ -313,13 +314,13 @@ where
 /// snapshot, or whatever error `body` returns.
 fn with_service_and_repo<F>(args: &QueryArgs, body: F) -> Result<(), CliError>
 where
-    F: FnOnce(&QueryService<'_>, &RepoRoot, QueryLimits) -> Result<(), CliError>,
+    F: FnOnce(&QueryService, &RepoRoot, QueryLimits) -> Result<(), CliError>,
 {
     let target = resolve_dir(args.dir.as_deref())?;
     let repo = RepoRoot::discover(&target)?;
-    let store = Store::open(&repo.db_path())?;
+    let store = Arc::new(Store::open(&repo.db_path())?);
     let snapshot = store.active_snapshot()?.ok_or(CliError::NoActiveSnapshot)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = limits_from(args);
     body(&service, &repo, limits)
 }
@@ -341,11 +342,7 @@ fn limits_from(args: &QueryArgs) -> QueryLimits {
 /// Resolves `arg` against `service` (see
 /// [`codekb_query::QueryService::resolve_symbol`], shared with the MCP
 /// server), bounding the fallback search by `limits`.
-fn resolve_arg(
-    service: &QueryService<'_>,
-    limits: &QueryLimits,
-    arg: &str,
-) -> Result<u32, CliError> {
+fn resolve_arg(service: &QueryService, limits: &QueryLimits, arg: &str) -> Result<u32, CliError> {
     Ok(service.resolve_symbol(arg, limits)?)
 }
 

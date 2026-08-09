@@ -9,6 +9,8 @@
 //! built with those values substituted in via `serde_json::json!` rather
 //! than a fully hand-written literal string.
 
+use std::sync::Arc;
+
 use serde_json::json;
 
 use crate::limits::QueryLimits;
@@ -18,7 +20,7 @@ use crate::tests::fixture::build_fixture;
 #[test]
 fn explain_impact_response_has_the_documented_json_shape() {
     let fx = build_fixture("snapshot-json");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .explain_impact(fx.base_method, fx.private_helper)
         .expect("explain_impact");
@@ -89,7 +91,7 @@ fn explain_impact_response_has_the_documented_json_shape() {
 #[test]
 fn find_callees_response_has_the_documented_empty_candidates_json_shape() {
     let fx = build_fixture("snapshot-json-empty-candidates");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let response = service
         .find_callees(fx.caller, true, &QueryLimits::default())
         .expect("find_callees");

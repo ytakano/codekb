@@ -6,7 +6,7 @@ use crate::response::Response;
 use crate::service::QueryService;
 use crate::symbol::SymbolRef;
 
-impl QueryService<'_> {
+impl QueryService {
     /// Searches for norm symbols whose qualified name or semantic path
     /// contains `pattern`.
     ///

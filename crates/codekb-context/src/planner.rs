@@ -108,7 +108,7 @@ enum Placement {
 /// this module's "Definition spans" section for why this function opens
 /// its own store handle at all).
 pub fn plan_bundle(
-    service: &QueryService<'_>,
+    service: &QueryService,
     repo: &RepoRoot,
     request: &BundleRequest,
 ) -> Result<ContextBundle, ContextError> {

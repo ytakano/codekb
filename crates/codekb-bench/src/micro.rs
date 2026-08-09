@@ -41,6 +41,7 @@
 //! this tier's time budget.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codekb_graph::{
@@ -140,8 +141,12 @@ pub fn run_micro_bench() -> Result<MicroReport, BenchError> {
     operations.push(bench_normalize()?);
 
     // One big store-backed snapshot, built once and reused for every
-    // read-only metric below (see the module docs).
+    // read-only metric below (see the module docs). Wrapped in an `Arc`
+    // (rather than left a plain `Store`) only because `QueryService::open`
+    // now takes one -- everything else here still just borrows it as
+    // `&Store` (`Arc<Store>` derefs).
     let (store, _path) = new_temp_store("read")?;
+    let store = Arc::new(store);
     let corpus = build_synthetic_snapshot(
         &store,
         DEFAULT_SYMBOLS,
@@ -158,7 +163,7 @@ pub fn run_micro_bench() -> Result<MicroReport, BenchError> {
     operations.push(bench_graph_scc(&graph)?);
 
     operations.push(bench_query_open(&store, corpus.snapshot)?);
-    let service = QueryService::open(&store, corpus.snapshot)?;
+    let service = QueryService::open(Arc::clone(&store), corpus.snapshot)?;
     operations.push(bench_query_search(&service, &corpus)?);
     operations.push(bench_query_callers(&service, &corpus)?);
     operations.push(bench_query_impact(&service, &corpus)?);
@@ -426,9 +431,12 @@ fn bench_graph_scc(graph: &codekb_graph::CallGraph) -> Result<TimedOperation, Be
     })
 }
 
-fn bench_query_open(store: &Store, snapshot: SnapshotId) -> Result<TimedOperation, BenchError> {
+fn bench_query_open(
+    store: &Arc<Store>,
+    snapshot: SnapshotId,
+) -> Result<TimedOperation, BenchError> {
     let timing = timed_read(|| {
-        let _service = QueryService::open(store, snapshot)?;
+        let _service = QueryService::open(Arc::clone(store), snapshot)?;
         Ok(())
     })?;
     Ok(TimedOperation {
@@ -438,7 +446,7 @@ fn bench_query_open(store: &Store, snapshot: SnapshotId) -> Result<TimedOperatio
 }
 
 fn bench_query_search(
-    service: &QueryService<'_>,
+    service: &QueryService,
     corpus: &SyntheticCorpus,
 ) -> Result<TimedOperation, BenchError> {
     let limits = QueryLimits::default();
@@ -453,7 +461,7 @@ fn bench_query_search(
 }
 
 fn bench_query_callers(
-    service: &QueryService<'_>,
+    service: &QueryService,
     corpus: &SyntheticCorpus,
 ) -> Result<TimedOperation, BenchError> {
     let limits = QueryLimits::default();
@@ -468,7 +476,7 @@ fn bench_query_callers(
 }
 
 fn bench_query_impact(
-    service: &QueryService<'_>,
+    service: &QueryService,
     corpus: &SyntheticCorpus,
 ) -> Result<TimedOperation, BenchError> {
     let limits = QueryLimits::default();
@@ -581,7 +589,7 @@ mod tests {
         );
 
         // query_callers: caller_a/caller_b must both show up.
-        let service = QueryService::open(&store, corpus.snapshot).unwrap();
+        let service = QueryService::open(Arc::new(store), corpus.snapshot).unwrap();
         let limits = QueryLimits::default();
         let callers = service.find_callers(corpus.hub, true, &limits).unwrap();
         let caller_norms: Vec<u32> = callers

@@ -1,5 +1,7 @@
 //! Store-backed tests for [`crate::QueryService::resolve_symbol`].
 
+use std::sync::Arc;
+
 use crate::limits::QueryLimits;
 use crate::resolve::ResolveError;
 use crate::service::QueryService;
@@ -8,7 +10,7 @@ use crate::tests::fixture::build_fixture;
 #[test]
 fn numeric_argument_resolves_without_searching() {
     let fx = build_fixture("resolve-numeric");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     // Does not need to name an existing symbol: existence is checked by
     // the caller's subsequent query, not by `resolve_symbol` itself.
     let resolved = service
@@ -20,7 +22,7 @@ fn numeric_argument_resolves_without_searching() {
 #[test]
 fn unique_name_match_resolves() {
     let fx = build_fixture("resolve-unique");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let resolved = service
         .resolve_symbol("app::Base::method", &QueryLimits::default())
         .expect("unique name resolves");
@@ -33,7 +35,7 @@ fn exact_match_wins_over_substring_ambiguity() {
     // "app::Base::method", so pre-fix the resolver reported Ambiguous even
     // though an exact qualified-name match existed.
     let fx = build_fixture("resolve-exact-wins");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let resolved = service
         .resolve_symbol("app::Base", &QueryLimits::default())
         .expect("exact match must win over substring matches");
@@ -43,7 +45,7 @@ fn exact_match_wins_over_substring_ambiguity() {
 #[test]
 fn no_match_is_not_found() {
     let fx = build_fixture("resolve-not-found");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     let err = service
         .resolve_symbol("Zzz_no_such_symbol", &QueryLimits::default())
         .unwrap_err();
@@ -53,7 +55,7 @@ fn no_match_is_not_found() {
 #[test]
 fn ambiguous_match_lists_every_candidate() {
     let fx = build_fixture("resolve-ambiguous");
-    let service = QueryService::open(&fx.store, fx.snapshot).expect("open service");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
     // "app::" matches every symbol in the fixture: more than one match.
     let err = service
         .resolve_symbol("app::", &QueryLimits::default())

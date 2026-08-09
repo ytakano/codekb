@@ -9,7 +9,7 @@ use crate::limits::QueryLimits;
 use crate::response::Response;
 use crate::service::QueryService;
 
-impl QueryService<'_> {
+impl QueryService {
     /// Every direct caller of `norm_id`.
     ///
     /// When `include_candidates` is `false`, only `Must` (exact) edges are

@@ -37,6 +37,7 @@
 //!   recorded definition at all -- the "no readable definition" fixture.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use codekb_core::RepoRoot;
 use codekb_normalize::normalize_snapshot;
@@ -96,7 +97,7 @@ const FILE_LINES: &[&str] = &[
 /// The fixture's snapshot, its temp repository root (with the real source
 /// file already written), and every norm id a test needs to name a symbol.
 pub(crate) struct Fixture {
-    pub(crate) store: Store,
+    pub(crate) store: Arc<Store>,
     pub(crate) snapshot: SnapshotId,
     pub(crate) repo: RepoRoot,
     pub(crate) target: u32,
@@ -403,7 +404,7 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
         base_helper: norm_of(BASE_HELPER),
         alias: norm_of(ALIAS),
         no_def: norm_of(NO_DEF),
-        store,
+        store: Arc::new(store),
         snapshot,
         repo,
     }

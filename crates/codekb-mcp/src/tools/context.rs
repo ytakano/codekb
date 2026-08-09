@@ -45,7 +45,7 @@ pub(crate) fn tool_get_context_bundle(
 ) -> Result<Value, McpError> {
     let purpose = params.purpose.parse()?;
     let (store, snapshot) = open_active_store(repo)?;
-    let service = QueryService::open(&store, snapshot)?;
+    let service = QueryService::open(store, snapshot)?;
     let limits = default_limits();
     let norm_id = service.resolve_symbol(&params.symbol, &limits)?;
     let budget_tokens = params

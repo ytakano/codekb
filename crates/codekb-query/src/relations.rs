@@ -17,7 +17,7 @@ pub struct Overrides {
     pub overridden: Vec<SymbolRef>,
 }
 
-impl QueryService<'_> {
+impl QueryService {
     /// `overrides` relations in both directions for `norm_id`: symbols that
     /// override it, and symbols it overrides.
     ///
