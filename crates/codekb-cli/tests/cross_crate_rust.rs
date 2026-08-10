@@ -141,9 +141,11 @@ edition = "2021"
 fixture_cross_crate_dep = { path = "../dep_crate" }
 "#;
 
-const ROOT_LIB_RS: &str = r"//! Root crate for the cross-crate call-target e2e test: calls a free
+const ROOT_LIB_RS: &str = r#"//! Root crate for the cross-crate call-target e2e test: calls a free
 //! function, an inherent method, and a trait method, all defined in
-//! `fixture_cross_crate_dep`.
+//! `fixture_cross_crate_dep` -- and implements the dependency crate's
+//! trait locally, so the cross-crate `implements`/`overrides` stubs (and
+//! the merge-time widening they enable) are exercised too.
 
 use fixture_cross_crate_dep::{Greet, Widget};
 
@@ -160,7 +162,21 @@ pub fn call_trait_method() -> String {
     let widget = Widget::new(4);
     widget.greet()
 }
-";
+
+pub struct Gadget {
+    pub label: String,
+}
+
+impl Greet for Gadget {
+    fn greet(&self) -> String {
+        format!("gadget {}", self.label)
+    }
+}
+
+pub fn greet_dyn(greeter: &dyn Greet) -> String {
+    greeter.greet()
+}
+"#;
 
 /// Writes the scratch two-crate Cargo workspace directly at `dir`'s root:
 /// `codekb init`'s defaults (`rust.enabled = true`, `rust.workspace_root =
@@ -245,5 +261,64 @@ fn cross_crate_callers_are_visible_through_the_real_update_pipeline() {
         caller_names(&service, "fixture_cross_crate_dep::Widget::greet"),
         vec!["fixture_cross_crate_root::call_trait_method".to_owned()],
         "trait-impl method called cross-crate"
+    );
+
+    // The root crate implements the DEPENDENCY crate's trait: before the
+    // cross-crate `implements`/`overrides` stub fallback, that impl emitted
+    // neither relation (the trait is not in the implementing session's own
+    // `trait_paths`/`functions_by_def`), so hierarchy queries missed it and
+    // merge-time widening could not offer `Gadget::greet` as a candidate
+    // for any dyn call on the trait.
+    let limits = QueryLimits::default();
+    let greet_trait = service
+        .resolve_symbol("fixture_cross_crate_dep::Greet", &limits)
+        .expect("resolve the dependency crate's trait");
+    let implementations = service
+        .find_implementations(greet_trait, &limits)
+        .expect("find_implementations across the crate boundary");
+    let implementation_names: Vec<String> = implementations
+        .results
+        .into_iter()
+        .map(|symbol| symbol.qualified_name)
+        .collect();
+    assert!(
+        implementation_names.contains(&"fixture_cross_crate_root::Gadget".to_owned()),
+        "the root crate's impl of the dep crate's trait must be visible: {implementation_names:?}"
+    );
+
+    // And the dyn call in the root crate must offer BOTH crates' impl
+    // methods as May candidates (Widget::greet arrives via merge-time
+    // widening's cross-context overrides closure).
+    let gadget_greet = service
+        .resolve_symbol("fixture_cross_crate_root::Gadget::greet", &limits)
+        .expect("resolve the root crate's impl method");
+    let gadget_callers = service
+        .find_callers(gadget_greet, true, &limits)
+        .expect("find_callers with candidates");
+    let gadget_caller_names: Vec<String> = gadget_callers
+        .results
+        .into_iter()
+        .map(|edge| edge.from.qualified_name)
+        .collect();
+    assert!(
+        gadget_caller_names.contains(&"fixture_cross_crate_root::greet_dyn".to_owned()),
+        "the dyn call site must offer the local impl as a candidate: {gadget_caller_names:?}"
+    );
+
+    let widget_greet = service
+        .resolve_symbol("fixture_cross_crate_dep::Widget::greet", &limits)
+        .expect("resolve the dep crate's impl method");
+    let widget_callers = service
+        .find_callers(widget_greet, true, &limits)
+        .expect("find_callers with candidates");
+    let widget_caller_names: Vec<String> = widget_callers
+        .results
+        .into_iter()
+        .map(|edge| edge.from.qualified_name)
+        .collect();
+    assert!(
+        widget_caller_names.contains(&"fixture_cross_crate_root::greet_dyn".to_owned()),
+        "widening must offer the dep crate's impl to the root crate's dyn call: \
+         {widget_caller_names:?}"
     );
 }

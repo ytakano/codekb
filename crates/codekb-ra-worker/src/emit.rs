@@ -1748,8 +1748,18 @@ fn emit_impl(emitter: &mut Emitter<'_>, imp: hir::Impl) -> Result<()> {
 
     let (subject_symbol, subject_path) = impl_subject(emitter, imp, trait_, impl_definition)?;
 
+    // `trait_symbol_or_stub` (not a bare `trait_paths` lookup): a trait
+    // defined in ANOTHER crate still gets an `implements` edge, against a
+    // declaration-only stub normalization unifies with the defining
+    // crate's own trait symbol. Before this fallback, a cross-crate trait
+    // impl emitted no `implements`/`overrides` at all, so hierarchy
+    // queries missed it and merge-time widening could not add it to any
+    // dyn call's candidate set (dogfooding finding 2026-08-10, plan item
+    // 1's labeling pass: `CliUpdateRunner` implements `codekb_mcp`'s
+    // `UpdateRunner`, and the daemon's dyn update call had no production
+    // candidate).
     if let (Some(subject_symbol), Some(trait_)) = (subject_symbol, trait_)
-        && let Some(&(trait_symbol, _)) = emitter.trait_paths.get(&trait_)
+        && let Some(trait_symbol) = emitter.trait_symbol_or_stub(trait_)?
     {
         emitter.push_relation(
             subject_symbol,
@@ -1860,9 +1870,15 @@ fn emit_impl_function(
         emitter.push_contains(subject_symbol, id, definition)?;
     }
     emitter.push_relation(emitter.crate_symbol, RelationKind::Defines, id, definition)?;
+    // `foreign_function_stub` (which consults `functions_by_def` first):
+    // an impl of a foreign crate's trait still gets its `overrides` edge,
+    // against a stub normalization unifies with the defining crate's own
+    // trait-method symbol -- the edge merge-time widening's transitive
+    // overrides closure needs to surface this impl as a candidate for
+    // cross-crate dyn dispatch (see `emit_impl`'s matching comment).
     if let Some(trait_) = trait_
         && let Some(trait_method) = trait_.function(db, name)
-        && let Some(&(trait_method_symbol, _)) = emitter.functions_by_def.get(&trait_method)
+        && let Some(trait_method_symbol) = emitter.foreign_function_stub(trait_method)?
     {
         emitter.push_relation(id, RelationKind::Overrides, trait_method_symbol, definition)?;
     }

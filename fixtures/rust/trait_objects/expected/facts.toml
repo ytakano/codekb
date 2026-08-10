@@ -46,3 +46,34 @@ completeness = "complete_within_repository"
 targets = [
     { symbol = "fixture_trait_objects::Suffix::matches", modality = "may" },
 ]
+
+[[call]]
+caller = "fixture_trait_objects::run_arc_matcher"
+dispatch = "rust_trait_object"
+resolution = "candidate_set"
+declared_target = "fixture_trait_objects::Matcher::matches"
+receiver_type = "dyn fixture_trait_objects::Matcher"
+completeness = "repository_local"
+targets = [
+    { symbol = "fixture_trait_objects::Prefix::matches", modality = "may" },
+]
+
+[[call]]
+caller = "fixture_trait_objects::run_boxed_matcher"
+dispatch = "rust_trait_object"
+resolution = "candidate_set"
+declared_target = "fixture_trait_objects::Matcher::matches"
+receiver_type = "dyn fixture_trait_objects::Matcher"
+completeness = "repository_local"
+targets = [
+    { symbol = "fixture_trait_objects::Prefix::matches", modality = "may" },
+]
+
+[[call]]
+caller = "fixture_trait_objects::describe_prefix"
+dispatch = "rust_trait_static"
+resolution = "exact"
+declared_target = "fixture_trait_objects::Describable::describe"
+targets = [
+    { symbol = "fixture_trait_objects::Describable::describe", modality = "must" },
+]

@@ -865,29 +865,115 @@ fn handle_method_call(
             }
             Ok(Some(target_symbol))
         }
-        Some(AssocItemContainer::Trait(trait_)) => {
-            if let Some(dyn_trait) = receiver_ty.as_ref().and_then(hir::Type::as_dyn_trait) {
-                let name = resolved.name(w.emitter.db);
-                emit_trait_object_call(w, caller_symbol, span, dyn_trait, &name)?;
-                Ok(None)
-            } else if receiver_ty
-                .as_ref()
-                .is_some_and(|ty| ty.as_type_param(w.emitter.db).is_some())
-            {
-                handle_generic_bound_call(
-                    w,
-                    enclosing_function,
-                    caller_symbol,
-                    span,
-                    trait_,
-                    resolved,
-                    call,
-                )
-            } else {
-                Ok(None)
-            }
-        }
+        Some(AssocItemContainer::Trait(trait_)) => handle_trait_container_call(
+            w,
+            enclosing_function,
+            caller_symbol,
+            span,
+            trait_,
+            resolved,
+            receiver_ty.as_ref(),
+            call,
+        ),
         None => Ok(None),
+    }
+}
+
+/// The `AssocItemContainer::Trait` arm of [`handle_method_call`], factored
+/// out to keep that function under the workspace's function-length lint:
+/// classifies a method call that resolved to a trait's own method (dyn
+/// dispatch along the receiver's autoderef chain, generic-bound dispatch,
+/// opaque `impl Trait` dispatch, or a default-body trait method on a
+/// concrete receiver).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a private helper carrying handle_method_call's own locals"
+)]
+fn handle_trait_container_call(
+    w: &mut Walker<'_, '_>,
+    enclosing_function: hir::Function,
+    caller_symbol: SymbolId,
+    span: SourceSpan,
+    trait_: hir::Trait,
+    resolved: hir::Function,
+    receiver_ty: Option<&hir::Type<'_>>,
+    call: &ast::MethodCallExpr,
+) -> Result<Option<SymbolId>> {
+    // Dyn-ness must be tested along the receiver's AUTODEREF chain,
+    // not only on the syntactic receiver type: `updater.run(..)`
+    // with `updater: Arc<dyn Runner>` resolves through `Arc`'s
+    // `Deref` to the trait method, but `Arc<dyn Runner>` itself is
+    // an ADT, so an `as_dyn_trait`-only check classified nothing --
+    // and the call was silently dropped, violating the
+    // unknowns-stay-visible contract (dogfooding finding
+    // 2026-08-10, found hand-labeling plan item 1's ground truth:
+    // `codekb_mcp::state`'s `Arc<dyn UpdateRunner>` job call was
+    // absent from callers/frontier/empty-candidates alike).
+    // `autoderef` yields the type itself first, so the plain
+    // `&dyn Trait` case (stripped to `dyn Trait` above) still
+    // matches on the first step exactly as before.
+    let dyn_trait = receiver_ty.and_then(|ty| {
+        ty.autoderef(w.emitter.db)
+            .find_map(|step| step.as_dyn_trait())
+    });
+    if let Some(dyn_trait) = dyn_trait {
+        let name = resolved.name(w.emitter.db);
+        emit_trait_object_call(w, caller_symbol, span, dyn_trait, &name)?;
+        Ok(None)
+    } else if receiver_ty.is_some_and(|ty| ty.as_type_param(w.emitter.db).is_some()) {
+        handle_generic_bound_call(
+            w,
+            enclosing_function,
+            caller_symbol,
+            span,
+            trait_,
+            resolved,
+            call,
+        )
+    } else if receiver_ty.is_some_and(|ty| ty.as_impl_traits(w.emitter.db).is_some()) {
+        // `impl Trait` opaque receiver: the concrete type is
+        // deliberately hidden, so model the dispatch like a trait
+        // object -- a candidate set over the trait's impls, never a
+        // guessed single target (modality must not be stronger than
+        // the evidence).
+        let name = resolved.name(w.emitter.db);
+        emit_trait_object_call(w, caller_symbol, span, trait_, &name)?;
+        Ok(None)
+    } else if resolved.has_body(w.emitter.db) {
+        // A concrete receiver resolving to the trait's own method:
+        // a default-body trait method no impl overrides. Static
+        // dispatch to that default body, exactly like an impl
+        // method (`Must`), with the trait's declaration recorded as
+        // the declared target.
+        let Some(target_symbol) = w.emitter.foreign_function_stub(resolved)? else {
+            return Ok(None);
+        };
+        let name = resolved.name(w.emitter.db);
+        let declared = trait_method_symbol(w.emitter, trait_, &name)?;
+        let receiver_type = match receiver_ty {
+            Some(ty) => Some(intern_receiver_type(w.emitter, ty)?),
+            None => None,
+        };
+        w.emitter.emit_call(
+            caller_symbol,
+            span,
+            None,
+            DispatchKind::RustTraitStatic,
+            declared,
+            receiver_type,
+            Resolution::Exact,
+            vec![(target_symbol, EdgeModality::Must)],
+        )?;
+        Ok(Some(target_symbol))
+    } else {
+        // A bodyless trait method resolved against a receiver that
+        // is neither dyn (along autoderef), a type parameter, nor
+        // opaque: no known Rust construction produces this (a
+        // concrete implementing type resolves to its impl's method
+        // instead). Left unemitted; the differential eval harness
+        // (codekb-bench eval) exists to surface such a case if one
+        // ever appears in practice.
+        Ok(None)
     }
 }
 
