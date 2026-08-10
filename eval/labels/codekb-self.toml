@@ -1,0 +1,125 @@
+# Manually labeled ground-truth samples for codekb's own repository
+# (plan/codekb.md remaining-work item 1, Phase 6: "precision/recall
+# measurement on manually labeled real-repository samples").
+#
+# Labeling method: every case was verified by hand on 2026-08-10 -- the
+# codekb answer cross-checked against `grep -rn` for every call site plus a
+# reading of each site's source. Re-verify a case before editing it; a
+# label is a claim about the CODE, not about codekb's current answer.
+#
+# SCOPE: ground truth is defined within indexed build contexts (workspace
+# lib/bin targets). Integration-test targets (`tests/*.rs` binaries) and
+# doc-tests are NOT build contexts, so calls made from them are
+# deliberately absent from these expectations even where grep finds them
+# (e.g. `crates/codekb-cli/tests/cli.rs` calls `acquire_update_lock`, and
+# `crates/codekb-cli/tests/daemon.rs` calls `normalize_snapshot`, through
+# public APIs -- both out of scope by design; see docs/semantic-model.md's
+# build-context selection policy).
+#
+# Trait methods themselves (bodyless declarations) are not labeled as
+# callers targets: a declaration is not an executable target -- dispatch
+# candidates belong to the impl methods (May, via candidate sets and
+# merge-time widening), which is what the `may` lists below assert.
+
+schema = 1
+repo = "codekb"
+
+# --- simple direct callers, mixed non-test/unit-test ---------------------
+
+[[case]]
+target = "codekb_core::lock::acquire_update_lock"
+query = "callers"
+must = [
+    "codekb::commands::update::acquire_run_lock",
+    "codekb_core::lock::tests::drop_releases_the_lock_so_reacquisition_succeeds",
+    "codekb_core::lock::tests::two_independent_lock_instances_on_the_same_path_contend",
+]
+may = []
+notes = "grep shows one more call in crates/codekb-cli/tests/cli.rs (integration test, out of scope)"
+
+# --- caller set including a closure-scoped caller -------------------------
+
+[[case]]
+target = "codekb_graph::cache::load_call_graph_cached"
+query = "callers"
+must = [
+    "codekb_graph::tests::cache::corrupted_cache_file_falls_back_to_a_correct_rebuild",
+    "codekb_graph::tests::cache::no_cache_dir_behaves_exactly_like_load_call_graph",
+    "codekb_graph::tests::cache::second_call_returns_the_same_graph_from_the_cache",
+    "codekb_graph::tests::cache::wrong_snapshot_id_in_cache_file_falls_back_to_a_correct_rebuild",
+    "codekb_query::service::QueryService::graph::{closure#0}",
+]
+may = []
+notes = "7 call sites over 5 unique callers (two tests call twice); the QueryService caller is a closure-scoped symbol"
+
+# --- dyn dispatch through &dyn Trait, same-crate + cross-crate callers ----
+
+[[case]]
+target = "codekb_build_rust::toolchain::SystemRunner::run"
+query = "callers"
+must = []
+may = [
+    "codekb::commands::doctor::probe_version",
+    "codekb_build_rust::toolchain::probe_toolchain",
+]
+notes = "both call through &dyn CommandRunner; doctor's arrives via cross-context merge-time widening (plan item 8's original case)"
+
+# --- dyn dispatch through Arc<dyn Trait>, impl in a foreign crate ---------
+
+[[case]]
+target = "codekb::commands::daemon::CliUpdateRunner::run_update"
+query = "callers"
+must = []
+may = [
+    "codekb_mcp::state::Jobs::spawn::{closure#0}",
+]
+notes = "Arc<dyn UpdateRunner> receiver inside the daemon job-worker thread closure; trait lives in codekb-mcp, impl in codekb-cli -- the case that exposed the 2026-08-10 smart-pointer-receiver and cross-crate-overrides extraction defects"
+
+# --- large caller set (31 unique), production + unit tests ----------------
+
+[[case]]
+target = "codekb_normalize::normalize::normalize_snapshot"
+query = "callers"
+must = [
+    "codekb::commands::query::tests::prepared_repo",
+    "codekb::commands::update::normalize_and_validate",
+    "codekb_bench::micro::bench_normalize",
+    "codekb_bench::synthetic::build_synthetic_snapshot",
+    "codekb_context::tests::fixture::build_fixture",
+    "codekb_graph::tests::cache::build_snapshot",
+    "codekb_graph::tests::store_backed::empty_candidate_set_call_site_is_recorded_separately_from_unresolved",
+    "codekb_graph::tests::store_backed::end_to_end_snapshot_to_call_graph_to_path_query",
+    "codekb_graph::tests::store_backed::merge_time_widening_and_degradation_surface_as_a_cross_context_may_edge",
+    "codekb_logic::tests::store_backed::end_to_end_snapshot_to_affected_test",
+    "codekb_logic::tests::store_backed::end_to_end_snapshot_to_change_impact",
+    "codekb_logic::tests::store_backed::end_to_end_snapshot_to_effect_reachability",
+    "codekb_mcp::tests::build_active_snapshot_with_one_symbol",
+    "codekb_normalize::tests::cross_tu_header_symbol_converges_with_lowest_id_canonical",
+    "codekb_normalize::tests::degradation_demotes_a_non_partial_candidate_set_to_partial_when_a_run_failed",
+    "codekb_normalize::tests::degradation_leaves_an_already_partial_candidate_set_unrecorded",
+    "codekb_normalize::tests::degradation_only_fires_when_an_extractor_run_failed",
+    "codekb_normalize::tests::distinct_fingerprints_stay_separate_norm_symbols",
+    "codekb_normalize::tests::file_reconciliation_matches_exact_path_and_leaves_others_unmatched",
+    "codekb_normalize::tests::normalization_is_deterministic_across_identically_built_snapshots",
+    "codekb_normalize::tests::normalize_snapshot_rejects_a_snapshot_not_in_normalizing_state",
+    "codekb_normalize::tests::scip_and_clang_duplicate_prefers_compiler_resolved_and_marks_corroborated",
+    "codekb_normalize::tests::widening_adds_a_cross_context_override_the_call_sites_own_targets_missed",
+    "codekb_normalize::tests::widening_and_degradation_are_deterministic_across_identically_built_snapshots",
+    "codekb_normalize::tests::widening_is_a_no_op_when_every_known_override_is_already_a_base_target",
+    "codekb_normalize::tests::widening_skips_and_counts_a_declared_target_with_no_norm_mapping",
+    "codekb_query::tests::effects::build_effects_fixture",
+    "codekb_query::tests::fixture::build_fixture",
+    "codekb_viz::tests::fixture::build_diff_snapshot",
+    "codekb_viz::tests::fixture::build_route_fixture",
+]
+may = []
+notes = "grep cross-check: every grep call-site file maps into this set; the one extra grep hit is crates/codekb-cli/tests/daemon.rs (integration test, out of scope)"
+
+# --- zero callers: the binary entry point ---------------------------------
+
+[[case]]
+target = "codekb::main"
+query = "callers"
+must = []
+may = []
+notes = "entry point; asserting that an empty answer with an empty frontier really means zero callers"

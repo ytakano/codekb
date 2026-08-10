@@ -564,3 +564,30 @@ least one expected file; supplementary fixtures beyond the plan matrices (e.g.
 modes the feature matrices do not naturally cover. Fixture projects are standalone
 builds, excluded from the workspace; deliberately broken fixtures document their
 brokenness in their expected file's `note`.
+
+## 11. Measured quality thresholds (plan Phase 6 gates)
+
+The release-gate sentence "exact-call precision reaches the threshold
+established in Phase 0" (plan/codekb.md Phase 6) is bound to these numbers,
+measured by `codekb-bench eval` (plan remaining-work item 1):
+
+| metric | gate | measured against |
+|---|---|---|
+| `label_exact_precision` | >= 0.98 | `eval/labels/<repo>.toml`, hand-verified ground truth |
+| `label_exact_recall` | >= 0.95 | same |
+| `label_candidate_coverage` | >= 0.90 | same |
+| differential `exact_precision` | >= 0.98 | rust-analyzer's own `incoming_calls` (`codekb-ra-worker --oracle`), same pinned release |
+| differential `exact_recall` | >= 0.95 | same |
+
+`label_may_precision` is reported but not gated: merge-time widening may
+legitimately offer candidates a labeler did not enumerate. Ground truth is
+scoped to indexed build contexts — integration-test targets (`tests/*.rs`
+binaries) are not build contexts, so calls from them are absent from labels
+by design. The differential gate is meaningful only where the oracle's
+workspace load matches the indexed configuration; on feature/target-switched
+repositories (BSP kernels) the oracle's default load diverges by
+construction, so the labeled gate carries the claim there (measured 2026-08-10:
+codekb self-repo differential 1.000/0.985 with the one recall miss being an
+out-of-scope integration-test caller; labeled 1.000/1.000/1.000 over 6 cases,
+41 must edges; awkernel differential 0.922/0.855 with every mismatch triaged
+to configuration-scope divergence, none to resolution defects).

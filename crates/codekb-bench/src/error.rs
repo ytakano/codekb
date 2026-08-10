@@ -146,4 +146,39 @@ pub enum BenchError {
     /// defect, not a normal eval outcome).
     #[error("oracle protocol violation: {0}")]
     OracleProtocol(String),
+
+    /// An `eval --labels` file's contents were not valid TOML in the
+    /// documented shape (schema version, `[[case]]` tables; unknown fields
+    /// rejected) -- see [`crate::eval`]'s labels-file-format doc comment.
+    #[error("invalid labels TOML at {path:?}")]
+    LabelsToml {
+        path: PathBuf,
+        #[source]
+        source: Box<toml::de::Error>,
+    },
+
+    /// An `eval --labels` file declared a `schema` version this harness
+    /// does not understand.
+    #[error("unsupported labels schema {found} at {path:?} (expected {expected})")]
+    LabelsSchema {
+        path: PathBuf,
+        found: u32,
+        expected: u32,
+    },
+
+    /// A labeled case named a `query` other than `"callers"`, the only
+    /// query the labeled-sample check supports today.
+    #[error("labeled case '{target}': unsupported query '{query}' (only \"callers\" is supported)")]
+    LabelsQuery { target: String, query: String },
+
+    /// A labeled case's `target` symbol did not resolve against the
+    /// snapshot. A hard error rather than an excluded case: the labels
+    /// dataset is repo-versioned, so a renamed or removed symbol must fail
+    /// loudly rather than silently skew the aggregate ratios.
+    #[error("labeled case target '{target}' failed to resolve")]
+    LabelsResolve {
+        target: String,
+        #[source]
+        source: codekb_query::ResolveError,
+    },
 }

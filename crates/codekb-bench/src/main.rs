@@ -33,6 +33,15 @@
 //!     * `--worker PATH` -- `codekb-ra-worker` binary to use (default: the
 //!       same lookup `codekb-cli` uses, `$CODEKB_RA_WORKER` then a sibling
 //!       binary).
+//!     * `--labels PATH` -- runs the manually-labeled-sample check
+//!       (plan/codekb.md Remaining-work #1's second half) against the TOML
+//!       file at `PATH` instead of (or, if `--sample` is also given,
+//!       alongside) the differential oracle-based run --
+//!       [`codekb_bench::run_labeled_eval`]'s doc comment has the exact file
+//!       format.
+//!     * `--check` -- applies this module's precision/recall/coverage
+//!       thresholds to whichever mode(s) ran and exits `1` if any is below
+//!       its gate (informational only, exit `0`, when omitted).
 //!     * `--out PATH` -- JSON report path (default
 //!       `target/bench-report-eval.json`).
 //!
@@ -47,9 +56,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use codekb_bench::{
-    BaselineFile, BenchReport, MicroBenchReport, compare, locate_codekb_binary, render_eval_report,
-    render_micro_report, render_report, run_accuracy_bench, run_eval, run_micro_bench,
-    run_timing_bench, write_json_report,
+    BaselineFile, BenchReport, EvalRunReport, MicroBenchReport, compare, differential_gates,
+    label_gates, locate_codekb_binary, render_eval_report, render_gate_table, render_label_report,
+    render_micro_report, render_report, run_accuracy_bench, run_eval, run_labeled_eval,
+    run_micro_bench, run_timing_bench, write_json_report,
 };
 use codekb_extract_cxx::{DriverConfig, locate_driver};
 
@@ -243,17 +253,26 @@ fn run_micro(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
 /// Parsed `eval` subcommand flags (see this module's doc comment).
 struct EvalArgs {
     repo: PathBuf,
-    sample: usize,
+    /// `None` when `--sample` was not given, distinct from "given as the
+    /// default count" -- `run_eval_cli` uses this to decide whether the
+    /// differential run happens at all when `--labels` is also given (see
+    /// this module's doc comment: `--labels` alone replaces the
+    /// differential run; `--labels` plus `--sample` runs both).
+    sample: Option<usize>,
     seed: u64,
     worker: Option<PathBuf>,
+    labels: Option<PathBuf>,
+    check: bool,
     out: Option<PathBuf>,
 }
 
 fn parse_eval_args(args: &[String]) -> Result<EvalArgs, Box<dyn std::error::Error>> {
     let mut repo = None;
-    let mut sample = DEFAULT_EVAL_SAMPLE;
+    let mut sample = None;
     let mut seed = 0u64;
     let mut worker = None;
+    let mut labels = None;
+    let mut check = false;
     let mut out = None;
 
     let mut iter = args.iter();
@@ -265,7 +284,7 @@ fn parse_eval_args(args: &[String]) -> Result<EvalArgs, Box<dyn std::error::Erro
             }
             "--sample" => {
                 let value = iter.next().ok_or("--sample requires a COUNT argument")?;
-                sample = value.parse()?;
+                sample = Some(value.parse()?);
             }
             "--seed" => {
                 let value = iter.next().ok_or("--seed requires a NUMBER argument")?;
@@ -275,6 +294,11 @@ fn parse_eval_args(args: &[String]) -> Result<EvalArgs, Box<dyn std::error::Erro
                 let value = iter.next().ok_or("--worker requires a PATH argument")?;
                 worker = Some(PathBuf::from(value));
             }
+            "--labels" => {
+                let value = iter.next().ok_or("--labels requires a PATH argument")?;
+                labels = Some(PathBuf::from(value));
+            }
+            "--check" => check = true,
             "--out" => {
                 let value = iter.next().ok_or("--out requires a PATH argument")?;
                 out = Some(PathBuf::from(value));
@@ -288,6 +312,8 @@ fn parse_eval_args(args: &[String]) -> Result<EvalArgs, Box<dyn std::error::Erro
         sample,
         seed,
         worker,
+        labels,
+        check,
         out,
     })
 }
@@ -299,30 +325,80 @@ fn run_eval_cli(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>>
         .out
         .unwrap_or_else(|| repo_root.join("target").join("bench-report-eval.json"));
 
-    println!(
-        "Running eval (sample {}, seed {}) against {}...",
-        parsed.sample,
-        parsed.seed,
-        parsed.repo.display()
-    );
+    // `--labels` alone replaces the differential sampling run; `--labels`
+    // together with an explicit `--sample` runs both (see `EvalArgs::sample`'s
+    // doc comment for why this is `Option`, not the resolved default count).
+    let run_differential = parsed.labels.is_none() || parsed.sample.is_some();
+
     let start = Instant::now();
-    let report = run_eval(
-        &parsed.repo,
-        parsed.sample,
-        parsed.seed,
-        parsed.worker.as_deref(),
-    )?;
+
+    let differential = if run_differential {
+        let sample = parsed.sample.unwrap_or(DEFAULT_EVAL_SAMPLE);
+        println!(
+            "Running differential eval (sample {}, seed {}) against {}...",
+            sample,
+            parsed.seed,
+            parsed.repo.display()
+        );
+        Some(run_eval(
+            &parsed.repo,
+            sample,
+            parsed.seed,
+            parsed.worker.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
+    let labeled = if let Some(labels_path) = &parsed.labels {
+        println!(
+            "Running labeled eval against {} using {}...",
+            parsed.repo.display(),
+            labels_path.display()
+        );
+        Some(run_labeled_eval(&parsed.repo, labels_path)?)
+    } else {
+        None
+    };
+
     println!("eval finished in {:?}", start.elapsed());
-
     println!();
-    println!("{}", render_eval_report(&report));
 
-    write_json_report(&report, &out_path)?;
-    println!();
+    if let Some(report) = differential.as_ref() {
+        println!("{}", render_eval_report(report));
+        println!();
+    }
+    if let Some(report) = labeled.as_ref() {
+        println!("{}", render_label_report(report));
+        println!();
+    }
+
+    let mut all_gates_passed = true;
+    if parsed.check {
+        if let Some(report) = differential.as_ref() {
+            let gates = differential_gates(&report.metrics);
+            all_gates_passed &= gates.iter().all(|gate| gate.passed);
+            println!("{}", render_gate_table("differential", &gates));
+            println!();
+        }
+        if let Some(report) = labeled.as_ref() {
+            let gates = label_gates(&report.metrics);
+            all_gates_passed &= gates.iter().all(|gate| gate.passed);
+            println!("{}", render_gate_table("labeled", &gates));
+            println!();
+        }
+    }
+
+    let combined = EvalRunReport {
+        differential,
+        labeled,
+    };
+    write_json_report(&combined, &out_path)?;
     println!("JSON report written to {}", out_path.display());
 
-    // Informational for now (plan/codekb.md Remaining-work #1's first
-    // half); thresholds/CI-gating come later once real-repository baselines
-    // exist to compare against.
-    Ok(ExitCode::SUCCESS)
+    Ok(if parsed.check && !all_gates_passed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }

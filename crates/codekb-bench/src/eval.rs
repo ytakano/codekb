@@ -77,8 +77,25 @@
 //! categories automatically; [`EvalReport::targets`] carries enough detail
 //! (caller identity, file, line, which side reported it) for a human to
 //! triage each case.
+//!
+//! # The labeled-sample check (plan/codekb.md Remaining-work #1, second
+//! half)
+//!
+//! [`run_labeled_eval`] is a second, independent kind of check: rather than
+//! comparing against a live oracle process, it compares against a small,
+//! hand-authored TOML file of expected callers (see [`LabelFile`]'s doc
+//! comment for the exact format). Each `[[case]]` names a `target` symbol
+//! and the `must`/`may` caller qualified names a human verified by reading
+//! the code; [`run_labeled_eval`] resolves the target, calls
+//! [`codekb_query::QueryService::find_callers`] itself, and compares the
+//! reported caller sets against the labeled ones by exact qualified-name
+//! string match (no fuzzy line-range matching, unlike the oracle-based
+//! check above -- a labeled case names the caller directly, so there is no
+//! anchor-position ambiguity to bridge). [`label_gates`] applies the
+//! thresholds named in this module's `LABEL_*_THRESHOLD` constants;
+//! `label_may_precision` is reported but never gated (see its doc comment).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -939,22 +956,555 @@ fn ratio(numerator: usize, denominator: usize) -> f64 {
     numerator_f / denominator_f
 }
 
+// ---------------------------------------------------------------------
+// The labeled-sample check (plan/codekb.md Remaining-work #1, second half)
+// ---------------------------------------------------------------------
+
+/// Schema version this harness understands for `eval --labels` files.
+/// [`load_label_file`] rejects any other value rather than guessing at a
+/// migration.
+const LABELS_SCHEMA: u32 = 1;
+
+/// The only `query` a labeled case may name today (see [`LabelCase::query`]).
+const LABELS_QUERY_CALLERS: &str = "callers";
+
+/// A manually labeled sample file (`eval --labels PATH`): a small,
+/// repo-versioned, hand-authored TOML document naming the exact `Must`/`May`
+/// callers a human verified for a handful of symbols. Format:
+///
+/// ```toml
+/// schema = 1
+/// repo = "codekb"
+/// notes = "free-form top-level notes"
+///
+/// [[case]]
+/// target = "codekb_core::lock::acquire_update_lock"
+/// query = "callers"
+/// must = ["codekb::commands::update::acquire_run_lock"]
+/// may = []
+/// notes = "verified 2026-08-10 by grep + reading"
+/// ```
+///
+/// `target` is resolved via [`codekb_query::QueryService::resolve_symbol`]
+/// (a norm id or an unambiguous qualified-name pattern); `must`/`may` are
+/// exact caller qualified-name strings. Unknown fields are rejected
+/// (`#[serde(deny_unknown_fields)]`) so a typo in the hand-authored file
+/// fails loudly instead of being silently ignored.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LabelFile {
+    schema: u32,
+    repo: String,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(rename = "case", default)]
+    cases: Vec<LabelCase>,
+}
+
+/// One `[[case]]` table in a [`LabelFile`].
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LabelCase {
+    /// Name-or-norm-id, resolved via
+    /// [`codekb_query::QueryService::resolve_symbol`].
+    target: String,
+    /// Only `"callers"` is supported today; any other value is rejected by
+    /// [`load_label_file`] with a clear error rather than silently doing
+    /// something else.
+    query: String,
+    /// Expected `Must` caller qualified names.
+    #[serde(default)]
+    must: Vec<String>,
+    /// Expected `May`-only candidate caller qualified names.
+    #[serde(default)]
+    may: Vec<String>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+/// Parses and validates `path` as a [`LabelFile`].
+///
+/// # Errors
+///
+/// Returns [`BenchError::Io`] if `path` cannot be read,
+/// [`BenchError::LabelsToml`] if it is not valid TOML in the [`LabelFile`]
+/// shape (this also catches an unknown field, via
+/// `#[serde(deny_unknown_fields)]`), [`BenchError::LabelsSchema`] if
+/// `schema` is not [`LABELS_SCHEMA`], and [`BenchError::LabelsQuery`] if any
+/// case names a `query` other than `"callers"`.
+fn load_label_file(path: &Path) -> Result<LabelFile, BenchError> {
+    let text = std::fs::read_to_string(path).map_err(|source| BenchError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file: LabelFile = toml::from_str(&text).map_err(|source| BenchError::LabelsToml {
+        path: path.to_path_buf(),
+        source: Box::new(source),
+    })?;
+    if file.schema != LABELS_SCHEMA {
+        return Err(BenchError::LabelsSchema {
+            path: path.to_path_buf(),
+            found: file.schema,
+            expected: LABELS_SCHEMA,
+        });
+    }
+    for case in &file.cases {
+        if case.query != LABELS_QUERY_CALLERS {
+            return Err(BenchError::LabelsQuery {
+                target: case.target.clone(),
+                query: case.query.clone(),
+            });
+        }
+    }
+    Ok(file)
+}
+
+/// Partitions `response`'s call-graph edges into deduped
+/// Must/May-only caller **qualified-name** sets (unlike [`partition_callers`],
+/// which keys by definition position for the oracle's fuzzy line-range
+/// matching -- a labeled case names its expected callers directly, by exact
+/// qualified name, so there is no position to key by here).
+fn partition_caller_names(
+    response: &Response<Vec<CallRef>>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut must = BTreeSet::new();
+    let mut may = BTreeSet::new();
+    for call in &response.results {
+        match call.modality {
+            EdgeModality::Must => {
+                must.insert(call.from.qualified_name.clone());
+            }
+            EdgeModality::May => {
+                may.insert(call.from.qualified_name.clone());
+            }
+        }
+    }
+    let may_only: BTreeSet<String> = may.difference(&must).cloned().collect();
+    (must, may_only)
+}
+
+/// One labeled case's full comparison detail: matched/missing/unexpected
+/// caller-qualified-name lists per modality. Pure over string sets -- no
+/// [`codekb_store::Store`] involved -- so it is directly unit-testable
+/// without a snapshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct LabelCaseResult {
+    pub target: String,
+    pub notes: Option<String>,
+    /// `reported_must ∩ expected_must`.
+    pub matched_must: Vec<String>,
+    /// `expected_must \ reported_must`.
+    pub missing_must: Vec<String>,
+    /// `reported_must \ expected_must`.
+    pub unexpected_must: Vec<String>,
+    /// `reported_may ∩ expected_may`.
+    pub matched_may: Vec<String>,
+    /// `expected_may \ reported_may`.
+    pub missing_may: Vec<String>,
+    /// `reported_may \ expected_may` -- NOT necessarily wrong: merge-time
+    /// candidate-set widening may legitimately add `May` candidates the
+    /// labeler didn't enumerate (see [`LabelMetrics::label_may_precision`]).
+    pub unexpected_may: Vec<String>,
+    /// `|(reported_must ∪ reported_may) ∩ (expected_must ∪ expected_may)|`
+    /// -- this case's contribution to `label_candidate_coverage`'s
+    /// numerator.
+    matched_union_count: usize,
+    /// `|expected_must ∪ expected_may|` -- this case's contribution to
+    /// `label_candidate_coverage`'s denominator.
+    expected_union_count: usize,
+}
+
+/// Compares one case's reported caller sets against its expected sets. Pure
+/// function over string sets (see [`LabelCaseResult`]'s doc comment).
+fn compare_label_case(
+    target: &str,
+    notes: Option<String>,
+    expected_must: &BTreeSet<String>,
+    expected_may: &BTreeSet<String>,
+    reported_must: &BTreeSet<String>,
+    reported_may: &BTreeSet<String>,
+) -> LabelCaseResult {
+    let reported_union: BTreeSet<String> = reported_must.union(reported_may).cloned().collect();
+    let expected_union: BTreeSet<String> = expected_must.union(expected_may).cloned().collect();
+    let matched_union_count = reported_union.intersection(&expected_union).count();
+
+    LabelCaseResult {
+        target: target.to_owned(),
+        notes,
+        matched_must: reported_must.intersection(expected_must).cloned().collect(),
+        missing_must: expected_must.difference(reported_must).cloned().collect(),
+        unexpected_must: reported_must.difference(expected_must).cloned().collect(),
+        matched_may: reported_may.intersection(expected_may).cloned().collect(),
+        missing_may: expected_may.difference(reported_may).cloned().collect(),
+        unexpected_may: reported_may.difference(expected_may).cloned().collect(),
+        matched_union_count,
+        expected_union_count: expected_union.len(),
+    }
+}
+
+/// Micro-averaged aggregate metrics for the labeled-sample check
+/// (plan/codekb.md Phase 6 taxonomy -- `label_*` names distinguish these
+/// from [`EvalMetrics`]'s differential-testing metrics of the same shape).
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LabelMetrics {
+    /// `sum(|reported_must ∩ expected_must|) / sum(|reported_must|)`,
+    /// `1.0` when the denominator is `0`.
+    pub label_exact_precision: f64,
+    /// `sum(|reported_must ∩ expected_must|) / sum(|expected_must|)`,
+    /// `1.0` when the denominator is `0`.
+    pub label_exact_recall: f64,
+    /// `sum(|(reported_must ∪ reported_may) ∩ (expected_must ∪
+    /// expected_may)|) / sum(|expected_must ∪ expected_may|)`, `1.0` when
+    /// the denominator is `0`.
+    pub label_candidate_coverage: f64,
+    /// `sum(|reported_may ∩ expected_may|) / sum(|reported_may|)`, `1.0`
+    /// when the denominator is `0`. Reported for visibility but
+    /// deliberately **not** gated by [`label_gates`]: an unexpected `May`
+    /// candidate is not necessarily wrong -- merge-time candidate-set
+    /// widening (docs/semantic-model.md section 3.2) may legitimately add
+    /// impls the labeler didn't enumerate by hand.
+    pub label_may_precision: f64,
+    /// Number of cases in the labels file.
+    pub cases: usize,
+}
+
+/// Full `eval --labels` result: aggregate metrics plus every per-case
+/// comparison.
+#[derive(Debug, Clone, Serialize)]
+pub struct LabelReport {
+    pub repo: String,
+    pub notes: Option<String>,
+    pub metrics: LabelMetrics,
+    pub cases: Vec<LabelCaseResult>,
+}
+
+/// Micro-averages [`LabelMetrics`] over every case: sums numerators and
+/// denominators across all cases first, then divides once (matching
+/// [`aggregate_metrics`]'s identical convention for the differential-testing
+/// metrics).
+///
+/// # Errors
+///
+/// Returns [`BenchError::Internal`] only if a running total overflows
+/// `usize` (would require billions of callers across the labels file;
+/// modeled as a typed error rather than a panic per this project's
+/// hardening rules).
+fn aggregate_label_metrics(cases: &[LabelCaseResult]) -> Result<LabelMetrics, BenchError> {
+    let overflow = || BenchError::Internal("label metric total overflowed usize".to_owned());
+
+    let mut matched_must_total: usize = 0;
+    let mut reported_must_total: usize = 0;
+    let mut expected_must_total: usize = 0;
+    let mut matched_may_total: usize = 0;
+    let mut reported_may_total: usize = 0;
+    let mut matched_union_total: usize = 0;
+    let mut expected_union_total: usize = 0;
+
+    for case in cases {
+        matched_must_total = matched_must_total
+            .checked_add(case.matched_must.len())
+            .ok_or_else(overflow)?;
+        // `|reported_must| = |matched_must| + |unexpected_must|`: those two
+        // lists are exactly `reported_must`'s intersection with, and
+        // difference from, `expected_must` -- disjoint by construction, so
+        // their sizes sum to the whole set without re-deriving it.
+        reported_must_total = reported_must_total
+            .checked_add(case.matched_must.len())
+            .and_then(|total| total.checked_add(case.unexpected_must.len()))
+            .ok_or_else(overflow)?;
+        expected_must_total = expected_must_total
+            .checked_add(case.matched_must.len())
+            .and_then(|total| total.checked_add(case.missing_must.len()))
+            .ok_or_else(overflow)?;
+        matched_may_total = matched_may_total
+            .checked_add(case.matched_may.len())
+            .ok_or_else(overflow)?;
+        reported_may_total = reported_may_total
+            .checked_add(case.matched_may.len())
+            .and_then(|total| total.checked_add(case.unexpected_may.len()))
+            .ok_or_else(overflow)?;
+        matched_union_total = matched_union_total
+            .checked_add(case.matched_union_count)
+            .ok_or_else(overflow)?;
+        expected_union_total = expected_union_total
+            .checked_add(case.expected_union_count)
+            .ok_or_else(overflow)?;
+    }
+
+    Ok(LabelMetrics {
+        label_exact_precision: ratio(matched_must_total, reported_must_total),
+        label_exact_recall: ratio(matched_must_total, expected_must_total),
+        label_candidate_coverage: ratio(matched_union_total, expected_union_total),
+        label_may_precision: ratio(matched_may_total, reported_may_total),
+        cases: cases.len(),
+    })
+}
+
+/// Runs the manually-labeled-sample check (plan/codekb.md Remaining-work
+/// #1, second half): for each case in `labels_path`, resolves its target
+/// symbol and compares `codekb`'s `find_callers` answer against the labeled
+/// expected `Must`/`May` caller sets by exact qualified-name string match.
+///
+/// # Errors
+///
+/// Returns [`BenchError::Core`] if `repo_root` cannot be discovered as a
+/// `codekb` repository, [`BenchError::Store`]/[`BenchError::Query`] on a
+/// store or query-service failure, [`BenchError::NoActiveSnapshot`] if the
+/// repository has no active snapshot, [`BenchError::LabelsToml`]/
+/// [`BenchError::LabelsSchema`]/[`BenchError::LabelsQuery`] if `labels_path`
+/// fails to parse, and [`BenchError::LabelsResolve`] (a hard error, per
+/// this module's doc comment) if any case's `target` fails to resolve.
+pub fn run_labeled_eval(repo_root: &Path, labels_path: &Path) -> Result<LabelReport, BenchError> {
+    let repo_root = std::path::absolute(repo_root).map_err(|source| BenchError::Io {
+        path: repo_root.to_path_buf(),
+        source,
+    })?;
+    let repo = RepoRoot::discover(&repo_root)?;
+    let store = Arc::new(Store::open(&repo.db_path())?);
+    let snapshot = store
+        .active_snapshot()?
+        .ok_or(BenchError::NoActiveSnapshot)?;
+    let service = QueryService::open(Arc::clone(&store), snapshot)?;
+
+    let file = load_label_file(labels_path)?;
+    // Same rationale as `run_eval`'s `limits`: this compares raw resolver
+    // output against a hand-authored expectation, so truncation would
+    // silently corrupt the comparison rather than just shortening a result
+    // list.
+    let limits = QueryLimits {
+        max_results: 1_000_000,
+        ..QueryLimits::default()
+    };
+
+    let mut case_results = Vec::with_capacity(file.cases.len());
+    for case in &file.cases {
+        let norm_id = service
+            .resolve_symbol(&case.target, &limits)
+            .map_err(|source| BenchError::LabelsResolve {
+                target: case.target.clone(),
+                source,
+            })?;
+        let response = service.find_callers(norm_id, true, &limits)?;
+        let (reported_must, reported_may) = partition_caller_names(&response);
+        let expected_must: BTreeSet<String> = case.must.iter().cloned().collect();
+        let expected_may: BTreeSet<String> = case.may.iter().cloned().collect();
+        case_results.push(compare_label_case(
+            &case.target,
+            case.notes.clone(),
+            &expected_must,
+            &expected_may,
+            &reported_must,
+            &reported_may,
+        ));
+    }
+
+    let metrics = aggregate_label_metrics(&case_results)?;
+    Ok(LabelReport {
+        repo: file.repo,
+        notes: file.notes,
+        metrics,
+        cases: case_results,
+    })
+}
+
+/// Renders a [`LabelReport`] as a plain-text table for stdout: aggregate
+/// metrics, then a per-case block listing any missing/unexpected callers.
+#[must_use]
+pub fn render_label_report(report: &LabelReport) -> String {
+    let mut lines = Vec::new();
+    lines.push("codekb-bench eval --labels report".to_owned());
+    lines.push("===================================".to_owned());
+    lines.push(String::new());
+    lines.push(format!("repo: {}", report.repo));
+    if let Some(notes) = &report.notes {
+        lines.push(format!("notes: {notes}"));
+    }
+    lines.push(format!("cases: {}", report.metrics.cases));
+    lines.push(String::new());
+    let metrics = &report.metrics;
+    lines.push(format!(
+        "label_exact_precision:     {:.3}",
+        metrics.label_exact_precision
+    ));
+    lines.push(format!(
+        "label_exact_recall:        {:.3}",
+        metrics.label_exact_recall
+    ));
+    lines.push(format!(
+        "label_candidate_coverage:  {:.3}",
+        metrics.label_candidate_coverage
+    ));
+    lines.push(format!(
+        "label_may_precision:       {:.3}  (reported only, not gated -- see LabelMetrics doc)",
+        metrics.label_may_precision
+    ));
+    lines.push(String::new());
+    for case in &report.cases {
+        let ok = case.missing_must.is_empty()
+            && case.unexpected_must.is_empty()
+            && case.missing_may.is_empty()
+            && case.unexpected_may.is_empty();
+        lines.push(format!(
+            "case: {}{}",
+            case.target,
+            if ok { " (OK)" } else { "" }
+        ));
+        if !case.missing_must.is_empty() {
+            lines.push(format!("  missing must:    {:?}", case.missing_must));
+        }
+        if !case.unexpected_must.is_empty() {
+            lines.push(format!("  unexpected must: {:?}", case.unexpected_must));
+        }
+        if !case.missing_may.is_empty() {
+            lines.push(format!("  missing may:     {:?}", case.missing_may));
+        }
+        if !case.unexpected_may.is_empty() {
+            lines.push(format!("  unexpected may:  {:?}", case.unexpected_may));
+        }
+    }
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------
+// Threshold gating, shared by both `eval` modes
+// ---------------------------------------------------------------------
+
+/// Minimum `label_exact_precision` for `eval --labels --check` to pass
+/// (plan/codekb.md Phase 6: "Exact-call precision reaches the threshold
+/// established in Phase 0").
+pub const LABEL_EXACT_PRECISION_THRESHOLD: f64 = 0.98;
+/// Minimum `label_exact_recall` for `eval --labels --check` to pass
+/// (plan/codekb.md Phase 6's `call_resolution.exact_recall` metric).
+pub const LABEL_EXACT_RECALL_THRESHOLD: f64 = 0.95;
+/// Minimum `label_candidate_coverage` for `eval --labels --check` to pass
+/// (plan/codekb.md Phase 6's `call_resolution.candidate_set_coverage`
+/// metric).
+pub const LABEL_CANDIDATE_COVERAGE_THRESHOLD: f64 = 0.90;
+/// Minimum `exact_precision` for `eval --sample --check` (the differential
+/// oracle-based check) to pass -- same Phase 6 gate as
+/// [`LABEL_EXACT_PRECISION_THRESHOLD`], applied to the oracle-based metric
+/// instead of the labeled one.
+pub const DIFFERENTIAL_EXACT_PRECISION_THRESHOLD: f64 = 0.98;
+/// Minimum `exact_recall` for `eval --sample --check` to pass -- same Phase
+/// 6 gate as [`LABEL_EXACT_RECALL_THRESHOLD`], applied to the oracle-based
+/// metric instead of the labeled one.
+pub const DIFFERENTIAL_EXACT_RECALL_THRESHOLD: f64 = 0.95;
+
+/// One gated metric's outcome: name, observed value, threshold, and whether
+/// it passed. [`label_gates`] and [`differential_gates`] are the pure
+/// functions that produce these -- directly unit-testable against synthetic
+/// metrics, with no `Store` or subprocess involved.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct GateResult {
+    pub name: &'static str,
+    pub value: f64,
+    pub threshold: f64,
+    pub passed: bool,
+}
+
+impl GateResult {
+    fn at_least(name: &'static str, value: f64, threshold: f64) -> Self {
+        Self {
+            name,
+            value,
+            threshold,
+            passed: value >= threshold,
+        }
+    }
+}
+
+/// Applies this module's `LABEL_*_THRESHOLD` gates to `metrics`.
+/// `label_may_precision` is deliberately excluded (see
+/// [`LabelMetrics::label_may_precision`]'s doc comment): it is reported in
+/// [`LabelReport`]/[`render_label_report`] but never gates `--check`.
+#[must_use]
+pub fn label_gates(metrics: &LabelMetrics) -> Vec<GateResult> {
+    vec![
+        GateResult::at_least(
+            "label_exact_precision",
+            metrics.label_exact_precision,
+            LABEL_EXACT_PRECISION_THRESHOLD,
+        ),
+        GateResult::at_least(
+            "label_exact_recall",
+            metrics.label_exact_recall,
+            LABEL_EXACT_RECALL_THRESHOLD,
+        ),
+        GateResult::at_least(
+            "label_candidate_coverage",
+            metrics.label_candidate_coverage,
+            LABEL_CANDIDATE_COVERAGE_THRESHOLD,
+        ),
+    ]
+}
+
+/// Applies this module's `DIFFERENTIAL_*_THRESHOLD` gates to `metrics`
+/// (`oracle_errors` are already excluded from `metrics`' own ratio
+/// denominators by [`aggregate_metrics`]).
+#[must_use]
+pub fn differential_gates(metrics: &EvalMetrics) -> Vec<GateResult> {
+    vec![
+        GateResult::at_least(
+            "exact_precision",
+            metrics.exact_precision,
+            DIFFERENTIAL_EXACT_PRECISION_THRESHOLD,
+        ),
+        GateResult::at_least(
+            "exact_recall",
+            metrics.exact_recall,
+            DIFFERENTIAL_EXACT_RECALL_THRESHOLD,
+        ),
+    ]
+}
+
+/// Renders a per-metric PASS/FAIL table for `gates`, titled `title`.
+#[must_use]
+pub fn render_gate_table(title: &str, gates: &[GateResult]) -> String {
+    let header = format!("{title} gate check");
+    let underline = "-".repeat(header.len());
+    let mut lines = vec![header, underline];
+    for gate in gates {
+        let status = if gate.passed { "PASS" } else { "FAIL" };
+        lines.push(format!(
+            "{:<28}{:<6}{:.3} >= {:.3}",
+            gate.name, status, gate.value, gate.threshold
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Combined `eval` JSON report: whichever of the differential-testing and
+/// labeled-sample checks the invocation ran (see `codekb-bench`'s `--help`
+/// for `eval`'s `--sample`/`--labels` mode-selection rules).
+#[derive(Debug, Serialize)]
+pub struct EvalRunReport {
+    pub differential: Option<EvalReport>,
+    pub labeled: Option<LabelReport>,
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
     clippy::float_cmp,
+    clippy::panic,
     reason = "test code: ratio(0, 0)/ratio(5, 0) assert the exact literal 1.0 the empty-denominator \
-              branch returns verbatim, not a computed value"
+              branch returns verbatim, not a computed value; panic! asserts an unexpected \
+              BenchError variant in a match arm"
 )]
 mod tests {
     use super::{
-        CallerIdentity, CodekbSide, EvalTarget, MismatchSide, OracleCaller, OracleCallerWire,
-        OracleResponseWire, SplitMix64, aggregate_metrics, compare_target, deterministic_sample,
-        fuzzy_match, is_anonymous_closure, ratio, workspace_relative_path,
+        CallerIdentity, CodekbSide, DIFFERENTIAL_EXACT_PRECISION_THRESHOLD,
+        DIFFERENTIAL_EXACT_RECALL_THRESHOLD, EvalMetrics, EvalTarget,
+        LABEL_CANDIDATE_COVERAGE_THRESHOLD, LABEL_EXACT_PRECISION_THRESHOLD,
+        LABEL_EXACT_RECALL_THRESHOLD, LabelMetrics, MismatchSide, OracleCaller, OracleCallerWire,
+        OracleResponseWire, SplitMix64, aggregate_label_metrics, aggregate_metrics,
+        compare_label_case, compare_target, deterministic_sample, differential_gates, fuzzy_match,
+        is_anonymous_closure, label_gates, load_label_file, ratio, workspace_relative_path,
     };
     use codekb_core::RepoRoot;
+    use std::collections::BTreeSet;
     use std::path::Path;
 
     fn caller(file: &str, line: u32, name: &str) -> CallerIdentity {
@@ -1285,5 +1835,376 @@ mod tests {
         assert!((metrics.exact_precision - 1.0).abs() < f64::EPSILON);
         assert_eq!(metrics.oracle_errors, 1);
         assert_eq!(metrics.targets, 2);
+    }
+
+    // -------------------------------------------------------------
+    // Labels file parsing
+    // -------------------------------------------------------------
+
+    /// Writes `contents` to a fresh temp file dedicated to one test (`name`
+    /// keeps concurrently running tests from colliding on the same path,
+    /// since `std::process::id()` alone is shared by every test thread in
+    /// this process -- mirrors the `std::env::temp_dir().join(format!(...))`
+    /// pattern already used elsewhere in this crate, e.g.
+    /// `crate::report`'s `write_json_report_round_trips` test).
+    fn write_temp_labels(name: &str, contents: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "codekb-bench-labels-test-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("labels.toml");
+        std::fs::write(&path, contents).expect("write labels file");
+        path
+    }
+
+    #[test]
+    fn load_label_file_round_trips_a_valid_file() {
+        let path = write_temp_labels(
+            "round-trip",
+            r#"
+schema = 1
+repo = "codekb"
+notes = "top-level notes"
+
+[[case]]
+target = "crate::a"
+query = "callers"
+must = ["crate::caller_a"]
+may = ["crate::maybe_a"]
+notes = "case notes"
+"#,
+        );
+        let file = load_label_file(&path).expect("parse");
+        assert_eq!(file.schema, 1);
+        assert_eq!(file.repo, "codekb");
+        assert_eq!(file.notes.as_deref(), Some("top-level notes"));
+        assert_eq!(file.cases.len(), 1);
+        let case = file.cases.first().expect("one case");
+        assert_eq!(case.target, "crate::a");
+        assert_eq!(case.query, "callers");
+        assert_eq!(case.must, vec!["crate::caller_a".to_owned()]);
+        assert_eq!(case.may, vec!["crate::maybe_a".to_owned()]);
+        assert_eq!(case.notes.as_deref(), Some("case notes"));
+    }
+
+    #[test]
+    fn load_label_file_defaults_optional_fields() {
+        let path = write_temp_labels(
+            "defaults",
+            r#"
+schema = 1
+repo = "codekb"
+
+[[case]]
+target = "crate::a"
+query = "callers"
+"#,
+        );
+        let file = load_label_file(&path).expect("parse");
+        assert!(file.notes.is_none());
+        let case = file.cases.first().expect("one case");
+        assert!(case.must.is_empty());
+        assert!(case.may.is_empty());
+        assert!(case.notes.is_none());
+    }
+
+    #[test]
+    fn load_label_file_rejects_unknown_top_level_field() {
+        let path = write_temp_labels(
+            "unknown-top-level",
+            r#"
+schema = 1
+repo = "codekb"
+unexpected = "nope"
+"#,
+        );
+        let err = load_label_file(&path).expect_err("should reject unknown field");
+        assert!(matches!(err, crate::error::BenchError::LabelsToml { .. }));
+    }
+
+    #[test]
+    fn load_label_file_rejects_unknown_case_field() {
+        let path = write_temp_labels(
+            "unknown-case-field",
+            r#"
+schema = 1
+repo = "codekb"
+
+[[case]]
+target = "crate::a"
+query = "callers"
+unexpected = "nope"
+"#,
+        );
+        let err = load_label_file(&path).expect_err("should reject unknown field");
+        assert!(matches!(err, crate::error::BenchError::LabelsToml { .. }));
+    }
+
+    #[test]
+    fn load_label_file_rejects_wrong_schema() {
+        let path = write_temp_labels(
+            "wrong-schema",
+            r#"
+schema = 2
+repo = "codekb"
+"#,
+        );
+        let err = load_label_file(&path).expect_err("should reject schema != 1");
+        match err {
+            crate::error::BenchError::LabelsSchema {
+                found, expected, ..
+            } => {
+                assert_eq!(found, 2);
+                assert_eq!(expected, 1);
+            }
+            other => panic!("expected LabelsSchema, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_label_file_rejects_non_callers_query() {
+        let path = write_temp_labels(
+            "non-callers-query",
+            r#"
+schema = 1
+repo = "codekb"
+
+[[case]]
+target = "crate::a"
+query = "callees"
+"#,
+        );
+        let err = load_label_file(&path).expect_err("should reject query != callers");
+        match err {
+            crate::error::BenchError::LabelsQuery { target, query } => {
+                assert_eq!(target, "crate::a");
+                assert_eq!(query, "callees");
+            }
+            other => panic!("expected LabelsQuery, got {other:?}"),
+        }
+    }
+
+    // -------------------------------------------------------------
+    // Labeled-case comparison and aggregation (pure, no Store)
+    // -------------------------------------------------------------
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn compare_label_case_reports_matched_missing_unexpected_per_modality() {
+        let expected_must = set(&["a", "b"]);
+        let expected_may = set(&["c"]);
+        let reported_must = set(&["a", "z"]);
+        let reported_may = set(&["c", "w"]);
+        let result = compare_label_case(
+            "target",
+            None,
+            &expected_must,
+            &expected_may,
+            &reported_must,
+            &reported_may,
+        );
+        assert_eq!(result.matched_must, vec!["a".to_owned()]);
+        assert_eq!(result.missing_must, vec!["b".to_owned()]);
+        assert_eq!(result.unexpected_must, vec!["z".to_owned()]);
+        assert_eq!(result.matched_may, vec!["c".to_owned()]);
+        assert!(result.missing_may.is_empty());
+        assert_eq!(result.unexpected_may, vec!["w".to_owned()]);
+    }
+
+    #[test]
+    fn compare_label_case_empty_sets_produce_no_mismatches() {
+        let empty = BTreeSet::new();
+        let result = compare_label_case("target", None, &empty, &empty, &empty, &empty);
+        assert!(result.matched_must.is_empty());
+        assert!(result.missing_must.is_empty());
+        assert!(result.unexpected_must.is_empty());
+        assert_eq!(result.matched_union_count, 0);
+        assert_eq!(result.expected_union_count, 0);
+    }
+
+    #[test]
+    fn aggregate_label_metrics_micro_averages_across_cases() {
+        // Case 1: perfect match (must={a}, reported must={a}).
+        let case1 = compare_label_case(
+            "t1",
+            None,
+            &set(&["a"]),
+            &BTreeSet::new(),
+            &set(&["a"]),
+            &BTreeSet::new(),
+        );
+        // Case 2: reported must={a, b}, expected must={a} -> one
+        // unexpected, precision drops for the pooled total.
+        let case2 = compare_label_case(
+            "t2",
+            None,
+            &set(&["a"]),
+            &BTreeSet::new(),
+            &set(&["a", "b"]),
+            &BTreeSet::new(),
+        );
+        let metrics = aggregate_label_metrics(&[case1, case2]).expect("aggregate");
+        // matched_must total = 2 (a in each case); reported_must total = 3
+        // (a + a,b) -> precision = 2/3.
+        assert!((metrics.label_exact_precision - (2.0 / 3.0)).abs() < f64::EPSILON);
+        // expected_must total = 2 (a + a) -> recall = 2/2 = 1.0.
+        assert!((metrics.label_exact_recall - 1.0).abs() < f64::EPSILON);
+        assert_eq!(metrics.cases, 2);
+    }
+
+    #[test]
+    fn aggregate_label_metrics_empty_denominators_convention() {
+        let empty = BTreeSet::new();
+        let case = compare_label_case("t", None, &empty, &empty, &empty, &empty);
+        let metrics = aggregate_label_metrics(&[case]).expect("aggregate");
+        assert!((metrics.label_exact_precision - 1.0).abs() < f64::EPSILON);
+        assert!((metrics.label_exact_recall - 1.0).abs() < f64::EPSILON);
+        assert!((metrics.label_candidate_coverage - 1.0).abs() < f64::EPSILON);
+        assert!((metrics.label_may_precision - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn aggregate_label_metrics_may_precision_is_reported_but_does_not_affect_other_metrics() {
+        // Must side is a perfect match; May side has an unexpected
+        // candidate the labeler didn't enumerate (legitimate widening, per
+        // this module's doc comment).
+        let case = compare_label_case(
+            "t",
+            None,
+            &set(&["a"]),
+            &set(&["b"]),
+            &set(&["a"]),
+            &set(&["b", "unexpected_widening"]),
+        );
+        let metrics = aggregate_label_metrics(&[case]).expect("aggregate");
+        assert!((metrics.label_exact_precision - 1.0).abs() < f64::EPSILON);
+        assert!((metrics.label_exact_recall - 1.0).abs() < f64::EPSILON);
+        // may_precision = matched_may(1) / reported_may(2) = 0.5: reported,
+        // but see the assertion below that it never gates `--check`.
+        assert!((metrics.label_may_precision - 0.5).abs() < f64::EPSILON);
+        let gate_names: Vec<&str> = label_gates(&metrics).iter().map(|g| g.name).collect();
+        assert!(!gate_names.contains(&"label_may_precision"));
+    }
+
+    // -------------------------------------------------------------
+    // Threshold gating
+    // -------------------------------------------------------------
+
+    fn sample_label_metrics(
+        exact_precision: f64,
+        exact_recall: f64,
+        candidate_coverage: f64,
+    ) -> LabelMetrics {
+        LabelMetrics {
+            label_exact_precision: exact_precision,
+            label_exact_recall: exact_recall,
+            label_candidate_coverage: candidate_coverage,
+            label_may_precision: 1.0,
+            cases: 1,
+        }
+    }
+
+    fn sample_eval_metrics(exact_precision: f64, exact_recall: f64) -> EvalMetrics {
+        EvalMetrics {
+            exact_precision,
+            exact_recall,
+            candidate_coverage: 1.0,
+            unresolved_rate: 0.0,
+            targets: 1,
+            oracle_errors: 0,
+        }
+    }
+
+    #[test]
+    fn label_gates_pass_at_exactly_the_threshold() {
+        let metrics = sample_label_metrics(
+            LABEL_EXACT_PRECISION_THRESHOLD,
+            LABEL_EXACT_RECALL_THRESHOLD,
+            LABEL_CANDIDATE_COVERAGE_THRESHOLD,
+        );
+        let gates = label_gates(&metrics);
+        assert!(gates.iter().all(|gate| gate.passed));
+    }
+
+    #[test]
+    fn label_gates_fail_just_below_each_threshold() {
+        // Precision just below its threshold; recall/coverage held at a
+        // passing value so only the precision gate is expected to flip.
+        let metrics = sample_label_metrics(
+            LABEL_EXACT_PRECISION_THRESHOLD - 0.001,
+            LABEL_EXACT_RECALL_THRESHOLD,
+            LABEL_CANDIDATE_COVERAGE_THRESHOLD,
+        );
+        let gates = label_gates(&metrics);
+        let precision_gate = gates
+            .iter()
+            .find(|gate| gate.name == "label_exact_precision")
+            .expect("precision gate present");
+        assert!(!precision_gate.passed);
+        assert!(
+            gates
+                .iter()
+                .filter(|gate| gate.name != "label_exact_precision")
+                .all(|gate| gate.passed)
+        );
+
+        let metrics = sample_label_metrics(
+            LABEL_EXACT_PRECISION_THRESHOLD,
+            LABEL_EXACT_RECALL_THRESHOLD - 0.001,
+            LABEL_CANDIDATE_COVERAGE_THRESHOLD,
+        );
+        let recall_gate = label_gates(&metrics)
+            .into_iter()
+            .find(|gate| gate.name == "label_exact_recall")
+            .expect("recall gate present");
+        assert!(!recall_gate.passed);
+
+        let metrics = sample_label_metrics(
+            LABEL_EXACT_PRECISION_THRESHOLD,
+            LABEL_EXACT_RECALL_THRESHOLD,
+            LABEL_CANDIDATE_COVERAGE_THRESHOLD - 0.001,
+        );
+        let coverage_gate = label_gates(&metrics)
+            .into_iter()
+            .find(|gate| gate.name == "label_candidate_coverage")
+            .expect("coverage gate present");
+        assert!(!coverage_gate.passed);
+    }
+
+    #[test]
+    fn differential_gates_flip_pass_fail_at_the_threshold_boundary() {
+        let passing = sample_eval_metrics(
+            DIFFERENTIAL_EXACT_PRECISION_THRESHOLD,
+            DIFFERENTIAL_EXACT_RECALL_THRESHOLD,
+        );
+        assert!(differential_gates(&passing).iter().all(|gate| gate.passed));
+
+        let failing_precision = sample_eval_metrics(
+            DIFFERENTIAL_EXACT_PRECISION_THRESHOLD - 0.001,
+            DIFFERENTIAL_EXACT_RECALL_THRESHOLD,
+        );
+        let gates = differential_gates(&failing_precision);
+        assert!(
+            gates
+                .iter()
+                .find(|gate| gate.name == "exact_precision")
+                .is_some_and(|gate| !gate.passed)
+        );
+
+        let failing_recall = sample_eval_metrics(
+            DIFFERENTIAL_EXACT_PRECISION_THRESHOLD,
+            DIFFERENTIAL_EXACT_RECALL_THRESHOLD - 0.001,
+        );
+        let gates = differential_gates(&failing_recall);
+        assert!(
+            gates
+                .iter()
+                .find(|gate| gate.name == "exact_recall")
+                .is_some_and(|gate| !gate.passed)
+        );
     }
 }

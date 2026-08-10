@@ -86,7 +86,11 @@ pub use accuracy::{AccuracyReport, FixtureOutcome, check_cxx_fixture, run_accura
 pub use baseline::{BASELINE_SCHEMA, BaselineFile, Delta, compare};
 pub use error::BenchError;
 pub use eval::{
-    EvalMetrics, EvalReport, EvalTarget, Mismatch, MismatchSide, render_eval_report, run_eval,
+    DIFFERENTIAL_EXACT_PRECISION_THRESHOLD, DIFFERENTIAL_EXACT_RECALL_THRESHOLD, EvalMetrics,
+    EvalReport, EvalRunReport, EvalTarget, GateResult, LABEL_CANDIDATE_COVERAGE_THRESHOLD,
+    LABEL_EXACT_PRECISION_THRESHOLD, LABEL_EXACT_RECALL_THRESHOLD, LabelCaseResult, LabelMetrics,
+    LabelReport, Mismatch, MismatchSide, differential_gates, label_gates, render_eval_report,
+    render_gate_table, render_label_report, run_eval, run_labeled_eval,
 };
 pub use locate::{CODEKB_BIN_ENV_VAR, locate_codekb_binary};
 pub use merge::build_merged_cxx_repo;
