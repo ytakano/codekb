@@ -1,29 +1,62 @@
 //! Semantic fact storage: evidence, symbols, relations, call sites, and call
-//! targets (plan/codekb.md Phase 2, migration 2 in `migrations.rs`).
+//! targets (plan/codekb.md Phase 2, migration 2 in `migrations.rs`; re-keyed
+//! to be shard-scoped by migration 7, plan/codekb.md's O-3 shard-sharing
+//! redesign).
 //!
-//! [`Store::ingest_batch`] writes one [`FactBatch`] atomically: evidence
-//! first, then symbols, relations, call sites, and call targets, all inside
-//! one `rusqlite` transaction, so a mid-batch failure (most commonly a
-//! duplicate fact ID from a misbehaving extractor) leaves the snapshot
-//! exactly as it was before the call — the "malformed extractor output
-//! cannot corrupt a snapshot" contract (plan/codekb.md Phase 2 acceptance
-//! criteria). Ingestion is subject to the same mutability guard as
-//! `contexts.rs`: it is rejected once a snapshot leaves the mutable part of
-//! the lifecycle.
+//! [`Store::ingest_batch`]/[`Store::ingest_session`] write one [`FactBatch`]:
+//! every fact in it is grouped by the [`codekb_schema::BuildContextId`] it
+//! (directly or transitively) belongs to, and each resulting group becomes
+//! one *shard* -- one `shards` row plus its own `evidence`/`symbols`/
+//! `relations`/`call_sites`/`call_targets`/`fact_files`/`fact_types` rows,
+//! keyed by that shard's id, immediately registered into `snapshot` (see
+//! [`crate::reuse::register_shard`]). A shard's own rows never move again:
+//! a later snapshot that reuses this same shard ([`Store::reuse_session`])
+//! adds another `snapshot_shards` row pointing at it instead of copying any
+//! fact. This is why the two entry points now do exactly the same thing --
+//! see their shared doc comment below.
 //!
-//! Fact IDs are never re-allocated here: they are stored exactly as the
-//! extractor or importer assigned them in the batch. Making those IDs dense
-//! and contiguous within a snapshot (when an importer does not already
-//! guarantee that) is Phase 5's job (semantic normalization), not this
-//! crate's.
+//! # Fact IDs are shard-local, not global
 //!
-//! [`Store::ingest_session`] is the offset-deriving counterpart callers use
-//! instead of [`Store::ingest_batch`] when more than one extractor
-//! session's batch is ingested into the same snapshot: it shifts `batch`'s
-//! ids past whatever that fact family already holds in `snapshot`, deriving
-//! that offset from the snapshot's own stored state instead of requiring
-//! the caller to track it (see that method's doc comment for the
-//! equivalence argument).
+//! Every id a shard's own fact rows carry (`symbols.id`, `evidence.id`,
+//! `call_sites.id`, and the `fact_files.id`/`fact_types.id` a shard's own
+//! rows reference) is stored exactly as given in `batch` for the common
+//! case -- one build context per call, which is what every real extractor
+//! session produces (a `codekb-clang-driver` translation unit, a
+//! `codekb-ra-worker` crate instance, or a SCIP import) -- with no
+//! shifting or renumbering at all. [`Store::ingest_batch`]/
+//! [`Store::ingest_session`] enforce that these ids are exactly `0..count`
+//! (dense, `0`-based) for each of the symbol/evidence/call-site families,
+//! rejecting the write with [`StoreError::NonDenseShard`] otherwise: every
+//! extractor already allocates its ids this way, so this check exists
+//! purely to catch malformed extractor output before it can corrupt the
+//! virtual-id translation every reader below performs.
+//!
+//! A handful of test fixtures across this workspace hand-build a *multi*
+//! build-context batch in one call, purely for convenience (most often to
+//! set up a cross-context stable-key group). For that rarer shape, a
+//! group's own `fact_files`/`fact_types` slice is derived from which files
+//! and declared types its own symbols/call sites/evidence actually
+//! reference (mirroring [`Store::shard_batch`]'s membership rule) and
+//! renumbered locally, since one flat `batch.files`/`batch.types` list
+//! cannot otherwise be split across build contexts that each restart their
+//! own file/type counters at `0` -- but `symbols`/`relations`/`call_sites`/
+//! `evidence` are still taken verbatim per build context, so a fixture
+//! whose own multi-context batch violates the density invariant needs
+//! fixing in the fixture, never a store-side renumbering (a fixture's raw
+//! references must stay intra-context for the split to be sound at all).
+//!
+//! Reading a snapshot's facts back ([`Store::all_symbols`] and friends)
+//! synthesizes a *virtual* id for every family: `shard_local_id +
+//! snapshot_shards.<family>_offset`, where the offset is whatever
+//! [`crate::reuse::register_shard`] assigned this shard when it was
+//! registered into this particular snapshot (plan/codekb.md's O-3
+//! shard-sharing redesign: two different snapshots referencing the same
+//! shard synthesize two different, independently-offset virtual id spaces
+//! from the exact same stored rows). `relations` and `call_targets` carry
+//! no dense id of their own (a relation is identified by its whole
+//! `(subject, kind, object)` tuple, a call target by `(call_site,
+//! target)`), so nothing about them needs a family offset beyond
+//! translating the `symbol`/`call_site` ids they reference.
 //!
 //! # Enum-to-`TEXT` encoding
 //!
@@ -41,7 +74,7 @@
 //!   hand-maintained match table. Every one of these enums serializes to a
 //!   bare `snake_case` JSON string (`#[serde(rename_all = "snake_case")]`, no
 //!   variant carries data), so this is exactly the wire vocabulary
-//!   `docs/semantic-model.md` and the extractor protocol already define —
+//!   `docs/semantic-model.md` and the extractor protocol already define --
 //!   going through `serde_json` guarantees the on-disk text can never drift
 //!   from that vocabulary, which a hand-written match table for eight
 //!   variants apiece could.
@@ -52,52 +85,33 @@
 //! `TEXT` enum tag, so [`resolution_to_sql`]/[`resolution_from_sql`] persist
 //! the full `serde_json` encoding of the failure (a JSON string for the fixed
 //! reasons, a JSON object for `Other`) in the `failure` column instead.
-//!
-//! # Prepared-statement caching
-//!
-//! The seven per-row `insert_*` helpers below (plus the three per-file
-//! statements in `contexts.rs`'s `record_file`) each call
-//! [`rusqlite::Connection::prepare_cached`] instead of
-//! [`rusqlite::Connection::execute`], so a large [`FactBatch`] does not
-//! re-parse and re-plan the same `INSERT` SQL text on every row: the first
-//! call per statement per connection prepares it, and every later call
-//! (including across separate [`Store::ingest_batch`] calls, since the
-//! cache lives on the `Connection` behind [`Store`]'s mutex, not on the
-//! transaction) reuses the cached `rusqlite_bind`-ready statement. This is a
-//! pure performance change: the `INSERT` text, parameter order, and the
-//! [`map_duplicate`] error mapping applied to the result are unchanged, so
-//! `ingest_batch`'s atomicity and duplicate-detection behavior are identical
-//! to the uncached form.
-//!
-//! `rusqlite`'s statement cache defaults to 16 entries
-//! (`STATEMENT_CACHE_DEFAULT_CAPACITY`) per `Connection`. This module and
-//! `record_file` together use 10 distinct cached SQL strings (7 fact-table
-//! inserts here, plus `record_file`'s existing-row lookup, next-ID query,
-//! and insert), all comfortably under that default, so the capacity is left
-//! at its default rather than raised via
-//! [`rusqlite::Connection::set_prepared_statement_cache_capacity`]. If a
-//! future change adds enough additional hot-path statements sharing this
-//! connection to approach 16 distinct entries, that capacity should be
-//! raised explicitly rather than silently evicting and re-preparing.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use codekb_schema::{
-    CallSiteFact, CallSiteId, CallTargetFact, Evidence, EvidenceId, FactBatch, FileId,
-    RelationFact, Resolution, ResolutionFailure, SemanticAuthority, SnapshotId, SourceSpan,
-    StableSymbolKey, SymbolFact, SymbolId, TypeId,
+    BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, Evidence, EvidenceId, FactBatch,
+    FileFact, RelationFact, Resolution, ResolutionFailure, SemanticAuthority, SnapshotId,
+    SourceSpan, StableSymbolKey, SymbolFact, SymbolId, TypeFact, TypeId,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, named_params, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::contexts::{ensure_mutable, language_from_text, language_to_text};
 use crate::error::StoreError;
-use crate::offsets::{derive_offsets, offset_batch};
+use crate::reuse::register_shard;
 use crate::store::{
     Store, build_context_id_to_sql, i64_to_u32, snapshot_id_to_sql, snapshot_state_conn,
     sql_to_build_context_id, sql_to_file_id,
 };
 
-/// Counts of rows written by one [`Store::ingest_batch`] call.
+/// Counts of facts in one ingested [`FactBatch`], as returned by
+/// [`Store::ingest_batch`]/[`Store::ingest_session`].
+///
+/// These are the batch's own totals, not per-shard: a caller ingesting a
+/// (real-world) single-context batch gets one shard's worth of counts, and a
+/// test fixture ingesting a hand-built multi-context batch gets the sum
+/// across however many shards that batch split into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IngestStats {
     /// Number of file-table entries inserted.
@@ -137,101 +151,152 @@ pub struct FactCounts {
 }
 
 impl Store {
-    /// Atomically ingest `batch` into `snapshot`.
+    /// Ingest `batch` into `snapshot`, as one or more shards (see the module
+    /// docs): every fact is grouped by the build context it belongs to,
+    /// each group becomes a `shards` row plus its own fact rows, and every
+    /// resulting shard is immediately registered into `snapshot`.
     ///
-    /// Inserts evidence, then symbols, then relations, then call sites, then
-    /// call targets, all in one transaction. Fact IDs are taken from `batch`
-    /// as-is; this method never re-allocates them (see the module docs).
+    /// Kept as its own entry point (identical in behavior to
+    /// [`Store::ingest_session`] as of `plan/codekb.md`'s O-3 shard-sharing
+    /// redesign) for callers -- almost entirely test fixtures -- that ingest
+    /// exactly one batch into a freshly created snapshot and never need to
+    /// think about offsets at all.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
-    /// mutable state, and [`StoreError::DuplicateFact`] if any fact in
-    /// `batch` collides with an existing primary key — in either case
-    /// nothing in `batch` is committed. Returns [`StoreError::IdOverflow`] if
-    /// a fact ID does not fit its storage width.
+    /// mutable state, [`StoreError::NonDenseShard`] if a resulting shard's
+    /// symbol/evidence/call-site/file/type ids are not exactly `0..count`,
+    /// [`StoreError::OutOfRangeReference`] if a resulting shard has an
+    /// intra-shard cross-reference (or a call target) that does not resolve
+    /// within it, [`StoreError::DuplicateFact`] if any shard row collides
+    /// with an existing primary key, and [`StoreError::IdOverflow`] if an id
+    /// or offset does not fit its storage width. In every error case,
+    /// nothing from `batch` is committed.
     pub fn ingest_batch(
         &self,
         snapshot: SnapshotId,
         batch: &FactBatch,
+        extractor_version: &str,
+        protocol_version: Option<u32>,
     ) -> Result<IngestStats, StoreError> {
-        let mut guard = self.lock()?;
-        let tx = guard.transaction()?;
-        ensure_mutable(&tx, snapshot)?;
-        let stats = ingest_batch_in_tx(&tx, snapshot, batch)?;
-        tx.commit()?;
-        Ok(stats)
+        self.ingest(snapshot, batch, extractor_version, protocol_version, true)
     }
 
-    /// Ingests `batch` into `snapshot` after shifting its ids past whatever
-    /// that fact family already holds in `snapshot` -- the offset-management
-    /// seam that lets a caller ingest more than one extractor session's
-    /// batch into the same snapshot without tracking the offsets itself
-    /// (`plan/codekb.md`'s O-3 shard-sharing redesign, commit 1: "move
-    /// fact-id offset management from callers into `codekb-store`").
+    /// Ingest `batch` into `snapshot`, exactly like [`Store::ingest_batch`].
     ///
-    /// Before this method existed, a caller ingesting several sessions'
-    /// batches into one snapshot (`codekb-cli`'s update orchestration) had
-    /// to thread a `crate::offsets::FactOffsets` value through every
-    /// [`Store::ingest_batch`] call itself, shifting each batch with
-    /// [`crate::offsets::FactOffsets::shift`] before ingesting it.
-    /// `ingest_session` does the same shift, but derives the offsets it
-    /// needs from `snapshot`'s own stored state
-    /// ([`derive_offsets`]) instead of requiring the caller to have
-    /// replayed every previous call to arrive at the same numbers.
-    ///
-    /// # Why deriving offsets from `MAX(id) + 1` is equivalent to the
-    /// value a threaded `FactOffsets` would hold
-    ///
-    /// See [`derive_offsets`]'s own doc comment for the full argument: in
-    /// short, every producer of a threaded `FactOffsets` value (`shift`
-    /// itself, and [`Store::copy_shard`]'s count-based advance) always
-    /// leaves each family's offset at exactly `MAX(id) + 1` over what that
-    /// family holds in the snapshot so far, and `FactOffsets::default()`
-    /// (all zero) already equals that over an empty snapshot -- so by
-    /// induction, the value `derive_offsets` reads directly from
-    /// `snapshot`'s rows is, at any point in an update, identical to
-    /// whatever a threaded `FactOffsets` would hold at that same point.
-    ///
-    /// The offsets are derived and `batch` is ingested inside one
-    /// transaction (mutability is checked first, inside the same
-    /// transaction, exactly as [`Store::ingest_batch`] does): `codekb
-    /// update` is already single-writer-per-repository via
-    /// `.codekb/update.lock`, so nothing can concurrently add a row to
-    /// `snapshot` between the two steps in practice, but keeping them in
-    /// one transaction makes that a local, checkable invariant rather than
-    /// a fact about a lock this crate cannot see.
-    ///
-    /// `batch` itself is never mutated: its ids are copied into a shifted
-    /// clone before ingestion, so a caller that still holds `batch` after
-    /// this call sees its original, unshifted ids (unlike the old
-    /// `FactOffsets::shift`-then-`ingest_batch` sequence, which shifted the
-    /// caller's own batch in place).
+    /// Before `plan/codekb.md`'s O-3 shard-sharing redesign, this method
+    /// existed to shift a batch's ids past whatever a snapshot already held
+    /// for that fact family, so a caller ingesting more than one extractor
+    /// session's batch into one snapshot (`codekb-cli`'s update
+    /// orchestration) never collided. Now that every ingested batch becomes
+    /// its own shard with its own shard-local ids (see the module docs),
+    /// that shifting is unnecessary -- a snapshot's *virtual* id space is
+    /// synthesized at read time from however many shards it references, not
+    /// from anything ingestion itself has to track -- so this method and
+    /// [`Store::ingest_batch`] do the same thing. It stays a separate name
+    /// because every production call site (`codekb-cli`'s extraction
+    /// orchestration) already spells it this way, and the distinction is
+    /// still meaningful documentation: this is the entry point for a caller
+    /// that ingests more than one extractor session's batch into the same
+    /// snapshot over time.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
-    /// mutable state, [`StoreError::DuplicateFact`] if any shifted fact
-    /// collides with an existing primary key, and [`StoreError::IdOverflow`]
-    /// if deriving an offset or shifting an id would not fit its storage
-    /// width. In every error case, nothing from `batch` is committed.
+    /// Same as [`Store::ingest_batch`].
     pub fn ingest_session(
         &self,
         snapshot: SnapshotId,
         batch: &FactBatch,
+        extractor_version: &str,
+        protocol_version: Option<u32>,
+    ) -> Result<IngestStats, StoreError> {
+        self.ingest(snapshot, batch, extractor_version, protocol_version, true)
+    }
+
+    /// Ingest `batch` into `snapshot` exactly like [`Store::ingest_batch`],
+    /// but *without* the write-time density/reference-range checks that
+    /// method documents.
+    ///
+    /// This exists solely so a downstream crate's test suite can construct
+    /// a snapshot with a deliberately dangling reference (a symbol whose
+    /// `evidence` id was never ingested, a call site whose `caller` was
+    /// never ingested, ...) to exercise the corresponding rule in
+    /// `codekb-validate` -- a distinct concern from this crate's own
+    /// integrity checks. Before `plan/codekb.md`'s O-3 shard-sharing
+    /// redesign, [`Store::ingest_batch`] performed no such checks at all
+    /// (only a primary-key collision could fail it), so building those
+    /// fixtures needed no special entry point; now that real ingestion
+    /// enforces intra-shard reference validity, this method is the escape
+    /// hatch that keeps that existing, valid testing strategy possible.
+    ///
+    /// **Production code has exactly one sanctioned caller: the SCIP
+    /// import path** (`codekb-cli`'s `extract_scip`). SCIP batches declare
+    /// no `files` of their own while their spans carry discovery-time file
+    /// ids -- a documented pre-existing quirk this storage migration
+    /// deliberately preserves bug-for-bug (plan/codekb.md item 20's SCIP
+    /// note) -- so the file-reference range check would reject every SCIP
+    /// batch unconditionally. Every other production ingestion must go
+    /// through the checked entry points: using this method elsewhere
+    /// reintroduces exactly the malformed-extractor-output risk they close
+    /// off. Test fixtures may use it to build deliberately-dangling
+    /// snapshots for exercising `codekb-validate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, [`StoreError::BuildContextNotFound`] if a fact names a
+    /// build context that was never interned in `snapshot` (unlike the
+    /// density/range checks, this one is a hard database constraint --
+    /// `snapshot_shards`'s foreign key into `build_contexts` -- that no
+    /// ingestion path can bypass), [`StoreError::DuplicateFact`] if any
+    /// shard row collides with an existing primary key, and
+    /// [`StoreError::IdOverflow`] if an id or offset does not fit its
+    /// storage width.
+    pub fn ingest_batch_unchecked(
+        &self,
+        snapshot: SnapshotId,
+        batch: &FactBatch,
+        extractor_version: &str,
+        protocol_version: Option<u32>,
+    ) -> Result<IngestStats, StoreError> {
+        self.ingest(snapshot, batch, extractor_version, protocol_version, false)
+    }
+
+    fn ingest(
+        &self,
+        snapshot: SnapshotId,
+        batch: &FactBatch,
+        extractor_version: &str,
+        protocol_version: Option<u32>,
+        validate: bool,
     ) -> Result<IngestStats, StoreError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction()?;
         ensure_mutable(&tx, snapshot)?;
-        let offsets = derive_offsets(&tx, snapshot)?;
-        let mut shifted = batch.clone();
-        offset_batch(&mut shifted, &offsets)?;
-        let stats = ingest_batch_in_tx(&tx, snapshot, &shifted)?;
+
+        let shards = prepare_shards(snapshot, batch)?;
+        for shard in &shards {
+            if validate {
+                validate_shard(snapshot, shard)?;
+            }
+            write_shard(&tx, snapshot, shard, extractor_version, protocol_version)?;
+        }
         tx.commit()?;
-        Ok(stats)
+
+        Ok(IngestStats {
+            files: batch.files.len(),
+            types: batch.types.len(),
+            symbols: batch.symbols.len(),
+            relations: batch.relations.len(),
+            call_sites: batch.call_sites.len(),
+            call_targets: batch.call_targets.len(),
+            evidence: batch.evidence.len(),
+        })
     }
 
-    /// Count the fact rows currently stored for `snapshot`.
+    /// Count the fact rows currently stored for `snapshot` (summed across
+    /// every shard it references).
     ///
     /// Available regardless of `snapshot`'s lifecycle state.
     ///
@@ -242,18 +307,44 @@ impl Store {
         let guard = self.lock()?;
         snapshot_state_conn(&guard, snapshot)?;
         let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+
+        let (files, types, symbols, call_sites, evidence): (i64, i64, i64, i64, i64) = guard
+            .query_row(
+                "SELECT
+                    COALESCE(SUM(sh.fact_file_count), 0),
+                    COALESCE(SUM(sh.fact_type_count), 0),
+                    COALESCE(SUM(sh.symbol_count), 0),
+                    COALESCE(SUM(sh.call_site_count), 0),
+                    COALESCE(SUM(sh.evidence_count), 0)
+                 FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
+                 WHERE ss.snapshot_id = ?1",
+                params![snapshot_sql],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
+        let relations = count_shard_scoped(&guard, "relations", snapshot_sql)?;
+        let call_targets = count_shard_scoped(&guard, "call_targets", snapshot_sql)?;
+
         Ok(FactCounts {
-            files: count_rows(&guard, "fact_files", snapshot_sql)?,
-            types: count_rows(&guard, "fact_types", snapshot_sql)?,
-            symbols: count_rows(&guard, "symbols", snapshot_sql)?,
-            relations: count_rows(&guard, "relations", snapshot_sql)?,
-            call_sites: count_rows(&guard, "call_sites", snapshot_sql)?,
-            call_targets: count_rows(&guard, "call_targets", snapshot_sql)?,
-            evidence: count_rows(&guard, "evidence", snapshot_sql)?,
+            files: usize_from_i64(files)?,
+            types: usize_from_i64(types)?,
+            symbols: usize_from_i64(symbols)?,
+            relations,
+            call_sites: usize_from_i64(call_sites)?,
+            call_targets,
+            evidence: usize_from_i64(evidence)?,
         })
     }
 
-    /// The extractor file table of `snapshot`, ordered by ID.
+    /// The extractor file table of every shard `snapshot` references,
+    /// ordered by `(fact_file_offset, id)`.
     ///
     /// # Errors
     ///
@@ -264,27 +355,30 @@ impl Store {
     ) -> Result<Vec<codekb_schema::FileFact>, StoreError> {
         let guard = self.lock()?;
         snapshot_state_conn(&guard, snapshot)?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt = guard.prepare(
-            "SELECT id, relative_path FROM fact_files WHERE snapshot_id = ?1 ORDER BY id",
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(
+            "SELECT id + :off, relative_path FROM fact_files \
+             WHERE shard_id = :shard ORDER BY id",
         )?;
-        let rows = stmt.query_map(params![snapshot_sql], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
         let mut files = Vec::new();
-        for row in rows {
-            let (id, relative_path) = row?;
-            files.push(codekb_schema::FileFact {
-                id: FileId(u32::try_from(id).map_err(|_| {
-                    StoreError::Corruption("fact_files.id out of range".to_owned())
-                })?),
-                relative_path,
-            });
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! { ":off": shard.fact_file_offset, ":shard": shard.shard_id },
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            for row in rows {
+                let (id, relative_path) = row?;
+                files.push(codekb_schema::FileFact {
+                    id: sql_to_file_id(id)?,
+                    relative_path,
+                });
+            }
         }
         Ok(files)
     }
 
-    /// The extractor type table of `snapshot`, ordered by ID.
+    /// The extractor type table of every shard `snapshot` references,
+    /// ordered by `(fact_type_offset, id)`.
     ///
     /// # Errors
     ///
@@ -295,33 +389,36 @@ impl Store {
     ) -> Result<Vec<codekb_schema::TypeFact>, StoreError> {
         let guard = self.lock()?;
         snapshot_state_conn(&guard, snapshot)?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt = guard.prepare(
-            "SELECT id, name, symbol_id FROM fact_types WHERE snapshot_id = ?1 ORDER BY id",
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(
+            "SELECT id + :toff, name, symbol_id + :soff FROM fact_types \
+             WHERE shard_id = :shard ORDER BY id",
         )?;
-        let rows = stmt.query_map(params![snapshot_sql], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-            ))
-        })?;
         let mut types = Vec::new();
-        for row in rows {
-            let (id, name, symbol_sql) = row?;
-            let symbol = match symbol_sql {
-                None => None,
-                Some(raw) => Some(SymbolId(u32::try_from(raw).map_err(|_| {
-                    StoreError::Corruption("fact_types.symbol_id out of range".to_owned())
-                })?)),
-            };
-            types.push(codekb_schema::TypeFact {
-                id: TypeId(u32::try_from(id).map_err(|_| {
-                    StoreError::Corruption("fact_types.id out of range".to_owned())
-                })?),
-                name,
-                symbol,
-            });
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":toff": shard.fact_type_offset,
+                    ":soff": shard.symbol_offset,
+                    ":shard": shard.shard_id,
+                },
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (id, name, symbol_sql) = row?;
+                let symbol = symbol_sql.map(sql_to_symbol_id).transpose()?;
+                types.push(codekb_schema::TypeFact {
+                    id: sql_to_type_id(id)?,
+                    name,
+                    symbol,
+                });
+            }
         }
         Ok(types)
     }
@@ -329,7 +426,7 @@ impl Store {
     /// Look up every symbol in `snapshot` with qualified name `name`.
     ///
     /// More than one symbol may share a qualified name (overloads); results
-    /// are ordered by ID.
+    /// are ordered by virtual id.
     ///
     /// # Errors
     ///
@@ -342,24 +439,33 @@ impl Store {
         name: &str,
     ) -> Result<Vec<SymbolFact>, StoreError> {
         let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt = guard.prepare(
-            "SELECT id, stable_schema_version, stable_language, stable_package, \
-             stable_semantic_path, stable_kind, stable_fingerprint, language, kind, \
-             display_name, qualified_name, def_file_id, def_start_line, def_start_col, \
-             def_end_line, def_end_col, build_context_id, visibility, evidence_id \
-             FROM symbols WHERE snapshot_id = ?1 AND qualified_name = ?2 ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![snapshot_sql, name], read_symbol_row)?;
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLUMNS} FROM symbols s \
+             WHERE s.shard_id = :shard AND s.qualified_name = :name ORDER BY s.id"
+        ))?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(symbol_from_row(row?)?);
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":shard": shard.shard_id,
+                    ":name": name,
+                    ":soff": shard.symbol_offset,
+                    ":foff": shard.fact_file_offset,
+                    ":eoff": shard.evidence_offset,
+                    ":bc": shard.build_context_id,
+                },
+                read_symbol_row,
+            )?;
+            for row in rows {
+                out.push(symbol_from_row(row?)?);
+            }
         }
         Ok(out)
     }
 
     /// List every call site in `snapshot` whose caller is `caller`, ordered
-    /// by ID.
+    /// by virtual id.
     ///
     /// # Errors
     ///
@@ -373,15 +479,26 @@ impl Store {
         caller: SymbolId,
     ) -> Result<Vec<CallSiteFact>, StoreError> {
         let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let caller_sql = symbol_id_to_sql(caller);
-        let mut stmt = guard.prepare(
-            "SELECT id, caller_id, span_file_id, span_start_line, span_start_col, \
-             span_end_line, span_end_col, dispatch, declared_target_id, receiver_type_id, \
-             resolution_state, completeness, failure, build_context_id, evidence_id \
-             FROM call_sites WHERE snapshot_id = ?1 AND caller_id = ?2 ORDER BY id",
+        let Some((shard, local_caller)) = locate_symbol(&guard, snapshot, caller)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = guard.prepare(&format!(
+            "SELECT {CALL_SITE_COLUMNS} FROM call_sites cs \
+             WHERE cs.shard_id = :shard AND cs.caller_id = :caller ORDER BY cs.id"
+        ))?;
+        let rows = stmt.query_map(
+            named_params! {
+                ":shard": shard.shard_id,
+                ":caller": local_caller,
+                ":csoff": shard.call_site_offset,
+                ":soff": shard.symbol_offset,
+                ":foff": shard.fact_file_offset,
+                ":toff": shard.fact_type_offset,
+                ":eoff": shard.evidence_offset,
+                ":bc": shard.build_context_id,
+            },
+            read_call_site_row,
         )?;
-        let rows = stmt.query_map(params![snapshot_sql, caller_sql], read_call_site_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(call_site_from_row(row?)?);
@@ -390,7 +507,7 @@ impl Store {
     }
 
     /// List every call target of `call_site` in `snapshot`, ordered by
-    /// target ID.
+    /// virtual target id.
     ///
     /// # Errors
     ///
@@ -403,20 +520,32 @@ impl Store {
         call_site: CallSiteId,
     ) -> Result<Vec<CallTargetFact>, StoreError> {
         let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let call_site_sql = call_site_id_to_sql(call_site);
+        let Some((shard, local_call_site)) = locate_call_site(&guard, snapshot, call_site)? else {
+            return Ok(Vec::new());
+        };
         let mut stmt = guard.prepare(
-            "SELECT call_site_id, target_id, modality, evidence_id FROM call_targets \
-             WHERE snapshot_id = ?1 AND call_site_id = ?2 ORDER BY target_id",
+            "SELECT ct.call_site_id + :csoff, ct.target_id + :soff, \
+                    ct.modality, ct.evidence_id + :eoff \
+             FROM call_targets ct WHERE ct.shard_id = :shard AND ct.call_site_id = :cs \
+             ORDER BY ct.target_id",
         )?;
-        let rows = stmt.query_map(params![snapshot_sql, call_site_sql], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            named_params! {
+                ":shard": shard.shard_id,
+                ":cs": local_call_site,
+                ":csoff": shard.call_site_offset,
+                ":soff": shard.symbol_offset,
+                ":eoff": shard.evidence_offset,
+            },
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )?;
         let mut out = Vec::new();
         for row in rows {
             let (call_site_id, target_id, modality, evidence_id) = row?;
@@ -431,7 +560,7 @@ impl Store {
     }
 
     /// List every relation in `snapshot` whose subject is `subject`, ordered
-    /// by `(kind, object, build_context)`.
+    /// by `(kind, object)`.
     ///
     /// # Errors
     ///
@@ -444,13 +573,24 @@ impl Store {
         subject: SymbolId,
     ) -> Result<Vec<RelationFact>, StoreError> {
         let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let subject_sql = symbol_id_to_sql(subject);
+        let Some((shard, local_subject)) = locate_symbol(&guard, snapshot, subject)? else {
+            return Ok(Vec::new());
+        };
         let mut stmt = guard.prepare(
-            "SELECT subject_id, kind, object_id, build_context_id, evidence_id FROM relations \
-             WHERE snapshot_id = ?1 AND subject_id = ?2 ORDER BY kind, object_id, build_context_id",
+            "SELECT r.subject_id + :soff, r.kind, r.object_id + :soff, :bc, r.evidence_id + :eoff \
+             FROM relations r WHERE r.shard_id = :shard AND r.subject_id = :subject \
+             ORDER BY r.kind, r.object_id",
         )?;
-        let rows = stmt.query_map(params![snapshot_sql, subject_sql], read_relation_row)?;
+        let rows = stmt.query_map(
+            named_params! {
+                ":shard": shard.shard_id,
+                ":subject": local_subject,
+                ":soff": shard.symbol_offset,
+                ":eoff": shard.evidence_offset,
+                ":bc": shard.build_context_id,
+            },
+            read_relation_row,
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(relation_from_row(row?)?);
@@ -458,8 +598,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Every symbol stored in `snapshot`, ordered by ID, regardless of
-    /// qualified name.
+    /// Every symbol stored in `snapshot`, ordered by virtual id, regardless
+    /// of qualified name.
     ///
     /// Unlike [`Store::symbol_by_qualified_name`], this is not scoped to one
     /// name: it is meant for callers that reconstruct a whole snapshot's
@@ -473,24 +613,31 @@ impl Store {
     /// into a [`SymbolFact`].
     pub fn all_symbols(&self, snapshot: SnapshotId) -> Result<Vec<SymbolFact>, StoreError> {
         let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt = guard.prepare(
-            "SELECT id, stable_schema_version, stable_language, stable_package, \
-             stable_semantic_path, stable_kind, stable_fingerprint, language, kind, \
-             display_name, qualified_name, def_file_id, def_start_line, def_start_col, \
-             def_end_line, def_end_col, build_context_id, visibility, evidence_id \
-             FROM symbols WHERE snapshot_id = ?1 ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![snapshot_sql], read_symbol_row)?;
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLUMNS} FROM symbols s WHERE s.shard_id = :shard ORDER BY s.id"
+        ))?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(symbol_from_row(row?)?);
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":shard": shard.shard_id,
+                    ":soff": shard.symbol_offset,
+                    ":foff": shard.fact_file_offset,
+                    ":eoff": shard.evidence_offset,
+                    ":bc": shard.build_context_id,
+                },
+                read_symbol_row,
+            )?;
+            for row in rows {
+                out.push(symbol_from_row(row?)?);
+            }
         }
         Ok(out)
     }
 
     /// Every relation stored in `snapshot`, ordered by
-    /// `(subject, kind, object, build_context)`.
+    /// `(symbol_offset, subject, kind, object)`.
     ///
     /// # Errors
     ///
@@ -499,22 +646,32 @@ impl Store {
     /// into a [`RelationFact`].
     pub fn all_relations(&self, snapshot: SnapshotId) -> Result<Vec<RelationFact>, StoreError> {
         let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt = guard.prepare(
-            "SELECT subject_id, kind, object_id, build_context_id, evidence_id FROM relations \
-             WHERE snapshot_id = ?1 \
-             ORDER BY subject_id, kind, object_id, build_context_id",
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(
+            "SELECT r.subject_id + :soff, r.kind, r.object_id + :soff, :bc, r.evidence_id + :eoff \
+             FROM relations r WHERE r.shard_id = :shard \
+             ORDER BY r.subject_id, r.kind, r.object_id",
         )?;
-        let rows = stmt.query_map(params![snapshot_sql], read_relation_row)?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(relation_from_row(row?)?);
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":shard": shard.shard_id,
+                    ":soff": shard.symbol_offset,
+                    ":eoff": shard.evidence_offset,
+                    ":bc": shard.build_context_id,
+                },
+                read_relation_row,
+            )?;
+            for row in rows {
+                out.push(relation_from_row(row?)?);
+            }
         }
         Ok(out)
     }
 
-    /// Every call site stored in `snapshot`, ordered by ID, regardless of
-    /// caller.
+    /// Every call site stored in `snapshot`, ordered by virtual id,
+    /// regardless of caller.
     ///
     /// # Errors
     ///
@@ -524,23 +681,35 @@ impl Store {
     /// `Resolution`/completeness/failure combination).
     pub fn all_call_sites(&self, snapshot: SnapshotId) -> Result<Vec<CallSiteFact>, StoreError> {
         let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt = guard.prepare(
-            "SELECT id, caller_id, span_file_id, span_start_line, span_start_col, \
-             span_end_line, span_end_col, dispatch, declared_target_id, receiver_type_id, \
-             resolution_state, completeness, failure, build_context_id, evidence_id \
-             FROM call_sites WHERE snapshot_id = ?1 ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![snapshot_sql], read_call_site_row)?;
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(&format!(
+            "SELECT {CALL_SITE_COLUMNS} FROM call_sites cs \
+             WHERE cs.shard_id = :shard ORDER BY cs.id"
+        ))?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(call_site_from_row(row?)?);
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":shard": shard.shard_id,
+                    ":csoff": shard.call_site_offset,
+                    ":soff": shard.symbol_offset,
+                    ":foff": shard.fact_file_offset,
+                    ":toff": shard.fact_type_offset,
+                    ":eoff": shard.evidence_offset,
+                    ":bc": shard.build_context_id,
+                },
+                read_call_site_row,
+            )?;
+            for row in rows {
+                out.push(call_site_from_row(row?)?);
+            }
         }
         Ok(out)
     }
 
     /// Every call target stored in `snapshot`, ordered by
-    /// `(call_site, target)`, regardless of which call site it belongs to.
+    /// `(call_site_offset, call_site, target)`, regardless of which call
+    /// site it belongs to.
     ///
     /// # Errors
     ///
@@ -552,33 +721,45 @@ impl Store {
         snapshot: SnapshotId,
     ) -> Result<Vec<CallTargetFact>, StoreError> {
         let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt = guard.prepare(
-            "SELECT call_site_id, target_id, modality, evidence_id FROM call_targets \
-             WHERE snapshot_id = ?1 ORDER BY call_site_id, target_id",
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(
+            "SELECT ct.call_site_id + :csoff, ct.target_id + :soff, \
+                    ct.modality, ct.evidence_id + :eoff \
+             FROM call_targets ct WHERE ct.shard_id = :shard \
+             ORDER BY ct.call_site_id, ct.target_id",
         )?;
-        let rows = stmt.query_map(params![snapshot_sql], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
         let mut out = Vec::new();
-        for row in rows {
-            let (call_site_id, target_id, modality, evidence_id) = row?;
-            out.push(CallTargetFact {
-                call_site: sql_to_call_site_id(call_site_id)?,
-                target: sql_to_symbol_id(target_id)?,
-                modality: enum_from_text(&modality)?,
-                evidence: sql_to_evidence_id(evidence_id)?,
-            });
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":shard": shard.shard_id,
+                    ":csoff": shard.call_site_offset,
+                    ":soff": shard.symbol_offset,
+                    ":eoff": shard.evidence_offset,
+                },
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (call_site_id, target_id, modality, evidence_id) = row?;
+                out.push(CallTargetFact {
+                    call_site: sql_to_call_site_id(call_site_id)?,
+                    target: sql_to_symbol_id(target_id)?,
+                    modality: enum_from_text(&modality)?,
+                    evidence: sql_to_evidence_id(evidence_id)?,
+                });
+            }
         }
         Ok(out)
     }
 
-    /// Every evidence record stored in `snapshot`, ordered by ID.
+    /// Every evidence record stored in `snapshot`, ordered by virtual id.
     ///
     /// # Errors
     ///
@@ -587,31 +768,42 @@ impl Store {
     /// into an [`Evidence`] record.
     pub fn all_evidence(&self, snapshot: SnapshotId) -> Result<Vec<Evidence>, StoreError> {
         let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt = guard.prepare(
-            "SELECT id, \
-             source_file_id, source_start_line, source_start_col, source_end_line, source_end_col, \
-             expansion_file_id, expansion_start_line, expansion_start_col, expansion_end_line, expansion_end_col, \
-             origin, extractor_version, build_context_id, semantic_authority \
-             FROM evidence WHERE snapshot_id = ?1 ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![snapshot_sql], read_evidence_row)?;
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(&format!(
+            "SELECT {EVIDENCE_COLUMNS} FROM evidence e WHERE e.shard_id = :shard ORDER BY e.id"
+        ))?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(evidence_from_row(row?)?);
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":shard": shard.shard_id,
+                    ":eoff": shard.evidence_offset,
+                    ":foff": shard.fact_file_offset,
+                    ":bc": shard.build_context_id,
+                },
+                read_evidence_row,
+            )?;
+            for row in rows {
+                out.push(evidence_from_row(row?)?);
+            }
         }
         Ok(out)
     }
 
     /// Every symbol stored in `snapshot`, paired with the
-    /// [`SemanticAuthority`] recorded on its evidence, ordered by symbol ID.
+    /// [`SemanticAuthority`] recorded on its evidence, ordered by virtual
+    /// symbol id.
     ///
     /// A [`SymbolFact`] carries only an [`EvidenceId`]; Phase 5
     /// normalization (`codekb-normalize`) needs each symbol's authority to
     /// pick a stable-key group's canonical representative
     /// (docs/semantic-model.md section 8), so this joins through to
     /// `evidence.semantic_authority` here instead of making every caller of
-    /// [`Store::all_symbols`] do it.
+    /// [`Store::all_symbols`] do it. The join to `evidence` is by shard and
+    /// shard-local id (`e.shard_id = s.shard_id AND e.id = s.evidence_id`)
+    /// rather than by virtual id, since both tables live in the very same
+    /// shard already -- there is no need to synthesize and re-compare
+    /// virtual ids just to join two rows that are already co-located.
     ///
     /// # Errors
     ///
@@ -622,77 +814,213 @@ impl Store {
         snapshot: SnapshotId,
     ) -> Result<Vec<(SymbolFact, SemanticAuthority)>, StoreError> {
         let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt = guard.prepare(
-            "SELECT s.id, s.stable_schema_version, s.stable_language, s.stable_package, \
-             s.stable_semantic_path, s.stable_kind, s.stable_fingerprint, s.language, s.kind, \
-             s.display_name, s.qualified_name, s.def_file_id, s.def_start_line, s.def_start_col, \
-             s.def_end_line, s.def_end_col, s.build_context_id, s.visibility, s.evidence_id, \
-             e.semantic_authority \
-             FROM symbols s JOIN evidence e \
-               ON e.snapshot_id = s.snapshot_id AND e.id = s.evidence_id \
-             WHERE s.snapshot_id = ?1 ORDER BY s.id",
-        )?;
-        let rows = stmt.query_map(params![snapshot_sql], |row| {
-            Ok((read_symbol_row(row)?, row.get::<_, String>(19)?))
-        })?;
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLUMNS}, e.semantic_authority
+             FROM symbols s
+             JOIN evidence e ON e.shard_id = s.shard_id AND e.id = s.evidence_id
+             WHERE s.shard_id = :shard
+             ORDER BY s.id"
+        ))?;
         let mut out = Vec::new();
-        for row in rows {
-            let (symbol_row, authority) = row?;
-            out.push((symbol_from_row(symbol_row)?, enum_from_text(&authority)?));
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":shard": shard.shard_id,
+                    ":soff": shard.symbol_offset,
+                    ":foff": shard.fact_file_offset,
+                    ":eoff": shard.evidence_offset,
+                    ":bc": shard.build_context_id,
+                },
+                |row| Ok((read_symbol_row(row)?, row.get::<_, String>(19)?)),
+            )?;
+            for row in rows {
+                let (symbol_row, authority) = row?;
+                out.push((symbol_from_row(symbol_row)?, enum_from_text(&authority)?));
+            }
         }
         Ok(out)
     }
 }
 
-/// Inserts every fact in `batch` into `snapshot`'s fact tables, in an
-/// already-open transaction, without opening its own transaction or
-/// checking `snapshot`'s mutability -- the body [`Store::ingest_batch`] and
-/// [`Store::ingest_session`] share, so mutability is checked exactly once
-/// per call and the offset derivation `ingest_session` adds runs inside the
-/// same transaction as the insert it justifies (see that method's doc
-/// comment).
-fn ingest_batch_in_tx(
-    tx: &Connection,
+/// The `symbols` bulk-reader column list, shared by every reader that
+/// selects a full [`SymbolFact`] row (translating every family a symbol row
+/// references to its virtual id): [`Store::all_symbols`],
+/// [`Store::symbol_by_qualified_name`], and [`Store::symbols_with_authority`]
+/// (which appends its own `e.semantic_authority` column after this list).
+///
+/// Every offset is bound as a *named parameter* (`:soff`/`:foff`/`:eoff`/
+/// `:bc`), not joined in from `snapshot_shards`: each of these readers loops
+/// over `snapshot`'s (small) shard list in Rust and runs one single-table,
+/// `shard_id`-scoped query per shard (see [`snapshot_shard_entries`]),
+/// specifically so `ORDER BY s.id` is satisfied by `symbols`' own `(shard_id,
+/// id)` primary-key index. A `JOIN snapshot_shards ... ORDER BY ss.<offset>,
+/// s.id` expressed as a single cross-shard query -- tried first -- forces
+/// SQLite into a `TEMP B-TREE` sort of the *entire* result even though each
+/// shard's own rows are already stored in `id` order (confirmed via `EXPLAIN
+/// QUERY PLAN`): the planner cannot prove the join preserves that order, so
+/// it re-sorts everything. Binding a shard's offsets as plain query
+/// parameters keeps the arithmetic (needed only in the `SELECT` list, never
+/// in `ORDER BY`) without ever joining, so no such proof is needed.
+const SYMBOL_COLUMNS: &str = "s.id + :soff, \
+     s.stable_schema_version, s.stable_language, s.stable_package, s.stable_semantic_path, \
+     s.stable_kind, s.stable_fingerprint, s.language, s.kind, s.display_name, s.qualified_name, \
+     s.def_file_id + :foff, s.def_start_line, s.def_start_col, s.def_end_line, \
+     s.def_end_col, :bc, s.visibility, s.evidence_id + :eoff";
+
+/// The `call_sites` bulk-reader column list, used by [`Store::all_call_sites`]
+/// (see [`SYMBOL_COLUMNS`]'s doc comment for why every offset is a named
+/// parameter rather than a `snapshot_shards` join column).
+const CALL_SITE_COLUMNS: &str = "cs.id + :csoff, cs.caller_id + :soff, \
+     cs.span_file_id + :foff, cs.span_start_line, cs.span_start_col, \
+     cs.span_end_line, cs.span_end_col, cs.dispatch, cs.declared_target_id + :soff, \
+     cs.receiver_type_id + :toff, cs.resolution_state, cs.completeness, \
+     cs.failure, :bc, cs.evidence_id + :eoff";
+
+/// The `evidence` bulk-reader column list, used by [`Store::all_evidence`]
+/// (see [`SYMBOL_COLUMNS`]'s doc comment for why every offset is a named
+/// parameter rather than a `snapshot_shards` join column).
+const EVIDENCE_COLUMNS: &str = "e.id + :eoff, \
+     e.source_file_id + :foff, e.source_start_line, e.source_start_col, \
+     e.source_end_line, e.source_end_col, \
+     e.expansion_file_id + :foff, e.expansion_start_line, e.expansion_start_col, \
+     e.expansion_end_line, e.expansion_end_col, \
+     e.origin, e.extractor_version, :bc, e.semantic_authority";
+
+/// One `snapshot_shards` row, as needed by every bulk reader that walks
+/// `snapshot`'s whole shard list (see [`snapshot_shard_entries`]).
+struct ShardEntry {
+    shard_id: i64,
+    build_context_id: i64,
+    symbol_offset: i64,
+    evidence_offset: i64,
+    call_site_offset: i64,
+    fact_file_offset: i64,
+    fact_type_offset: i64,
+}
+
+/// `snapshot`'s shard list, ordered by `symbol_offset` -- equivalently,
+/// registration order, since every shard's five family offsets advance
+/// together, in lockstep, each time [`crate::reuse::register_shard`] runs
+/// (so ordering by any one of them yields the same shard order as any
+/// other).
+///
+/// Every bulk reader in this module (`all_symbols`, `all_relations`, ...)
+/// calls this once, then runs one small, single-table, `shard_id`-scoped
+/// query per shard instead of one `JOIN snapshot_shards` query across the
+/// whole snapshot -- see [`SYMBOL_COLUMNS`]'s doc comment for why: an
+/// `ORDER BY` that has to prove a join preserves row order is exactly the
+/// case SQLite cannot avoid a full `TEMP B-TREE` sort for, even when every
+/// individual shard's own rows are already stored in the right order.
+/// `snapshot`'s own shard count is small (bounded by its build-context
+/// count), so the extra round trips this trades the sort for are cheap.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`]/[`StoreError::IdOverflow`] on database or
+/// decode failure.
+fn snapshot_shard_entries(
+    conn: &Connection,
     snapshot: SnapshotId,
-    batch: &FactBatch,
-) -> Result<IngestStats, StoreError> {
+) -> Result<Vec<ShardEntry>, StoreError> {
     let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT shard_id, build_context_id, symbol_offset, evidence_offset, \
+                call_site_offset, fact_file_offset, fact_type_offset
+         FROM snapshot_shards WHERE snapshot_id = ?1 ORDER BY symbol_offset",
+    )?;
+    let rows = stmt.query_map(params![snapshot_sql], read_shard_entry)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
 
-    for file in &batch.files {
-        insert_fact_file(tx, snapshot_sql, snapshot, file)?;
-    }
-    for ty in &batch.types {
-        insert_fact_type(tx, snapshot_sql, snapshot, ty)?;
-    }
-    for evidence in &batch.evidence {
-        insert_evidence(tx, snapshot_sql, snapshot, evidence)?;
-    }
-    for symbol in &batch.symbols {
-        insert_symbol(tx, snapshot_sql, snapshot, symbol)?;
-    }
-    for relation in &batch.relations {
-        insert_relation(tx, snapshot_sql, snapshot, relation)?;
-    }
-    for call_site in &batch.call_sites {
-        insert_call_site(tx, snapshot_sql, snapshot, call_site)?;
-    }
-    for call_target in &batch.call_targets {
-        insert_call_target(tx, snapshot_sql, snapshot, call_target)?;
-    }
+/// Finds the shard-local locus of virtual symbol id `symbol` within
+/// `snapshot`, by scanning `snapshot`'s (small -- bounded by its own
+/// build-context count) `snapshot_shards` rows for the one whose
+/// `[symbol_offset, symbol_offset + symbol_count)` range contains it.
+/// Returns that shard's full [`ShardEntry`] (every narrow reader below needs
+/// more than just its id to translate its own query's other columns) plus
+/// `symbol`'s shard-local id.
+///
+/// Returns `Ok(None)` if no shard's range contains `symbol` (an unknown or
+/// out-of-range id): every narrow reader that calls this treats that the
+/// same way it would treat "no rows found" for a plain filter, rather than
+/// as an error.
+fn locate_symbol(
+    conn: &Connection,
+    snapshot: SnapshotId,
+    symbol: SymbolId,
+) -> Result<Option<(ShardEntry, i64)>, StoreError> {
+    let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+    let virtual_id = i64::from(symbol.0);
+    conn.query_row(
+        "SELECT ss.shard_id, ss.build_context_id, ss.symbol_offset, ss.evidence_offset,
+                ss.call_site_offset, ss.fact_file_offset, ss.fact_type_offset
+         FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
+         WHERE ss.snapshot_id = ?1
+           AND ?2 >= ss.symbol_offset AND ?2 < ss.symbol_offset + sh.symbol_count",
+        params![snapshot_sql, virtual_id],
+        read_shard_entry,
+    )
+    .optional()
+    .map_err(StoreError::from)?
+    .map(|entry| {
+        let local = virtual_id
+            .checked_sub(entry.symbol_offset)
+            .ok_or(StoreError::IdOverflow)?;
+        Ok((entry, local))
+    })
+    .transpose()
+}
 
-    Ok(IngestStats {
-        files: batch.files.len(),
-        types: batch.types.len(),
-        symbols: batch.symbols.len(),
-        relations: batch.relations.len(),
-        call_sites: batch.call_sites.len(),
-        call_targets: batch.call_targets.len(),
-        evidence: batch.evidence.len(),
+/// Like [`locate_symbol`], for a virtual call-site id.
+fn locate_call_site(
+    conn: &Connection,
+    snapshot: SnapshotId,
+    call_site: CallSiteId,
+) -> Result<Option<(ShardEntry, i64)>, StoreError> {
+    let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+    let virtual_id = i64::from(call_site.0);
+    conn.query_row(
+        "SELECT ss.shard_id, ss.build_context_id, ss.symbol_offset, ss.evidence_offset,
+                ss.call_site_offset, ss.fact_file_offset, ss.fact_type_offset
+         FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
+         WHERE ss.snapshot_id = ?1
+           AND ?2 >= ss.call_site_offset AND ?2 < ss.call_site_offset + sh.call_site_count",
+        params![snapshot_sql, virtual_id],
+        read_shard_entry,
+    )
+    .optional()
+    .map_err(StoreError::from)?
+    .map(|entry| {
+        let local = virtual_id
+            .checked_sub(entry.call_site_offset)
+            .ok_or(StoreError::IdOverflow)?;
+        Ok((entry, local))
+    })
+    .transpose()
+}
+
+/// Reads one `(shard_id, build_context_id, symbol_offset, evidence_offset,
+/// call_site_offset, fact_file_offset, fact_type_offset)` row into a
+/// [`ShardEntry`], in that column order -- shared by [`locate_symbol`] and
+/// [`locate_call_site`].
+fn read_shard_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShardEntry> {
+    Ok(ShardEntry {
+        shard_id: row.get(0)?,
+        build_context_id: row.get(1)?,
+        symbol_offset: row.get(2)?,
+        evidence_offset: row.get(3)?,
+        call_site_offset: row.get(4)?,
+        fact_file_offset: row.get(5)?,
+        fact_type_offset: row.get(6)?,
     })
 }
 
-fn count_rows(
+fn count_shard_scoped(
     conn: &Connection,
     table: &'static str,
     snapshot_sql: i64,
@@ -701,9 +1029,12 @@ fn count_rows(
     // (never caller-supplied), so building the statement text with `format!`
     // carries no injection risk; `rusqlite` has no bind-parameter syntax for
     // table identifiers.
-    let sql = format!("SELECT COUNT(*) FROM {table} WHERE snapshot_id = ?1");
+    let sql = format!(
+        "SELECT COUNT(*) FROM {table} f JOIN snapshot_shards ss ON f.shard_id = ss.shard_id \
+         WHERE ss.snapshot_id = ?1"
+    );
     let count: i64 = conn.query_row(&sql, params![snapshot_sql], |row| row.get(0))?;
-    usize::try_from(count).map_err(|_| StoreError::IdOverflow)
+    usize_from_i64(count)
 }
 
 /// Runs `result` and maps a primary-key (or other uniqueness) constraint
@@ -725,18 +1056,631 @@ pub(crate) fn map_duplicate(
     }
 }
 
+// ---------------------------------------------------------------------
+// Splitting an ingested batch into shards
+// ---------------------------------------------------------------------
+
+/// One build context's slice of an ingested [`FactBatch`]: every symbol,
+/// relation, call site, and evidence record that names it as `build_context`
+/// (see [`group_by_build_context`]).
+#[derive(Default)]
+struct RawGroup<'a> {
+    symbols: Vec<&'a SymbolFact>,
+    relations: Vec<&'a RelationFact>,
+    call_sites: Vec<&'a CallSiteFact>,
+    evidence: Vec<&'a Evidence>,
+}
+
+/// Partitions `batch`'s symbols/relations/call-sites/evidence by the build
+/// context each one names, in ascending [`BuildContextId`] order (a
+/// [`BTreeMap`] iterates its keys in order): since every build context is
+/// interned with a dense, ascending id ([`Store::intern_build_context`]),
+/// this is simply "declaration order" for the common case where a batch
+/// spans at most a couple of contexts, and it is what fixes the order every
+/// resulting shard is registered in for one [`Store::ingest_batch`]/
+/// [`Store::ingest_session`] call (see [`Store::ingest`]'s doc comment).
+fn group_by_build_context(batch: &FactBatch) -> BTreeMap<BuildContextId, RawGroup<'_>> {
+    let mut groups: BTreeMap<BuildContextId, RawGroup<'_>> = BTreeMap::new();
+    for symbol in &batch.symbols {
+        groups
+            .entry(symbol.build_context)
+            .or_default()
+            .symbols
+            .push(symbol);
+    }
+    for relation in &batch.relations {
+        groups
+            .entry(relation.build_context)
+            .or_default()
+            .relations
+            .push(relation);
+    }
+    for call_site in &batch.call_sites {
+        groups
+            .entry(call_site.build_context)
+            .or_default()
+            .call_sites
+            .push(call_site);
+    }
+    for evidence in &batch.evidence {
+        groups
+            .entry(evidence.build_context)
+            .or_default()
+            .evidence
+            .push(evidence);
+    }
+    groups
+}
+
+/// One shard's worth of a [`FactBatch`], ready to validate and write: the
+/// build context it belongs to, its own slice of every fact family (still
+/// carrying shard-local ids exactly as given in the source batch), and the
+/// `fact_files`/`fact_types` rows it owns together with the raw-id -> local-id
+/// map used to translate every reference to them (see [`prepare_shards`]).
+struct PreparedShard<'a> {
+    build_context: BuildContextId,
+    symbols: Vec<&'a SymbolFact>,
+    relations: Vec<&'a RelationFact>,
+    call_sites: Vec<&'a CallSiteFact>,
+    evidence: Vec<&'a Evidence>,
+    call_targets: Vec<&'a CallTargetFact>,
+    files: Vec<(u32, &'a FileFact)>,
+    file_map: HashMap<u32, u32>,
+    types: Vec<(u32, &'a TypeFact)>,
+    type_map: HashMap<u32, u32>,
+}
+
+/// Splits `batch` into one [`PreparedShard`] per build context it names (see
+/// [`group_by_build_context`]), resolving each shard's own `fact_files`/
+/// `fact_types` slice and attributing every call target to the shard whose
+/// call sites it belongs to.
+///
+/// The common, single-build-context case (every real extractor session)
+/// takes `batch.files`/`batch.types` verbatim, in full, exactly as
+/// [`Store::ingest_batch`] always has -- no membership derivation needed
+/// when there is only one shard for them to belong to. Only when `batch`
+/// spans more than one build context (a hand-built, multi-context test
+/// fixture; see the module docs) is each group's own file/type slice
+/// derived from which files and declared types its own facts actually
+/// reference, mirroring [`Store::shard_batch`]'s membership rule, and
+/// renumbered locally -- one flat `batch.files`/`batch.types` list cannot
+/// otherwise be split across build contexts that each restart their own
+/// file/type counters at `0`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::OutOfRangeReference`] if a symbol/call-site/
+/// evidence span or a call site's declared receiver type references a file
+/// or declared type not present in `batch.files`/`batch.types`, or if a call
+/// target's call site does not belong to any group. Returns
+/// [`StoreError::IdOverflow`] if a computed local id does not fit its
+/// storage width.
+fn prepare_shards<'a>(
+    snapshot: SnapshotId,
+    batch: &'a FactBatch,
+) -> Result<Vec<PreparedShard<'a>>, StoreError> {
+    let groups = group_by_build_context(batch);
+    let single_group = groups.len() <= 1;
+
+    let mut prepared: Vec<PreparedShard<'a>> = Vec::with_capacity(groups.len());
+    for (build_context, group) in &groups {
+        let (files, file_map) = if single_group {
+            identity_files(&batch.files)
+        } else {
+            let ids = referenced_file_ids(group);
+            resolve_files(&batch.files, &ids, snapshot, *build_context)?
+        };
+        let (types, type_map) = if single_group {
+            identity_types(&batch.types)
+        } else {
+            let ids = referenced_type_ids(group);
+            resolve_types(&batch.types, &ids, snapshot, *build_context)?
+        };
+        prepared.push(PreparedShard {
+            build_context: *build_context,
+            symbols: group.symbols.clone(),
+            relations: group.relations.clone(),
+            call_sites: group.call_sites.clone(),
+            evidence: group.evidence.clone(),
+            call_targets: Vec::new(),
+            files,
+            file_map,
+            types,
+            type_map,
+        });
+    }
+
+    let call_site_sets: Vec<HashSet<u32>> = prepared
+        .iter()
+        .map(|shard| shard.call_sites.iter().map(|cs| cs.id.0).collect())
+        .collect();
+    for call_target in &batch.call_targets {
+        let owner = call_site_sets
+            .iter()
+            .position(|set| set.contains(&call_target.call_site.0));
+        let Some(index) = owner else {
+            let fallback = prepared
+                .first()
+                .map_or(BuildContextId(0), |shard| shard.build_context);
+            return Err(StoreError::OutOfRangeReference {
+                snapshot,
+                build_context: fallback,
+                family: "call_targets",
+                field: "call_site",
+            });
+        };
+        let shard = prepared.get_mut(index).ok_or(StoreError::IdOverflow)?;
+        shard.call_targets.push(call_target);
+    }
+
+    Ok(prepared)
+}
+
+/// A local-id -> raw-id renumbering map, shared by every file/type
+/// membership resolution below.
+type LocalIdMap = HashMap<u32, u32>;
+
+/// A family's own `(local id, fact)` rows plus the [`LocalIdMap`] that
+/// produced them, returned together by [`identity_files`]/[`resolve_files`]
+/// (and the `_types` equivalents) since every caller needs both.
+type ResolvedFamily<'a, T> = (Vec<(u32, &'a T)>, LocalIdMap);
+
+fn identity_files(files: &[FileFact]) -> ResolvedFamily<'_, FileFact> {
+    let owned: Vec<(u32, &FileFact)> = files.iter().map(|file| (file.id.0, file)).collect();
+    let map = owned.iter().map(|(id, _)| (*id, *id)).collect();
+    (owned, map)
+}
+
+fn identity_types(types: &[TypeFact]) -> ResolvedFamily<'_, TypeFact> {
+    let owned: Vec<(u32, &TypeFact)> = types.iter().map(|ty| (ty.id.0, ty)).collect();
+    let map = owned.iter().map(|(id, _)| (*id, *id)).collect();
+    (owned, map)
+}
+
+fn referenced_file_ids(group: &RawGroup<'_>) -> BTreeSet<u32> {
+    let mut ids = BTreeSet::new();
+    for symbol in &group.symbols {
+        if let Some(definition) = &symbol.definition {
+            ids.insert(definition.file.0);
+        }
+    }
+    for evidence in &group.evidence {
+        if let Some(span) = &evidence.source_span {
+            ids.insert(span.file.0);
+        }
+        if let Some(span) = &evidence.expansion_span {
+            ids.insert(span.file.0);
+        }
+    }
+    for call_site in &group.call_sites {
+        ids.insert(call_site.span.file.0);
+    }
+    ids
+}
+
+fn referenced_type_ids(group: &RawGroup<'_>) -> BTreeSet<u32> {
+    let mut ids = BTreeSet::new();
+    for call_site in &group.call_sites {
+        if let Some(receiver) = call_site.receiver_type {
+            ids.insert(receiver.0);
+        }
+    }
+    ids
+}
+
+fn resolve_files<'a>(
+    files: &'a [FileFact],
+    raw_ids: &BTreeSet<u32>,
+    snapshot: SnapshotId,
+    build_context: BuildContextId,
+) -> Result<ResolvedFamily<'a, FileFact>, StoreError> {
+    let mut resolved = Vec::with_capacity(raw_ids.len());
+    let mut map = HashMap::with_capacity(raw_ids.len());
+    for (local, raw) in raw_ids.iter().enumerate() {
+        let fact =
+            files
+                .iter()
+                .find(|file| file.id.0 == *raw)
+                .ok_or(StoreError::OutOfRangeReference {
+                    snapshot,
+                    build_context,
+                    family: "fact_files",
+                    field: "referencing span file",
+                })?;
+        let local = u32::try_from(local).map_err(|_| StoreError::IdOverflow)?;
+        resolved.push((local, fact));
+        map.insert(*raw, local);
+    }
+    Ok((resolved, map))
+}
+
+fn resolve_types<'a>(
+    types: &'a [TypeFact],
+    raw_ids: &BTreeSet<u32>,
+    snapshot: SnapshotId,
+    build_context: BuildContextId,
+) -> Result<ResolvedFamily<'a, TypeFact>, StoreError> {
+    let mut resolved = Vec::with_capacity(raw_ids.len());
+    let mut map = HashMap::with_capacity(raw_ids.len());
+    for (local, raw) in raw_ids.iter().enumerate() {
+        let fact =
+            types
+                .iter()
+                .find(|ty| ty.id.0 == *raw)
+                .ok_or(StoreError::OutOfRangeReference {
+                    snapshot,
+                    build_context,
+                    family: "fact_types",
+                    field: "call_site.receiver_type",
+                })?;
+        let local = u32::try_from(local).map_err(|_| StoreError::IdOverflow)?;
+        resolved.push((local, fact));
+        map.insert(*raw, local);
+    }
+    Ok((resolved, map))
+}
+
+fn out_of_range(
+    snapshot: SnapshotId,
+    build_context: BuildContextId,
+    family: &'static str,
+    field: &'static str,
+) -> StoreError {
+    StoreError::OutOfRangeReference {
+        snapshot,
+        build_context,
+        family,
+        field,
+    }
+}
+
+/// Verifies `ids` are exactly `0..len` (dense, `0`-based), returning `len`
+/// as a `u32` on success.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NonDenseShard`] if not, or [`StoreError::IdOverflow`]
+/// if `len` or the maximum id plus one does not fit a `u32`.
+fn check_dense_u32(
+    ids: impl Iterator<Item = u32>,
+    len: usize,
+    snapshot: SnapshotId,
+    build_context: BuildContextId,
+    family: &'static str,
+) -> Result<u32, StoreError> {
+    let count = u32::try_from(len).map_err(|_| StoreError::IdOverflow)?;
+    let Some(max) = ids.max() else {
+        return Ok(0);
+    };
+    let expected = max.checked_add(1).ok_or(StoreError::IdOverflow)?;
+    if expected == count {
+        Ok(count)
+    } else {
+        Err(StoreError::NonDenseShard {
+            snapshot,
+            build_context,
+            family,
+        })
+    }
+}
+
+/// Like [`check_dense_u32`], for the one `u64`-id family (evidence).
+fn check_dense_u64(
+    ids: impl Iterator<Item = u64>,
+    len: usize,
+    snapshot: SnapshotId,
+    build_context: BuildContextId,
+    family: &'static str,
+) -> Result<u32, StoreError> {
+    let count = u32::try_from(len).map_err(|_| StoreError::IdOverflow)?;
+    let Some(max) = ids.max() else {
+        return Ok(0);
+    };
+    let expected = max.checked_add(1).ok_or(StoreError::IdOverflow)?;
+    if expected == u64::from(count) {
+        Ok(count)
+    } else {
+        Err(StoreError::NonDenseShard {
+            snapshot,
+            build_context,
+            family,
+        })
+    }
+}
+
+/// Validates one [`PreparedShard`] before it is written: every family's ids
+/// are dense (`0..count`), and every intra-shard cross-reference resolves
+/// within this same shard.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NonDenseShard`]/[`StoreError::OutOfRangeReference`]
+/// as documented on [`Store::ingest_batch`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhaustive pass validating every intra-shard cross-reference the task's \
+              acceptance criteria list; splitting further would scatter the single source of \
+              truth for what 'in range' means for this shard across several small functions"
+)]
+fn validate_shard(snapshot: SnapshotId, shard: &PreparedShard<'_>) -> Result<(), StoreError> {
+    let build_context = shard.build_context;
+    let symbol_count = check_dense_u32(
+        shard.symbols.iter().map(|symbol| symbol.id.0),
+        shard.symbols.len(),
+        snapshot,
+        build_context,
+        "symbols",
+    )?;
+    let evidence_count = check_dense_u64(
+        shard.evidence.iter().map(|evidence| evidence.id.0),
+        shard.evidence.len(),
+        snapshot,
+        build_context,
+        "evidence",
+    )?;
+    check_dense_u32(
+        shard.call_sites.iter().map(|call_site| call_site.id.0),
+        shard.call_sites.len(),
+        snapshot,
+        build_context,
+        "call_sites",
+    )?;
+    check_dense_u32(
+        shard.files.iter().map(|(id, _)| *id),
+        shard.files.len(),
+        snapshot,
+        build_context,
+        "fact_files",
+    )?;
+    check_dense_u32(
+        shard.types.iter().map(|(id, _)| *id),
+        shard.types.len(),
+        snapshot,
+        build_context,
+        "fact_types",
+    )?;
+
+    for symbol in &shard.symbols {
+        if let Some(definition) = &symbol.definition
+            && !shard.file_map.contains_key(&definition.file.0)
+        {
+            return Err(out_of_range(snapshot, build_context, "symbols", "def_file"));
+        }
+        if symbol.evidence.0 >= u64::from(evidence_count) {
+            return Err(out_of_range(snapshot, build_context, "symbols", "evidence"));
+        }
+    }
+    for relation in &shard.relations {
+        if relation.subject.0 >= symbol_count || relation.object.0 >= symbol_count {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "relations",
+                "subject/object",
+            ));
+        }
+        if relation.evidence.0 >= u64::from(evidence_count) {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "relations",
+                "evidence",
+            ));
+        }
+    }
+    for call_site in &shard.call_sites {
+        if call_site.caller.0 >= symbol_count {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "call_sites",
+                "caller",
+            ));
+        }
+        if let Some(target) = call_site.declared_target
+            && target.0 >= symbol_count
+        {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "call_sites",
+                "declared_target",
+            ));
+        }
+        if call_site.evidence.0 >= u64::from(evidence_count) {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "call_sites",
+                "evidence",
+            ));
+        }
+        if !shard.file_map.contains_key(&call_site.span.file.0) {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "call_sites",
+                "span_file",
+            ));
+        }
+        if let Some(receiver) = call_site.receiver_type
+            && !shard.type_map.contains_key(&receiver.0)
+        {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "call_sites",
+                "receiver_type",
+            ));
+        }
+    }
+    for evidence in &shard.evidence {
+        if let Some(span) = &evidence.source_span
+            && !shard.file_map.contains_key(&span.file.0)
+        {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "evidence",
+                "source_file",
+            ));
+        }
+        if let Some(span) = &evidence.expansion_span
+            && !shard.file_map.contains_key(&span.file.0)
+        {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "evidence",
+                "expansion_file",
+            ));
+        }
+    }
+    for call_target in &shard.call_targets {
+        if call_target.target.0 >= symbol_count {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "call_targets",
+                "target",
+            ));
+        }
+        if call_target.evidence.0 >= u64::from(evidence_count) {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "call_targets",
+                "evidence",
+            ));
+        }
+    }
+    for (_, ty) in &shard.types {
+        if let Some(symbol) = ty.symbol
+            && symbol.0 >= symbol_count
+        {
+            return Err(out_of_range(
+                snapshot,
+                build_context,
+                "fact_types",
+                "symbol_id",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Writes one already-validated [`PreparedShard`] as a new `shards` row plus
+/// its own fact rows, and registers it into `snapshot`
+/// ([`register_shard`]).
+fn write_shard(
+    tx: &Connection,
+    snapshot: SnapshotId,
+    shard: &PreparedShard<'_>,
+    extractor_version: &str,
+    protocol_version: Option<u32>,
+) -> Result<(), StoreError> {
+    let (language, identity_hash) = build_context_identity(tx, snapshot, shard.build_context)?;
+    let symbol_count = i64_from_len(shard.symbols.len())?;
+    let evidence_count = i64_from_len(shard.evidence.len())?;
+    let call_site_count = i64_from_len(shard.call_sites.len())?;
+    let fact_file_count = i64_from_len(shard.files.len())?;
+    let fact_type_count = i64_from_len(shard.types.len())?;
+
+    tx.execute(
+        "INSERT INTO shards (
+            language, identity_hash, extractor_version, protocol_version,
+            symbol_count, evidence_count, call_site_count, fact_file_count, fact_type_count
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            language,
+            identity_hash,
+            extractor_version,
+            protocol_version,
+            symbol_count,
+            evidence_count,
+            call_site_count,
+            fact_file_count,
+            fact_type_count,
+        ],
+    )?;
+    let shard_id = tx.last_insert_rowid();
+
+    for (local_id, file) in &shard.files {
+        insert_fact_file(tx, shard_id, snapshot, *local_id, file)?;
+    }
+    for (local_id, ty) in &shard.types {
+        insert_fact_type(tx, shard_id, snapshot, *local_id, ty)?;
+    }
+    for evidence in &shard.evidence {
+        insert_evidence(tx, shard_id, snapshot, evidence, &shard.file_map)?;
+    }
+    for symbol in &shard.symbols {
+        insert_symbol(tx, shard_id, snapshot, symbol, &shard.file_map)?;
+    }
+    for relation in &shard.relations {
+        insert_relation(tx, shard_id, snapshot, relation)?;
+    }
+    for call_site in &shard.call_sites {
+        insert_call_site(
+            tx,
+            shard_id,
+            snapshot,
+            call_site,
+            &shard.file_map,
+            &shard.type_map,
+        )?;
+    }
+    for call_target in &shard.call_targets {
+        insert_call_target(tx, shard_id, snapshot, call_target)?;
+    }
+
+    register_shard(tx, snapshot, shard_id, shard.build_context)
+}
+
+fn i64_from_len(len: usize) -> Result<i64, StoreError> {
+    i64::try_from(len).map_err(|_| StoreError::IdOverflow)
+}
+
+fn usize_from_i64(value: i64) -> Result<usize, StoreError> {
+    usize::try_from(value).map_err(|_| StoreError::IdOverflow)
+}
+
+/// Looks up `build_context`'s `(language, identity_hash)` from `snapshot`'s
+/// already-interned `build_contexts` table ([`Store::intern_build_context`]
+/// runs before any batch naming that context is ever ingested).
+fn build_context_identity(
+    tx: &Connection,
+    snapshot: SnapshotId,
+    build_context: BuildContextId,
+) -> Result<(String, String), StoreError> {
+    let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+    let bc_sql = build_context_id_to_sql(build_context);
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT language, identity_hash FROM build_contexts WHERE snapshot_id = ?1 AND id = ?2",
+            params![snapshot_sql, bc_sql],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.ok_or(StoreError::BuildContextNotFound {
+        snapshot,
+        build_context,
+    })
+}
+
 fn insert_fact_file(
     tx: &Connection,
-    snapshot_sql: i64,
+    shard_id: i64,
     snapshot: SnapshotId,
-    file: &codekb_schema::FileFact,
+    local_id: u32,
+    file: &FileFact,
 ) -> Result<(), StoreError> {
-    let id = file_id_to_sql(file.id);
     let mut stmt = tx.prepare_cached(
-        "INSERT INTO fact_files (snapshot_id, id, relative_path) VALUES (?1, ?2, ?3)",
+        "INSERT INTO fact_files (shard_id, id, relative_path) VALUES (?1, ?2, ?3)",
     )?;
     map_duplicate(
-        stmt.execute(params![snapshot_sql, id, file.relative_path]),
+        stmt.execute(params![shard_id, local_id, file.relative_path]),
         "fact_files",
         snapshot,
     )
@@ -744,17 +1688,19 @@ fn insert_fact_file(
 
 fn insert_fact_type(
     tx: &Connection,
-    snapshot_sql: i64,
+    shard_id: i64,
     snapshot: SnapshotId,
-    ty: &codekb_schema::TypeFact,
+    local_id: u32,
+    ty: &TypeFact,
 ) -> Result<(), StoreError> {
-    let id = i64::from(ty.id.0);
-    let symbol_sql = ty.symbol.map(|s| i64::from(s.0));
+    // `symbol_id` is stored verbatim (symbols are never renumbered within a
+    // shard); its in-range validation already ran in `validate_shard`.
+    let symbol_sql = ty.symbol.map(|symbol| i64::from(symbol.0));
     let mut stmt = tx.prepare_cached(
-        "INSERT INTO fact_types (snapshot_id, id, name, symbol_id) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO fact_types (shard_id, id, name, symbol_id) VALUES (?1, ?2, ?3, ?4)",
     )?;
     map_duplicate(
-        stmt.execute(params![snapshot_sql, id, ty.name, symbol_sql]),
+        stmt.execute(params![shard_id, local_id, ty.name, symbol_sql]),
         "fact_types",
         snapshot,
     )
@@ -762,28 +1708,28 @@ fn insert_fact_type(
 
 fn insert_evidence(
     tx: &Connection,
-    snapshot_sql: i64,
+    shard_id: i64,
     snapshot: SnapshotId,
     evidence: &Evidence,
+    file_map: &HashMap<u32, u32>,
 ) -> Result<(), StoreError> {
     let id = evidence_id_to_sql(evidence.id)?;
-    let source = span_to_sql_opt(evidence.source_span.as_ref());
-    let expansion = span_to_sql_opt(evidence.expansion_span.as_ref());
+    let source = span_to_sql_opt(evidence.source_span.as_ref(), file_map);
+    let expansion = span_to_sql_opt(evidence.expansion_span.as_ref(), file_map);
     let origin = enum_to_text(&evidence.origin)?;
-    let build_context_sql = build_context_id_to_sql(evidence.build_context);
     let semantic_authority = enum_to_text(&evidence.semantic_authority)?;
 
     let mut stmt = tx.prepare_cached(
         "INSERT INTO evidence (
-            snapshot_id, id,
+            shard_id, id,
             source_file_id, source_start_line, source_start_col, source_end_line, source_end_col,
             expansion_file_id, expansion_start_line, expansion_start_col, expansion_end_line, expansion_end_col,
-            origin, extractor_version, build_context_id, semantic_authority
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            origin, extractor_version, semantic_authority
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?;
     map_duplicate(
         stmt.execute(params![
-            snapshot_sql,
+            shard_id,
             id,
             source.0,
             source.1,
@@ -797,7 +1743,6 @@ fn insert_evidence(
             expansion.4,
             origin,
             evidence.extractor_version,
-            build_context_sql,
             semantic_authority,
         ]),
         "evidence",
@@ -807,11 +1752,12 @@ fn insert_evidence(
 
 fn insert_symbol(
     tx: &Connection,
-    snapshot_sql: i64,
+    shard_id: i64,
     snapshot: SnapshotId,
     symbol: &SymbolFact,
+    file_map: &HashMap<u32, u32>,
 ) -> Result<(), StoreError> {
-    let id = symbol_id_to_sql(symbol.id);
+    let id = i64::from(symbol.id.0);
     let stable = &symbol.stable_key;
     let stable_schema_version = i64::from(stable.schema_version);
     let stable_language = language_to_text(stable.language);
@@ -819,24 +1765,23 @@ fn insert_symbol(
     let stable_fingerprint = format!("{:032x}", stable.signature_fingerprint);
     let language = language_to_text(symbol.language);
     let kind = enum_to_text(&symbol.kind)?;
-    let definition = span_to_sql_opt(symbol.definition.as_ref());
-    let build_context_sql = build_context_id_to_sql(symbol.build_context);
+    let definition = span_to_sql_opt(symbol.definition.as_ref(), file_map);
     let visibility = enum_to_text(&symbol.visibility)?;
     let evidence_sql = evidence_id_to_sql(symbol.evidence)?;
 
     let mut stmt = tx.prepare_cached(
         "INSERT INTO symbols (
-            snapshot_id, id,
+            shard_id, id,
             stable_schema_version, stable_language, stable_package, stable_semantic_path,
             stable_kind, stable_fingerprint,
             language, kind, display_name, qualified_name,
             def_file_id, def_start_line, def_start_col, def_end_line, def_end_col,
-            build_context_id, visibility, evidence_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            visibility, evidence_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
     )?;
     map_duplicate(
         stmt.execute(params![
-            snapshot_sql,
+            shard_id,
             id,
             stable_schema_version,
             stable_language,
@@ -853,7 +1798,6 @@ fn insert_symbol(
             definition.2,
             definition.3,
             definition.4,
-            build_context_sql,
             visibility,
             evidence_sql,
         ]),
@@ -864,29 +1808,21 @@ fn insert_symbol(
 
 fn insert_relation(
     tx: &Connection,
-    snapshot_sql: i64,
+    shard_id: i64,
     snapshot: SnapshotId,
     relation: &RelationFact,
 ) -> Result<(), StoreError> {
-    let subject = symbol_id_to_sql(relation.subject);
+    let subject = i64::from(relation.subject.0);
     let kind = enum_to_text(&relation.kind)?;
-    let object = symbol_id_to_sql(relation.object);
-    let build_context_sql = build_context_id_to_sql(relation.build_context);
+    let object = i64::from(relation.object.0);
     let evidence_sql = evidence_id_to_sql(relation.evidence)?;
 
     let mut stmt = tx.prepare_cached(
-        "INSERT INTO relations (snapshot_id, subject_id, kind, object_id, build_context_id, evidence_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO relations (shard_id, subject_id, kind, object_id, evidence_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     map_duplicate(
-        stmt.execute(params![
-            snapshot_sql,
-            subject,
-            kind,
-            object,
-            build_context_sql,
-            evidence_sql
-        ]),
+        stmt.execute(params![shard_id, subject, kind, object, evidence_sql]),
         "relations",
         snapshot,
     )
@@ -894,32 +1830,36 @@ fn insert_relation(
 
 fn insert_call_site(
     tx: &Connection,
-    snapshot_sql: i64,
+    shard_id: i64,
     snapshot: SnapshotId,
     call_site: &CallSiteFact,
+    file_map: &HashMap<u32, u32>,
+    type_map: &HashMap<u32, u32>,
 ) -> Result<(), StoreError> {
-    let id = call_site_id_to_sql(call_site.id);
-    let caller = symbol_id_to_sql(call_site.caller);
-    let span = span_to_sql(&call_site.span);
+    let id = i64::from(call_site.id.0);
+    let caller = i64::from(call_site.caller.0);
+    let span = span_to_sql(&call_site.span, file_map);
     let dispatch = enum_to_text(&call_site.dispatch)?;
-    let declared_target = call_site.declared_target.map(symbol_id_to_sql);
-    let receiver_type = call_site.receiver_type.map(type_id_to_sql);
+    let declared_target = call_site.declared_target.map(|target| i64::from(target.0));
+    let receiver_type = call_site
+        .receiver_type
+        .map(|ty| local_id(type_map, ty.0))
+        .transpose()?;
     let (resolution_state, completeness, failure) = resolution_to_sql(&call_site.resolution)?;
-    let build_context_sql = build_context_id_to_sql(call_site.build_context);
     let evidence_sql = evidence_id_to_sql(call_site.evidence)?;
 
     let mut stmt = tx.prepare_cached(
         "INSERT INTO call_sites (
-            snapshot_id, id, caller_id,
+            shard_id, id, caller_id,
             span_file_id, span_start_line, span_start_col, span_end_line, span_end_col,
             dispatch, declared_target_id, receiver_type_id,
             resolution_state, completeness, failure,
-            build_context_id, evidence_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            evidence_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?;
     map_duplicate(
         stmt.execute(params![
-            snapshot_sql,
+            shard_id,
             id,
             caller,
             span.0,
@@ -933,7 +1873,6 @@ fn insert_call_site(
             resolution_state,
             completeness,
             failure,
-            build_context_sql,
             evidence_sql,
         ]),
         "call_sites",
@@ -943,30 +1882,38 @@ fn insert_call_site(
 
 fn insert_call_target(
     tx: &Connection,
-    snapshot_sql: i64,
+    shard_id: i64,
     snapshot: SnapshotId,
     call_target: &CallTargetFact,
 ) -> Result<(), StoreError> {
-    let call_site = call_site_id_to_sql(call_target.call_site);
-    let target = symbol_id_to_sql(call_target.target);
+    let call_site = i64::from(call_target.call_site.0);
+    let target = i64::from(call_target.target.0);
     let modality = enum_to_text(&call_target.modality)?;
     let evidence_sql = evidence_id_to_sql(call_target.evidence)?;
 
     let mut stmt = tx.prepare_cached(
-        "INSERT INTO call_targets (snapshot_id, call_site_id, target_id, modality, evidence_id) \
+        "INSERT INTO call_targets (shard_id, call_site_id, target_id, modality, evidence_id) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     map_duplicate(
-        stmt.execute(params![
-            snapshot_sql,
-            call_site,
-            target,
-            modality,
-            evidence_sql
-        ]),
+        stmt.execute(params![shard_id, call_site, target, modality, evidence_sql]),
         "call_targets",
         snapshot,
     )
+}
+
+/// Looks up `raw` in `map`, converting to `i64` for binding.
+///
+/// # Errors
+///
+/// Returns [`StoreError::IdOverflow`] if `raw` is not a key of `map` --
+/// `validate_shard` already proved every reference this is called for is a
+/// key, so this is only reachable if that invariant is violated, in which
+/// case a typed internal-invariant error is still preferable to a panic.
+fn local_id(map: &HashMap<u32, u32>, raw: u32) -> Result<i64, StoreError> {
+    map.get(&raw)
+        .map(|local| i64::from(*local))
+        .ok_or(StoreError::IdOverflow)
 }
 
 /// Encodes `Resolution` as `(resolution_state, completeness, failure)`.
@@ -1036,9 +1983,10 @@ fn resolution_from_sql(
     }
 }
 
-/// Raw columns of one `symbols` row, read before the fallible conversion
-/// into a [`SymbolFact`] in [`symbol_from_row`].
-struct SymbolRow {
+/// Raw columns of one `symbols` row (already translated to virtual ids by
+/// the reader's own `SELECT`), read before the fallible conversion into a
+/// [`SymbolFact`] in [`symbol_from_row`].
+pub(crate) struct SymbolRow {
     id: i64,
     stable_schema_version: i64,
     stable_language: String,
@@ -1060,7 +2008,7 @@ struct SymbolRow {
     evidence_id: i64,
 }
 
-fn read_symbol_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRow> {
+pub(crate) fn read_symbol_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRow> {
     Ok(SymbolRow {
         id: row.get(0)?,
         stable_schema_version: row.get(1)?,
@@ -1084,7 +2032,7 @@ fn read_symbol_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRow> {
     })
 }
 
-fn symbol_from_row(row: SymbolRow) -> Result<SymbolFact, StoreError> {
+pub(crate) fn symbol_from_row(row: SymbolRow) -> Result<SymbolFact, StoreError> {
     let stable_key = StableSymbolKey {
         schema_version: i64_to_u32(row.stable_schema_version)?,
         language: language_from_text(&row.stable_language)?,
@@ -1119,9 +2067,10 @@ fn symbol_from_row(row: SymbolRow) -> Result<SymbolFact, StoreError> {
     })
 }
 
-/// Raw columns of one `call_sites` row, read before the fallible conversion
-/// into a [`CallSiteFact`] in [`call_site_from_row`].
-struct CallSiteRow {
+/// Raw columns of one `call_sites` row (already translated to virtual ids),
+/// read before the fallible conversion into a [`CallSiteFact`] in
+/// [`call_site_from_row`].
+pub(crate) struct CallSiteRow {
     id: i64,
     caller_id: i64,
     span_file_id: i64,
@@ -1139,7 +2088,7 @@ struct CallSiteRow {
     evidence_id: i64,
 }
 
-fn read_call_site_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallSiteRow> {
+pub(crate) fn read_call_site_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallSiteRow> {
     Ok(CallSiteRow {
         id: row.get(0)?,
         caller_id: row.get(1)?,
@@ -1159,7 +2108,7 @@ fn read_call_site_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallSiteRow> 
     })
 }
 
-fn call_site_from_row(row: CallSiteRow) -> Result<CallSiteFact, StoreError> {
+pub(crate) fn call_site_from_row(row: CallSiteRow) -> Result<CallSiteFact, StoreError> {
     let span = SourceSpan {
         file: sql_to_file_id(row.span_file_id)?,
         start_line: i64_to_u32(row.span_start_line)?,
@@ -1183,11 +2132,12 @@ fn call_site_from_row(row: CallSiteRow) -> Result<CallSiteFact, StoreError> {
     })
 }
 
-/// Raw columns of one `relations` row, read before the fallible conversion
-/// into a [`RelationFact`] in [`relation_from_row`].
-type RelationRow = (i64, String, i64, i64, i64);
+/// Raw columns of one `relations` row (already translated to virtual ids),
+/// read before the fallible conversion into a [`RelationFact`] in
+/// [`relation_from_row`].
+pub(crate) type RelationRow = (i64, String, i64, i64, i64);
 
-fn read_relation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelationRow> {
+pub(crate) fn read_relation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelationRow> {
     Ok((
         row.get(0)?,
         row.get(1)?,
@@ -1197,7 +2147,7 @@ fn read_relation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelationRow> {
     ))
 }
 
-fn relation_from_row(row: RelationRow) -> Result<RelationFact, StoreError> {
+pub(crate) fn relation_from_row(row: RelationRow) -> Result<RelationFact, StoreError> {
     let (subject_id, kind, object_id, build_context_id, evidence_id) = row;
     Ok(RelationFact {
         subject: sql_to_symbol_id(subject_id)?,
@@ -1208,9 +2158,10 @@ fn relation_from_row(row: RelationRow) -> Result<RelationFact, StoreError> {
     })
 }
 
-/// Raw columns of one `evidence` row, read before the fallible conversion
-/// into an [`Evidence`] record in [`evidence_from_row`].
-struct EvidenceRow {
+/// Raw columns of one `evidence` row (already translated to virtual ids),
+/// read before the fallible conversion into an [`Evidence`] record in
+/// [`evidence_from_row`].
+pub(crate) struct EvidenceRow {
     id: i64,
     source_file_id: Option<i64>,
     source_start_line: Option<i64>,
@@ -1228,7 +2179,7 @@ struct EvidenceRow {
     semantic_authority: String,
 }
 
-fn read_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvidenceRow> {
+pub(crate) fn read_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvidenceRow> {
     Ok(EvidenceRow {
         id: row.get(0)?,
         source_file_id: row.get(1)?,
@@ -1248,7 +2199,7 @@ fn read_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvidenceRow> {
     })
 }
 
-fn evidence_from_row(row: EvidenceRow) -> Result<Evidence, StoreError> {
+pub(crate) fn evidence_from_row(row: EvidenceRow) -> Result<Evidence, StoreError> {
     let source_span = sql_to_span_opt(
         row.source_file_id,
         row.source_start_line,
@@ -1285,11 +2236,18 @@ type NullableSpanCols = (
 );
 
 /// Encodes a `SourceSpan` group as `(file, start_line, start_col, end_line,
-/// end_col)` in `i64`, or all-`None` when there is no span.
-fn span_to_sql_opt(span: Option<&SourceSpan>) -> NullableSpanCols {
+/// end_col)` in `i64`, translating `span.file` through `file_map`, or
+/// all-`None` when there is no span.
+///
+/// `file_map` is expected to already contain `span.file` (the caller
+/// validated every span's file reference before writing anything); a
+/// missing entry here would be an internal invariant violation, not
+/// something caused by untrusted input, so it is treated the same way
+/// [`local_id`] does.
+fn span_to_sql_opt(span: Option<&SourceSpan>, file_map: &HashMap<u32, u32>) -> NullableSpanCols {
     match span {
         Some(span) => {
-            let (file, start_line, start_col, end_line, end_col) = span_to_sql(span);
+            let (file, start_line, start_col, end_line, end_col) = span_to_sql(span, file_map);
             (
                 Some(file),
                 Some(start_line),
@@ -1302,9 +2260,10 @@ fn span_to_sql_opt(span: Option<&SourceSpan>) -> NullableSpanCols {
     }
 }
 
-fn span_to_sql(span: &SourceSpan) -> (i64, i64, i64, i64, i64) {
+fn span_to_sql(span: &SourceSpan, file_map: &HashMap<u32, u32>) -> (i64, i64, i64, i64, i64) {
+    let file = file_map.get(&span.file.0).copied().unwrap_or(span.file.0);
     (
-        file_id_to_sql(span.file),
+        i64::from(file),
         i64::from(span.start_line),
         i64::from(span.start_col),
         i64::from(span.end_line),
@@ -1364,10 +2323,6 @@ pub(crate) fn enum_from_text<T: DeserializeOwned>(text: &str) -> Result<T, Store
         .map_err(|_| StoreError::Corruption(format!("unrecognized enum value {text:?}")))
 }
 
-pub(crate) fn file_id_to_sql(id: FileId) -> i64 {
-    i64::from(id.0)
-}
-
 pub(crate) fn symbol_id_to_sql(id: SymbolId) -> i64 {
     i64::from(id.0)
 }
@@ -1384,7 +2339,10 @@ pub(crate) fn sql_to_call_site_id(value: i64) -> Result<CallSiteId, StoreError> 
     i64_to_u32(value).map(CallSiteId)
 }
 
-fn type_id_to_sql(id: TypeId) -> i64 {
+/// `pub(crate)` so `norm.rs`'s `norm_files` bookkeeping can reuse the same
+/// infallible `FileId -> i64` conversion this module's own fact-file rows
+/// use.
+pub(crate) fn file_id_to_sql(id: codekb_schema::FileId) -> i64 {
     i64::from(id.0)
 }
 

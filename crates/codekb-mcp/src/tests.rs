@@ -105,7 +105,9 @@ fn build_active_snapshot_with_one_symbol(store: &Store) {
             semantic_authority: SemanticAuthority::CompilerResolved,
         }],
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)

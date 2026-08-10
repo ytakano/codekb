@@ -17,16 +17,14 @@ use codekb_schema::{
     Visibility,
 };
 
-use crate::{
-    ExtractorRunStatus, FactCounts, FactOffsets, IngestStats, NormSymbol, Store, StoreError,
-};
+use crate::{ExtractorRunStatus, FactCounts, IngestStats, NormSymbol, Store, StoreError};
 
 /// The schema version [`Store::open`] migrates a fresh database to, kept as
 /// an independent oracle here (rather than derived from the migration list)
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 6;
+const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -696,77 +694,83 @@ fn sample_symbol(
 /// `Must` target, one `candidate_set` call site (completeness
 /// `repository_local`) with two `May` targets, and one unresolved call site
 /// carrying `ResolutionFailure::Other("weird")`.
+///
+/// Every family's ids are dense and `0`-based (`SymbolId(0)`/`SymbolId(1)`,
+/// `CallSiteId(0..=2)`, `EvidenceId(0)`/`EvidenceId(1)`) -- required as of
+/// the O-3 shard-sharing redesign's write-time density check (`plan/
+/// codekb.md`: every shard's ids must be exactly `0..count`), and exactly
+/// what a real extractor session already produces.
 fn full_fact_batch(build_context: BuildContextId) -> FactBatch {
-    let symbol_foo = sample_symbol(1, "app::foo", 0x1111, build_context, 1);
-    let symbol_bar = sample_symbol(2, "app::bar", 0x2222, build_context, 2);
+    let symbol_foo = sample_symbol(0, "app::foo", 0x1111, build_context, 0);
+    let symbol_bar = sample_symbol(1, "app::bar", 0x2222, build_context, 1);
 
     let relation_contains = RelationFact {
-        subject: SymbolId(1),
+        subject: SymbolId(0),
         kind: RelationKind::Contains,
-        object: SymbolId(2),
-        build_context,
-        evidence: EvidenceId(1),
-    };
-    let relation_references = RelationFact {
-        subject: SymbolId(2),
-        kind: RelationKind::References,
         object: SymbolId(1),
         build_context,
-        evidence: EvidenceId(2),
+        evidence: EvidenceId(0),
+    };
+    let relation_references = RelationFact {
+        subject: SymbolId(1),
+        kind: RelationKind::References,
+        object: SymbolId(0),
+        build_context,
+        evidence: EvidenceId(1),
     };
 
     let call_site_exact = CallSiteFact {
-        id: CallSiteId(1),
-        caller: SymbolId(1),
+        id: CallSiteId(0),
+        caller: SymbolId(0),
         span: sample_span(0, 30),
         dispatch: DispatchKind::Direct,
-        declared_target: Some(SymbolId(2)),
+        declared_target: Some(SymbolId(1)),
         receiver_type: None,
         resolution: Resolution::Exact,
         build_context,
-        evidence: EvidenceId(1),
+        evidence: EvidenceId(0),
     };
     let call_target_exact = CallTargetFact {
-        call_site: CallSiteId(1),
-        target: SymbolId(2),
+        call_site: CallSiteId(0),
+        target: SymbolId(1),
         modality: EdgeModality::Must,
-        evidence: EvidenceId(1),
+        evidence: EvidenceId(0),
     };
 
     let call_site_candidate = CallSiteFact {
-        id: CallSiteId(2),
-        caller: SymbolId(2),
+        id: CallSiteId(1),
+        caller: SymbolId(1),
         span: sample_span(0, 40),
         dispatch: DispatchKind::RustTraitObject,
         declared_target: None,
-        receiver_type: Some(TypeId(7)),
+        receiver_type: Some(TypeId(0)),
         resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
         build_context,
-        evidence: EvidenceId(2),
+        evidence: EvidenceId(1),
     };
     let call_target_candidate_1 = CallTargetFact {
-        call_site: CallSiteId(2),
-        target: SymbolId(1),
+        call_site: CallSiteId(1),
+        target: SymbolId(0),
         modality: EdgeModality::May,
-        evidence: EvidenceId(2),
+        evidence: EvidenceId(1),
     };
     let call_target_candidate_2 = CallTargetFact {
-        call_site: CallSiteId(2),
-        target: SymbolId(2),
+        call_site: CallSiteId(1),
+        target: SymbolId(1),
         modality: EdgeModality::May,
-        evidence: EvidenceId(2),
+        evidence: EvidenceId(1),
     };
 
     let call_site_unresolved = CallSiteFact {
-        id: CallSiteId(3),
-        caller: SymbolId(1),
+        id: CallSiteId(2),
+        caller: SymbolId(0),
         span: sample_span(0, 50),
         dispatch: DispatchKind::Unknown,
         declared_target: None,
         receiver_type: None,
         resolution: Resolution::Unresolved(ResolutionFailure::Other("weird".to_owned())),
         build_context,
-        evidence: EvidenceId(1),
+        evidence: EvidenceId(0),
     };
 
     FactBatch {
@@ -777,7 +781,7 @@ fn full_fact_batch(build_context: BuildContextId) -> FactBatch {
         types: vec![codekb_schema::TypeFact {
             id: TypeId(0),
             name: "app::Base".to_owned(),
-            symbol: Some(SymbolId(1)),
+            symbol: Some(SymbolId(0)),
         }],
         symbols: vec![symbol_foo, symbol_bar],
         relations: vec![relation_contains, relation_references],
@@ -788,10 +792,22 @@ fn full_fact_batch(build_context: BuildContextId) -> FactBatch {
             call_target_candidate_2,
         ],
         evidence: vec![
+            sample_evidence(0, build_context),
             sample_evidence(1, build_context),
-            sample_evidence(2, build_context),
         ],
     }
+}
+
+/// Ingests `batch` into `snapshot` via [`Store::ingest_batch`] with a fixed
+/// `("test-extractor", Some(1))` version pair -- the exact version values
+/// never matter to any test in this module, only that a `shards` row gets
+/// written with *some* well-formed pair.
+fn ingest(
+    store: &Store,
+    snapshot: SnapshotId,
+    batch: &FactBatch,
+) -> Result<IngestStats, StoreError> {
+    store.ingest_batch(snapshot, batch, "test-extractor", Some(1))
 }
 
 #[test]
@@ -803,7 +819,7 @@ fn ingest_batch_round_trips_the_full_fact_set() {
         .expect("intern build context");
     let batch = full_fact_batch(build_context);
 
-    let stats = store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    let stats = ingest(&store, snapshot, &batch).expect("ingest batch");
     assert_eq!(
         stats,
         IngestStats {
@@ -852,60 +868,62 @@ fn ingest_batch_round_trips_the_full_fact_set() {
 
     assert_eq!(
         store
-            .relations_of(snapshot, SymbolId(1))
+            .relations_of(snapshot, SymbolId(0))
             .expect("relations of foo"),
         vec![batch.relations[0]]
     );
     assert_eq!(
         store
-            .relations_of(snapshot, SymbolId(2))
+            .relations_of(snapshot, SymbolId(1))
             .expect("relations of bar"),
         vec![batch.relations[1]]
     );
 
     assert_eq!(
         store
-            .call_sites_by_caller(snapshot, SymbolId(1))
+            .call_sites_by_caller(snapshot, SymbolId(0))
             .expect("call sites of foo"),
         vec![batch.call_sites[0].clone(), batch.call_sites[2].clone()]
     );
     assert_eq!(
         store
-            .call_sites_by_caller(snapshot, SymbolId(2))
+            .call_sites_by_caller(snapshot, SymbolId(1))
             .expect("call sites of bar"),
         vec![batch.call_sites[1].clone()]
     );
 
     assert_eq!(
         store
-            .call_targets_of(snapshot, CallSiteId(1))
+            .call_targets_of(snapshot, CallSiteId(0))
             .expect("targets of exact call site"),
         vec![batch.call_targets[0]]
     );
     assert_eq!(
         store
-            .call_targets_of(snapshot, CallSiteId(2))
+            .call_targets_of(snapshot, CallSiteId(1))
             .expect("targets of candidate call site"),
         vec![batch.call_targets[1], batch.call_targets[2]]
     );
     assert_eq!(
         store
-            .call_targets_of(snapshot, CallSiteId(3))
+            .call_targets_of(snapshot, CallSiteId(2))
             .expect("targets of unresolved call site"),
         Vec::new()
     );
 }
 
-/// Regression test for the id-collision bug `FactOffsets` fixes: two
-/// extractor sessions (mirroring, for example, a Rust package's `lib` and
-/// `bin` targets, or two C++ translation units) that each start their own
-/// id counters at zero must both survive ingestion into the same snapshot,
-/// with every cross-reference (relation subject/object, call site
-/// `caller`/`declared_target`, call target `call_site`/`target`) still
-/// pointing at the right fact after shifting.
+/// Regression test for the id-collision hazard the O-3 shard-sharing
+/// redesign's virtual-id offsetting exists to prevent: two extractor
+/// sessions (mirroring, for example, a Rust package's `lib` and `bin`
+/// targets, or two C++ translation units) that each start their own id
+/// counters at zero must both survive ingestion into the same snapshot as
+/// two separate shards, with every cross-reference (relation subject/
+/// object, call site `caller`/`declared_target`, call target `call_site`/
+/// `target`) still pointing at the right fact once each shard's virtual ids
+/// are synthesized.
 #[test]
-fn ingesting_two_overlapping_batches_via_fact_offsets_preserves_both() {
-    let (store, _path) = open_store("fact-offsets-two-batches");
+fn ingesting_two_shards_into_one_snapshot_never_collides() {
+    let (store, _path) = open_store("two-shards-no-collision");
     let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
     let build_context_a = store
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
@@ -922,23 +940,10 @@ fn ingesting_two_overlapping_batches_via_fact_offsets_preserves_both() {
         full_fact_batch(build_context_b).symbols[0].id
     );
 
-    let mut offsets = FactOffsets::default();
-    let mut first = full_fact_batch(build_context_a);
-    offsets.shift(&mut first).expect("shift first batch");
-    store
-        .ingest_batch(snapshot, &first)
-        .expect("ingest first batch");
-
-    let mut second = full_fact_batch(build_context_b);
-    offsets.shift(&mut second).expect("shift second batch");
-    store
-        .ingest_batch(snapshot, &second)
-        .expect("ingest second batch");
-
-    // Shifting must have actually separated the two sessions' ids.
-    assert_ne!(first.symbols[0].id, second.symbols[0].id);
-    assert_ne!(first.call_sites[0].id, second.call_sites[0].id);
-    assert_ne!(first.evidence[0].id, second.evidence[0].id);
+    let first = full_fact_batch(build_context_a);
+    ingest(&store, snapshot, &first).expect("ingest first batch");
+    let second = full_fact_batch(build_context_b);
+    ingest(&store, snapshot, &second).expect("ingest second batch");
 
     let counts = store.fact_counts(snapshot).expect("fact counts");
     assert_eq!(counts.symbols, 4);
@@ -949,11 +954,14 @@ fn ingesting_two_overlapping_batches_via_fact_offsets_preserves_both() {
 
     let symbols = store.all_symbols(snapshot).expect("all symbols");
     assert_eq!(symbols.len(), 4);
+    // Each shard's own raw id 0 must have been synthesized into a distinct
+    // virtual id -- the collision this test regresses against.
     let symbol_ids: std::collections::HashSet<_> = symbols.iter().map(|s| s.id).collect();
+    assert_eq!(symbol_ids.len(), 4, "no two symbols share a virtual id");
 
     // Every relation's subject and object must resolve to a symbol that was
-    // actually ingested -- proof the rewrite is not merely unique but
-    // internally consistent.
+    // actually ingested -- proof the virtual-id translation is not merely
+    // unique but internally consistent.
     let relations = store.all_relations(snapshot).expect("all relations");
     assert_eq!(relations.len(), 4);
     for relation in &relations {
@@ -964,6 +972,11 @@ fn ingesting_two_overlapping_batches_via_fact_offsets_preserves_both() {
     let call_sites = store.all_call_sites(snapshot).expect("all call sites");
     assert_eq!(call_sites.len(), 6);
     let call_site_ids: std::collections::HashSet<_> = call_sites.iter().map(|c| c.id).collect();
+    assert_eq!(
+        call_site_ids.len(),
+        6,
+        "no two call sites share a virtual id"
+    );
     for call_site in &call_sites {
         assert!(symbol_ids.contains(&call_site.caller));
         if let Some(declared) = call_site.declared_target {
@@ -980,9 +993,9 @@ fn ingesting_two_overlapping_batches_via_fact_offsets_preserves_both() {
 
     assert_eq!(store.all_evidence(snapshot).expect("all evidence").len(), 4);
 
-    // Both sessions declared a symbol named "app::foo"; per-name lookup
-    // must see both, and the second session's own copy must resolve its
-    // own (now-shifted) call sites, not the first session's.
+    // Both sessions declared a symbol named "app::foo"; per-name lookup must
+    // see both, and the second session's own call sites must be reachable
+    // by its own (virtual-id) caller, not the first session's.
     assert_eq!(
         store
             .symbol_by_qualified_name(snapshot, "app::foo")
@@ -990,110 +1003,286 @@ fn ingesting_two_overlapping_batches_via_fact_offsets_preserves_both() {
             .len(),
         2
     );
+    let second_foo_virtual_id = store
+        .all_symbols(snapshot)
+        .expect("all symbols")
+        .into_iter()
+        .find(|symbol| {
+            symbol.build_context == build_context_b && symbol.qualified_name == "app::foo"
+        })
+        .expect("second batch's foo")
+        .id;
     assert_eq!(
         store
-            .call_sites_by_caller(snapshot, second.symbols[0].id)
+            .call_sites_by_caller(snapshot, second_foo_virtual_id)
             .expect("call sites of second batch's foo")
             .len(),
         2
     );
 }
 
-/// The seam this commit adds (`plan/codekb.md`'s O-3 shard-sharing
-/// redesign, commit 1): `Store::ingest_session` must derive exactly the
-/// offsets a caller-threaded [`FactOffsets`] would have held at each call
-/// (see `Store::ingest_session`'s doc comment for the equivalence
-/// argument). Ingesting the same two overlapping-id batches into two
-/// otherwise-identical fresh snapshots -- one via the old
-/// `FactOffsets::default()` + `shift` + `ingest_batch` sequence, one via
-/// `ingest_session` alone, with no offset of the caller's own -- must
-/// produce byte-identical stored facts (same ids and all), not merely
-/// facts that are equivalent up to renumbering.
+/// Registration offset assignment matches `MAX(offset + count)` semantics
+/// (`plan/codekb.md`'s O-3 shard-sharing redesign) across a mix of
+/// freshly-ingested and reused shards, in call order: the second shard
+/// registered into a snapshot -- whether via [`Store::ingest_batch`] or
+/// [`Store::reuse_session`] -- must land immediately past whatever the
+/// first shard already occupies, for every fact family.
 #[test]
-fn ingest_session_matches_the_threaded_fact_offsets_sequence() {
-    let (store, _path) = open_store("ingest-session-equivalence");
-    let threaded = store
-        .create_snapshot(1, "t")
-        .expect("create threaded snapshot");
-    let derived = store
-        .create_snapshot(1, "t")
-        .expect("create derived snapshot");
+fn registration_offsets_advance_by_max_plus_count_across_mixed_reuse_and_ingest() {
+    let (store, _path) = open_store("registration-offsets-mixed");
 
-    let threaded_context_a = store
-        .intern_build_context(threaded, Language::Cxx, "hash-a", "{}")
-        .expect("intern a (threaded)");
-    let threaded_context_b = store
-        .intern_build_context(threaded, Language::Cxx, "hash-b", "{}")
-        .expect("intern b (threaded)");
-    let derived_context_a = store
-        .intern_build_context(derived, Language::Cxx, "hash-a", "{}")
-        .expect("intern a (derived)");
-    let derived_context_b = store
-        .intern_build_context(derived, Language::Cxx, "hash-b", "{}")
-        .expect("intern b (derived)");
-    // Both snapshots intern the same two contexts in the same order, so
-    // their dense per-snapshot build-context ids coincide -- required for
-    // the byte-identical comparison below to be meaningful.
-    assert_eq!(threaded_context_a, derived_context_a);
-    assert_eq!(threaded_context_b, derived_context_b);
+    // A one-shard "previous generation" snapshot, to reuse from.
+    let prev = store.create_snapshot(1, "t").expect("create prev");
+    let prev_context = store
+        .intern_build_context(prev, Language::Cxx, "hash-reused", "{}")
+        .expect("intern prev context");
+    let reused_batch = full_fact_batch(prev_context);
+    ingest(&store, prev, &reused_batch).expect("ingest prev batch");
 
-    // Old path: the caller threads a `FactOffsets` itself.
-    let mut offsets = FactOffsets::default();
-    let mut threaded_first = full_fact_batch(threaded_context_a);
-    offsets.shift(&mut threaded_first).expect("shift first");
+    // New snapshot: register the reused shard FIRST, then ingest a second,
+    // freshly-extracted shard -- call order is registration order.
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let reused_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-reused", "{}")
+        .expect("intern reused context");
     store
-        .ingest_batch(threaded, &threaded_first)
-        .expect("ingest first (threaded)");
-    let mut threaded_second = full_fact_batch(threaded_context_b);
-    offsets.shift(&mut threaded_second).expect("shift second");
-    store
-        .ingest_batch(threaded, &threaded_second)
-        .expect("ingest second (threaded)");
+        .reuse_session(prev, prev_context, snapshot, reused_context)
+        .expect("reuse_session");
 
-    // New path: `ingest_session` derives the same offsets itself.
-    store
-        .ingest_session(derived, &full_fact_batch(derived_context_a))
-        .expect("ingest first (derived)");
-    store
-        .ingest_session(derived, &full_fact_batch(derived_context_b))
-        .expect("ingest second (derived)");
+    let fresh_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-fresh", "{}")
+        .expect("intern fresh context");
+    let fresh_batch = full_fact_batch(fresh_context);
+    ingest(&store, snapshot, &fresh_batch).expect("ingest fresh batch");
 
+    // The reused shard (registered first) keeps offset 0: its virtual ids
+    // equal its own raw ids exactly.
+    let reused_symbol = store
+        .symbol_by_qualified_name(snapshot, "app::foo")
+        .expect("lookup foo")
+        .into_iter()
+        .find(|symbol| symbol.build_context == reused_context)
+        .expect("reused foo");
+    assert_eq!(reused_symbol.id, SymbolId(0));
+
+    // The freshly-ingested shard (registered second) must land immediately
+    // past the reused shard's own counts for every family: 2 symbols, 3
+    // call sites, 2 evidence records, 1 file, 1 type.
+    let fresh_symbol = store
+        .symbol_by_qualified_name(snapshot, "app::foo")
+        .expect("lookup foo")
+        .into_iter()
+        .find(|symbol| symbol.build_context == fresh_context)
+        .expect("fresh foo");
+    assert_eq!(fresh_symbol.id, SymbolId(2));
+
+    let fresh_call_sites = store
+        .call_sites_by_caller(snapshot, fresh_symbol.id)
+        .expect("fresh call sites");
+    let min_call_site_id = fresh_call_sites
+        .iter()
+        .map(|call_site| call_site.id.0)
+        .min()
+        .expect("fresh batch has call sites");
     assert_eq!(
-        store.fact_counts(threaded).expect("threaded counts"),
-        store.fact_counts(derived).expect("derived counts")
+        min_call_site_id, 3,
+        "call_site_offset must equal the reused shard's call_site_count"
     );
+
+    let fresh_files = store.fact_files(snapshot).expect("fact_files");
+    assert!(
+        fresh_files.iter().any(|file| file.id == FileId(1)),
+        "fact_file_offset must equal the reused shard's fact_file_count: {fresh_files:?}"
+    );
+}
+
+/// A shard whose symbol ids are not exactly `0..count` (here, `{0, 2}` --
+/// missing `1`) must be rejected as [`StoreError::NonDenseShard`], and the
+/// whole batch (including its otherwise-valid facts) must not be committed.
+#[test]
+fn non_dense_symbol_ids_are_rejected() {
+    let (store, _path) = open_store("non-dense-symbols");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+
+    let batch = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: "src/a.rs".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            sample_symbol(0, "app::a", 0x1, build_context, 0),
+            // Skips id 1: `{0, 2}` has `max + 1 == 3 != count (2)`.
+            sample_symbol(2, "app::b", 0x2, build_context, 0),
+        ],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![sample_evidence(0, build_context)],
+    };
+
+    let err = ingest(&store, snapshot, &batch).expect_err("non-dense symbol ids must be rejected");
+    assert!(matches!(
+        err,
+        StoreError::NonDenseShard {
+            snapshot: s,
+            build_context: bc,
+            family: "symbols",
+        } if s == snapshot && bc == build_context
+    ));
     assert_eq!(
-        store.all_symbols(threaded).expect("threaded symbols"),
-        store.all_symbols(derived).expect("derived symbols")
+        store.fact_counts(snapshot).expect("fact counts"),
+        FactCounts::default(),
+        "a rejected batch must not commit any of its facts"
     );
-    assert_eq!(
-        store.all_relations(threaded).expect("threaded relations"),
-        store.all_relations(derived).expect("derived relations")
+}
+
+/// A [`codekb_schema::TypeFact`] whose `symbol` points outside its shard's
+/// own dense symbol range must be rejected as
+/// [`StoreError::OutOfRangeReference`] -- the O-3 shard-sharing redesign's
+/// replacement for `copy_shard`'s old behavior of silently narrowing such a
+/// reference to `None`.
+#[test]
+fn out_of_range_fact_type_symbol_is_rejected() {
+    let (store, _path) = open_store("out-of-range-type-symbol");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+
+    let symbol = sample_symbol(0, "app::a", 0x1, build_context, 0);
+    let call_site = CallSiteFact {
+        id: CallSiteId(0),
+        caller: SymbolId(0),
+        span: sample_span(0, 10),
+        dispatch: DispatchKind::CxxVirtual,
+        declared_target: None,
+        receiver_type: Some(TypeId(0)),
+        resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+        build_context,
+        evidence: EvidenceId(0),
+    };
+    let batch = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: "src/a.rs".to_owned(),
+        }],
+        // This shard has exactly one symbol (id 0); a type claiming id 99
+        // as its interning symbol is out of range for it.
+        types: vec![codekb_schema::TypeFact {
+            id: TypeId(0),
+            name: "app::Receiver".to_owned(),
+            symbol: Some(SymbolId(99)),
+        }],
+        symbols: vec![symbol],
+        relations: Vec::new(),
+        call_sites: vec![call_site],
+        call_targets: Vec::new(),
+        evidence: vec![sample_evidence(0, build_context)],
+    };
+
+    let err = ingest(&store, snapshot, &batch)
+        .expect_err("an out-of-range fact_types.symbol_id must be rejected");
+    assert!(matches!(
+        err,
+        StoreError::OutOfRangeReference {
+            snapshot: s,
+            build_context: bc,
+            family: "fact_types",
+            field: "symbol_id",
+        } if s == snapshot && bc == build_context
+    ));
+}
+
+/// The narrow readers ([`Store::call_sites_by_caller`], [`Store::
+/// relations_of`], [`Store::call_targets_of`]) must translate a virtual-id
+/// query back to the same facts [`Store::shard_batch`]'s verbatim,
+/// untranslated read of the same shard reports, once the shard's own
+/// offset is added back on -- proving the readers' `+ offset`/locate-shard
+/// arithmetic round-trips against the store's own oracle. Ingesting a
+/// second, unrelated shard first gives the shard under test a nonzero
+/// offset, so this is not a vacuous check at offset zero.
+#[test]
+fn narrow_readers_round_trip_against_the_shard_batch_oracle() {
+    let (store, _path) = open_store("narrow-readers-round-trip");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+
+    let leading_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-leading", "{}")
+        .expect("intern leading context");
+    ingest(&store, snapshot, &full_fact_batch(leading_context)).expect("ingest leading batch");
+
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-under-test", "{}")
+        .expect("intern build context under test");
+    let batch = full_fact_batch(build_context);
+    ingest(&store, snapshot, &batch).expect("ingest batch under test");
+
+    let raw = store
+        .shard_batch(snapshot, build_context)
+        .expect("shard_batch oracle");
+    assert_eq!(raw, batch, "shard_batch must read the shard back verbatim");
+
+    // Every virtual id this shard's own facts carry must be offset by the
+    // same nonzero amount (the leading shard's own family counts).
+    let all_symbols = store.all_symbols(snapshot).expect("all_symbols");
+    let this_shard_symbols: Vec<_> = all_symbols
+        .iter()
+        .filter(|symbol| symbol.build_context == build_context)
+        .collect();
+    assert_eq!(this_shard_symbols.len(), raw.symbols.len());
+    let symbol_offset = this_shard_symbols
+        .iter()
+        .map(|symbol| symbol.id.0)
+        .min()
+        .expect("shard has symbols")
+        - raw
+            .symbols
+            .iter()
+            .map(|symbol| symbol.id.0)
+            .min()
+            .expect("raw has symbols");
+    assert_ne!(
+        symbol_offset, 0,
+        "the shard under test must have a nonzero offset"
     );
-    assert_eq!(
-        store.all_call_sites(threaded).expect("threaded call sites"),
-        store.all_call_sites(derived).expect("derived call sites")
-    );
-    assert_eq!(
-        store
-            .all_call_targets(threaded)
-            .expect("threaded call targets"),
-        store
-            .all_call_targets(derived)
-            .expect("derived call targets")
-    );
-    assert_eq!(
-        store.all_evidence(threaded).expect("threaded evidence"),
-        store.all_evidence(derived).expect("derived evidence")
-    );
-    assert_eq!(
-        store.fact_files(threaded).expect("threaded files"),
-        store.fact_files(derived).expect("derived files")
-    );
-    assert_eq!(
-        store.fact_types(threaded).expect("threaded types"),
-        store.fact_types(derived).expect("derived types")
-    );
+
+    for raw_symbol in &raw.symbols {
+        let virtual_id = SymbolId(raw_symbol.id.0 + symbol_offset);
+        let via_relations = store
+            .relations_of(snapshot, virtual_id)
+            .expect("relations_of");
+        let expected_relations: Vec<_> = raw
+            .relations
+            .iter()
+            .filter(|relation| relation.subject == raw_symbol.id)
+            .collect();
+        assert_eq!(via_relations.len(), expected_relations.len());
+
+        let via_call_sites = store
+            .call_sites_by_caller(snapshot, virtual_id)
+            .expect("call_sites_by_caller");
+        let expected_call_sites: Vec<_> = raw
+            .call_sites
+            .iter()
+            .filter(|call_site| call_site.caller == raw_symbol.id)
+            .collect();
+        assert_eq!(via_call_sites.len(), expected_call_sites.len());
+        for (translated, expected) in via_call_sites.iter().zip(expected_call_sites.iter()) {
+            let via_call_targets = store
+                .call_targets_of(snapshot, translated.id)
+                .expect("call_targets_of");
+            let expected_targets: Vec<_> = raw
+                .call_targets
+                .iter()
+                .filter(|target| target.call_site == expected.id)
+                .collect();
+            assert_eq!(via_call_targets.len(), expected_targets.len());
+        }
+    }
 }
 
 /// `Store::ingest_session` must still reject ingestion into a frozen
@@ -1120,7 +1309,7 @@ fn ingest_session_on_ready_snapshot_is_rejected() {
         .expect("advance to ready");
 
     let err = store
-        .ingest_session(snapshot, &full_fact_batch(build_context))
+        .ingest_session(snapshot, &full_fact_batch(build_context), "1.0.0", Some(1))
         .expect_err("ingest_session on a Ready snapshot must fail");
     assert!(matches!(err, StoreError::FrozenSnapshot { .. }));
     assert_eq!(
@@ -1138,25 +1327,32 @@ fn duplicate_symbol_id_in_batch_rolls_back_the_whole_batch() {
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
         .expect("intern build context");
 
-    let symbol_a = sample_symbol(1, "app::a", 0x1, build_context, 1);
+    // Both symbols use raw id `1`: coincidentally still dense by the
+    // `max + 1 == count` check (`max = 1`, `count = 2`), so this batch
+    // reaches the primary-key insert -- which is exactly what this test
+    // means to exercise (density is necessary, not sufficient, to prove a
+    // family has no duplicate ids; `INSERT`'s own uniqueness constraint is
+    // what actually catches a repeated value).
+    let symbol_a = sample_symbol(1, "app::a", 0x1, build_context, 0);
     let symbol_dup = SymbolFact {
         qualified_name: "app::a_dup".to_owned(),
         ..symbol_a.clone()
     };
 
     let batch = FactBatch {
-        files: Vec::new(),
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: "src/a.rs".to_owned(),
+        }],
         types: Vec::new(),
         symbols: vec![symbol_a, symbol_dup],
         relations: vec![],
         call_sites: vec![],
         call_targets: vec![],
-        evidence: vec![sample_evidence(1, build_context)],
+        evidence: vec![sample_evidence(0, build_context)],
     };
 
-    let err = store
-        .ingest_batch(snapshot, &batch)
-        .expect_err("duplicate symbol id must fail");
+    let err = ingest(&store, snapshot, &batch).expect_err("duplicate symbol id must fail");
     assert!(matches!(
         err,
         StoreError::DuplicateFact {
@@ -1185,9 +1381,7 @@ fn ingest_batch_on_ready_snapshot_is_rejected() {
         call_targets: vec![],
         evidence: vec![],
     };
-    let err = store
-        .ingest_batch(snapshot, &empty)
-        .expect_err("ingest on a Ready snapshot must fail");
+    let err = ingest(&store, snapshot, &empty).expect_err("ingest on a Ready snapshot must fail");
     assert!(matches!(
         err,
         StoreError::FrozenSnapshot {
@@ -1205,49 +1399,61 @@ fn corrupted_candidate_set_resolution_is_reported_as_corruption() {
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
         .expect("intern build context");
 
-    let symbol = sample_symbol(1, "app::a", 0x1, build_context, 1);
+    let symbol = sample_symbol(0, "app::a", 0x1, build_context, 0);
     let call_site = CallSiteFact {
-        id: CallSiteId(1),
-        caller: SymbolId(1),
+        id: CallSiteId(0),
+        caller: SymbolId(0),
         span: sample_span(0, 10),
         dispatch: DispatchKind::Direct,
         declared_target: None,
         receiver_type: None,
         resolution: Resolution::Exact,
         build_context,
-        evidence: EvidenceId(1),
+        evidence: EvidenceId(0),
     };
     let batch = FactBatch {
-        files: Vec::new(),
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: "src/a.rs".to_owned(),
+        }],
         types: Vec::new(),
         symbols: vec![symbol],
         relations: vec![],
         call_sites: vec![call_site],
         call_targets: vec![],
-        evidence: vec![sample_evidence(1, build_context)],
+        evidence: vec![sample_evidence(0, build_context)],
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    ingest(&store, snapshot, &batch).expect("ingest batch");
 
     // Reach past the public API to corrupt the row directly: `candidate_set`
     // with a `NULL` completeness is not a representable `Resolution`, so the
     // read side must report it as corruption rather than panicking or
-    // silently picking an arbitrary completeness.
+    // silently picking an arbitrary completeness. `call_sites` is now keyed
+    // by `shard_id`, not `snapshot_id`, so the shard this batch landed in is
+    // resolved first, via the same `snapshot_shards` join every reader uses.
     {
         let guard = store.lock().expect("lock connection");
+        let shard_id: i64 = guard
+            .query_row(
+                "SELECT shard_id FROM snapshot_shards WHERE snapshot_id = ?1 AND build_context_id = ?2",
+                rusqlite::params![
+                    i64::try_from(snapshot.0).expect("snapshot id fits i64"),
+                    i64::from(build_context.0),
+                ],
+                |row| row.get(0),
+            )
+            .expect("resolve shard id");
         guard
             .execute(
                 "UPDATE call_sites SET resolution_state = 'candidate_set', completeness = NULL \
-                 WHERE snapshot_id = ?1 AND id = ?2",
-                rusqlite::params![
-                    i64::try_from(snapshot.0).expect("snapshot id fits i64"),
-                    1_i64
-                ],
+                 WHERE shard_id = ?1 AND id = ?2",
+                rusqlite::params![shard_id, 0_i64],
             )
             .expect("corrupt row");
     }
 
     let err = store
-        .call_sites_by_caller(snapshot, SymbolId(1))
+        .call_sites_by_caller(snapshot, SymbolId(0))
         .expect_err("corrupted resolution must be reported");
     assert!(matches!(err, StoreError::Corruption(_)));
 }
@@ -1286,7 +1492,7 @@ fn collect_garbage_cascades_fact_tables_and_fact_counts_reports_not_found() {
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
         .expect("intern build context");
     let batch = full_fact_batch(build_context);
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    ingest(&store, snapshot, &batch).expect("ingest batch");
 
     let before = store.fact_counts(snapshot).expect("fact counts before gc");
     assert!(before.symbols > 0);
@@ -1345,7 +1551,7 @@ fn norm_tables_round_trip_through_store_read_back_apis() {
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
         .expect("intern build context");
     let batch = full_fact_batch(build_context);
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    ingest(&store, snapshot, &batch).expect("ingest batch");
     let matched_file = store
         .record_file(snapshot, "src/app.cpp", "hash1")
         .expect("record file");
@@ -1422,7 +1628,7 @@ fn all_norm_symbol_map_reads_the_whole_map_in_one_call() {
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
         .expect("intern build context");
     let batch = full_fact_batch(build_context);
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    ingest(&store, snapshot, &batch).expect("ingest batch");
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");
@@ -1484,7 +1690,7 @@ fn symbols_with_authority_joins_evidence_semantic_authority() {
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
         .expect("intern build context");
     let batch = full_fact_batch(build_context);
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    ingest(&store, snapshot, &batch).expect("ingest batch");
 
     let symbols = store
         .symbols_with_authority(snapshot)
@@ -1573,7 +1779,7 @@ fn widen_tables_round_trip_through_store_read_back_apis() {
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
         .expect("intern build context");
     let batch = full_fact_batch(build_context);
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    ingest(&store, snapshot, &batch).expect("ingest batch");
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");

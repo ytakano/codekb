@@ -1598,7 +1598,12 @@ fn extract_cxx_shard(
         codekb_extract_cxx::run_driver(driver, compile_commands, main_file, build_context)?;
 
     for batch in &extraction.batches {
-        let stats = sink.store.ingest_session(sink.snapshot, batch)?;
+        let stats = sink.store.ingest_session(
+            sink.snapshot,
+            batch,
+            &extraction.header.extractor_version,
+            Some(extraction.header.protocol_version),
+        )?;
         let batch_facts = stats
             .symbols
             .checked_add(stats.relations)
@@ -1990,7 +1995,7 @@ fn materialize_rust(
 
     summary
         .phase_timings
-        .push(("rust shard reuse (in-store copy)", reuse_total));
+        .push(("rust shard reuse (registration)", reuse_total));
 
     if let Some(worker) = ra_worker {
         run_rust_batch_groups(
@@ -2104,9 +2109,16 @@ fn ingest_rust_extraction(
     mut extraction: codekb_extract_rust::RustExtraction,
     sink: &mut IngestSink<'_>,
 ) -> Result<(), CliError> {
+    let extractor_version = extraction.header.extractor_version.clone();
+    let protocol_version = extraction.header.protocol_version;
     for batch in &mut extraction.batches {
         rebase_rust_file_paths(repo, workspace_root, batch);
-        let stats = sink.store.ingest_session(sink.snapshot, batch)?;
+        let stats = sink.store.ingest_session(
+            sink.snapshot,
+            batch,
+            &extractor_version,
+            Some(protocol_version),
+        )?;
         let batch_facts = stats
             .symbols
             .checked_add(stats.relations)
@@ -2223,7 +2235,19 @@ fn extract_scip(
                 skipped_documents_recorded = true;
             }
 
-            let stats = store.ingest_session(snapshot, &import.batch)?;
+            // `ingest_batch_unchecked`, not `ingest_session`: a SCIP import
+            // batch declares no `fact_files` of its own (`import.batch.files`
+            // is always empty -- `codekb_scip::import`'s spans carry the
+            // snapshot's *discovery-time* file ids directly, resolved by
+            // `SnapshotFileResolver` against `files`, not against this
+            // batch's own file table). That is a known, pre-existing quirk
+            // (plan/codekb.md's remaining-work list) predating this shard
+            // model, preserved bug-for-bug here rather than fixed: every
+            // span's file reference would otherwise fail `ingest_session`'s
+            // new out-of-range check, since it never resolves against an
+            // (empty) `fact_files` table.
+            let stats =
+                store.ingest_batch_unchecked(snapshot, &import.batch, &tool_identity, None)?;
             summary.scip_symbols = summary
                 .scip_symbols
                 .checked_add(stats.symbols)

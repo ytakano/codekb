@@ -1,9 +1,18 @@
 //! Unit tests for [`crate::validate_snapshot`], run against a real temporary
 //! [`Store`] with hand-crafted batches -- mirroring
-//! `codekb-normalize/src/tests.rs`'s style. The store's `ingest_batch` only
-//! checks primary-key collisions (plan/codekb.md Phase 2), so every
-//! deliberately-broken scenario below is happily accepted at ingest time;
-//! that is exactly why the validator exists.
+//! `codekb-normalize/src/tests.rs`'s style.
+//!
+//! Before `plan/codekb.md`'s O-3 shard-sharing redesign, `Store::ingest_batch`
+//! only checked primary-key collisions, so every deliberately-broken scenario
+//! below was happily accepted at ingest time -- that was exactly why the
+//! validator existed. `ingest_batch` now enforces intra-shard reference
+//! validity itself (see its own doc comment), so a dangling-reference
+//! fixture has to go through `Store::ingest_batch_unchecked`
+//! ([`snapshot_with_unchecked_batch`]) instead -- that method's own doc
+//! comment explains why it exists at all. One rule, `fact_context_exists`,
+//! no longer has a fixture that can be built through any ingestion path at
+//! all: see
+//! `ingesting_facts_for_an_uninterned_build_context_is_rejected_at_ingest_time`.
 
 #![allow(
     clippy::unwrap_used,
@@ -114,7 +123,35 @@ fn snapshot_with_batch(store: &Store, batch: &FactBatch) -> (SnapshotId, BuildCo
     let build_context = store
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
         .expect("intern build context");
-    store.ingest_batch(snapshot, batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, batch, "1.0.0", Some(1))
+        .expect("ingest batch");
+    (snapshot, build_context)
+}
+
+/// Like [`snapshot_with_batch`], but through
+/// [`Store::ingest_batch_unchecked`] instead of [`Store::ingest_batch`].
+///
+/// Several rules below (`evidence_exists`, `relation_endpoints_exist`,
+/// `call_site_caller_exists`, `call_target_refs_exist`,
+/// `span_files_declared`) exist precisely to catch a dangling intra-shard
+/// reference -- exactly what `Store::ingest_batch` itself now refuses at
+/// write time as of `plan/codekb.md`'s O-3 shard-sharing redesign (see that
+/// method's own doc comment). Building the fixture these rules need to fire
+/// against therefore has to go through the unchecked entry point, which
+/// exists for exactly this purpose: it is `validate_snapshot`'s own job to
+/// catch these shapes, not `codekb-store`'s.
+fn snapshot_with_unchecked_batch(store: &Store, batch: &FactBatch) -> (SnapshotId, BuildContextId) {
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    store
+        .ingest_batch_unchecked(snapshot, batch, "1.0.0", Some(1))
+        .expect("ingest batch (unchecked)");
     (snapshot, build_context)
 }
 
@@ -228,7 +265,9 @@ fn fully_valid_snapshot_has_zero_violations_and_expected_metrics() {
         ],
         evidence: (0..=10).map(|id| evidence(id, bc0, file0)).collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
     store
         .record_extractor_run(
             snapshot,
@@ -313,7 +352,7 @@ fn rule_evidence_exists_flags_a_symbol_with_no_matching_evidence_row() {
         )],
         ..empty_batch()
     };
-    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+    let (snapshot, _bc) = snapshot_with_unchecked_batch(&store, &batch);
 
     let report = validate_snapshot(&store, snapshot).expect("validate");
     assert!(only_rule(&report, "evidence_exists"), "{report:#?}");
@@ -338,7 +377,7 @@ fn rule_relation_endpoints_exist_flags_missing_subject_and_object() {
         }],
         ..empty_batch()
     };
-    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+    let (snapshot, _bc) = snapshot_with_unchecked_batch(&store, &batch);
 
     let report = validate_snapshot(&store, snapshot).expect("validate");
     assert!(
@@ -370,7 +409,7 @@ fn rule_call_site_caller_exists_flags_a_caller_never_ingested() {
         evidence: vec![evidence(0, BuildContextId(0), FileId(0))],
         ..empty_batch()
     };
-    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+    let (snapshot, _bc) = snapshot_with_unchecked_batch(&store, &batch);
 
     let report = validate_snapshot(&store, snapshot).expect("validate");
     assert!(only_rule(&report, "call_site_caller_exists"), "{report:#?}");
@@ -411,7 +450,7 @@ fn rule_call_target_refs_exist_flags_a_target_symbol_never_ingested() {
         ],
         ..empty_batch()
     };
-    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+    let (snapshot, _bc) = snapshot_with_unchecked_batch(&store, &batch);
 
     let report = validate_snapshot(&store, snapshot).expect("validate");
     assert!(only_rule(&report, "call_target_refs_exist"), "{report:#?}");
@@ -667,7 +706,7 @@ fn rule_span_files_declared_flags_a_definition_in_an_undeclared_file() {
         evidence: vec![evidence(0, BuildContextId(0), FileId(0))],
         ..empty_batch()
     };
-    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+    let (snapshot, _bc) = snapshot_with_unchecked_batch(&store, &batch);
 
     let report = validate_snapshot(&store, snapshot).expect("validate");
     assert!(only_rule(&report, "span_files_declared"), "{report:#?}");
@@ -675,7 +714,21 @@ fn rule_span_files_declared_flags_a_definition_in_an_undeclared_file() {
 }
 
 #[test]
-fn rule_fact_context_exists_flags_a_symbol_in_an_uninterned_build_context() {
+fn ingesting_facts_for_an_uninterned_build_context_is_rejected_at_ingest_time() {
+    // Before `plan/codekb.md`'s O-3 shard-sharing redesign, a fact naming a
+    // build context that was never interned was silently accepted at ingest
+    // time (`symbols.build_context_id` carried no foreign key at all), which
+    // is exactly why `validate_snapshot`'s `fact_context_exists` rule used
+    // to exist as the only thing catching it. Migration 7's `snapshot_shards`
+    // table declares `FOREIGN KEY (snapshot_id, build_context_id) REFERENCES
+    // build_contexts(snapshot_id, id)`, so a shard can no longer be
+    // registered under a build context that was never interned -- not even
+    // through [`Store::ingest_batch_unchecked`] (see that method's own doc
+    // comment: this is a hard database constraint, not a check ingestion can
+    // choose to skip). `fact_context_exists`'s old fixture shape is now
+    // impossible to construct at all; this test asserts the strictly
+    // stronger guarantee that replaces it: ingestion itself refuses the
+    // fact, before any row is written.
     let (store, _path) = temp_store("fact-context");
     let batch = FactBatch {
         files: vec![FileFact {
@@ -692,18 +745,23 @@ fn rule_fact_context_exists_flags_a_symbol_in_an_uninterned_build_context() {
         evidence: vec![evidence(0, BuildContextId(99), FileId(0))],
         ..empty_batch()
     };
-    // Deliberately does not use `snapshot_with_batch`: no build context is
-    // interned at all, so `BuildContextId(99)` cannot exist.
+    // Deliberately does not intern any build context at all, so
+    // `BuildContextId(99)` cannot exist.
     let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
     store
         .advance_snapshot(snapshot, SnapshotState::Extracting)
         .expect("creating -> extracting");
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
 
-    let report = validate_snapshot(&store, snapshot).expect("validate");
-    assert!(only_rule(&report, "fact_context_exists"), "{report:#?}");
-    // Both the symbol and its evidence reference `BuildContextId(99)`.
-    assert_eq!(report.violations.len(), 2);
+    let err = store
+        .ingest_batch_unchecked(snapshot, &batch, "1.0.0", Some(1))
+        .expect_err("a fact naming an uninterned build context must be rejected");
+    assert!(matches!(
+        err,
+        codekb_store::StoreError::BuildContextNotFound {
+            snapshot: s,
+            build_context: BuildContextId(99),
+        } if s == snapshot
+    ));
 }
 
 #[test]
@@ -761,6 +819,10 @@ fn norm_map_complete_is_skipped_when_normalization_never_ran() {
     // reached `Normalizing` yet.
     let (store, _path) = temp_store("norm-map-skip");
     let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
         symbols: vec![symbol(
             0,
             &key("app::main", SymbolKind::Function, 0x1),

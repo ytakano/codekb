@@ -15,19 +15,16 @@
 //!   [`Store::record_file`], [`Store::record_extractor_run`]);
 //! * snapshot garbage collection ([`Store::collect_garbage`]);
 //! * semantic fact storage — evidence, symbols, relations, call sites, and
-//!   call targets — ingested transactionally per batch
-//!   ([`Store::ingest_batch`]) and read back through
+//!   call targets — ingested per batch as one shard per build context it
+//!   names ([`Store::ingest_batch`]/[`Store::ingest_session`]; `plan/
+//!   codekb.md`'s O-3 shard-sharing redesign) and read back through
 //!   [`Store::fact_counts`], [`Store::symbol_by_qualified_name`],
 //!   [`Store::call_sites_by_caller`], [`Store::call_targets_of`],
-//!   [`Store::relations_of`], and the unfiltered `Store::all_*` readers
-//!   (`plan/codekb.md` Phase 2); [`Store::ingest_session`] is the
-//!   offset-deriving counterpart for callers that ingest more than one
-//!   extractor session's batches into the same snapshot, so their
-//!   independently-numbered ids never collide, without the caller tracking
-//!   an offset itself (`plan/codekb.md`'s O-3 shard-sharing redesign,
-//!   commit 1) -- [`FactOffsets`] is the offset type that scheme used to
-//!   require callers to thread themselves, kept only for one pre-existing
-//!   external test fixture (see its own doc comment);
+//!   [`Store::relations_of`], and the unfiltered `Store::all_*` readers,
+//!   every one of which synthesizes each fact's snapshot-scoped *virtual*
+//!   id from its shard's own stored id plus whatever offset that shard was
+//!   registered under in this particular snapshot (`plan/codekb.md` Phase
+//!   2; see the `facts` module docs for the full design);
 //! * the Phase 5 normalization identity overlay
 //!   ([`Store::write_normalization`], [`Store::norm_symbols`],
 //!   [`Store::norm_id_of`], [`Store::session_symbols_of`],
@@ -40,25 +37,21 @@
 //!   see the `widen` module docs) -- also written by `codekb-normalize`'s
 //!   `normalize_snapshot`, layered strictly on top of the identity overlay
 //!   above and never rewriting a base `call_sites`/`call_targets` row;
-//! * Phase 11 shard-level fact reconstruction
-//!   ([`Store::shard_batch`]/[`retag_context`]; see the `reuse` module docs
-//!   for why these are kept even though no production caller uses them
-//!   anymore), [`Store::reuse_session`], the offset-deriving, in-SQLite
-//!   `INSERT ... SELECT` copy `codekb-cli`'s incremental update path uses to
-//!   copy an unchanged shard's facts into a new snapshot instead of
-//!   re-extracting it, [`Store::shard_file_paths`], the lightweight
-//!   file-path-only projection `codekb status`'s staleness check and the
-//!   incremental update path's own invalidation decision use instead of
-//!   decoding a whole shard just to read its file list, and
-//!   [`Store::file_hash`], the discovery-time file-hash lookup those same
-//!   invalidation decisions compare a fresh read against.
+//! * Phase 11 shard sharing ([`Store::reuse_session`], which registers an
+//!   already-ingested shard into another snapshot without copying a single
+//!   fact row; [`Store::shard_file_paths`], the lightweight file-path-only
+//!   projection `codekb status`'s staleness check and the incremental
+//!   update path's own invalidation decision use instead of decoding a
+//!   whole shard just to read its file list; [`Store::shard_batch`], kept
+//!   as this crate's own translation-test oracle; and [`Store::file_hash`],
+//!   the discovery-time file-hash lookup those same invalidation decisions
+//!   compare a fresh read against -- see the `reuse` module docs).
 
 mod contexts;
 mod error;
 mod facts;
 mod migrations;
 mod norm;
-mod offsets;
 mod reuse;
 mod store;
 mod widen;
@@ -70,6 +63,5 @@ pub use contexts::{ExtractorRun, ExtractorRunStatus};
 pub use error::StoreError;
 pub use facts::{FactCounts, IngestStats};
 pub use norm::NormSymbol;
-pub use offsets::FactOffsets;
-pub use reuse::{CopyStats, ReuseStats, retag_context};
+pub use reuse::{CopyStats, ReuseStats};
 pub use store::{SnapshotMeta, Store};

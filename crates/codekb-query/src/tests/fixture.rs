@@ -205,7 +205,10 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
     const CALLER: u32 = 5;
     const PRIVATE_HELPER: u32 = 6;
     const SHARED_UTIL_A: u32 = 7;
-    const SHARED_UTIL_B: u32 = 8;
+    // bc1's shard has exactly one symbol, so its own dense numbering (`plan/
+    // codekb.md`'s O-3 shard-sharing redesign: every shard's ids are
+    // exactly `0..count`) restarts at 0, independent of `bc0`'s ids above.
+    const SHARED_UTIL_B: u32 = 0;
 
     let iface_key = key("app::IFace", SymbolKind::Trait, 1);
     let base_key = key("app::Base", SymbolKind::Class, 2);
@@ -276,26 +279,20 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 bc1,
                 file1,
                 1,
-                8,
+                0,
             ),
         ],
         relations: vec![
-            relation(DERIVED, RelationKind::Implements, IFACE, bc0, 9),
-            relation(
-                DERIVED_METHOD,
-                RelationKind::Overrides,
-                BASE_METHOD,
-                bc0,
-                10,
-            ),
-            relation(CALLER, RelationKind::References, SHARED_UTIL_A, bc0, 11),
+            relation(DERIVED, RelationKind::Implements, IFACE, bc0, 8),
+            relation(DERIVED_METHOD, RelationKind::Overrides, BASE_METHOD, bc0, 9),
+            relation(CALLER, RelationKind::References, SHARED_UTIL_A, bc0, 10),
             // `find_references` widens to `references` ∪ `constructs`
             // (docs/semantic-model.md 5.1): `Derived` is named here by both
             // a plain `references` edge (`Caller`) and a `constructs` edge
             // (`PrivateHelper`), so a test can prove the union rather than
             // either relation alone.
-            relation(CALLER, RelationKind::References, DERIVED, bc0, 22),
-            relation(PRIVATE_HELPER, RelationKind::Constructs, DERIVED, bc0, 23),
+            relation(CALLER, RelationKind::References, DERIVED, bc0, 21),
+            relation(PRIVATE_HELPER, RelationKind::Constructs, DERIVED, bc0, 22),
         ],
         call_sites: vec![
             CallSiteFact {
@@ -307,7 +304,7 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 receiver_type: None,
                 resolution: Resolution::Exact,
                 build_context: bc0,
-                evidence: EvidenceId(12),
+                evidence: EvidenceId(11),
             },
             CallSiteFact {
                 id: call_site::PRIVATE_HELPER_CALLS_BASE_METHOD_EXACT,
@@ -318,7 +315,7 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 receiver_type: None,
                 resolution: Resolution::Exact,
                 build_context: bc0,
-                evidence: EvidenceId(14),
+                evidence: EvidenceId(13),
             },
             CallSiteFact {
                 id: call_site::CALLER_UNRESOLVED,
@@ -329,7 +326,7 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 receiver_type: None,
                 resolution: Resolution::Unresolved(ResolutionFailure::UnknownFunctionPointerTarget),
                 build_context: bc0,
-                evidence: EvidenceId(16),
+                evidence: EvidenceId(15),
             },
             CallSiteFact {
                 id: call_site::DERIVED_METHOD_CALLS_BASE_METHOD_CANDIDATE,
@@ -340,7 +337,7 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 receiver_type: None,
                 resolution: Resolution::CandidateSet(CandidateCompleteness::Partial),
                 build_context: bc0,
-                evidence: EvidenceId(17),
+                evidence: EvidenceId(16),
             },
             CallSiteFact {
                 id: call_site::PRIVATE_HELPER_CALLS_BASE_METHOD_CANDIDATE,
@@ -353,7 +350,7 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                     CandidateCompleteness::CompleteWithinRepository,
                 ),
                 build_context: bc0,
-                evidence: EvidenceId(19),
+                evidence: EvidenceId(18),
             },
             CallSiteFact {
                 id: call_site::CALLER_EMPTY_CANDIDATE,
@@ -369,7 +366,7 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 receiver_type: None,
                 resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
                 build_context: bc0,
-                evidence: EvidenceId(21),
+                evidence: EvidenceId(20),
             },
         ],
         call_targets: vec![
@@ -377,38 +374,42 @@ pub(crate) fn build_fixture(tag: &str) -> Fixture {
                 call_site: call_site::CALLER_CALLS_DERIVED_METHOD,
                 target: SymbolId(DERIVED_METHOD),
                 modality: EdgeModality::Must,
-                evidence: EvidenceId(13),
+                evidence: EvidenceId(12),
             },
             CallTargetFact {
                 call_site: call_site::PRIVATE_HELPER_CALLS_BASE_METHOD_EXACT,
                 target: SymbolId(BASE_METHOD),
                 modality: EdgeModality::Must,
-                evidence: EvidenceId(15),
+                evidence: EvidenceId(14),
             },
             CallTargetFact {
                 call_site: call_site::DERIVED_METHOD_CALLS_BASE_METHOD_CANDIDATE,
                 target: SymbolId(BASE_METHOD),
                 modality: EdgeModality::May,
-                evidence: EvidenceId(18),
+                evidence: EvidenceId(17),
             },
             CallTargetFact {
                 call_site: call_site::PRIVATE_HELPER_CALLS_BASE_METHOD_CANDIDATE,
                 target: SymbolId(BASE_METHOD),
                 modality: EdgeModality::May,
-                evidence: EvidenceId(20),
+                evidence: EvidenceId(19),
             },
         ],
-        evidence: (0..=23)
-            .map(|id| {
-                if id == 8 {
-                    evidence(id, bc1, file1)
-                } else {
-                    evidence(id, bc0, file0)
-                }
-            })
+        // `bc0`'s evidence ids are dense and `0`-based (0..=22, 23 records):
+        // ids 0-7 back its eight symbols (`IFACE`..`SHARED_UTIL_A`), 8-10
+        // back its three relations, 11-20 back its six call sites, and
+        // 12/14/17/19 (shared with the call sites' own evidence by
+        // construction below) back its four call targets. `bc1` has exactly
+        // one evidence record of its own (id 0, `SHARED_UTIL_B`'s), dense on
+        // its own terms.
+        evidence: (0..=22)
+            .map(|id| evidence(id, bc0, file0))
+            .chain(std::iter::once(evidence(0, bc1, file1)))
             .collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .record_extractor_run(

@@ -283,6 +283,192 @@ CREATE TABLE effective_completeness (
 );
 ";
 
+/// Migration 7 (`plan/codekb.md`'s O-3 shard-sharing redesign, commit 2:
+/// "atomic switch"): snapshots stop *copying* a reused shard's facts and
+/// instead *reference* an immutable, content-addressed `shards` row shared
+/// by every snapshot that reused it. `snapshot_shards` links a snapshot to
+/// each shard it references, carrying the per-fact-family id offset that
+/// snapshot registered that shard under -- a snapshot-scoped dense id is now
+/// `shard_local_id + snapshot_shards.<family>_offset`, synthesized by every
+/// reader in `facts.rs` rather than stored anywhere.
+///
+/// This migration is deliberately destructive: `DELETE FROM snapshots`
+/// cascades away every snapshot-scoped row (build contexts, files, extractor
+/// runs, and -- before the fact tables are even dropped below -- every fact
+/// row), because the fact tables themselves are being re-keyed from
+/// `(snapshot_id, id)` to `(shard_id, id)` and a stale snapshot pointing at
+/// rows that are about to be dropped could never be activated again anyway.
+/// The index is fully rebuildable from source, so a one-time full re-extract
+/// (the next `codekb update` after this migration runs) is the accepted
+/// cost, exactly like every other schema migration in this file.
+///
+/// `shards`'s `language`, `identity_hash`, `extractor_version`, and
+/// `protocol_version` columns identify the extractor session that produced
+/// this shard (mirroring what `build_contexts`/`extractor_runs` already
+/// record per snapshot, but now attached to the shard itself so it survives
+/// being referenced by more than one snapshot); the five count columns are
+/// the shard's own per-family row counts, load-bearing for two things: the
+/// `facts` module's write-time density check (a shard's ids must be exactly
+/// `0..count`), and `register_shard`'s offset assignment (`MAX(offset +
+/// count)` over a snapshot's already-registered shards, see the `reuse`
+/// module). `relations` and `call_targets` carry no such count: neither has
+/// a dense id of its own (a relation is identified by its whole subject/
+/// kind/object tuple, a call target by its call-site/target pair), so
+/// nothing ever needs to translate a virtual id into one.
+///
+/// Every fact table below drops its `snapshot_id` column (facts no longer
+/// belong to a snapshot at all -- only a shard does) and its per-row
+/// `build_context_id` column (a shard belongs to exactly one build context
+/// for its whole lifetime, recorded once in `snapshot_shards` instead of
+/// once per row); every other column is preserved exactly, matching
+/// migration 2/3/4's column lists. Every secondary index migration 2 defined
+/// moves from a `snapshot_id`-scoped equivalent to a `shard_id`-scoped one.
+///
+/// `VACUUM` cannot run inside the transaction [`apply_migration`] wraps
+/// every migration's SQL in (SQLite rejects `VACUUM` mid-transaction), so it
+/// is run once, separately, by [`run_migrations`] immediately after this
+/// migration's own transaction commits -- see that function.
+const MIGRATION_7: &str = r"
+DELETE FROM snapshots;
+
+DROP TABLE evidence;
+DROP TABLE symbols;
+DROP TABLE relations;
+DROP TABLE call_sites;
+DROP TABLE call_targets;
+DROP TABLE fact_files;
+DROP TABLE fact_types;
+
+CREATE TABLE shards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    language TEXT NOT NULL,
+    identity_hash TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    protocol_version INTEGER,
+    symbol_count INTEGER NOT NULL,
+    evidence_count INTEGER NOT NULL,
+    call_site_count INTEGER NOT NULL,
+    fact_file_count INTEGER NOT NULL,
+    fact_type_count INTEGER NOT NULL
+);
+
+CREATE TABLE evidence (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    source_file_id INTEGER,
+    source_start_line INTEGER,
+    source_start_col INTEGER,
+    source_end_line INTEGER,
+    source_end_col INTEGER,
+    expansion_file_id INTEGER,
+    expansion_start_line INTEGER,
+    expansion_start_col INTEGER,
+    expansion_end_line INTEGER,
+    expansion_end_col INTEGER,
+    origin TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    semantic_authority TEXT NOT NULL,
+    PRIMARY KEY (shard_id, id)
+);
+
+CREATE TABLE symbols (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    stable_schema_version INTEGER NOT NULL,
+    stable_language TEXT NOT NULL,
+    stable_package TEXT NOT NULL,
+    stable_semantic_path TEXT NOT NULL,
+    stable_kind TEXT NOT NULL,
+    stable_fingerprint TEXT NOT NULL,
+    language TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    def_file_id INTEGER,
+    def_start_line INTEGER,
+    def_start_col INTEGER,
+    def_end_line INTEGER,
+    def_end_col INTEGER,
+    visibility TEXT NOT NULL,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (shard_id, id)
+);
+
+CREATE TABLE relations (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    subject_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    object_id INTEGER NOT NULL,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (shard_id, subject_id, kind, object_id)
+);
+
+CREATE TABLE call_sites (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    caller_id INTEGER NOT NULL,
+    span_file_id INTEGER NOT NULL,
+    span_start_line INTEGER NOT NULL,
+    span_start_col INTEGER NOT NULL,
+    span_end_line INTEGER NOT NULL,
+    span_end_col INTEGER NOT NULL,
+    dispatch TEXT NOT NULL,
+    declared_target_id INTEGER,
+    receiver_type_id INTEGER,
+    resolution_state TEXT NOT NULL CHECK (resolution_state IN ('exact', 'candidate_set', 'unresolved')),
+    completeness TEXT,
+    failure TEXT,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (shard_id, id)
+);
+
+CREATE TABLE call_targets (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    call_site_id INTEGER NOT NULL,
+    target_id INTEGER NOT NULL,
+    modality TEXT NOT NULL,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (shard_id, call_site_id, target_id)
+);
+
+CREATE TABLE fact_files (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    relative_path TEXT NOT NULL,
+    PRIMARY KEY (shard_id, id)
+);
+
+CREATE TABLE fact_types (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    symbol_id INTEGER,
+    PRIMARY KEY (shard_id, id)
+);
+
+CREATE INDEX idx_symbols_qualified_name ON symbols(shard_id, qualified_name);
+CREATE INDEX idx_symbols_stable_semantic_path ON symbols(shard_id, stable_semantic_path);
+CREATE INDEX idx_relations_object_kind ON relations(shard_id, object_id, kind);
+CREATE INDEX idx_relations_subject_kind ON relations(shard_id, subject_id, kind);
+CREATE INDEX idx_call_sites_caller ON call_sites(shard_id, caller_id);
+CREATE INDEX idx_call_targets_target ON call_targets(shard_id, target_id);
+
+CREATE TABLE snapshot_shards (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    shard_id INTEGER NOT NULL REFERENCES shards(id),
+    build_context_id INTEGER NOT NULL,
+    symbol_offset INTEGER NOT NULL,
+    evidence_offset INTEGER NOT NULL,
+    call_site_offset INTEGER NOT NULL,
+    fact_file_offset INTEGER NOT NULL,
+    fact_type_offset INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, shard_id),
+    UNIQUE (snapshot_id, build_context_id),
+    FOREIGN KEY (snapshot_id, build_context_id) REFERENCES build_contexts(snapshot_id, id)
+);
+CREATE INDEX idx_snapshot_shards_shard ON snapshot_shards(shard_id);
+";
+
 /// SQL executed by each migration step, in order.
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -291,7 +477,17 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_4,
     MIGRATION_5,
     MIGRATION_6,
+    MIGRATION_7,
 ];
+
+/// 1-based migration index (matching [`MIGRATIONS`]'s numbering) after which
+/// [`run_migrations`] must run a standalone `VACUUM`: migration 7 drops and
+/// recreates every fact table, so the database file is left with a large
+/// amount of free space `VACUUM` reclaims. `VACUUM` cannot run inside
+/// [`apply_migration`]'s own transaction (SQLite rejects it there), so it
+/// runs once, in autocommit mode, immediately after that migration's
+/// transaction commits.
+const VACUUM_AFTER_MIGRATION: u32 = 7;
 
 /// Run every migration needed to bring `conn` up to the current schema
 /// version.
@@ -326,6 +522,14 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
             .ok_or(StoreError::IdOverflow)?;
         let from = to.checked_sub(1).ok_or(StoreError::IdOverflow)?;
         apply_migration(conn, sql, from, to)?;
+        if to == VACUUM_AFTER_MIGRATION {
+            conn.execute_batch("VACUUM;")
+                .map_err(|source| StoreError::Migration {
+                    from: to,
+                    to,
+                    source,
+                })?;
+        }
     }
     Ok(())
 }

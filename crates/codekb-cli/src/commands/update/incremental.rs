@@ -301,14 +301,12 @@ pub(super) fn reuse_shard(
 mod tests {
     use std::fs;
 
+    use super::*;
     use codekb_core::{Config, init_repository};
     use codekb_schema::{
         Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, SemanticAuthority,
         SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, Visibility,
     };
-    use codekb_store::FactOffsets;
-
-    use super::*;
 
     fn temp_repo(tag: &str) -> RepoRoot {
         let root = std::env::temp_dir().join(format!(
@@ -457,13 +455,18 @@ mod tests {
             .intern_build_context(prev_snapshot, Language::Cxx, "hash-b", "{}")
             .unwrap();
 
-        let mut offsets = FactOffsets::default();
-        let mut batch_a = one_file_batch(context_a, shared_path, "app::a");
-        offsets.shift(&mut batch_a).unwrap();
-        store.ingest_batch(prev_snapshot, &batch_a).unwrap();
-        let mut batch_b = one_file_batch(context_b, shared_path, "app::b");
-        offsets.shift(&mut batch_b).unwrap();
-        store.ingest_batch(prev_snapshot, &batch_b).unwrap();
+        // Each context's batch becomes its own shard (plan/codekb.md's O-3
+        // shard-sharing redesign): every shard's ids are shard-local, so
+        // both batches reusing raw id `0` for their symbol/evidence/file no
+        // longer needs an offset shift to avoid colliding.
+        let batch_a = one_file_batch(context_a, shared_path, "app::a");
+        store
+            .ingest_batch(prev_snapshot, &batch_a, "1.0.0", Some(1))
+            .unwrap();
+        let batch_b = one_file_batch(context_b, shared_path, "app::b");
+        store
+            .ingest_batch(prev_snapshot, &batch_b, "1.0.0", Some(1))
+            .unwrap();
 
         store
             .record_file(prev_snapshot, shared_path, &original_hash)

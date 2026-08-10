@@ -180,7 +180,7 @@ pub fn build_synthetic_snapshot(
         store.intern_build_context(snapshot, Language::Rust, "codekb-bench-synthetic", "{}")?;
 
     let (batch, ids) = generate_fact_batch(symbols, calls_per_symbol, seed, build_context)?;
-    store.ingest_batch(snapshot, &batch)?;
+    store.ingest_batch(snapshot, &batch, "codekb-bench-synthetic", Some(1))?;
     store.record_extractor_run(
         snapshot,
         Some(build_context),

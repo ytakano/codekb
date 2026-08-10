@@ -93,31 +93,62 @@ fn sample_symbol(
     }
 }
 
-/// Builds the scenario every test in this module exercises:
+/// Builds the scenario every test in this module exercises. `bc0`'s facts
+/// and `bc1`'s facts each carry their own dense, `0`-based raw ids
+/// (`plan/codekb.md`'s O-3 shard-sharing redesign: every shard's ids are
+/// exactly `0..count`, since each build context becomes its own shard) --
+/// `bc0` is interned first and so is registered (and its ids offset) first,
+/// giving `bc0`'s four symbols virtual ids `0..4` and `bc1`'s two virtual
+/// ids `4..6`; every test below that names a symbol by virtual id relies on
+/// exactly that layout.
 ///
-/// * `app::Widget` (a `class`): symbol 0 (TU `bc0`, `compiler_resolved`,
-///   defined) and symbol 1 (TU `bc1`, `compiler_resolved`, defined) share a
+/// * `app::Widget` (a `class`): `bc0`'s symbol (`compiler_resolved`,
+///   defined) and `bc1`'s symbol (`compiler_resolved`, defined) share a
 ///   stable key -- a header-declared class definition converging from two
-///   translation units. Canonical must be symbol 0 (both defined, both
-///   `compiler_resolved`, lowest id wins).
-/// * `app::Foo` (a `function`): symbol 2 (`semantic_indexer`, no
-///   definition -- a SCIP-only symbol) and symbol 3 (`compiler_resolved`,
-///   defined) share a stable key. Canonical must be symbol 3
-///   (`compiler_resolved` outranks `semantic_indexer` regardless of id or
-///   definition), and the group must be marked corroborated by a
+///   translation units. Canonical must be `bc0`'s (both defined, both
+///   `compiler_resolved`, lowest virtual id wins -- and `bc0` is always
+///   registered first).
+/// * `app::Foo` (a `function`): `bc0`'s symbol (`semantic_indexer`, no
+///   definition -- a SCIP-only symbol) and `bc1`'s symbol
+///   (`compiler_resolved`, defined) share a stable key. Canonical must be
+///   `bc1`'s (`compiler_resolved` outranks `semantic_indexer` regardless of
+///   id or definition), and the group must be marked corroborated by a
 ///   lower-authority duplicate.
 /// * `app::overload` (a `function`) with two distinct signature
-///   fingerprints: symbols 4 and 5, both `compiler_resolved` and defined,
+///   fingerprints, both in `bc0`, both `compiler_resolved` and defined,
 ///   each alone in its own group -- overloads must stay separate.
 ///
-/// Plus two extractor-local files: `src/widget.h` (recorded in the
-/// snapshot's discovery-time file table, so it must reconcile) and
-/// `src/missing.h` (never recorded, so it must not).
+/// Every defined symbol's span (and every evidence record's source span)
+/// points at `"src/widget.h"` (recorded in the snapshot's discovery-time
+/// file table, so it must reconcile) -- both `bc0` and `bc1` reference it,
+/// so each shard ends up with its own copy of that one file. `bc0` also
+/// carries one extra, otherwise-unreferenced evidence record whose source
+/// span points at `"src/missing.h"` (never recorded, so it must not
+/// reconcile) purely so that file is attributed to a shard at all -- a
+/// shard's own `fact_files` slice is derived from which files its facts
+/// actually reference (`facts.rs`'s module docs), so an utterly unreferenced
+/// file needs a reference from *something* to travel with a shard.
 fn scenario_batch(bc0: BuildContextId, bc1: BuildContextId) -> FactBatch {
     let widget_key = sample_key("app::Widget", SymbolKind::Class, 0x1111);
     let foo_key = sample_key("app::Foo", SymbolKind::Function, 0x2222);
     let overload_1_key = sample_key("app::overload", SymbolKind::Function, 0x3001);
     let overload_2_key = sample_key("app::overload", SymbolKind::Function, 0x3002);
+
+    let orphan_missing_file_evidence = Evidence {
+        id: EvidenceId(4),
+        source_span: Some(SourceSpan {
+            file: FileId(1),
+            start_line: 1,
+            start_col: 1,
+            end_line: 1,
+            end_col: 2,
+        }),
+        expansion_span: None,
+        origin: FactOrigin::Clang,
+        extractor_version: "1.0.0".to_owned(),
+        build_context: bc0,
+        semantic_authority: SemanticAuthority::CompilerResolved,
+    };
 
     FactBatch {
         files: vec![
@@ -133,22 +164,23 @@ fn scenario_batch(bc0: BuildContextId, bc1: BuildContextId) -> FactBatch {
         types: Vec::new(),
         symbols: vec![
             sample_symbol(0, &widget_key, bc0, 0, true),
-            sample_symbol(1, &widget_key, bc1, 1, true),
-            sample_symbol(2, &foo_key, bc0, 2, false),
-            sample_symbol(3, &foo_key, bc1, 3, true),
-            sample_symbol(4, &overload_1_key, bc0, 4, true),
-            sample_symbol(5, &overload_2_key, bc0, 5, true),
+            sample_symbol(1, &foo_key, bc0, 1, false),
+            sample_symbol(2, &overload_1_key, bc0, 2, true),
+            sample_symbol(3, &overload_2_key, bc0, 3, true),
+            sample_symbol(0, &widget_key, bc1, 0, true),
+            sample_symbol(1, &foo_key, bc1, 1, true),
         ],
         relations: Vec::new(),
         call_sites: Vec::new(),
         call_targets: Vec::new(),
         evidence: vec![
             sample_evidence(0, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(1, bc0, SemanticAuthority::SemanticIndexer),
+            sample_evidence(2, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(3, bc0, SemanticAuthority::CompilerResolved),
+            orphan_missing_file_evidence,
+            sample_evidence(0, bc1, SemanticAuthority::CompilerResolved),
             sample_evidence(1, bc1, SemanticAuthority::CompilerResolved),
-            sample_evidence(2, bc0, SemanticAuthority::SemanticIndexer),
-            sample_evidence(3, bc1, SemanticAuthority::CompilerResolved),
-            sample_evidence(4, bc0, SemanticAuthority::CompilerResolved),
-            sample_evidence(5, bc0, SemanticAuthority::CompilerResolved),
         ],
     }
 }
@@ -176,7 +208,9 @@ fn build_scenario_snapshot(store: &Store) -> (SnapshotId, FileId) {
         .expect("record matched file");
 
     let batch = scenario_batch(bc0, bc1);
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
@@ -209,7 +243,10 @@ fn cross_tu_header_symbol_converges_with_lowest_id_canonical() {
     let widget_members = store
         .session_symbols_of(snapshot, widget.id)
         .expect("session_symbols_of widget");
-    assert_eq!(widget_members, vec![SymbolId(0), SymbolId(1)]);
+    // `bc0`'s widget is virtual id 0 (registered first, local id 0); `bc1`'s
+    // is virtual id 4 (registered second, at offset 4 -- `bc0`'s own symbol
+    // count).
+    assert_eq!(widget_members, vec![SymbolId(0), SymbolId(4)]);
     for member in &widget_members {
         assert_eq!(
             store.norm_id_of(snapshot, *member).expect("norm_id_of"),
@@ -231,14 +268,17 @@ fn scip_and_clang_duplicate_prefers_compiler_resolved_and_marks_corroborated() {
         .find(|row| row.stable_key.semantic_path == "app::Foo")
         .expect("foo norm symbol");
     assert_eq!(foo.representative_count, 2);
-    assert_eq!(foo.canonical_symbol_id, SymbolId(3));
+    // `bc1`'s foo (virtual id 5: offset 4 + local id 1) is `compiler_resolved`
+    // and outranks `bc0`'s foo (virtual id 1, `semantic_indexer`) regardless
+    // of id.
+    assert_eq!(foo.canonical_symbol_id, SymbolId(5));
     assert_eq!(foo.authority, SemanticAuthority::CompilerResolved);
     assert!(foo.corroborated_by_lower_authority);
 
     let members = store
         .session_symbols_of(snapshot, foo.id)
         .expect("session_symbols_of foo");
-    assert_eq!(members, vec![SymbolId(2), SymbolId(3)]);
+    assert_eq!(members, vec![SymbolId(1), SymbolId(5)]);
 }
 
 #[test]
@@ -282,13 +322,22 @@ fn file_reconciliation_matches_exact_path_and_leaves_others_unmatched() {
     let (snapshot, matched_file) = build_scenario_snapshot(&store);
 
     let stats = normalize_snapshot(&store, snapshot).expect("normalize");
-    assert_eq!(stats.files_matched, 1);
+    // `bc0` and `bc1` each carry their own `fact_files` copy of
+    // `"src/widget.h"` (a shard's file table is no longer snapshot-wide, so
+    // a file referenced by two shards is stored -- and reconciled -- twice);
+    // `bc0` also carries the one, otherwise-unreferenced `"src/missing.h"`.
+    assert_eq!(stats.files_matched, 2);
     assert_eq!(stats.files_unmatched, 1);
 
     let files = store.norm_files(snapshot).expect("norm_files");
-    assert_eq!(files.len(), 2);
+    assert_eq!(files.len(), 3);
+    // `bc0` registers first (offset 0): its two files are virtual ids 0
+    // (`"src/widget.h"`) and 1 (`"src/missing.h"`). `bc1` registers second,
+    // at offset 2 (`bc0`'s own `fact_file_count`): its one file is virtual
+    // id 2 (`"src/widget.h"` again).
     assert!(files.contains(&(FileId(0), Some(matched_file))));
     assert!(files.contains(&(FileId(1), None)));
+    assert!(files.contains(&(FileId(2), Some(matched_file))));
 }
 
 #[test]
@@ -372,29 +421,38 @@ fn widening_scenario_batch(
     let square_area_key = sample_key("app::Square::area", SymbolKind::Method, 0x9003);
     let measure_key = sample_key("app::measure", SymbolKind::Function, 0x9004);
 
+    // Evidence ids are dense and `0`-based (`plan/codekb.md`'s O-3
+    // shard-sharing redesign requires this per shard): 0-3 back the four
+    // symbols, 4-5 the two `overrides` relations, 6 the call site, and 7-8
+    // the (up to two) call targets.
     let mut call_targets = vec![CallTargetFact {
         call_site: WIDENING_CALL_SITE,
         target: SymbolId(CIRCLE_AREA),
         modality: EdgeModality::May,
-        evidence: EvidenceId(20),
+        evidence: EvidenceId(7),
     }];
     if include_square_target {
         call_targets.push(CallTargetFact {
             call_site: WIDENING_CALL_SITE,
             target: SymbolId(SQUARE_AREA),
             modality: EdgeModality::May,
-            evidence: EvidenceId(21),
+            evidence: EvidenceId(8),
         });
     }
 
     FactBatch {
-        files: Vec::new(),
+        // Every defined symbol's span and every evidence record's source
+        // span point at `sample_span()`'s fixed `FileId(0)`.
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/shapes.cpp".to_owned(),
+        }],
         types: Vec::new(),
         symbols: vec![
-            sample_symbol(SHAPE_AREA, &shape_area_key, bc, 10, false),
-            sample_symbol(CIRCLE_AREA, &circle_area_key, bc, 11, true),
-            sample_symbol(SQUARE_AREA, &square_area_key, bc, 12, true),
-            sample_symbol(MEASURE, &measure_key, bc, 13, true),
+            sample_symbol(SHAPE_AREA, &shape_area_key, bc, 0, false),
+            sample_symbol(CIRCLE_AREA, &circle_area_key, bc, 1, true),
+            sample_symbol(SQUARE_AREA, &square_area_key, bc, 2, true),
+            sample_symbol(MEASURE, &measure_key, bc, 3, true),
         ],
         relations: vec![
             RelationFact {
@@ -402,14 +460,14 @@ fn widening_scenario_batch(
                 kind: RelationKind::Overrides,
                 object: SymbolId(SHAPE_AREA),
                 build_context: bc,
-                evidence: EvidenceId(14),
+                evidence: EvidenceId(4),
             },
             RelationFact {
                 subject: SymbolId(SQUARE_AREA),
                 kind: RelationKind::Overrides,
                 object: SymbolId(SHAPE_AREA),
                 build_context: bc,
-                evidence: EvidenceId(15),
+                evidence: EvidenceId(5),
             },
         ],
         call_sites: vec![CallSiteFact {
@@ -421,19 +479,19 @@ fn widening_scenario_batch(
             receiver_type: None,
             resolution: Resolution::CandidateSet(completeness),
             build_context: bc,
-            evidence: EvidenceId(16),
+            evidence: EvidenceId(6),
         }],
         call_targets,
         evidence: vec![
-            sample_evidence(10, bc, SemanticAuthority::CompilerResolved),
-            sample_evidence(11, bc, SemanticAuthority::CompilerResolved),
-            sample_evidence(12, bc, SemanticAuthority::CompilerResolved),
-            sample_evidence(13, bc, SemanticAuthority::CompilerResolved),
-            sample_evidence(14, bc, SemanticAuthority::CompilerResolved),
-            sample_evidence(15, bc, SemanticAuthority::CompilerResolved),
-            sample_evidence(16, bc, SemanticAuthority::CompilerResolved),
-            sample_evidence(20, bc, SemanticAuthority::CompilerResolved),
-            sample_evidence(21, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(0, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(1, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(2, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(3, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(4, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(5, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(6, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(7, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(8, bc, SemanticAuthority::CompilerResolved),
         ],
     }
 }
@@ -459,7 +517,9 @@ fn build_widening_snapshot(
         .expect("intern build context");
 
     let batch = widening_scenario_batch(bc, include_square_target, completeness);
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     if let Some(status) = run_status {
         store
@@ -643,7 +703,15 @@ fn widening_skips_and_counts_a_declared_target_with_no_norm_mapping() {
             sample_evidence(31, bc, SemanticAuthority::CompilerResolved),
         ],
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    // `Store::ingest_batch` itself now refuses a call site whose
+    // `declared_target` does not resolve within its own shard (`plan/
+    // codekb.md`'s O-3 shard-sharing redesign): building this fixture goes
+    // through `ingest_batch_unchecked` instead (see that method's own doc
+    // comment), which also means this batch's otherwise-non-dense ids
+    // (`MEASURE == 3`, evidence `30`/`31`) need no renumbering.
+    store
+        .ingest_batch_unchecked(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch (unchecked)");
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");

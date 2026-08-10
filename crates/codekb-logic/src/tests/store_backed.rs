@@ -210,7 +210,9 @@ fn end_to_end_snapshot_to_change_impact() {
         ],
         evidence: (0..=13).map(|id| evidence(id, bc0, file0)).collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
@@ -406,7 +408,9 @@ fn end_to_end_snapshot_to_effect_reachability() {
         ],
         evidence: (0..=15).map(|id| evidence(id, bc0, file0)).collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
@@ -520,7 +524,9 @@ fn end_to_end_snapshot_to_affected_test() {
         ],
         evidence: (0..=6).map(|id| evidence(id, bc0, file0)).collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)

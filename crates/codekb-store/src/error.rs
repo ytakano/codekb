@@ -156,13 +156,56 @@ pub enum StoreError {
     #[error("internal store lock was poisoned")]
     LockPoisoned,
 
-    /// [`crate::Store::copy_shard`] was asked to copy a shard from a
-    /// snapshot into that same snapshot. The id-offset arithmetic assumes a
-    /// distinct destination, so this is rejected explicitly rather than
-    /// silently corrupting `snapshot`'s ids.
-    #[error("cannot copy_shard from snapshot {snapshot:?} into itself")]
-    SameSnapshotCopy {
-        /// The snapshot named as both source and destination.
+    /// A shard being written (`plan/codekb.md`'s O-3 shard-sharing redesign)
+    /// has a fact family whose ids are not exactly `0..count`: extraction
+    /// output is expected to be dense and `0`-based per session
+    /// (`offsets.rs`'s former module docs; every producer -- the C++
+    /// driver, `codekb-ra-worker`, and SCIP import -- already emits ids this
+    /// way), so a gap or duplicate here means malformed extractor output,
+    /// caught once at write time rather than silently accepted and
+    /// discovered later as a corrupted virtual-id translation.
+    #[error(
+        "shard for build context {build_context:?} in snapshot {snapshot:?} has non-dense \
+         {family} ids (extraction output must be exactly 0..count)"
+    )]
+    NonDenseShard {
+        /// Snapshot the batch was being ingested into.
         snapshot: SnapshotId,
+        /// Build context the offending shard belongs to.
+        build_context: BuildContextId,
+        /// Name of the fact family whose ids were not dense.
+        family: &'static str,
+    },
+
+    /// A shard being written references another fact by an id that does not
+    /// exist within that same shard (or, for a call target attributing
+    /// itself to a build-context group, an id that does not resolve
+    /// unambiguously to exactly one group) -- an out-of-range or otherwise
+    /// unresolvable intra-shard cross-reference, which is malformed
+    /// extractor output rather than something a reader should paper over.
+    #[error(
+        "shard for build context {build_context:?} in snapshot {snapshot:?} has an \
+         out-of-range or unresolvable {field} reference in its {family} rows"
+    )]
+    OutOfRangeReference {
+        /// Snapshot the batch was being ingested into.
+        snapshot: SnapshotId,
+        /// Build context the offending shard belongs to.
+        build_context: BuildContextId,
+        /// Name of the fact family the bad reference was found in.
+        family: &'static str,
+        /// Name of the referencing field.
+        field: &'static str,
+    },
+
+    /// No shard is registered for `build_context` in `snapshot`
+    /// ([`crate::Store::reuse_session`]'s shard-resolution lookup found no
+    /// matching `snapshot_shards` row).
+    #[error("no shard registered for build context {build_context:?} in snapshot {snapshot:?}")]
+    ShardNotFound {
+        /// Snapshot the lookup was scoped to.
+        snapshot: SnapshotId,
+        /// Build context that has no registered shard.
+        build_context: BuildContextId,
     },
 }

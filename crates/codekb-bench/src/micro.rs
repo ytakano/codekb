@@ -257,7 +257,7 @@ fn bench_store_ingest() -> Result<(Timing, usize), BenchError> {
         )?;
 
         let start = Instant::now();
-        let stats = store.ingest_batch(snapshot, &batch)?;
+        let stats = store.ingest_batch(snapshot, &batch, "codekb-bench-synthetic", Some(1))?;
         durations.push(start.elapsed());
         fact_count = total_facts(stats)?;
     }
@@ -280,7 +280,7 @@ fn bench_normalize() -> Result<TimedOperation, BenchError> {
             DEFAULT_SEED,
             build_context,
         )?;
-        store.ingest_batch(snapshot, &batch)?;
+        store.ingest_batch(snapshot, &batch, "codekb-bench-synthetic", Some(1))?;
         store.advance_snapshot(snapshot, SnapshotState::Normalizing)?;
 
         let start = Instant::now();

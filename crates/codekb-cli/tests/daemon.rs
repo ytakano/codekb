@@ -135,7 +135,9 @@ fn prepared_repo(tag: &str) -> PathBuf {
         call_targets: Vec::new(),
         evidence: vec![evidence(0, bc0, file0)],
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)

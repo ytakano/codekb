@@ -283,8 +283,12 @@ impl Store {
     }
 
     /// Delete every snapshot in state `GarbageCollectable`, cascading to
-    /// its build contexts, files, and extractor runs, and return the
-    /// deleted IDs.
+    /// its build contexts, files, extractor runs, and `snapshot_shards`
+    /// rows, then delete every `shards` row no remaining snapshot
+    /// references (`plan/codekb.md`'s O-3 shard-sharing redesign: a shard's
+    /// fact rows are reclaimed -- via `ON DELETE CASCADE` from `shards` --
+    /// only once every snapshot that ever registered it is itself gone).
+    /// Returns the deleted snapshot IDs.
     ///
     /// # Errors
     ///
@@ -303,6 +307,11 @@ impl Store {
         for id in &ids {
             tx.execute("DELETE FROM snapshots WHERE id = ?1", params![id])?;
         }
+        tx.execute(
+            "DELETE FROM shards WHERE NOT EXISTS \
+             (SELECT 1 FROM snapshot_shards ss WHERE ss.shard_id = shards.id)",
+            [],
+        )?;
         tx.commit()?;
         ids.into_iter().map(sql_to_snapshot_id).collect()
     }

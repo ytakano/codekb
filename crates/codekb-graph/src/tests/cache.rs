@@ -137,7 +137,9 @@ fn build_snapshot(tag: &str) -> (Store, PathBuf, SnapshotId) {
         }],
         evidence: (0..=11).map(|id| evidence(id, bc0, file0)).collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)

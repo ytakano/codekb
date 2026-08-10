@@ -170,7 +170,9 @@ fn end_to_end_snapshot_to_call_graph_to_path_query() {
         ],
         evidence: (0..=14).map(|id| evidence(id, bc0, file0)).collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
@@ -294,7 +296,9 @@ fn empty_candidate_set_call_site_is_recorded_separately_from_unresolved() {
         }],
         evidence: (0..=12).map(|id| evidence(id, bc0, file0)).collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
@@ -425,7 +429,9 @@ fn merge_time_widening_and_degradation_surface_as_a_cross_context_may_edge() {
         }],
         evidence: (0..=7).map(|id| evidence(id, bc0, file0)).collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     // A failed extractor run anywhere in the snapshot degrades every
     // non-partial candidate set to `partial` (coarse, snapshot-wide; Part 3

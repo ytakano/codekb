@@ -190,7 +190,9 @@ pub(crate) fn build_route_fixture(tag: &str) -> RouteFixture {
         ],
         evidence: (0..=8).map(|id| evidence(id, bc0, file0)).collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
 
     store
         .record_extractor_run(
@@ -303,8 +305,13 @@ fn build_diff_snapshot(store: &Store, is_from: bool) -> SnapshotId {
     let alpha_target = if is_from { BRAVO } else { CHARLIE };
 
     let cs_alpha_calls = CallSiteId(0);
+    // `cs_flaky_unresolved` and `cs_fresh_unresolved` are mutually exclusive
+    // within one generation's batch (`is_from` picks exactly one below), so
+    // they safely share id 1 -- each generation's own `call_sites` shard
+    // must still be dense (`plan/codekb.md`'s O-3 shard-sharing redesign),
+    // and only one of the two is ever actually pushed.
     let cs_flaky_unresolved = CallSiteId(1);
-    let cs_fresh_unresolved = CallSiteId(2);
+    let cs_fresh_unresolved = CallSiteId(1);
 
     let symbols = vec![
         symbol(ALPHA, &alpha_key, bc0, file0, 1, 0),
@@ -371,7 +378,9 @@ fn build_diff_snapshot(store: &Store, is_from: bool) -> SnapshotId {
         call_targets,
         evidence: (0..=13).map(|id| evidence(id, bc0, file0)).collect(),
     };
-    store.ingest_batch(snapshot, &batch).expect("ingest batch");
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
     store
         .record_extractor_run(
             snapshot,
