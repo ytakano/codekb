@@ -22,6 +22,22 @@
 //!       (default `30`).
 //!     * `--out PATH` -- JSON report path (default
 //!       `target/bench-report-micro.json`).
+//! * `eval`: `cargo run -p codekb-bench --release -- eval --repo PATH
+//!   [FLAGS]`. Differential-testing harness (plan/codekb.md Remaining-work
+//!   #1): compares `codekb`'s `find_callers` against rust-analyzer's own
+//!   call-hierarchy answers over `--repo`'s already-indexed active snapshot
+//!   (see [`codekb_bench::run_eval`]). Flags:
+//!     * `--sample N` -- number of targets to sample (default `50`).
+//!     * `--seed N` -- sample seed; same seed always yields the same
+//!       sample (default `0`).
+//!     * `--worker PATH` -- `codekb-ra-worker` binary to use (default: the
+//!       same lookup `codekb-cli` uses, `$CODEKB_RA_WORKER` then a sibling
+//!       binary).
+//!     * `--out PATH` -- JSON report path (default
+//!       `target/bench-report-eval.json`).
+//!
+//!   Never wired into any default test path: it needs a built worker and
+//!   an indexed repository, exactly like `full` needs a built clang driver.
 //!
 //! See [`codekb_bench`]'s crate docs for exactly what each tier measures and
 //! what is explicitly out of scope.
@@ -31,27 +47,38 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use codekb_bench::{
-    BaselineFile, BenchReport, MicroBenchReport, compare, locate_codekb_binary,
-    render_micro_report, render_report, run_accuracy_bench, run_micro_bench, run_timing_bench,
-    write_json_report,
+    BaselineFile, BenchReport, MicroBenchReport, compare, locate_codekb_binary, render_eval_report,
+    render_micro_report, render_report, run_accuracy_bench, run_eval, run_micro_bench,
+    run_timing_bench, write_json_report,
 };
 use codekb_extract_cxx::{DriverConfig, locate_driver};
 
 /// Default regression tolerance for `micro --check`, as a percent.
 const DEFAULT_TOLERANCE_PCT: f64 = 30.0;
 
+/// Default number of targets `eval` samples when `--sample` is not given.
+const DEFAULT_EVAL_SAMPLE: usize = 50;
+
+/// Which mode `main`'s first positional argument selected.
+enum Mode {
+    Full,
+    Micro,
+    Eval,
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mode_args, run_micro_mode): (&[String], bool) = match args.first().map(String::as_str) {
-        Some("micro") => (args.get(1..).unwrap_or_default(), true),
-        Some("full") => (args.get(1..).unwrap_or_default(), false),
-        _ => (args.as_slice(), false),
+    let (mode_args, mode): (&[String], Mode) = match args.first().map(String::as_str) {
+        Some("micro") => (args.get(1..).unwrap_or_default(), Mode::Micro),
+        Some("eval") => (args.get(1..).unwrap_or_default(), Mode::Eval),
+        Some("full") => (args.get(1..).unwrap_or_default(), Mode::Full),
+        _ => (args.as_slice(), Mode::Full),
     };
 
-    let result = if run_micro_mode {
-        run_micro(mode_args)
-    } else {
-        run_full(mode_args)
+    let result = match mode {
+        Mode::Micro => run_micro(mode_args),
+        Mode::Eval => run_eval_cli(mode_args),
+        Mode::Full => run_full(mode_args),
     };
 
     match result {
@@ -211,4 +238,91 @@ fn run_micro(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Parsed `eval` subcommand flags (see this module's doc comment).
+struct EvalArgs {
+    repo: PathBuf,
+    sample: usize,
+    seed: u64,
+    worker: Option<PathBuf>,
+    out: Option<PathBuf>,
+}
+
+fn parse_eval_args(args: &[String]) -> Result<EvalArgs, Box<dyn std::error::Error>> {
+    let mut repo = None;
+    let mut sample = DEFAULT_EVAL_SAMPLE;
+    let mut seed = 0u64;
+    let mut worker = None;
+    let mut out = None;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--repo" => {
+                let value = iter.next().ok_or("--repo requires a PATH argument")?;
+                repo = Some(PathBuf::from(value));
+            }
+            "--sample" => {
+                let value = iter.next().ok_or("--sample requires a COUNT argument")?;
+                sample = value.parse()?;
+            }
+            "--seed" => {
+                let value = iter.next().ok_or("--seed requires a NUMBER argument")?;
+                seed = value.parse()?;
+            }
+            "--worker" => {
+                let value = iter.next().ok_or("--worker requires a PATH argument")?;
+                worker = Some(PathBuf::from(value));
+            }
+            "--out" => {
+                let value = iter.next().ok_or("--out requires a PATH argument")?;
+                out = Some(PathBuf::from(value));
+            }
+            other => return Err(format!("unrecognized `eval` argument: {other}").into()),
+        }
+    }
+
+    Ok(EvalArgs {
+        repo: repo.ok_or("`eval` requires --repo PATH")?,
+        sample,
+        seed,
+        worker,
+        out,
+    })
+}
+
+fn run_eval_cli(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let parsed = parse_eval_args(args)?;
+    let repo_root = codekb_fixtures::repo_root();
+    let out_path = parsed
+        .out
+        .unwrap_or_else(|| repo_root.join("target").join("bench-report-eval.json"));
+
+    println!(
+        "Running eval (sample {}, seed {}) against {}...",
+        parsed.sample,
+        parsed.seed,
+        parsed.repo.display()
+    );
+    let start = Instant::now();
+    let report = run_eval(
+        &parsed.repo,
+        parsed.sample,
+        parsed.seed,
+        parsed.worker.as_deref(),
+    )?;
+    println!("eval finished in {:?}", start.elapsed());
+
+    println!();
+    println!("{}", render_eval_report(&report));
+
+    write_json_report(&report, &out_path)?;
+    println!();
+    println!("JSON report written to {}", out_path.display());
+
+    // Informational for now (plan/codekb.md Remaining-work #1's first
+    // half); thresholds/CI-gating come later once real-repository baselines
+    // exist to compare against.
+    Ok(ExitCode::SUCCESS)
 }

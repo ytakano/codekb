@@ -19,6 +19,11 @@ path = "src/main.rs"
 # the latest version on crates.io at the time this worker was written.
 ra_ap_hir = "=0.0.345"
 ra_ap_ide_db = "=0.0.345"
+# `--oracle` mode (differential-testing harness, plan/codekb.md Remaining-work
+# #1) needs `Analysis::incoming_calls` / call-hierarchy navigation, which
+# lives in `ra_ap_ide` rather than `ra_ap_ide_db`; same release train as
+# every other `ra_ap_*` entry here.
+ra_ap_ide = "=0.0.345"
 ra_ap_load-cargo = "=0.0.345"
 ra_ap_paths = "=0.0.345"
 ra_ap_project_model = "=0.0.345"

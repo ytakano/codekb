@@ -7,7 +7,11 @@ description = "Accuracy and performance evaluation."
 
 [dependencies]
 codekb-build-cxx = { version = "0.1.0", path = "../codekb-build-cxx" }
+codekb-core = { version = "0.1.0", path = "../codekb-core" }
 codekb-extract-cxx = { version = "0.1.0", path = "../codekb-extract-cxx" }
+# `eval`'s oracle-worker locator (`codekb_extract_rust::locate_worker`),
+# mirroring `codekb-cli`'s own default lookup.
+codekb-extract-rust = { version = "0.1.0", path = "../codekb-extract-rust" }
 codekb-fixtures = { version = "0.1.0", path = "../codekb-fixtures" }
 codekb-graph = { version = "0.1.0", path = "../codekb-graph" }
 codekb-logic = { version = "0.1.0", path = "../codekb-logic" }

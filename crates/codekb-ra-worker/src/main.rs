@@ -21,6 +21,7 @@ mod body;
 mod cli;
 mod emit;
 mod fingerprint;
+mod oracle;
 mod resolve;
 mod workspace;
 
@@ -41,9 +42,14 @@ use cli::TargetSelector;
 
 fn main() -> Result<()> {
     let args = cli::Args::parse();
-    match &args.batch {
-        Some(batch_path) => run_batch(&args, batch_path),
-        None => run_single(&args),
+    match (&args.batch, &args.oracle) {
+        (Some(batch_path), None) => run_batch(&args, batch_path),
+        (None, Some(oracle_path)) => run_oracle(&args, oracle_path),
+        (None, None) => run_single(&args),
+        // Unreachable given `--oracle`'s `conflicts_with_all = [..,
+        // "batch"]`, but modeled as a typed error rather than an
+        // `unreachable!()` per this worker's no-panics rule.
+        (Some(_), Some(_)) => Err(anyhow!("--batch and --oracle are mutually exclusive")),
     }
 }
 
@@ -107,6 +113,29 @@ fn run_batch(args: &cli::Args, batch_path: &Path) -> Result<()> {
         emit_batch_entry(&loaded, entry)?;
     }
     Ok(())
+}
+
+/// Runs the `--oracle` path (plan/codekb.md Remaining-work #1): loads the
+/// requested workspace exactly once, then hands it to [`oracle::run`] to
+/// answer the request stream at `requests_path`, writing responses to
+/// stdout. Only a failure to load the workspace itself, or a failure in
+/// `oracle::run` that prevents the whole stream from being processed,
+/// fails this invocation; a single request's own resolution failure is
+/// reported inline instead (see `oracle`'s module doc comment).
+fn run_oracle(args: &cli::Args, requests_path: &Path) -> Result<()> {
+    let loaded = workspace::load_workspace(
+        &args.workspace_root,
+        args.run_build_scripts,
+        &args.features,
+        args.no_default_features,
+        args.target_triple.as_deref(),
+        &args.select,
+    )
+    .context("failed to load the workspace for oracle mode")?;
+
+    let stdout = std::io::stdout();
+    let mut writer = stdout.lock();
+    oracle::run(loaded, requests_path, &mut writer)
 }
 
 /// Emits one complete protocol session for `entry` against the already

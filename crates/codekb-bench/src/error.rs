@@ -120,4 +120,30 @@ pub enum BenchError {
         #[source]
         source: Box<serde_json::Error>,
     },
+
+    /// Discovering a repository, or loading its `.codekb/config.toml`,
+    /// failed ([`crate::eval`]).
+    #[error(transparent)]
+    Core(#[from] codekb_core::CoreError),
+
+    /// `codekb-bench eval` was run against a repository with no active
+    /// snapshot (mirrors `codekb-cli`'s own `NoActiveSnapshot` message).
+    #[error("no active snapshot; run codekb update")]
+    NoActiveSnapshot,
+
+    /// The `codekb-ra-worker` binary could not be located. See
+    /// [`codekb_extract_rust::WORKER_ENV_VAR`].
+    #[error(
+        "could not locate codekb-ra-worker; run `cargo build -p codekb-ra-worker` first, or set \
+         CODEKB_RA_WORKER"
+    )]
+    RaWorkerNotFound,
+
+    /// The `codekb-ra-worker --oracle` subprocess produced a stdout line
+    /// this harness could not parse as its documented response JSON, or
+    /// produced a different number of response lines than requests were
+    /// sent (both would indicate a `codekb-ra-worker --oracle` protocol
+    /// defect, not a normal eval outcome).
+    #[error("oracle protocol violation: {0}")]
+    OracleProtocol(String),
 }

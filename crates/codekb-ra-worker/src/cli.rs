@@ -21,22 +21,22 @@ pub struct Args {
 
     /// The `BuildContextId` this invocation's facts are recorded under.
     /// Opaque to this worker: it is echoed back verbatim on every emitted
-    /// fact and the protocol header. Required unless `--batch` is given
-    /// (where each entry carries its own); mutually exclusive with
-    /// `--batch`.
-    #[arg(long, required_unless_present = "batch")]
+    /// fact and the protocol header. Required unless `--batch`/`--oracle` is
+    /// given (where each entry carries its own, or -- for `--oracle` --
+    /// there are no facts at all); mutually exclusive with both.
+    #[arg(long, required_unless_present_any = ["batch", "oracle"])]
     pub build_context: Option<u32>,
 
     /// Cargo package name (as it appears in that package's `Cargo.toml`)
-    /// to extract. Required unless `--batch` is given; mutually exclusive
-    /// with `--batch`.
-    #[arg(long, required_unless_present = "batch")]
+    /// to extract. Required unless `--batch`/`--oracle` is given; mutually
+    /// exclusive with both.
+    #[arg(long, required_unless_present_any = ["batch", "oracle"])]
     pub package: Option<String>,
 
     /// Which target of `--package` to extract: `lib`, `bin:NAME`, or
-    /// `proc-macro`. Required unless `--batch` is given; mutually
-    /// exclusive with `--batch`.
-    #[arg(long, value_parser = parse_target, required_unless_present = "batch")]
+    /// `proc-macro`. Required unless `--batch`/`--oracle` is given; mutually
+    /// exclusive with both.
+    #[arg(long, value_parser = parse_target, required_unless_present_any = ["batch", "oracle"])]
     pub target: Option<TargetSelector>,
 
     /// Extract many crate instances from ONE rust-analyzer workspace load
@@ -55,6 +55,17 @@ pub struct Args {
     /// invocation.
     #[arg(long, conflicts_with_all = ["package", "target", "build_context"])]
     pub batch: Option<PathBuf>,
+
+    /// Runs the differential-testing oracle mode (plan/codekb.md
+    /// Remaining-work #1, `codekb-bench eval`'s reference side): loads the
+    /// requested workspace exactly once -- the same
+    /// `workspace::load_workspace` a `--batch` group uses -- and answers a
+    /// stream of call-hierarchy requests read from this JSON-Lines file,
+    /// writing one JSON-Lines response per request to stdout. See
+    /// `oracle`'s module doc comment for the wire format. Mutually
+    /// exclusive with `--package`/`--target`/`--build-context`/`--batch`.
+    #[arg(long, conflicts_with_all = ["package", "target", "build_context", "batch"])]
+    pub oracle: Option<PathBuf>,
 
     /// Run Cargo build scripts and enable proc-macro expansion for this
     /// invocation. Off by default because both execute arbitrary code from

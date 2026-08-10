@@ -57,10 +57,24 @@
 //! beyond a documented tolerance -- see the `codekb-bench` binary's
 //! `--help` for `micro`'s `--save-baseline`/`--check`/`--tolerance`/`--out`
 //! flags.
+//!
+//! # The eval tier
+//!
+//! [`eval`] (plan/codekb.md Remaining-work #1) is a different kind of
+//! measurement from `full`/`micro`: differential testing rather than
+//! timing. It samples real Rust function/method definitions from an
+//! already-indexed repository's active snapshot and checks `codekb`'s
+//! `find_callers` answer against rust-analyzer's own call-hierarchy answer
+//! (`codekb-ra-worker --oracle`, one workspace load reused for the whole
+//! sample), reporting precision/recall/candidate-coverage plus a full
+//! per-target mismatch list for hand triage. It is on-demand like `full`
+//! (needs a built worker and an indexed repository), never part of the
+//! default test path.
 
 mod accuracy;
 mod baseline;
 mod error;
+mod eval;
 mod locate;
 mod merge;
 mod micro;
@@ -71,6 +85,9 @@ mod timing;
 pub use accuracy::{AccuracyReport, FixtureOutcome, check_cxx_fixture, run_accuracy_bench};
 pub use baseline::{BASELINE_SCHEMA, BaselineFile, Delta, compare};
 pub use error::BenchError;
+pub use eval::{
+    EvalMetrics, EvalReport, EvalTarget, Mismatch, MismatchSide, render_eval_report, run_eval,
+};
 pub use locate::{CODEKB_BIN_ENV_VAR, locate_codekb_binary};
 pub use merge::build_merged_cxx_repo;
 pub use micro::{MicroReport, run_micro_bench};
