@@ -21,12 +21,16 @@ use crate::error::CliError;
 /// Runs `codekb serve (--mcp | --viz [--port <port>]) [--dir <dir>]`.
 ///
 /// With `--mcp`: discovers the repository at `dir` (or the current
-/// directory), then drives [`codekb_mcp::serve_stdio`] to completion on a
-/// current-thread Tokio runtime built here in this synchronous command (see
-/// this crate's `main`, which stays entirely synchronous): the MCP server
-/// answers every tool call with a single synchronous SQLite read through
-/// `codekb_store::Store`'s internal mutex, so there is no concurrent I/O of
-/// its own to justify a multi-threaded runtime's thread pool.
+/// directory), then prefers proxying the session to the resident daemon
+/// ([`super::daemon::run_stdio_proxy`], `plan/codekb.md` item 23) over a
+/// direct, updater-less [`codekb_mcp::serve_stdio`] session -- see
+/// [`run_mcp`]'s doc comment for the fallback rule. The direct path drives
+/// `serve_stdio` to completion on a current-thread Tokio runtime built here
+/// in this synchronous command (see this crate's `main`, which stays
+/// entirely synchronous): the MCP server answers every tool call with a
+/// single synchronous SQLite read through `codekb_store::Store`'s internal
+/// mutex, so there is no concurrent I/O of its own to justify a
+/// multi-threaded runtime's thread pool.
 ///
 /// With `--viz`: discovers the repository the same way, then drives
 /// [`codekb_viz::serve`] to completion -- `codekb-viz` is built directly on
@@ -37,10 +41,11 @@ use crate::error::CliError;
 ///
 /// Returns [`CliError::ServeModeRequired`] if neither `mcp` nor `viz` is
 /// set, [`CliError::ServeModeExclusive`] if both are, [`CliError::McpRuntime`]
-/// if the MCP path's Tokio runtime cannot be built, [`CliError::Mcp`] if the
-/// MCP server itself fails (the `initialize` handshake, or its background
-/// task), and [`CliError::Viz`] if the visualization server cannot bind
-/// `port`.
+/// if the direct MCP path's Tokio runtime cannot be built,
+/// [`CliError::Mcp`]/[`CliError::StdioProxy`] if the MCP server itself fails
+/// (the `initialize` handshake, its background task, or -- proxy path only
+/// -- the byte pump once the daemon connection was established), and
+/// [`CliError::Viz`] if the visualization server cannot bind `port`.
 pub fn run(dir: Option<&Path>, mcp: bool, viz: bool, port: u16) -> Result<(), CliError> {
     match (mcp, viz) {
         (false, false) => Err(CliError::ServeModeRequired),
@@ -50,10 +55,34 @@ pub fn run(dir: Option<&Path>, mcp: bool, viz: bool, port: u16) -> Result<(), Cl
     }
 }
 
+/// `codekb serve --mcp`'s dispatch: tries the daemon-proxy path first
+/// ([`super::daemon::run_stdio_proxy`]) and falls back to a direct
+/// [`run_direct_stdio`] session only if that path could not be established
+/// at all (disabled via `$CODEKB_NO_DAEMON`/`cfg!(test)`, unreachable, spawn
+/// failed, handshake failed, or the raw proxy socket could not be opened --
+/// [`super::daemon::StdioProxyOutcome::Unavailable`]). Once the proxy's
+/// daemon connection has been established, a later failure is reported
+/// as-is (`StdioProxyOutcome::Ran`) rather than silently retried through the
+/// direct path -- see `commands::daemon`'s module docs for why.
 fn run_mcp(dir: Option<&Path>) -> Result<(), CliError> {
     let target = resolve_dir(dir)?;
     let repo = RepoRoot::discover(&target)?;
 
+    match super::daemon::run_stdio_proxy(&repo) {
+        super::daemon::StdioProxyOutcome::Ran(result) => result,
+        super::daemon::StdioProxyOutcome::Unavailable => run_direct_stdio(repo),
+    }
+}
+
+/// The direct, updater-less `codekb_mcp::serve_stdio` fallback (this
+/// module's doc comment and [`run_mcp`]'s dispatch rule): a fresh
+/// in-process [`codekb_mcp::DaemonState`](codekb_mcp::DaemonState) bound to
+/// `repo`, private to this one stdio session -- `run_update`/
+/// `update_job_status` answer `jobs_unavailable` here, since there is no
+/// daemon process backing a job worker thread. The deterministic path every
+/// test/CI invocation uses (`$CODEKB_NO_DAEMON=1`, or `cfg!(test)` under the
+/// unit-test harness).
+fn run_direct_stdio(repo: RepoRoot) -> Result<(), CliError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()

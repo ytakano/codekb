@@ -334,6 +334,15 @@ pub enum CliError {
     #[error("update failed: {0}")]
     RemoteUpdateFailed(String),
 
+    /// `codekb serve --mcp`'s stdio-to-daemon byte pump
+    /// (`commands::daemon::run_stdio_proxy`) failed at the I/O level after
+    /// the daemon connection was already established -- not a reason to
+    /// fall back to `codekb_mcp::serve_stdio`, since the MCP client's
+    /// session has already gone through the daemon by that point (see
+    /// `commands::daemon`'s module docs).
+    #[error("stdio-to-daemon proxy failed: {0}")]
+    StdioProxy(std::io::Error),
+
     /// After a successful `codekb update` garbage-collected one or more
     /// snapshots, removing a corresponding `graph-<id>.rmp` on-disk
     /// `CallGraph` cache file (plan/codekb.md item 18, Phase C-1) failed

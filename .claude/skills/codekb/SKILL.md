@@ -67,6 +67,15 @@ itself:
   serialized through the same `.codekb/update.lock` flock as the direct
   path — no double-write hazard), polling and printing `[daemon] <phase>`
   progress lines instead of running inline.
+- **`codekb serve --mcp` (stdio MCP) proxies to the daemon too** (plan item
+  23): it auto-spawns/reconnects through the same machinery as
+  `query`/`update` and then relays raw bytes between stdin/stdout and the
+  daemon's socket, so an MCP client (this agent included) shares the
+  daemon's warm model and its `run_update`/`update_job_status` tools work
+  over stdio instead of answering `jobs_unavailable`. Set
+  `CODEKB_NO_DAEMON=1` to force the old direct, updater-less
+  `codekb_mcp::serve_stdio` behavior (every test does this for
+  determinism).
 - **Optional: let the daemon watch the tree** — `[daemon] watch = true` in
   `.codekb/config.toml` (or `codekb daemon run --watch` by hand) makes the
   daemon submit an incremental update job automatically after edits (2s

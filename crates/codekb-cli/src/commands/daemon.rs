@@ -20,6 +20,14 @@
 //! update failure, not a reason to silently retry the same update a second
 //! time through the direct path -- only a *connection*-level failure (no
 //! daemon, none could be spawned, handshake failed) falls back there.
+//! `codekb serve --mcp` ([`run_stdio_proxy`], `plan/codekb.md` item 23) is a
+//! third shape: it falls back to `codekb_mcp::serve_stdio` only if the
+//! daemon connection needed to open the raw proxy socket could not be
+//! established at all; once that connection exists and the byte pump has
+//! started relaying the MCP client's session, a later failure is reported
+//! as-is rather than silently retried through the direct path (the client's
+//! `initialize` handshake has already gone through the daemon by then, so
+//! restarting the session over `serve_stdio` would not be transparent).
 //!
 //! # Environment
 //!
@@ -36,8 +44,9 @@
 //!
 //! # Auto-spawn and the version handshake
 //!
-//! [`ensure_daemon_client`] is the shared connect-or-recover routine both
-//! [`try_remote_read`] and [`remote_run_update`] build on:
+//! [`ensure_daemon_client`] is the shared connect-or-recover routine
+//! [`try_remote_read`], [`remote_run_update`], and [`run_stdio_proxy`] all
+//! build on:
 //!
 //! 1. Try to connect. Any failure (no socket, or a stale one left by a
 //!    killed daemon -- `codekb_mcp::daemon`'s own bind-side hygiene unlinks
@@ -68,6 +77,7 @@ use codekb_core::RepoRoot;
 use codekb_mcp::client::{ClientError, DaemonClient};
 use codekb_mcp::{JobState, JobStatus};
 use serde_json::{Map, Value};
+use tokio::io::AsyncWriteExt;
 
 use super::resolve_dir;
 use crate::error::CliError;
@@ -661,6 +671,143 @@ async fn run_job_to_completion(client: &DaemonClient, full: bool) -> Result<Stri
             }
         }
     }
+}
+
+/// Outcome of [`run_stdio_proxy`].
+pub(crate) enum StdioProxyOutcome {
+    /// The proxy's daemon connection was established and the byte pump ran
+    /// (successfully or not). The caller must NOT fall back to
+    /// `codekb_mcp::serve_stdio` here even on `Ran(Err(_))`: the MCP
+    /// client's `initialize` handshake has already gone through the daemon
+    /// by this point, so re-running the session over the direct path would
+    /// not be transparent (this module's doc comment).
+    Ran(Result<(), CliError>),
+    /// The daemon path could not be established at all (disabled,
+    /// unreachable, spawn failed, handshake failed, or the raw proxy socket
+    /// could not be opened); a one-line stderr note has already been
+    /// printed for every cause except `daemon_disabled()`. The caller
+    /// should fall back to `codekb_mcp::serve_stdio`.
+    Unavailable,
+}
+
+/// Serves `codekb serve --mcp` as a raw byte proxy to the resident daemon
+/// (`plan/codekb.md` item 23) instead of running an in-process,
+/// updater-less `codekb_mcp::serve_stdio` session: connects via
+/// [`ensure_daemon_client`] (auto-spawn, version handshake, and
+/// mismatch-restart all apply exactly as they do for [`try_remote_read`]/
+/// [`remote_run_update`], including the `daemon_disabled()` short circuit --
+/// this module's fork-bomb guard), closes that throwaway handshake
+/// connection, opens a second, raw [`tokio::net::UnixStream`] to the same
+/// socket, and pumps bytes bidirectionally between it and this process's
+/// stdin/stdout ([`pump_stdio_and_socket`]).
+///
+/// # Why a raw byte pump is a correct MCP proxy
+///
+/// The pinned `rmcp` 3.1's stdio transport and its Unix-domain-socket
+/// transport (`transport-async-rw`, used by [`DaemonClient`] and
+/// `codekb_mcp::daemon::serve_uds`) frame messages identically --
+/// newline-delimited JSON-RPC, the same codec -- and neither one ever writes
+/// anything but JSON-RPC to its output side. Relaying raw bytes in both
+/// directions therefore requires no message parsing to remain a
+/// spec-correct MCP session from the client's point of view.
+///
+/// # Effect
+///
+/// The MCP client's session now runs against the daemon's shared
+/// [`codekb_mcp::DaemonState`] instead of a private, updater-less one: it
+/// gets the same warm cached `QueryService` a resident daemon's other
+/// connections share, and `run_update`/`update_job_status` work (the job
+/// runs on the daemon's own worker thread) instead of answering
+/// `jobs_unavailable`.
+pub(crate) fn run_stdio_proxy(repo: &RepoRoot) -> StdioProxyOutcome {
+    if daemon_disabled() {
+        return StdioProxyOutcome::Unavailable;
+    }
+    let socket = socket_path(repo);
+    let Ok(runtime) = build_runtime() else {
+        return StdioProxyOutcome::Unavailable;
+    };
+    runtime.block_on(async {
+        let client = match ensure_daemon_client(&socket, repo).await {
+            Ok(client) => client,
+            Err(reason) => {
+                eprintln!("codekb: daemon unavailable ({reason}); falling back to direct mode");
+                return StdioProxyOutcome::Unavailable;
+            }
+        };
+        if let Err(_close_err) = client.close().await {
+            // Best effort: this was only the throwaway handshake
+            // connection -- the raw socket connection opened just below is
+            // what actually carries the proxied session.
+        }
+        let stream = match tokio::net::UnixStream::connect(&socket).await {
+            Ok(stream) => stream,
+            Err(source) => {
+                eprintln!(
+                    "codekb: daemon unavailable (failed to open the proxy socket: {source}); \
+                     falling back to direct mode"
+                );
+                return StdioProxyOutcome::Unavailable;
+            }
+        };
+        StdioProxyOutcome::Ran(
+            pump_stdio_and_socket(stream)
+                .await
+                .map_err(CliError::StdioProxy),
+        )
+    })
+}
+
+/// Bidirectionally pumps raw bytes between this process's stdin/stdout and
+/// `stream` (a connection to the resident daemon's UDS listener) until the
+/// daemon side closes ([`run_stdio_proxy`]'s doc comment on why a raw byte
+/// pump is a correct MCP proxy):
+///
+/// * Client (this process's stdin) EOF: the stdin-side task shuts the
+///   daemon-facing write half down -- so the daemon sees EOF on its end of
+///   the socket too -- and the daemon-to-stdout copy keeps running
+///   UNCANCELLED until the daemon closes, so every queued response byte
+///   reaches stdout. (An earlier draft `select!`ed the two copies against
+///   each other; `select!` drops the losing future, and a dropped
+///   `tokio::io::copy` discards whatever it had read into its internal
+///   buffer but not yet written -- a truncated-response race whenever the
+///   client closed stdin while a response was in flight.)
+/// * Daemon (the UDS read half) EOF -- including because the daemon process
+///   died mid-session -- completes the pump, and the stdin-side task is
+///   aborted (any unsent stdin bytes have no live recipient). **This is
+///   indistinguishable from a normal server exit to the MCP client** on the
+///   other end of stdout: there is no MCP-level "the transport died" signal
+///   this proxy could inject without becoming more than a byte pump, so a
+///   mid-session daemon death is documented here rather than special-cased.
+///
+/// # Errors
+///
+/// Returns the underlying [`std::io::Error`] from the daemon-to-stdout copy
+/// or the final stdout flush. The stdin-side task's own errors (a write to
+/// an already-dead daemon, a failed shutdown) are deliberately not
+/// propagated: the daemon-to-stdout side observes the same connection death
+/// and reports it, and the stdin task has no channel left to matter through.
+async fn pump_stdio_and_socket(stream: tokio::net::UnixStream) -> std::io::Result<()> {
+    let (mut daemon_read, mut daemon_write) = tokio::io::split(stream);
+    let mut stdout = tokio::io::stdout();
+
+    let stdin_task = tokio::spawn(async move {
+        let mut stdin = tokio::io::stdin();
+        if let Err(_copy_err) = tokio::io::copy(&mut stdin, &mut daemon_write).await {
+            // The daemon side is gone; the read half's EOF (observed by the
+            // main pump below) is the authoritative report of that.
+        }
+        if let Err(_shutdown_err) = daemon_write.shutdown().await {
+            // Same: nothing left to shut down cleanly is not actionable
+            // here.
+        }
+    });
+
+    let copy_result = tokio::io::copy(&mut daemon_read, &mut stdout).await;
+    stdin_task.abort();
+    copy_result?;
+    stdout.flush().await?;
+    Ok(())
 }
 
 /// `codekb doctor`'s daemon health check (`commands::doctor::check_daemon`):

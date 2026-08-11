@@ -167,6 +167,10 @@ read still goes through the same authoritative on-disk snapshot.
 - `codekb daemon status` / `codekb daemon stop` inspect or stop it by hand.
 - `codekb update` runs as a daemon job (progress printed, still serialized
   against direct writers) when a daemon is reachable, otherwise directly.
+- **MCP over stdio proxies to the daemon too**: `codekb serve --mcp` shares
+  the same warm model and job worker as the CLI, so `run_update`/
+  `update_job_status` work from an MCP client without a separately-running
+  daemon process to manage.
 - **Optional file watching**: `codekb daemon run --watch`, or `[daemon]
   watch = true` in `.codekb/config.toml` (the config form also applies to
   auto-spawned daemons), makes the daemon turn source changes into

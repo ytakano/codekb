@@ -113,8 +113,26 @@ use rmcp::ServiceExt;
 
 /// Serves the codekb MCP tool set over stdio until the client disconnects.
 ///
-/// Builds a [`CodekbServer`] over a fresh, updater-less [`DaemonState`]
-/// bound to `repo` (Phase B'-2: this session gets the same in-process
+/// # This is the direct fallback, not the normal path (Phase B'-2, item 23)
+///
+/// `codekb serve --mcp` (`codekb-cli`'s `commands::serve`) normally proxies
+/// the stdio session to the resident daemon instead of calling this function
+/// directly: `commands::daemon::run_stdio_proxy` auto-spawns/reconnects a
+/// daemon through the same [`client::DaemonClient`] machinery
+/// `codekb query`/`codekb update` use, then relays raw bytes between this
+/// process's stdin/stdout and a Unix-domain-socket connection to it (rmcp's
+/// stdio and UDS transports use byte-identical newline-delimited JSON-RPC
+/// framing, so no message parsing is needed for the relay to be a
+/// spec-correct MCP session). That path gets the daemon's shared, warm
+/// [`DaemonState`] and a working `run_update`/`update_job_status`, backed by
+/// the daemon's own job worker thread.
+///
+/// This function is the fallback `run_stdio_proxy` uses when the daemon path
+/// cannot be established at all (disabled via `$CODEKB_NO_DAEMON=1` --
+/// including every test/CI invocation -- or `cfg!(test)`, unreachable, spawn
+/// failed, handshake failed): it builds a [`CodekbServer`] over a fresh,
+/// updater-less [`DaemonState`] bound to `repo`, private to this one stdio
+/// session (Phase B'-2: this session still gets the same in-process
 /// `QueryService` caching the resident daemon does, for the lifetime of the
 /// stdio connection -- see [`state`]'s module docs -- but `run_update`/
 /// `update_job_status` answer [`McpError::JobsUnavailable`], since there is
