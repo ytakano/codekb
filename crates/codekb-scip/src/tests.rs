@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use codekb_schema::{
-    BuildContextId, FactBatch, FileId, Language, RelationKind, SymbolFact, SymbolKind,
+    BuildContextId, FactBatch, FileFact, FileId, Language, RelationKind, SymbolFact, SymbolKind,
 };
 use protobuf::{Enum, Message, MessageField};
 use scip::types::symbol_information::Kind as ScipKind;
@@ -379,6 +379,86 @@ fn rust_import_produces_expected_symbols_definitions_and_relations() {
     assert_eq!(symbol_references[0].object, some_marker.id);
 
     assert_batch_internally_consistent(&import.batch);
+}
+
+/// `plan/codekb.md` item 22: `batch.files` must be 1:1 with the resolved
+/// documents (dense, 0-based, in `resolve_documents`' order), and every
+/// span the import emits must reference one of those local ids -- never the
+/// resolver's own discovery-time [`FileId`] (`rust_resolver` returns
+/// `FileId(10)` for `src/lib.rs`, which must not appear anywhere in the
+/// batch). `src/other.rs` is deliberately absent from `rust_resolver`'s map,
+/// so it must get no `batch.files` entry at all.
+#[test]
+fn batch_files_is_dense_local_and_excludes_unresolved_documents() {
+    let index = from_index(sample_index()).unwrap();
+    let import = index
+        .import(Language::Rust, BuildContextId(1), &mut rust_resolver())
+        .unwrap();
+
+    assert_eq!(
+        import.batch.files,
+        vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/lib.rs".to_owned(),
+        }],
+        "only src/lib.rs resolves; its local id must be dense (0), not the \
+         resolver's discovery-time FileId(10)"
+    );
+
+    let declared: HashSet<_> = import.batch.files.iter().map(|f| f.id).collect();
+    let mut spans_checked = 0;
+    for symbol in &import.batch.symbols {
+        if let Some(span) = symbol.definition {
+            assert!(
+                declared.contains(&span.file),
+                "symbol {:?} definition references undeclared file {:?}",
+                symbol.id,
+                span.file
+            );
+            spans_checked += 1;
+        }
+    }
+    for evidence in &import.batch.evidence {
+        if let Some(span) = evidence.source_span {
+            assert!(
+                declared.contains(&span.file),
+                "evidence {:?} source span references undeclared file {:?}",
+                evidence.id,
+                span.file
+            );
+            spans_checked += 1;
+        }
+    }
+    assert!(spans_checked > 0, "test would be vacuous with no spans");
+}
+
+/// A second resolved document (`src/other.rs`, left unresolved by
+/// `rust_resolver` above) must extend `batch.files` densely at the next id
+/// (1), in document order -- not, say, at an id derived from whatever
+/// discovery-time [`FileId`] the resolver happens to return for it.
+#[test]
+fn batch_files_stays_dense_when_multiple_documents_resolve() {
+    let index = from_index(sample_index()).unwrap();
+    let mut resolver =
+        MapResolver::new([("src/lib.rs", FileId(100)), ("src/other.rs", FileId(200))]);
+    let import = index
+        .import(Language::Rust, BuildContextId(1), &mut resolver)
+        .unwrap();
+
+    assert_eq!(import.unresolved_files, 0);
+    assert_eq!(
+        import.batch.files,
+        vec![
+            FileFact {
+                id: FileId(0),
+                relative_path: "src/lib.rs".to_owned(),
+            },
+            FileFact {
+                id: FileId(1),
+                relative_path: "src/other.rs".to_owned(),
+            },
+        ]
+    );
 }
 
 #[test]

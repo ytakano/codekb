@@ -45,10 +45,10 @@
 //!    produces no target edges").
 //! 7. `span_files_declared` -- every source span (symbol definitions,
 //!    call-site spans, evidence source/expansion spans) names a file
-//!    interned either in the snapshot's extractor-local file table
-//!    (`fact_files`) or its discovery-time file table (`files` --
-//!    `codekb_scip::FileResolver` resolves spans straight to the latter
-//!    rather than emitting an extractor-local file table of its own).
+//!    interned in the snapshot's extractor-local file table (`fact_files`).
+//!    Every importer/extractor -- including `codekb_scip::import` -- emits
+//!    its own batch-local file table and every span it produces references
+//!    one of those local ids, never a discovery-time `files` id.
 //! 8. `fact_context_exists` -- every fact's build context is interned in the
 //!    snapshot (docs/semantic-model.md section 3.1/8: "every base fact
 //!    belongs to exactly one build context").
@@ -211,7 +211,6 @@ pub fn validate_snapshot(
     let call_targets = store.all_call_targets(snapshot)?;
     let evidence = store.all_evidence(snapshot)?;
     let fact_files = store.fact_files(snapshot)?;
-    let discovery_files = store.files(snapshot)?;
     let fact_types = store.fact_types(snapshot)?;
     let build_contexts = store.build_contexts(snapshot)?;
     let extractor_runs = store.extractor_runs(snapshot)?;
@@ -222,17 +221,14 @@ pub fn validate_snapshot(
     let symbol_ids: HashSet<SymbolId> = symbols.iter().map(|symbol| symbol.id).collect();
     let evidence_ids: HashSet<EvidenceId> = evidence.iter().map(|record| record.id).collect();
     let call_site_ids: HashSet<CallSiteId> = call_sites.iter().map(|site| site.id).collect();
-    // A span's file id is declared either in the extractor-local session
-    // file table (`fact_files`, populated by the Clang driver/ra-worker
-    // wire protocol) or in the snapshot's discovery-time file table
-    // (`files`, populated by `Store::record_file`): the SCIP importer
-    // deliberately resolves spans straight to snapshot-scoped `FileId`s
-    // from the latter rather than emitting its own extractor-local file
-    // table (`codekb_scip::FileResolver`'s doc comment), so both are
-    // legitimate declaration sources depending on which
-    // extractor/importer produced the fact.
-    let mut known_file_ids: HashSet<FileId> = fact_files.iter().map(|file| file.id).collect();
-    known_file_ids.extend(discovery_files.iter().map(|(id, _)| *id));
+    // A span's file id is declared in the extractor-local session file
+    // table (`fact_files`, populated by the Clang driver/ra-worker wire
+    // protocol and, since plan/codekb.md item 22, `codekb_scip::import`'s
+    // own batch-local file table) -- never in the snapshot's discovery-time
+    // file table (`files`, populated by `Store::record_file`), which exists
+    // to reconcile extractor-local ids against a stable path, not to be
+    // referenced by a span directly.
+    let known_file_ids: HashSet<FileId> = fact_files.iter().map(|file| file.id).collect();
     let fact_type_ids: HashSet<TypeId> = fact_types.iter().map(|ty| ty.id).collect();
     let build_context_ids: HashSet<BuildContextId> =
         build_contexts.iter().map(|(id, _, _)| *id).collect();

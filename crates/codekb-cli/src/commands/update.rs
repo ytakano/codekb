@@ -2235,19 +2235,16 @@ fn extract_scip(
                 skipped_documents_recorded = true;
             }
 
-            // `ingest_batch_unchecked`, not `ingest_session`: a SCIP import
-            // batch declares no `fact_files` of its own (`import.batch.files`
-            // is always empty -- `codekb_scip::import`'s spans carry the
-            // snapshot's *discovery-time* file ids directly, resolved by
-            // `SnapshotFileResolver` against `files`, not against this
-            // batch's own file table). That is a known, pre-existing quirk
-            // (plan/codekb.md's remaining-work list) predating this shard
-            // model, preserved bug-for-bug here rather than fixed: every
-            // span's file reference would otherwise fail `ingest_session`'s
-            // new out-of-range check, since it never resolves against an
-            // (empty) `fact_files` table.
-            let stats =
-                store.ingest_batch_unchecked(snapshot, &import.batch, &tool_identity, None)?;
+            // `ingest_session`, exactly like the C++/Rust extraction paths
+            // (`extract_cxx_shard`/`ingest_rust_extraction`): `import.batch`
+            // now declares its own `fact_files` table (batch-local, dense
+            // 0-based ids -- `codekb_scip::import`'s doc comment) and every
+            // span it emits references one of those local ids, not a
+            // discovery-time `files` id. `SnapshotFileResolver` still
+            // records each resolved document into the snapshot's discovery
+            // `files` table (for later reconciliation against `fact_files`
+            // by path), but its returned `FileId` never flows into a span.
+            let stats = store.ingest_session(snapshot, &import.batch, &tool_identity, None)?;
             summary.scip_symbols = summary
                 .scip_symbols
                 .checked_add(stats.symbols)

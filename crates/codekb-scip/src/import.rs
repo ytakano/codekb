@@ -44,9 +44,9 @@ use std::fs;
 use std::path::Path;
 
 use codekb_schema::{
-    BuildContextId, Evidence, EvidenceId, FactBatch, FactOrigin, FileId, Language, RelationFact,
-    RelationKind, SCHEMA_VERSION, SemanticAuthority, SourceSpan, StableSymbolKey, SymbolFact,
-    SymbolId, SymbolKind, Visibility,
+    BuildContextId, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language,
+    RelationFact, RelationKind, SCHEMA_VERSION, SemanticAuthority, SourceSpan, StableSymbolKey,
+    SymbolFact, SymbolId, SymbolKind, Visibility,
 };
 use protobuf::{Enum, Message};
 use scip::types::symbol_information::Kind as ScipKind;
@@ -225,11 +225,14 @@ pub fn from_index(index: Index) -> Result<ScipIndex, ScipError> {
 
 /// Dense per-import ID allocation (this module's "Determinism" docs above).
 /// Counters start at 0 and are never reused across `import()` calls; Phase
-/// 5's normalizer renumbers IDs across importers/extractors.
+/// 5's normalizer renumbers IDs across importers/extractors. Each fact
+/// family has its own counter, matching every other extractor's session-local
+/// numbering (for example `codekb-ra-worker`'s `Emitter::alloc_file`).
 #[derive(Debug, Default)]
 struct IdAllocator {
     next_symbol: u32,
     next_evidence: u64,
+    allocated_files: u32,
 }
 
 impl IdAllocator {
@@ -243,6 +246,12 @@ impl IdAllocator {
         let id = self.next_evidence;
         self.next_evidence = id.checked_add(1).ok_or(ScipError::IdOverflow)?;
         Ok(EvidenceId(id))
+    }
+
+    fn next_file(&mut self) -> Result<FileId, ScipError> {
+        let id = self.allocated_files;
+        self.allocated_files = id.checked_add(1).ok_or(ScipError::IdOverflow)?;
+        Ok(FileId(id))
     }
 }
 
@@ -299,6 +308,11 @@ fn register_info(map: &mut BTreeMap<String, Option<SymbolInformation>>, info: &S
 /// resolution may do real I/O, and every occurrence in a document shares
 /// the same file), returning one `Option<FileId>` per document (in
 /// `documents`' order) and the count of documents that did not resolve.
+///
+/// The returned [`FileId`]s are the snapshot's *discovery-time* ids
+/// [`FileResolver`] assigned them (used here only to classify each document
+/// resolved-or-not); they never flow into a span or `batch.files` entry --
+/// see [`build_local_file_table`].
 fn resolve_documents(
     documents: &[Document],
     resolver: &mut dyn FileResolver,
@@ -317,19 +331,49 @@ fn resolve_documents(
     Ok((resolved_files, unresolved_files))
 }
 
+/// Assigns a batch-local, 0-based dense [`FileId`] to each resolved document
+/// (in `resolved` order), and builds this import's own `batch.files` table
+/// from them -- the same convention every other extractor follows
+/// ([`FactBatch::files`]'s doc comment: "IDs are extractor-assigned and
+/// session-local"). A document whose [`FileResolver`] call returned `None`
+/// gets no local id and no `batch.files` entry, so every span this import
+/// emits can only ever reference a file this batch itself declares.
+fn build_local_file_table(
+    documents: &[Document],
+    resolved: &[Option<FileId>],
+    allocator: &mut IdAllocator,
+) -> Result<(Vec<Option<FileId>>, Vec<FileFact>), ScipError> {
+    let mut local_files = Vec::with_capacity(documents.len());
+    let mut file_table = Vec::new();
+    for (document, resolved) in documents.iter().zip(resolved) {
+        if resolved.is_none() {
+            local_files.push(None);
+            continue;
+        }
+        let id = allocator.next_file()?;
+        file_table.push(FileFact {
+            id,
+            relative_path: document.relative_path.clone(),
+        });
+        local_files.push(Some(id));
+    }
+    Ok((local_files, file_table))
+}
+
 /// Builds one `File`-kind [`SymbolFact`] per resolvable document
 /// (docs/semantic-model.md section 4.1), returning the facts and a lookup
-/// from each resolved [`FileId`] to its `File` symbol's [`SymbolId`] (used
-/// as the subject of `Defines`/`References` edges).
+/// from each document's batch-local [`FileId`] (`local_files`, from
+/// [`build_local_file_table`]) to its `File` symbol's [`SymbolId`] (used as
+/// the subject of `Defines`/`References` edges).
 fn build_file_symbols(
     documents: &[Document],
-    resolved_files: &[Option<FileId>],
+    local_files: &[Option<FileId>],
     ctx: &mut ImportCtx<'_>,
     allocator: &mut IdAllocator,
 ) -> Result<(Vec<SymbolFact>, BTreeMap<FileId, SymbolId>), ScipError> {
     let mut symbols = Vec::new();
     let mut file_symbol_ids = BTreeMap::new();
-    for (document, resolved) in documents.iter().zip(resolved_files) {
+    for (document, resolved) in documents.iter().zip(local_files) {
         let Some(&file_id) = resolved.as_ref() else {
             continue;
         };
@@ -382,9 +426,13 @@ struct GatheredSymbols {
 /// occurrences carry no enclosing symbol, so file-level reference edges
 /// (not one fact per occurrence) are the honest granularity for a
 /// navigation bootstrap.
+///
+/// `local_files` (from [`build_local_file_table`]) supplies the batch-local
+/// [`FileId`] every emitted span references; a document with no local id
+/// (unresolved) contributes no span, `Defines`, or `References` edge.
 fn gather_symbols(
     documents: &[Document],
-    resolved_files: &[Option<FileId>],
+    local_files: &[Option<FileId>],
 ) -> Result<GatheredSymbols, ScipError> {
     let mut gathered = GatheredSymbols::default();
 
@@ -408,7 +456,7 @@ fn gather_symbols(
     }
 
     let definition_bit = SymbolRole::Definition.value();
-    for (document, resolved) in documents.iter().zip(resolved_files) {
+    for (document, resolved) in documents.iter().zip(local_files) {
         for occurrence in &document.occurrences {
             if occurrence.symbol.is_empty() {
                 // Occurrences with no symbol (pure syntax highlighting)
@@ -622,10 +670,12 @@ fn import_documents(
     };
 
     let (resolved_files, unresolved_files) = resolve_documents(documents, resolver)?;
+    let (local_files, file_table) =
+        build_local_file_table(documents, &resolved_files, &mut allocator)?;
     let (mut symbols, file_symbol_ids) =
-        build_file_symbols(documents, &resolved_files, &mut ctx, &mut allocator)?;
+        build_file_symbols(documents, &local_files, &mut ctx, &mut allocator)?;
 
-    let gathered = gather_symbols(documents, &resolved_files)?;
+    let gathered = gather_symbols(documents, &local_files)?;
     let symbol_ids = allocate_symbol_ids(&gathered.info, &mut allocator)?;
     let (symbol_facts, symbols_without_definition) =
         build_symbol_facts(&gathered, &symbol_ids, &mut ctx, &mut allocator)?;
@@ -642,7 +692,7 @@ fn import_documents(
     Ok(ScipImport {
         language,
         batch: FactBatch {
-            files: Vec::new(),
+            files: file_table,
             types: Vec::new(),
             symbols,
             relations,
@@ -690,6 +740,7 @@ mod tests {
         let mut allocator = IdAllocator {
             next_symbol: u32::MAX,
             next_evidence: 0,
+            allocated_files: 0,
         };
         assert!(matches!(
             allocator.next_symbol(),

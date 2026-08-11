@@ -713,6 +713,53 @@ fn rule_span_files_declared_flags_a_definition_in_an_undeclared_file() {
     assert_eq!(report.violations.len(), 1);
 }
 
+/// `plan/codekb.md` item 22: before the fix, `span_files_declared`'s
+/// `known_file_ids` unioned `fact_files` with the snapshot's discovery-time
+/// `files` table -- an exception carved out specifically because
+/// `codekb_scip::import` used to resolve spans straight to discovery-time
+/// ids. Now that the importer declares its own `fact_files` table like
+/// every other extractor, that union is gone: a span naming a file id that
+/// exists *only* in the discovery table (never declared in `fact_files`)
+/// must be flagged, not silently accepted.
+#[test]
+fn rule_span_files_declared_rejects_a_file_id_that_exists_only_in_discovery_files() {
+    let (store, _path) = temp_store("span-files-discovery-only");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+
+    // Recorded in the snapshot's discovery-time file table only; `batch`
+    // below declares no `files` at all, so `fact_files` stays empty.
+    let discovery_file = store
+        .record_file(snapshot, "src/discovery_only.cpp", "hash1")
+        .expect("record discovery file");
+
+    let batch = FactBatch {
+        symbols: vec![symbol(
+            0,
+            &key("app::main", SymbolKind::Function, 0x1),
+            build_context,
+            0,
+            Some(span(discovery_file, 1)),
+        )],
+        evidence: vec![evidence(0, build_context, discovery_file)],
+        ..empty_batch()
+    };
+    store
+        .ingest_batch_unchecked(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch (unchecked)");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(only_rule(&report, "span_files_declared"), "{report:#?}");
+    // The symbol's definition span and the evidence's source span each
+    // reference the same undeclared file id, independently: two violations.
+    assert_eq!(report.violations.len(), 2);
+}
+
 #[test]
 fn ingesting_facts_for_an_uninterned_build_context_is_rejected_at_ingest_time() {
     // Before `plan/codekb.md`'s O-3 shard-sharing redesign, a fact naming a

@@ -571,7 +571,10 @@ dependencies = [
 name = "codekb-scip"
 version = "0.1.0"
 dependencies = [
+ "codekb-normalize",
  "codekb-schema",
+ "codekb-store",
+ "codekb-validate",
  "protobuf",
  "scip",
  "sha2 0.11.0",

@@ -230,17 +230,21 @@ impl Store {
     /// enforces intra-shard reference validity, this method is the escape
     /// hatch that keeps that existing, valid testing strategy possible.
     ///
-    /// **Production code has exactly one sanctioned caller: the SCIP
-    /// import path** (`codekb-cli`'s `extract_scip`). SCIP batches declare
-    /// no `files` of their own while their spans carry discovery-time file
-    /// ids -- a documented pre-existing quirk this storage migration
-    /// deliberately preserves bug-for-bug (plan/codekb.md item 20's SCIP
-    /// note) -- so the file-reference range check would reject every SCIP
-    /// batch unconditionally. Every other production ingestion must go
-    /// through the checked entry points: using this method elsewhere
-    /// reintroduces exactly the malformed-extractor-output risk they close
-    /// off. Test fixtures may use it to build deliberately-dangling
-    /// snapshots for exercising `codekb-validate`.
+    /// **No production code calls this.** The SCIP import path
+    /// (`codekb-cli`'s `extract_scip`) used to be its one sanctioned
+    /// caller, back when a SCIP batch declared no `files` of its own while
+    /// its spans carried discovery-time file ids (plan/codekb.md item 20's
+    /// SCIP note); `codekb_scip::import` now assigns its own batch-local
+    /// file table like every other extractor, so `extract_scip` ingests
+    /// through [`Store::ingest_session`] like the rest (plan/codekb.md item
+    /// 22). This method's only remaining callers are `codekb-validate`'s
+    /// test fixtures, which use it to build deliberately-dangling snapshots
+    /// (a symbol whose `evidence` was never ingested, a span referencing a
+    /// file id that exists nowhere, ...) that exercise the corresponding
+    /// rule without a checked ingest path rejecting the fixture before the
+    /// rule even runs. Any new production call site would reintroduce
+    /// exactly the malformed-extractor-output risk the checked entry
+    /// points close off.
     ///
     /// # Errors
     ///

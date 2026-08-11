@@ -340,6 +340,80 @@ fn file_reconciliation_matches_exact_path_and_leaves_others_unmatched() {
     assert!(files.contains(&(FileId(2), Some(matched_file))));
 }
 
+/// A SCIP-shaped batch (`plan/codekb.md` item 22): before the fix,
+/// `codekb_scip::import` left `batch.files` empty and pointed its spans at
+/// discovery-time file ids directly, so a SCIP shard's file table never had
+/// anything for [`crate::normalize_snapshot`]'s reconciliation pass to
+/// match against. The importer now declares its own batch-local `FileFact`
+/// table exactly like every other extractor (`FactOrigin::Scip`,
+/// `SemanticAuthority::SemanticIndexer`), so it must reconcile against the
+/// snapshot's discovery-time file table the same way [`scenario_batch`]'s
+/// Clang-shaped one does.
+#[test]
+fn scip_shaped_batch_with_declared_files_reconciles_by_exact_path() {
+    let (store, _path) = temp_store("scip-shaped-files");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+
+    let bc = store
+        .intern_build_context(snapshot, Language::Rust, "scip-hash", "{}")
+        .expect("intern bc");
+    let matched_file = store
+        .record_file(snapshot, "src/lib.rs", "hash1")
+        .expect("record discovery file");
+
+    let key = sample_key("file:src/lib.rs", SymbolKind::File, 0xABCD);
+    let symbol = SymbolFact {
+        id: SymbolId(0),
+        stable_key: key.clone(),
+        language: key.language,
+        kind: key.kind,
+        display_name: "src/lib.rs".to_owned(),
+        qualified_name: "src/lib.rs".to_owned(),
+        definition: None,
+        build_context: bc,
+        visibility: Visibility::Public,
+        evidence: EvidenceId(0),
+    };
+    let evidence = Evidence {
+        id: EvidenceId(0),
+        source_span: None,
+        expansion_span: None,
+        origin: FactOrigin::Scip,
+        extractor_version: "scip-indexer 1.0".to_owned(),
+        build_context: bc,
+        semantic_authority: SemanticAuthority::SemanticIndexer,
+    };
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/lib.rs".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![symbol],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![evidence],
+    };
+    store
+        .ingest_batch(snapshot, &batch, "scip-indexer 1.0", None)
+        .expect("ingest scip-shaped batch");
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.files_matched, 1);
+    assert_eq!(stats.files_unmatched, 0);
+
+    let files = store.norm_files(snapshot).expect("norm_files");
+    assert_eq!(files, vec![(FileId(0), Some(matched_file))]);
+}
+
 #[test]
 fn normalization_is_deterministic_across_identically_built_snapshots() {
     let (store, _path) = temp_store("determinism");
