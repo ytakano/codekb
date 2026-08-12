@@ -361,6 +361,171 @@ fn file_hash_looks_up_recorded_content_hash_by_path() {
 }
 
 #[test]
+fn record_files_matches_sequential_record_file_calls() {
+    let (store, _path) = open_store("record-files-matches-sequential");
+    let snapshot_batched = store.create_snapshot(1, "t").expect("create snapshot");
+    let snapshot_sequential = store.create_snapshot(1, "t").expect("create snapshot");
+
+    let entries = vec![
+        ("src/lib.rs".to_owned(), "hash-1".to_owned()),
+        ("src/main.rs".to_owned(), "hash-2".to_owned()),
+        ("src/util.rs".to_owned(), "hash-3".to_owned()),
+    ];
+
+    let batched_ids = store
+        .record_files(snapshot_batched, &entries)
+        .expect("record_files");
+
+    let mut sequential_ids = Vec::new();
+    for (path, hash) in &entries {
+        sequential_ids.push(
+            store
+                .record_file(snapshot_sequential, path, hash)
+                .expect("record_file"),
+        );
+    }
+
+    assert_eq!(
+        batched_ids, sequential_ids,
+        "record_files must assign exactly the ids sequential record_file calls would"
+    );
+    for (path, hash) in &entries {
+        assert_eq!(
+            store.file_hash(snapshot_batched, path).expect("file_hash"),
+            Some(hash.clone())
+        );
+    }
+}
+
+#[test]
+fn record_files_resolves_a_duplicate_path_in_the_same_batch_to_one_id() {
+    let (store, _path) = open_store("record-files-duplicate");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+
+    let entries = vec![
+        ("src/lib.rs".to_owned(), "hash-1".to_owned()),
+        ("src/lib.rs".to_owned(), "hash-1".to_owned()),
+        ("src/main.rs".to_owned(), "hash-2".to_owned()),
+    ];
+    let ids = store
+        .record_files(snapshot, &entries)
+        .expect("record_files");
+
+    assert_eq!(ids[0], ids[1], "the same path must resolve to the same id");
+    assert_ne!(ids[0], ids[2]);
+}
+
+#[test]
+fn record_files_already_recorded_with_the_same_hash_is_a_no_op() {
+    let (store, _path) = open_store("record-files-idempotent");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let first = store
+        .record_file(snapshot, "src/lib.rs", "hash-1")
+        .expect("record_file");
+
+    let ids = store
+        .record_files(snapshot, &[("src/lib.rs".to_owned(), "hash-1".to_owned())])
+        .expect("record_files");
+
+    assert_eq!(ids, vec![first]);
+}
+
+#[test]
+fn record_files_rolls_back_the_whole_batch_on_a_hash_mismatch() {
+    let (store, _path) = open_store("record-files-rollback");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .record_file(snapshot, "src/lib.rs", "hash-1")
+        .expect("seed a recorded file with a fixed hash");
+
+    let entries = vec![
+        ("src/new_one.rs".to_owned(), "hash-new".to_owned()),
+        ("src/new_two.rs".to_owned(), "hash-new-2".to_owned()),
+        // Conflicts with the already-recorded hash for this path.
+        ("src/lib.rs".to_owned(), "hash-changed".to_owned()),
+        (
+            "src/never_reached.rs".to_owned(),
+            "hash-unreached".to_owned(),
+        ),
+    ];
+
+    let err = store
+        .record_files(snapshot, &entries)
+        .expect_err("a hash conflict must fail the whole batch");
+    match err {
+        StoreError::FileHashMismatch {
+            snapshot: err_snapshot,
+            path,
+        } => {
+            assert_eq!(err_snapshot, snapshot);
+            assert_eq!(path, "src/lib.rs");
+        }
+        other => panic!("expected FileHashMismatch, got {other:?}"),
+    }
+
+    // Every entry before the conflicting one must have been rolled back
+    // along with it: nothing this batch tried to insert is visible.
+    assert_eq!(
+        store
+            .file_hash(snapshot, "src/new_one.rs")
+            .expect("file_hash"),
+        None,
+        "an earlier entry in the failed batch must not have been committed"
+    );
+    assert_eq!(
+        store
+            .file_hash(snapshot, "src/new_two.rs")
+            .expect("file_hash"),
+        None
+    );
+    assert_eq!(
+        store
+            .file_hash(snapshot, "src/never_reached.rs")
+            .expect("file_hash"),
+        None
+    );
+    // The pre-existing row is untouched by the rolled-back batch.
+    assert_eq!(
+        store.file_hash(snapshot, "src/lib.rs").expect("file_hash"),
+        Some("hash-1".to_owned())
+    );
+}
+
+#[test]
+fn record_files_with_an_empty_slice_is_a_no_op() {
+    let (store, _path) = open_store("record-files-empty");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+
+    let ids = store.record_files(snapshot, &[]).expect("record_files");
+    assert!(ids.is_empty());
+
+    // No file table row exists at all -- confirmed indirectly: recording a
+    // brand-new path afterward must still start dense ids at `FileId(0)`,
+    // which would not be true if the empty batch had allocated anything.
+    let first = store
+        .record_file(snapshot, "src/lib.rs", "hash-1")
+        .expect("record_file after an empty batch");
+    assert_eq!(first, FileId(0));
+}
+
+#[test]
+fn record_files_on_a_frozen_snapshot_is_rejected() {
+    let (store, _path) = open_store("record-files-frozen");
+    let snapshot = make_ready(&store);
+
+    let err = store
+        .record_files(snapshot, &[("a.rs".to_owned(), "hash".to_owned())])
+        .expect_err("record_files on a Ready snapshot must fail");
+    assert!(matches!(
+        err,
+        StoreError::FrozenSnapshot {
+            snapshot: s,
+            state: SnapshotState::Ready,
+        } if s == snapshot
+    ));
+}
+
+#[test]
 fn mutation_on_ready_snapshot_is_rejected() {
     let (store, _path) = open_store("mutation-frozen");
     let snapshot = make_ready(&store);

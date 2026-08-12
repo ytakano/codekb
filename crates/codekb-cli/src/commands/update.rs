@@ -1787,6 +1787,17 @@ fn materialize_cxx(
 
     let mut driver_results = run_cxx_driver_phase(repo, cxx_driver, &contexts, &entries, jobs);
 
+    // Timed separately from the rest of this loop (mirroring
+    // `materialize_rust`'s "rust shard reuse (registration)" bucket) so a
+    // `codekb update --verbose`-style phase-timing report can show reuse
+    // bookkeeping's own cost instead of it being invisibly lumped into the
+    // overall "cxx extraction" bucket -- plan/codekb.md item 25, whose
+    // dogfooding found this bookkeeping was in fact the dominant cost of
+    // that bucket on Autoware before `incremental::reuse_shard`'s
+    // `Store::fact_files` rescan was replaced with a targeted
+    // `Store::shard_file_paths` lookup; see that function's doc comment.
+    let mut reuse_total = std::time::Duration::ZERO;
+
     for (index, (context, entry)) in contexts.iter().zip(entries).enumerate() {
         match entry.decision {
             incremental::ShardDecision::Reuse {
@@ -1795,6 +1806,7 @@ fn materialize_cxx(
                 extractor_version,
                 protocol_version,
             } => {
+                let reuse_started = std::time::Instant::now();
                 let facts = incremental::reuse_shard(
                     prev_snapshot,
                     prev_context,
@@ -1807,6 +1819,7 @@ fn materialize_cxx(
                         summary,
                     },
                 )?;
+                reuse_total = reuse_total.saturating_add(reuse_started.elapsed());
                 summary.cxx_facts = summary
                     .cxx_facts
                     .checked_add(facts)
@@ -1833,6 +1846,11 @@ fn materialize_cxx(
             }
         }
     }
+
+    summary
+        .phase_timings
+        .push(("cxx shard reuse (registration)".into(), reuse_total));
+
     Ok(())
 }
 
@@ -3011,6 +3029,15 @@ pub(super) fn is_pseudo_file_path(path: &str) -> bool {
 /// [`CliError::Store`]): every file in one `codekb update` snapshot must
 /// have exactly one content hash, so a path whose content changed
 /// mid-update must be surfaced, not silently ignored.
+///
+/// Every successfully-hashed file is recorded through one
+/// [`codekb_store::Store::record_files`] call rather than one
+/// [`codekb_store::Store::record_file`] call per file (plan/codekb.md item
+/// 25): this function is called once per freshly-extracted shard, so
+/// batching collapses the per-shard-file transaction/lock overhead the
+/// same way [`incremental::reuse_shard`] batches its own per-file
+/// recording -- see that function's doc comment for the measurement this
+/// mirrors.
 fn record_shard_files(
     repo: &RepoRoot,
     batch: &FactBatch,
@@ -3018,17 +3045,20 @@ fn record_shard_files(
     snapshot: SnapshotId,
     summary: &mut UpdateSummary,
 ) -> Result<(), CliError> {
+    let mut entries = Vec::new();
     for file in &batch.files {
         if is_pseudo_file_path(&file.relative_path) {
             continue;
         }
         match hash_input_file(repo, &file.relative_path) {
-            Some(content_hash) => {
-                store.record_file(snapshot, &file.relative_path, &content_hash)?;
-                increment(&mut summary.files_recorded)?;
-            }
+            Some(content_hash) => entries.push((file.relative_path.clone(), content_hash)),
             None => increment(&mut summary.touched_files_unreadable)?,
         }
+    }
+    let recorded = entries.len();
+    store.record_files(snapshot, &entries)?;
+    for _ in 0..recorded {
+        increment(&mut summary.files_recorded)?;
     }
     Ok(())
 }

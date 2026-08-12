@@ -366,15 +366,32 @@ pub(super) fn decide_shard(
 /// snapshot). `reuse_session` does the same copy as one `INSERT ... SELECT`
 /// per fact family, so no fact from this shard ever crosses into Rust here.
 ///
-/// [`Store::fact_files`] (not [`Store::shard_batch`]) supplies the file list
-/// to record: [`codekb_store::ReuseStats::file_id_start`]/
-/// [`codekb_store::ReuseStats::file_id_end`] name exactly the file ids this
-/// shard's copy wrote, so the files whose id falls in that half-open range
-/// in `sink.snapshot`'s `fact_files` table are exactly (and only) this
-/// shard's -- no other call ever writes into that range, since a snapshot's
-/// file ids only ever advance across the calls made into it. `fact_files`
-/// reads `sink.snapshot`'s session-wide file table (bounded by the
-/// repository's file count), not the whole fact set, so this stays cheap.
+/// [`Store::shard_file_paths`] (not [`Store::fact_files`]) supplies the
+/// file list to record: this call's own `new_context` was just registered
+/// into `sink.snapshot` by `reuse_session` above, so
+/// `shard_file_paths(sink.snapshot, new_context)` resolves it with one
+/// indexed `snapshot_shards` lookup plus one `shard_id`-indexed
+/// `fact_files` query -- work proportional to *this shard's own* file
+/// count, not to how many shards `sink.snapshot` already holds.
+///
+/// This function used to call `Store::fact_files(sink.snapshot)` instead
+/// and filter its result to this shard's `[file_id_start, file_id_end)`
+/// range client-side. `fact_files` re-lists *every* shard `sink.snapshot`
+/// has registered so far; cheap for the first shard reused into a
+/// snapshot, but its cost grows with every later shard reused into the
+/// *same* snapshot, since each of those calls re-scans every
+/// previously-registered shard's own `fact_files` rows all over again --
+/// an update reusing N shards paid for that rescan roughly N^2 times over.
+/// Plan/codekb.md item 25 (this repo's own dogfooding of the reuse path,
+/// prompted by an Autoware-scale single-file incremental update spending
+/// 95.9s in the "cxx extraction" phase for a mere 2 re-extracted TUs) found
+/// this rescan -- not `Store::record_file`'s per-call transaction overhead,
+/// the originally-suspected cause -- was the dominant cost: a synthetic
+/// probe at Autoware's shard count (2,590 shards, 5 files each) spent
+/// ~77% of the reuse path's wall time inside `fact_files`'s rescans versus
+/// ~5% inside `record_file`'s per-call transactions. Switching to
+/// `shard_file_paths` cut the probe's total reuse-path time by roughly 5x;
+/// see item 25's dogfooding note for the exact numbers.
 ///
 /// Each file's hash is recorded using the value [`decide_shard`] already
 /// read from `prev_snapshot` -- *not* re-read and re-hashed from disk here.
@@ -385,6 +402,15 @@ pub(super) fn decide_shard(
 /// already catch (any change between the two reads is the same TOCTOU
 /// window that exists between any other two lines of this pipeline), so it
 /// would only cost an extra read per file for no additional safety.
+///
+/// Every file this shard references is recorded through one
+/// [`codekb_store::Store::record_files`] call (plan item 25) rather than
+/// one [`codekb_store::Store::record_file`] call per file: same per-file
+/// semantics (a file whose hash cannot be found in `prev_snapshot` --
+/// impossible in practice, since `decide_shard` already read it, but
+/// modeled defensively -- is simply omitted from the batch, exactly as it
+/// used to be skipped from the per-file loop), just inside one transaction
+/// under one lock acquisition instead of one per file.
 ///
 /// `codekb status --semantic`'s coverage logic already counts any
 /// `Succeeded` run as indexed regardless of `extractor_name`, so recording
@@ -415,15 +441,16 @@ pub(super) fn reuse_shard(
         .and_then(|total| total.checked_add(reuse.copy.call_sites))
         .ok_or(CliError::CountOverflow)?;
 
-    for file in sink.store.fact_files(sink.snapshot)? {
-        if file.id.0 < reuse.file_id_start.0 || file.id.0 >= reuse.file_id_end.0 {
-            continue;
+    let mut entries = Vec::new();
+    for relative_path in sink.store.shard_file_paths(sink.snapshot, new_context)? {
+        if let Some(hash) = sink.store.file_hash(prev_snapshot, &relative_path)? {
+            entries.push((relative_path, hash));
         }
-        if let Some(hash) = sink.store.file_hash(prev_snapshot, &file.relative_path)? {
-            sink.store
-                .record_file(sink.snapshot, &file.relative_path, &hash)?;
-            increment(&mut sink.summary.files_recorded)?;
-        }
+    }
+    let recorded = entries.len();
+    sink.store.record_files(sink.snapshot, &entries)?;
+    for _ in 0..recorded {
+        increment(&mut sink.summary.files_recorded)?;
     }
 
     sink.store.record_extractor_run(

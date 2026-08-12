@@ -232,6 +232,118 @@ impl Store {
         sql_to_file_id(next_id)
     }
 
+    /// Record every `(path, content_hash)` pair in `entries` within
+    /// `snapshot`, atomically: unlike calling [`Store::record_file`] once
+    /// per entry, this acquires the connection's internal mutex and opens a
+    /// transaction exactly once for the whole batch, rather than once per
+    /// entry.
+    ///
+    /// Measured on Autoware (plan/codekb.md item 25): a single-file
+    /// incremental update reuses ~2,590 shards, each of which used to call
+    /// [`Store::record_file`] once per tracked file (~30 files/shard,
+    /// ~80k calls total) -- each call taking the connection's mutex and
+    /// opening and committing its own implicit transaction. Batching every
+    /// shard's files into one [`Store::record_files`] call collapses that
+    /// per-call lock/transaction overhead by roughly the shard's file
+    /// count.
+    ///
+    /// Semantically this is exactly [`Store::record_file`] applied to each
+    /// entry in order, within one transaction: an entry whose `path` was
+    /// already recorded in `snapshot` with the same `content_hash` resolves
+    /// to its existing [`FileId`] (a no-op verification, not a second
+    /// insert); a `path` not yet recorded gets a fresh dense ID, allocated
+    /// in entry order exactly as consecutive [`Store::record_file`] calls
+    /// would allocate one; and duplicate entries for the same `path` within
+    /// one `entries` slice compose the same way two consecutive
+    /// [`Store::record_file`] calls would (the second sees the first's
+    /// write, uncommitted or not, because both run on the same connection).
+    ///
+    /// # All-or-nothing
+    ///
+    /// The whole batch commits as a single transaction: if any entry (in
+    /// iteration order) fails -- most notably [`StoreError::FileHashMismatch`]
+    /// for a `path` already recorded with a *different* hash -- every
+    /// earlier entry's insert in this same call is rolled back along with
+    /// it, and `snapshot` ends up exactly as if this call had never been
+    /// made. This differs from calling [`Store::record_file`] in a loop,
+    /// where an error on entry `k` leaves entries `0..k` already committed.
+    /// Callers that need "record what succeeded, then report the failure"
+    /// semantics must still call [`Store::record_file`] per entry; every
+    /// current caller of this method wants the stronger atomic guarantee
+    /// instead (an update that recorded only half of a shard's files would
+    /// leave that shard permanently unable to prove itself unchanged on a
+    /// later `codekb update`).
+    ///
+    /// An empty `entries` slice is a no-op: it does not even acquire the
+    /// lock or open a transaction, and returns an empty `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, [`StoreError::FileHashMismatch`] for the first entry
+    /// (in iteration order) whose `path` is already recorded in `snapshot`
+    /// with a different content hash, and [`StoreError::IdOverflow`] if the
+    /// next dense ID would not fit a `u32`.
+    pub fn record_files(
+        &self,
+        snapshot: SnapshotId,
+        entries: &[(String, String)],
+    ) -> Result<Vec<FileId>, StoreError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+
+        let mut next_id: i64 = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT COALESCE(MAX(id), -1) + 1 FROM files WHERE snapshot_id = ?1",
+            )?;
+            stmt.query_row(params![snapshot_sql], |row| row.get(0))?
+        };
+
+        let mut ids = Vec::with_capacity(entries.len());
+        for (path, content_hash) in entries {
+            let existing: Option<(i64, String)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id, content_hash FROM files WHERE snapshot_id = ?1 AND path = ?2",
+                )?;
+                stmt.query_row(params![snapshot_sql, path], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?
+            };
+
+            if let Some((existing_id, existing_hash)) = existing {
+                if existing_hash == *content_hash {
+                    ids.push(sql_to_file_id(existing_id)?);
+                    continue;
+                }
+                return Err(StoreError::FileHashMismatch {
+                    snapshot,
+                    path: path.clone(),
+                });
+            }
+
+            let this_id = next_id;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO files (snapshot_id, id, path, content_hash) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                stmt.execute(params![snapshot_sql, this_id, path, content_hash])?;
+            }
+            ids.push(sql_to_file_id(this_id)?);
+            next_id = next_id.checked_add(1).ok_or(StoreError::IdOverflow)?;
+        }
+
+        tx.commit()?;
+        Ok(ids)
+    }
+
     /// Look up the content hash recorded for `path` in `snapshot`'s
     /// discovery-time `files` table (populated by [`Store::record_file`]),
     /// if any.
