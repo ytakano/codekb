@@ -10,7 +10,7 @@ use codekb_schema::{BuildContextId, Language, SnapshotId};
 use codekb_store::{ExtractorRunStatus, Store};
 
 use super::resolve_dir;
-use super::update::hash_repo_relative_file;
+use super::update::{hash_input_file, is_pseudo_file_path};
 use crate::error::CliError;
 
 /// Above which [`print_stale_contexts`] skips its per-file hash check
@@ -129,10 +129,14 @@ pub(crate) enum StaleReport {
 /// Computes which of `snapshot`'s build contexts are stale (`plan/codekb.md`
 /// Phase 11: "`codekb status --semantic` reports stale contexts").
 ///
-/// A build context is stale iff any file its own shard referenced
-/// ([`codekb_store::Store::shard_file_paths`]) either was never recorded
-/// with a content hash, is missing on disk now, or hashes differently now
-/// than the hash recorded for it in `snapshot`. Bounded per
+/// A build context is stale iff any real file its own shard referenced
+/// ([`codekb_store::Store::shard_file_paths`], repo-relative or absolute --
+/// see [`hash_input_file`]) either was never recorded with a content hash,
+/// is missing on disk now, or hashes differently now than the hash
+/// recorded for it in `snapshot`. A Clang scratch-buffer name like
+/// `<built-in>` ([`is_pseudo_file_path`]) is not a real file and is
+/// excluded from this check entirely, the same as it is from
+/// `codekb update`'s own shard-reuse decision (`decide_shard`). Bounded per
 /// [`MAX_FILES_FOR_STALE_CHECK`]: a snapshot recording more files than that
 /// returns [`StaleReport::Skipped`] rather than re-hashing an unbounded
 /// fraction of the repository on every `status` call.
@@ -159,7 +163,10 @@ pub(crate) fn compute_stale_contexts(
         let paths = store.shard_file_paths(snapshot, context)?;
         let mut is_stale = false;
         for relative_path in &paths {
-            let current = hash_repo_relative_file(repo, relative_path);
+            if is_pseudo_file_path(relative_path) {
+                continue;
+            }
+            let current = hash_input_file(repo, relative_path);
             let unchanged = match (store.file_hash(snapshot, relative_path)?, current) {
                 (Some(recorded), Some(current)) => recorded == current,
                 (None, _) | (_, None) => false,

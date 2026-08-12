@@ -8,14 +8,14 @@
 //! at `update/incremental.rs`), kept separate purely to keep the already-long
 //! extraction orchestration in `update.rs` readable. Every item here is
 //! `pub(super)` and reaches back into `update.rs` (`IngestSink`, `increment`,
-//! `hash_repo_relative_file`) as an ordinary parent-module privacy
-//! relationship, not a public API of this crate.
+//! `hash_input_file`, `is_pseudo_file_path`) as an ordinary parent-module
+//! privacy relationship, not a public API of this crate.
 
 use codekb_core::RepoRoot;
 use codekb_schema::{BuildContextId, Language, SnapshotId};
 use codekb_store::{ExtractorRunStatus, Store};
 
-use super::{IngestSink, hash_repo_relative_file, increment};
+use super::{IngestSink, hash_input_file, increment, is_pseudo_file_path};
 use crate::error::CliError;
 
 /// The outcome of planning one discovered build context against the
@@ -41,8 +41,8 @@ pub(super) enum ShardDecision {
     Extract { reason: String },
 }
 
-/// Per-update cache of [`hash_repo_relative_file`]'s results, keyed by the
-/// repo-relative path passed to it (plan/codekb.md Phase 11 O-2).
+/// Per-update cache of [`hash_input_file`]'s results, keyed by the path
+/// passed to it (repo-relative or absolute -- plan/codekb.md Phase 11 O-2).
 ///
 /// [`decide_shard`] is called once per discovered build context, and two
 /// contexts can reference the same file (a shared header, a shared module,
@@ -59,11 +59,11 @@ pub(super) enum ShardDecision {
 /// (`decide_cxx`/`decide_rust`), so a file's hash is read from disk at most
 /// once across the whole update, however many shards' decisions touch it.
 ///
-/// A file that fails to hash (`hash_repo_relative_file` returns `None`) is
-/// cached as `None`: a file unreadable once is unreadable for the rest of
-/// this update (matching [`hash_repo_relative_file`]'s own documented
-/// single-read TOCTOU stance), so re-attempting the read would not learn
-/// anything a second decision could act on differently.
+/// A file that fails to hash (`hash_input_file` returns `None`) is cached
+/// as `None`: a file unreadable once is unreadable for the rest of this
+/// update (matching [`hash_input_file`]'s own documented single-read
+/// TOCTOU stance), so re-attempting the read would not learn anything a
+/// second decision could act on differently.
 #[derive(Debug, Default)]
 pub(super) struct FileHashCache(std::collections::HashMap<String, Option<String>>);
 
@@ -77,7 +77,7 @@ impl FileHashCache {
         if let Some(cached) = self.0.get(path) {
             return cached.clone();
         }
-        let hash = hash_repo_relative_file(repo, path);
+        let hash = hash_input_file(repo, path);
         self.0.insert(path.to_owned(), hash.clone());
         hash
     }
@@ -179,6 +179,12 @@ pub(super) fn decide_shard(
 
     let prev_files = store.shard_file_paths(prev_snapshot, prev_context)?;
     for relative_path in &prev_files {
+        if is_pseudo_file_path(relative_path) {
+            // A Clang scratch-buffer name like `<built-in>`: never recorded
+            // by `record_shard_files`, and has no content to compare, so it
+            // can never invalidate this shard.
+            continue;
+        }
         let Some(prev_hash) = store.file_hash(prev_snapshot, relative_path)? else {
             // Never recorded (or recorded outside `prev_snapshot`, which
             // cannot happen): treat exactly like an unreadable file, since
@@ -403,6 +409,297 @@ mod tests {
         }
     }
 
+    /// Like [`one_file_batch`], but with a *second* tracked file
+    /// (`second_path`) that also has its own symbol definition pointing
+    /// into it -- so both files end up referenced by a span, and therefore
+    /// both end up in [`Store::shard_file_paths`]'s result (see
+    /// [`one_file_batch`]'s doc comment on how that set is determined).
+    /// Used to test a shard whose `fact_files` mixes a real file with a
+    /// Clang scratch-buffer name like `<built-in>` (plan/codekb.md item
+    /// O-A).
+    fn two_file_batch(
+        build_context: BuildContextId,
+        first_path: &str,
+        first_symbol_path: &str,
+        second_path: &str,
+        second_symbol_path: &str,
+    ) -> FactBatch {
+        let mut batch = one_file_batch(build_context, first_path, first_symbol_path);
+        let file = FileFact {
+            id: FileId(1),
+            relative_path: second_path.to_owned(),
+        };
+        let definition = SourceSpan {
+            file: FileId(1),
+            start_line: 1,
+            start_col: 1,
+            end_line: 1,
+            end_col: 2,
+        };
+        let symbol = SymbolFact {
+            id: SymbolId(1),
+            stable_key: stable_key(second_symbol_path),
+            language: Language::Cxx,
+            kind: SymbolKind::Function,
+            display_name: second_symbol_path.to_owned(),
+            qualified_name: second_symbol_path.to_owned(),
+            definition: Some(definition),
+            build_context,
+            visibility: Visibility::Public,
+            evidence: EvidenceId(1),
+        };
+        let evidence = Evidence {
+            id: EvidenceId(1),
+            source_span: Some(definition),
+            expansion_span: None,
+            origin: FactOrigin::Clang,
+            extractor_version: "1.0.0".to_owned(),
+            build_context,
+            semantic_authority: SemanticAuthority::CompilerResolved,
+        };
+        batch.files.push(file);
+        batch.symbols.push(symbol);
+        batch.evidence.push(evidence);
+        batch
+    }
+
+    /// Ingests `batch` as `context`'s shard into `prev_snapshot`, records
+    /// every real (non-pseudo) tracked file's current hash via
+    /// [`hash_input_file`] (mirroring what `record_shard_files` does during
+    /// a real `codekb update`), and records a `Succeeded` extractor run for
+    /// `context` -- the common setup every [`decide_shard`] reuse test
+    /// below needs.
+    fn ingest_and_record_shard(
+        store: &Store,
+        repo: &RepoRoot,
+        prev_snapshot: SnapshotId,
+        context: BuildContextId,
+        batch: &FactBatch,
+    ) {
+        store
+            .ingest_batch(prev_snapshot, batch, "1.0.0", Some(1))
+            .unwrap();
+        for file in &batch.files {
+            if is_pseudo_file_path(&file.relative_path) {
+                continue;
+            }
+            let hash = hash_input_file(repo, &file.relative_path)
+                .unwrap_or_else(|| panic!("test file must hash: {}", file.relative_path));
+            store
+                .record_file(prev_snapshot, &file.relative_path, &hash)
+                .unwrap();
+        }
+        store
+            .record_extractor_run(
+                prev_snapshot,
+                Some(context),
+                "test-extractor",
+                "1.0.0",
+                None,
+                ExtractorRunStatus::Succeeded,
+                None,
+            )
+            .unwrap();
+    }
+
+    /// plan/codekb.md item O-A, regression (1/3): a shard whose
+    /// `fact_files` include an absolute path outside the repository (a
+    /// system header, modeled here as a file in a sibling directory) must
+    /// still be eligible for reuse when nothing has changed.
+    /// `hash_repo_relative_file`'s old repo-containment rejection made
+    /// [`hash_input_file`]'s predecessor return `None` for any such path,
+    /// so `decide_shard` treated it as permanently unreadable and
+    /// re-extracted the shard on every single update.
+    #[test]
+    fn decide_shard_reuses_when_an_external_absolute_file_is_unchanged() {
+        let repo = temp_repo("external-reuse");
+        // A sibling directory, not inside `repo` at all -- modeling a
+        // system header include path like `/usr/include`.
+        let external_dir = repo
+            .path()
+            .parent()
+            .unwrap()
+            .join(format!("codekb-cli-external-{}", std::process::id()));
+        fs::create_dir_all(&external_dir).unwrap();
+        let external_file = external_dir.join("system.h");
+        fs::write(&external_file, b"external content").unwrap();
+        let external_path = external_file.to_str().unwrap().to_owned();
+
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-external", "{}")
+            .unwrap();
+        let batch = one_file_batch(context, &external_path, "app::external");
+        ingest_and_record_shard(&store, &repo, prev_snapshot, context, &batch);
+
+        let mut cache = FileHashCache::default();
+        let decision = decide_shard(
+            &store,
+            &repo,
+            Some(prev_snapshot),
+            Language::Cxx,
+            "hash-external",
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        match decision {
+            ShardDecision::Reuse { .. } => {}
+            ShardDecision::Extract { reason } => {
+                panic!("expected Reuse for an unchanged external file, got Extract: {reason}")
+            }
+        }
+
+        fs::remove_dir_all(&external_dir).unwrap();
+    }
+
+    /// plan/codekb.md item O-A, regression (2/3): editing the external file
+    /// from the previous test invalidates the shard with a "changed file"
+    /// reason naming its absolute path, exactly like an in-repo file would.
+    #[test]
+    fn decide_shard_extracts_when_an_external_absolute_file_changes() {
+        let repo = temp_repo("external-changed");
+        let external_dir = repo.path().parent().unwrap().join(format!(
+            "codekb-cli-external-changed-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&external_dir).unwrap();
+        let external_file = external_dir.join("system.h");
+        fs::write(&external_file, b"original external content").unwrap();
+        let external_path = external_file.to_str().unwrap().to_owned();
+
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-external-changed", "{}")
+            .unwrap();
+        let batch = one_file_batch(context, &external_path, "app::external");
+        ingest_and_record_shard(&store, &repo, prev_snapshot, context, &batch);
+
+        fs::write(&external_file, b"edited external content, now different").unwrap();
+
+        let mut cache = FileHashCache::default();
+        let decision = decide_shard(
+            &store,
+            &repo,
+            Some(prev_snapshot),
+            Language::Cxx,
+            "hash-external-changed",
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        match decision {
+            ShardDecision::Extract { reason } => {
+                assert_eq!(reason, format!("changed file {external_path}"));
+            }
+            ShardDecision::Reuse { .. } => panic!("expected Extract for a changed external file"),
+        }
+
+        fs::remove_dir_all(&external_dir).unwrap();
+    }
+
+    /// plan/codekb.md item O-A, regression (3/3): deleting the external
+    /// file invalidates the shard with an "unreadable file" reason -- the
+    /// same reason a genuinely-unreadable in-repo file gets, since from
+    /// `decide_shard`'s point of view the two cases are indistinguishable.
+    #[test]
+    fn decide_shard_extracts_when_an_external_absolute_file_is_deleted() {
+        let repo = temp_repo("external-deleted");
+        let external_dir = repo.path().parent().unwrap().join(format!(
+            "codekb-cli-external-deleted-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&external_dir).unwrap();
+        let external_file = external_dir.join("system.h");
+        fs::write(&external_file, b"soon to be deleted").unwrap();
+        let external_path = external_file.to_str().unwrap().to_owned();
+
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-external-deleted", "{}")
+            .unwrap();
+        let batch = one_file_batch(context, &external_path, "app::external");
+        ingest_and_record_shard(&store, &repo, prev_snapshot, context, &batch);
+
+        fs::remove_file(&external_file).unwrap();
+
+        let mut cache = FileHashCache::default();
+        let decision = decide_shard(
+            &store,
+            &repo,
+            Some(prev_snapshot),
+            Language::Cxx,
+            "hash-external-deleted",
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        match decision {
+            ShardDecision::Extract { reason } => {
+                assert_eq!(reason, format!("unreadable file {external_path}"));
+            }
+            ShardDecision::Reuse { .. } => panic!("expected Extract for a deleted external file"),
+        }
+
+        fs::remove_dir_all(&external_dir).unwrap();
+    }
+
+    /// plan/codekb.md item O-A, part 2 regression: a shard whose
+    /// `fact_files` include a Clang scratch-buffer name like `<built-in>`
+    /// (no backing file at all) must still be eligible for reuse when its
+    /// real files are unchanged -- `<built-in>` must be excluded from
+    /// `decide_shard`'s comparison loop entirely
+    /// ([`is_pseudo_file_path`]), not treated as an always-unreadable file
+    /// that would invalidate the shard forever.
+    #[test]
+    fn decide_shard_reuses_when_fact_files_include_a_pseudo_file() {
+        let repo = temp_repo("pseudo-file-reuse");
+        let real_path = "src/real.cpp";
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join(real_path), b"real file content").unwrap();
+
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-pseudo", "{}")
+            .unwrap();
+        let batch = two_file_batch(
+            context,
+            real_path,
+            "app::real",
+            "<built-in>",
+            "app::builtin",
+        );
+        ingest_and_record_shard(&store, &repo, prev_snapshot, context, &batch);
+
+        // Confirm the pseudo file really did make it into this shard's
+        // tracked files (otherwise this test would pass trivially without
+        // ever exercising the skip).
+        let tracked = store.shard_file_paths(prev_snapshot, context).unwrap();
+        assert!(tracked.iter().any(|path| path == "<built-in>"));
+
+        let mut cache = FileHashCache::default();
+        let decision = decide_shard(
+            &store,
+            &repo,
+            Some(prev_snapshot),
+            Language::Cxx,
+            "hash-pseudo",
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        match decision {
+            ShardDecision::Reuse { .. } => {}
+            ShardDecision::Extract { reason } => panic!(
+                "expected Reuse: a pseudo file must never invalidate a shard, got Extract: {reason}"
+            ),
+        }
+    }
+
     /// Regression (plan item 24, Autoware): a build context can carry a
     /// SUCCEEDED extractor run and yet have no registered shard (an
     /// extraction that produced no ingestible facts registers nothing).
@@ -479,7 +776,7 @@ mod tests {
     #[test]
     fn file_hash_cache_caches_an_unreadable_file_as_none() {
         let repo = temp_repo("cache-unreadable");
-        // Never written: `hash_repo_relative_file` returns `None`.
+        // Never written: `hash_input_file` returns `None`.
         let mut cache = FileHashCache::default();
         assert_eq!(cache.get_or_hash(&repo, "does/not/exist.txt"), None);
         // A second lookup through the same cache is still `None`, served
@@ -501,8 +798,8 @@ mod tests {
         let shared_path = "shared.txt";
         let absolute = repo.path().join(shared_path);
         fs::write(&absolute, b"original content").unwrap();
-        let original_hash = hash_repo_relative_file(&repo, shared_path)
-            .expect("the file was just written and must hash");
+        let original_hash =
+            hash_input_file(&repo, shared_path).expect("the file was just written and must hash");
 
         let store = open_store(&repo);
         let prev_snapshot = store.create_snapshot(1, "test").unwrap();

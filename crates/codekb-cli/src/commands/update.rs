@@ -238,13 +238,15 @@ pub struct UpdateSummary {
     /// forced everything, in which case every shard has an entry).
     pub invalidation_reasons: BTreeMap<u32, String>,
     /// Number of extractor session-local files (`FactBatch::files`, per
-    /// shard) that could not be hashed and recorded against the snapshot's
-    /// discovery-time file table -- a path that lexically escapes the
-    /// repository root, or that could not be read (including a Clang
-    /// scratch-buffer name like `<built-in>` with no backing file). Not
-    /// fatal: see [`record_shard_files`]'s doc comment. A file counted here
-    /// can never be verified unchanged on a later incremental update, so the
-    /// shard that referenced it is always re-extracted.
+    /// shard) that could not be read and so could not be hashed and
+    /// recorded against the snapshot's discovery-time file table. This
+    /// counts only genuinely unreadable real files (repo-relative or
+    /// absolute, in or out of the repository) -- a Clang scratch-buffer
+    /// name like `<built-in>` (`is_pseudo_file_path`) is not a real file
+    /// and is skipped without being counted here. Not fatal: see
+    /// [`record_shard_files`]'s doc comment. A file counted here can never
+    /// be verified unchanged on a later incremental update, so the shard
+    /// that referenced it is always re-extracted.
     pub touched_files_unreadable: usize,
 }
 
@@ -2696,9 +2698,9 @@ impl FileResolver for SnapshotFileResolver<'_> {
 /// *previously reused-or-considered* shard's tracked files, which rarely
 /// coincides with a brand-new `Extract`-decided context's own main file
 /// -- and this function's distinct NotFound-vs-other-I/O-error handling
-/// doesn't fit `hash_repo_relative_file`'s tolerant `Option`-returning
-/// contract that the cache is built on, so wiring this in would blur two
-/// different error-handling contracts for a narrow benefit.
+/// doesn't fit `hash_input_file`'s tolerant `Option`-returning contract
+/// that the cache is built on, so wiring this in would blur two different
+/// error-handling contracts for a narrow benefit.
 fn record_main_file(
     repo: &RepoRoot,
     path: &Path,
@@ -2723,22 +2725,64 @@ fn record_main_file(
     }
 }
 
-/// Reads and SHA-256-hashes the file at `repo`-root-relative `relative_path`
-/// (`repo.path().join(relative_path)`), returning `None` if the resolved
-/// path lexically escapes `repo` or cannot be read.
+/// Reads and SHA-256-hashes an extraction *input*: either a path relative
+/// to `repo`'s root (`repo.path().join(path)`), or an absolute path outside
+/// it. Returns `None` if the resolved path cannot be read.
+///
+/// Extraction inputs legitimately live outside the repository --
+/// `FileFact::relative_path`'s documented contract (codekb-schema
+/// `protocol.rs`) is "path relative to the repository root (or absolute
+/// when the file lies outside it, e.g. a system header)" -- so, unlike
+/// [`resolve_repo_relative`] and other *configuration*-path validation,
+/// this function does **not** reject a path that lexically escapes `repo`.
+/// That containment rejection exists to validate paths this repository's
+/// own `.codekb/config.toml` names (a `compile_commands.json` entry, a
+/// header search path, ...), which have no legitimate reason to point
+/// outside the repo; a real C++ translation unit routinely includes
+/// `/usr/include/...` or `/opt/.../...` system headers, and treating that
+/// as untrusted input to reject (this function's old behavior, under the
+/// name `hash_repo_relative_file`) made [`incremental::decide_shard`]
+/// invalidate every C++ shard that ever touched a system header on every
+/// single `codekb update` -- plan/codekb.md item O-A, the defect this
+/// repo/absolute split fixes.
+///
+/// Does not itself recognize a Clang scratch-buffer name like `<built-in>`
+/// as a non-path -- callers must check [`is_pseudo_file_path`] first, since
+/// this function would otherwise (correctly, but uninformatively) just
+/// report it unreadable.
 ///
 /// Shared by [`record_shard_files`] (hashing to *record* a fresh value) and
 /// [`incremental::decide_shard`] (hashing to *compare against* a previously
 /// recorded value): both need exactly this tolerant, no-error-propagated
 /// read, for the same reason -- see [`record_shard_files`]'s doc comment.
-pub(super) fn hash_repo_relative_file(repo: &RepoRoot, relative_path: &str) -> Option<String> {
-    let absolute = repo.path().join(relative_path);
-    if !repo.contains(&absolute) {
-        return None;
-    }
+pub(super) fn hash_input_file(repo: &RepoRoot, path: &str) -> Option<String> {
+    let candidate = Path::new(path);
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        repo.path().join(candidate)
+    };
     fs::read(&absolute)
         .ok()
         .map(|bytes| hex::encode(Sha256::digest(&bytes)))
+}
+
+/// True when `path` is not a filesystem path at all but a Clang
+/// scratch-buffer name such as `<built-in>` or `<command line>` --
+/// `clang::SourceManager::getFilename`'s fallback (codekb-clang-driver's
+/// `facts.cpp` `FactBuilder::intern_file`) when a `FileID` has no backing
+/// `FileEntry`. Such a name has no content identity to hash, record, or
+/// compare across updates; recognized by Clang's own convention of wrapping
+/// it in angle brackets, which no real repo-relative or absolute file path
+/// ever starts with.
+///
+/// Shared by [`record_shard_files`] (must not record it into the
+/// discovery-time file table) and [`incremental::decide_shard`] (must not
+/// treat it as an "unreadable file", which would invalidate the shard on
+/// every update forever -- the same bug class [`hash_input_file`] fixes for
+/// external absolute paths).
+pub(super) fn is_pseudo_file_path(path: &str) -> bool {
+    path.starts_with('<')
 }
 
 /// Hashes and records every file `batch`'s extractor session referenced
@@ -2749,14 +2793,15 @@ pub(super) fn hash_repo_relative_file(repo: &RepoRoot, relative_path: &str) -> O
 /// This is what Phase 11 incremental updates key invalidation on
 /// (`plan/codekb.md` Phase 11): [`incremental::decide_shard`] compares a
 /// shard's recorded file hashes against a fresh read of the same paths to
-/// decide whether the shard can be reused on the next update. A file this
-/// loop cannot read -- a path that lexically escapes the repository root,
-/// or a genuinely unreadable one, including a Clang scratch-buffer name
-/// like `<built-in>` that has no backing file at all -- is skipped and
-/// counted in [`UpdateSummary::touched_files_unreadable`] rather than
-/// failing the update: it simply can never be verified unchanged on a later
-/// update, so the shard that referenced it is always re-extracted (a
-/// conservative, safe default, not a correctness gap).
+/// decide whether the shard can be reused on the next update. A Clang
+/// scratch-buffer name like `<built-in>` ([`is_pseudo_file_path`]) has no
+/// backing file at all and is skipped entirely -- not recorded, not counted
+/// as unreadable -- since it is not a real file whose absence is
+/// noteworthy. A file this loop *can* attempt to read but genuinely
+/// cannot (permissions, deletion between discovery and this call, ...) is
+/// skipped and counted in [`UpdateSummary::touched_files_unreadable`]
+/// rather than failing the update: it can never be verified unchanged on a
+/// later update, so the shard that referenced it is always re-extracted.
 ///
 /// A file this loop *can* read but whose hash conflicts with an
 /// already-recorded hash for the same path is a genuine error
@@ -2772,7 +2817,10 @@ fn record_shard_files(
     summary: &mut UpdateSummary,
 ) -> Result<(), CliError> {
     for file in &batch.files {
-        match hash_repo_relative_file(repo, &file.relative_path) {
+        if is_pseudo_file_path(&file.relative_path) {
+            continue;
+        }
+        match hash_input_file(repo, &file.relative_path) {
             Some(content_hash) => {
                 store.record_file(snapshot, &file.relative_path, &content_hash)?;
                 increment(&mut summary.files_recorded)?;
@@ -2786,6 +2834,13 @@ fn record_shard_files(
 /// Resolves `relative` (a configuration path, expected to be relative to
 /// `repo`) against `repo`'s root, rejecting the result if it lexically
 /// escapes the root.
+///
+/// This rejection is deliberately **not** shared with [`hash_input_file`]:
+/// `relative` here comes from `.codekb/config.toml` (a
+/// `compile_commands.json` entry, a header search path, ...), which has no
+/// legitimate reason to name a path outside the repo, whereas an extraction
+/// *input* (a `FactBatch::files` entry) legitimately does -- see
+/// [`hash_input_file`]'s doc comment for the split.
 fn resolve_repo_relative(
     repo: &RepoRoot,
     relative: &Path,
