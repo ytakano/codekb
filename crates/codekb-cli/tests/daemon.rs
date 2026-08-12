@@ -570,6 +570,72 @@ fn sigterm_cleans_up_socket_and_pid_file() {
     drop(daemon);
 }
 
+/// `SIGHUP` must NOT take the same path as `SIGTERM`/`SIGINT`: a resident
+/// daemon is designed to outlive its spawning terminal (closing that
+/// terminal, or the parent process exiting, delivers `SIGHUP` under the
+/// default disposition, which kills the process). `codekb_mcp::daemon`'s
+/// `accept_loop` selects on a `SIGHUP` stream whose arm only logs and lets
+/// the loop continue, so the daemon must still be connectable and still
+/// answer a query afterward -- pinned here the same way
+/// `sigterm_cleans_up_socket_and_pid_file` pins the opposite, terminating
+/// signals.
+#[test]
+fn sighup_is_ignored_and_the_daemon_keeps_serving() {
+    let dir = prepared_repo("sighup-ignored");
+    let socket = dir.join("codekb.sock");
+    let daemon = DaemonGuard::spawn(&dir, &socket);
+
+    let pid_path = dir.join(".codekb").join("daemon.pid");
+    let pid = std::fs::read_to_string(&pid_path)
+        .expect("daemon wrote its pid file")
+        .trim()
+        .to_owned();
+
+    let kill_status = Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .expect("run kill -HUP");
+    assert!(kill_status.success(), "kill -HUP {pid} failed");
+
+    // The daemon must remain up: neither the socket nor the pid file goes
+    // away the way they do on SIGTERM (`sigterm_cleans_up_socket_and_pid_file`).
+    assert!(
+        !wait_for_gone(&socket, Duration::from_millis(500)),
+        "SIGHUP must not remove the daemon socket"
+    );
+    assert!(
+        pid_path.exists(),
+        "SIGHUP must not remove the daemon pid file"
+    );
+
+    // The socket must still accept connections, and a query through it must
+    // still answer normally.
+    daemon.wait_ready(Duration::from_secs(5));
+    let query_args = ["query", "search-symbols", "", "--json"];
+    let via_daemon = codekb_via_socket(&query_args, &dir, &socket);
+    assert!(
+        via_daemon.status.success(),
+        "query via daemon failed after SIGHUP: {}",
+        stderr_of(&via_daemon)
+    );
+
+    // `codekb daemon stop`: SIGHUP being ignored must not prevent the
+    // ordinary graceful-shutdown path from still working.
+    let stop_output = codekb_via_socket(&["daemon", "stop"], &dir, &socket);
+    assert!(
+        stop_output.status.success(),
+        "daemon stop failed: {}",
+        stderr_of(&stop_output)
+    );
+    assert!(
+        wait_for_gone(&socket, Duration::from_secs(5)),
+        "daemon socket {} was not removed after `daemon stop`",
+        socket.display()
+    );
+
+    drop(daemon);
+}
+
 /// The opt-in file watcher (`plan/codekb.md` item 18, Phase C-2,
 /// `codekb_mcp::daemon`'s "File watching" doc section): a non-ignored file
 /// created under the repository root debounces into exactly one incremental

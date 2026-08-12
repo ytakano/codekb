@@ -32,6 +32,16 @@
 //! auto-spawn (`codekb-cli`'s `commands::daemon`) brings up a fresh one on
 //! demand.
 //!
+//! # Signals
+//!
+//! [`accept_loop`] selects on three Unix signals in addition to the
+//! `shutdown` [`tokio::sync::Notify`]: `SIGTERM` and `SIGINT` both trigger
+//! the same graceful shutdown as the `shutdown` tool (unlinking the socket
+//! and pid file before exiting), while `SIGHUP` is deliberately ignored --
+//! logged to stderr and the loop continues -- since a resident daemon is
+//! designed to outlive the terminal that spawned it; idle exit (above) is
+//! the only way an unattended daemon goes away on its own.
+//!
 //! # File watching (`plan/codekb.md` item 18, Phase C-2)
 //!
 //! Opt-in (`opts.watch`, `codekb daemon run --watch` or the repository's
@@ -469,15 +479,31 @@ async fn accept_loop(
     // disposition kills the process with the socket file left behind,
     // which stalled the restart flow's socket-gone wait (dogfooding
     // finding 2026-08-09).
+    //
+    // `SIGHUP` is deliberately NOT one of these: a resident daemon is meant
+    // to outlive the terminal that spawned it (plan/codekb.md item 17's
+    // whole point -- a warm query model surviving across CLI invocations),
+    // but the default `SIGHUP` disposition kills the process, so closing
+    // the spawning terminal (or its controlling process exiting) would
+    // silently take the daemon down with it. The arm below only logs and
+    // lets the loop continue; idle-exit is still the only way an unused
+    // daemon goes away on its own.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(McpError::DaemonSignalHandler)?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(McpError::DaemonSignalHandler)?;
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(McpError::DaemonSignalHandler)?;
     loop {
         tokio::select! {
             () = shutdown.notified() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
             _ = sigint.recv() => return Ok(()),
+            _ = sighup.recv() => {
+                eprintln!(
+                    "ignoring SIGHUP; the daemon outlives its spawning terminal, idle-exit still applies"
+                );
+            }
             accepted = listener.accept() => {
                 let (stream, _addr) = accepted.map_err(McpError::DaemonAcceptLoop)?;
                 connections.fetch_add(1, Ordering::SeqCst);

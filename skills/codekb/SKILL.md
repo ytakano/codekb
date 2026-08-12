@@ -193,6 +193,8 @@ read still goes through the same authoritative on-disk snapshot.
   without manual `codekb update` calls.
 - `CODEKB_NO_DAEMON=1` forces the direct path (every non-interactive/CI
   invocation of `codekb` should set this for determinism).
+- The daemon ignores SIGHUP (it outlives its spawning terminal by design) —
+  only idle-exit, SIGTERM/SIGINT, or `codekb daemon stop` end it.
 
 ## When NOT to use codekb
 

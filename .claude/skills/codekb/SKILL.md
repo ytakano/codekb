@@ -84,6 +84,10 @@ itself:
   you edit" steps above mostly take care of themselves — but check
   `status --semantic` before trusting an answer right after a large edit
   burst, since the watcher's update may still be running.
+- **SIGHUP is ignored, on purpose**: closing the terminal that spawned the
+  daemon (or its parent process exiting) sends SIGHUP, but the daemon logs
+  one line and keeps running — it is meant to outlive its spawning terminal;
+  only idle-exit, SIGTERM/SIGINT, or `codekb daemon stop` end it.
 - **Benchmarking the direct (cold-open) path**: `codekb daemon stop` first, or
   set `CODEKB_NO_DAEMON=1`, so a warm daemon does not silently make a
   "direct-path" measurement misleading.
