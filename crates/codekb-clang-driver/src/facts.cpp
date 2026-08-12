@@ -181,13 +181,20 @@ std::string to_absolute(llvm::StringRef compile_directory, llvm::StringRef path)
   return std::string(result.str());
 }
 
-// Implements the file-table `relative_path` rule (task 2): relative to
-// `compile_directory` when the file lies under it, else the absolute path.
-std::string relative_or_absolute(const std::string &compile_directory,
-                                  llvm::StringRef entry_name) {
-  const std::string absolute = to_absolute(compile_directory, entry_name);
+// Implements the file-table `relative_path` rule: `entry_name` is first
+// absolutized against `absolutize_base` (the COMPILE directory -- a
+// relative entry name always means "relative to where the compiler ran"),
+// then made relative to `relativize_base` when it lies under it, else
+// returned absolute. The two bases differ whenever `--repo-root` is set
+// and the compilation database compiles from a subdirectory (colcon runs
+// from build/<pkg>/): the FileFact contract wants REPOSITORY-relative
+// paths, but relative entry names are still compile-directory-relative.
+std::string relative_or_absolute(const std::string &absolutize_base,
+                                 const std::string &relativize_base,
+                                 llvm::StringRef entry_name) {
+  const std::string absolute = to_absolute(absolutize_base, entry_name);
 
-  llvm::StringRef base(compile_directory);
+  llvm::StringRef base(relativize_base);
   while (!base.empty() && llvm::sys::path::is_separator(base.back())) {
     base = base.drop_back();
   }
@@ -250,7 +257,20 @@ uint32_t FactBuilder::intern_file(clang::SourceManager &source_manager, clang::F
 
   std::string relative_path;
   if (const clang::OptionalFileEntryRef entry = source_manager.getFileEntryRefForID(fid)) {
-    relative_path = relative_or_absolute(compile_directory_, entry->getName());
+    // The FileFact contract (codekb-schema protocol.rs) is REPOSITORY-ROOT
+    // relative, or absolute for a file outside the repository. Relativizing
+    // against the COMPILE directory instead silently violated it whenever
+    // the two differ: a colcon build compiles from build/<pkg>/, so a
+    // generated rosidl header came out as "rosidl_generator_c/...", the
+    // Rust side joined that against the repo root, found nothing to hash,
+    // and every shard touching generated headers re-extracted forever --
+    // the C++ twin of the Rust worker's workspace-root rebase defect
+    // (plan item 24's incremental-update triage, 2,297 of 2,592 Autoware
+    // shards). Without --repo-root, the old compile-directory behavior is
+    // kept: the golden fixtures' compile directory IS their root.
+    relative_path = relative_or_absolute(
+        compile_directory_, repo_root_.has_value() ? *repo_root_ : compile_directory_,
+        entry->getName());
   } else {
     // No backing file entry (a scratch/builtin buffer, e.g. `<built-in>` or
     // a `-D` command-line macro buffer): fall back to whatever name the

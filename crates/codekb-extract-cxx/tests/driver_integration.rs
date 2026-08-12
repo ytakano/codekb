@@ -741,6 +741,28 @@ fn external_header_filter_emits_external_facts_on_demand_only() {
     assert_eq!(extraction.batches.len(), 1);
     let batch = extraction.batches.remove(0);
 
+    // File-table paths must be REPO-ROOT relative (or absolute for
+    // external files), even though the compile directory is the fixture
+    // root, one level ABOVE the repo root. Relativizing against the
+    // compile directory instead produced paths like "repo/src/main.cpp"
+    // that the incremental updater joined against the repo root, found
+    // nothing to hash, and re-extracted forever -- the defect that kept
+    // 2,297 of Autoware's 2,592 shards from ever reusing (plan item 24;
+    // colcon compiles from build/<pkg>/, so every generated rosidl header
+    // was recorded compile-directory-relative).
+    assert!(
+        batch
+            .files
+            .iter()
+            .any(|file| file.relative_path == "src/main.cpp"),
+        "the in-repo main file must be recorded repo-root-relative, got: {:?}",
+        batch
+            .files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>()
+    );
+
     // The external function is a stub: no definition span, even though
     // it *is* defined (inline) in `external_lib.hpp`.
     let stub = batch
