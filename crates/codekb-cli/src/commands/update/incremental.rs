@@ -165,6 +165,18 @@ pub(super) fn decide_shard(
         });
     };
 
+    // A succeeded run does NOT guarantee a registered shard: an extraction
+    // that produced no ingestible facts registers nothing (e.g. an
+    // external-main-file TU under the C++ --repo-root filter -- the
+    // Autoware gtest_main.cc case, plan item 24). Choosing Reuse here
+    // would make reuse_session fail hard with ShardNotFound, so downgrade
+    // to a fresh extraction instead.
+    if !store.has_registered_shard(prev_snapshot, prev_context)? {
+        return Ok(ShardDecision::Extract {
+            reason: "previous run registered no shard".to_owned(),
+        });
+    }
+
     let prev_files = store.shard_file_paths(prev_snapshot, prev_context)?;
     for relative_path in &prev_files {
         let Some(prev_hash) = store.file_hash(prev_snapshot, relative_path)? else {
@@ -388,6 +400,52 @@ mod tests {
             call_sites: Vec::new(),
             call_targets: Vec::new(),
             evidence: vec![evidence],
+        }
+    }
+
+    /// Regression (plan item 24, Autoware): a build context can carry a
+    /// SUCCEEDED extractor run and yet have no registered shard (an
+    /// extraction that produced no ingestible facts registers nothing).
+    /// `decide_shard` must downgrade that context to `Extract` instead of
+    /// choosing `Reuse` -- which would make `reuse_session` fail the whole
+    /// update with `ShardNotFound`.
+    #[test]
+    fn decide_shard_extracts_when_a_succeeded_run_registered_no_shard() {
+        let repo = temp_repo("succeeded-no-shard");
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-empty", "{}")
+            .unwrap();
+        // Succeeded run, but NO ingest_batch call: no shard exists.
+        store
+            .record_extractor_run(
+                prev_snapshot,
+                Some(context),
+                "test-extractor",
+                "1.0.0",
+                None,
+                ExtractorRunStatus::Succeeded,
+                None,
+            )
+            .unwrap();
+
+        let mut cache = FileHashCache::default();
+        let decision = decide_shard(
+            &store,
+            &repo,
+            Some(prev_snapshot),
+            Language::Cxx,
+            "hash-empty",
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        match decision {
+            ShardDecision::Extract { reason } => {
+                assert_eq!(reason, "previous run registered no shard");
+            }
+            ShardDecision::Reuse { .. } => panic!("expected Extract, got Reuse"),
         }
     }
 

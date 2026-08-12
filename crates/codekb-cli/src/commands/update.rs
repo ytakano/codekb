@@ -133,6 +133,11 @@ pub struct UpdateSummary {
     /// `[scip]`/build-context discovery itself produced). Extraction is
     /// optional until the driver is packaged with the `codekb` binary.
     pub cxx_extraction_skipped: bool,
+    /// Number of C++ compilation-database entries skipped because their
+    /// main file lies outside the repository root (e.g. ament's vendored
+    /// gtest_main.cc): nothing in such a TU survives the --repo-root
+    /// external-fact policy, so no build context is interned for it.
+    pub cxx_external_tus_skipped: usize,
     /// The effective `--jobs` value C++ extraction ran with (plan/codekb.md
     /// item 5's "parallel extraction" lever): how many
     /// `codekb-clang-driver` processes [`materialize_cxx`] ran at once.
@@ -677,6 +682,14 @@ fn write_extraction_summary(
             )
             .map_err(CliError::SummaryRender)?;
         }
+        if summary.cxx_external_tus_skipped > 0 {
+            writeln!(
+                out,
+                "  C++ external-main-file TUs skipped: {}",
+                summary.cxx_external_tus_skipped
+            )
+            .map_err(CliError::SummaryRender)?;
+        }
     }
     if config.rust.enabled && !summary.rust_skipped_no_manifest {
         writeln!(out, "  Rust facts ingested: {}", summary.rust_facts)
@@ -1163,6 +1176,7 @@ fn new_update_summary(snapshot: SnapshotId) -> UpdateSummary {
         cxx_facts: 0,
         cxx_failed_shards: 0,
         cxx_extraction_skipped: false,
+        cxx_external_tus_skipped: 0,
         cxx_extraction_jobs: 0,
         rust_facts: 0,
         rust_failed_shards: 0,
@@ -1552,6 +1566,18 @@ fn decide_cxx(
     for resolved in compile_commands {
         let db_contexts = codekb_build_cxx::load_compilation_database(resolved)?;
         for context in db_contexts {
+            // A translation unit whose MAIN FILE lives outside the
+            // repository (ament bakes the vendored
+            // /opt/ros/.../gtest_main.cc into every test target) has
+            // nothing to index under the C++ --repo-root policy: every
+            // entity in it is external, the batch comes back empty, and no
+            // shard gets registered -- so skip the context entirely
+            // instead of interning a permanently shard-less context
+            // (plan item 24's Autoware finding).
+            if !context.main_file.starts_with(repo.path()) {
+                increment(&mut summary.cxx_external_tus_skipped)?;
+                continue;
+            }
             let identity_hash = context.identity_hash();
             let payload = context.payload_json()?;
             let build_context =
@@ -3988,6 +4014,44 @@ mod tests {
 
     /// A `Config` pointing `cxx.compile_commands` at `compile_commands.json`
     /// (written by [`write_compile_commands`]), Rust disabled.
+    /// Regression (plan item 24, Autoware): a compilation-database entry
+    /// whose MAIN FILE lies outside the repository root (ament bakes the
+    /// vendored /opt/ros gtest_main.cc into every test target) must be
+    /// skipped at decision time -- interning it produces a permanently
+    /// shard-less context under the --repo-root external-fact policy, and
+    /// the next update's Reuse decision then fails hard with
+    /// ShardNotFound.
+    #[test]
+    fn external_main_file_entries_are_skipped_not_interned() {
+        let repo = temp_repo("cxx-external-main-skip");
+        // A sibling directory OUTSIDE the repository root plays the role
+        // of /opt/ros.
+        let outside =
+            std::env::temp_dir().join(format!("codekb-cli-external-main-{}", std::process::id()));
+        fs::create_dir_all(&outside).unwrap();
+        let external_source = outside.join("gtest_main.cc");
+        fs::write(&external_source, "int main() { return 0; }\n").unwrap();
+
+        write_compile_commands_at(
+            &repo,
+            "compile_commands.json",
+            &[&external_source.to_string_lossy()],
+        );
+        let config = config_with_cxx_compile_commands();
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        assert_eq!(
+            summary.cxx_external_tus_skipped, 1,
+            "the external-main-file entry must be counted as skipped"
+        );
+        assert_eq!(
+            summary.cxx_contexts, 0,
+            "no build context may be interned for an external main file"
+        );
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
     fn config_with_cxx_compile_commands() -> Config {
         Config {
             version: CONFIG_VERSION,

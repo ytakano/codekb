@@ -90,6 +90,31 @@ pub struct ReuseStats {
 }
 
 impl Store {
+    /// Whether a shard is registered for `build_context` in `snapshot`.
+    ///
+    /// A build context can legitimately exist WITHOUT a registered shard:
+    /// interning happens during discovery, before extraction, and an
+    /// extraction that produced no ingestible facts registers nothing (the
+    /// Autoware case, plan item 24: an external-main-file TU like ament's
+    /// vendored `gtest_main.cc` yields an empty batch under the
+    /// `--repo-root` filter). Shard-reuse decisions must check this before
+    /// choosing `Reuse`, because [`Store::reuse_session`] treats a missing
+    /// shard as the hard [`StoreError::ShardNotFound`] it is for a caller
+    /// that already committed to reusing one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::IdOverflow`]/[`StoreError::Sqlite`] on
+    /// failures unrelated to whether a shard exists.
+    pub fn has_registered_shard(
+        &self,
+        snapshot: SnapshotId,
+        build_context: BuildContextId,
+    ) -> Result<bool, StoreError> {
+        let guard = self.lock()?;
+        Ok(resolve_shard_opt(&guard, snapshot, build_context)?.is_some())
+    }
+
     /// Reads shard `context`'s facts back from `snapshot` verbatim, by
     /// shard id, with no virtual-id translation at all: every id in the
     /// returned [`FactBatch`] is exactly the shard-local value stored for
