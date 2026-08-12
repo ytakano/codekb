@@ -370,6 +370,18 @@ pub enum CliError {
     #[error("stdio-to-daemon proxy failed: {0}")]
     StdioProxy(std::io::Error),
 
+    /// An internal invariant was violated in a code path that has no other
+    /// way to report it: an out-of-bounds index into a slice this module
+    /// itself constructed (`commands::update::run_one_cxx_driver`), or a
+    /// parallel C++ extraction worker thread
+    /// (`commands::update::run_cxx_driver_phase`, plan/codekb.md item 5's
+    /// "parallel extraction" lever) panicking instead of returning
+    /// normally. Not expected to happen in practice, but modeled as a typed
+    /// error rather than an indexing panic or an unhandled thread panic, per
+    /// this project's hardening rules.
+    #[error("internal invariant violated: {0}")]
+    Internal(String),
+
     /// After a successful `codekb update` garbage-collected one or more
     /// snapshots, removing a corresponding `graph-<id>.rmp` on-disk
     /// `CallGraph` cache file (plan/codekb.md item 18, Phase C-1) failed

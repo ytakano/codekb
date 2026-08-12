@@ -50,6 +50,17 @@ enum Command {
         /// any previous active snapshot's shards.
         #[arg(long)]
         full: bool,
+        /// Number of `codekb-clang-driver` processes to run concurrently
+        /// during C++ extraction (plan/codekb.md item 5's "parallel
+        /// extraction" lever). Defaults to the host's available
+        /// parallelism, clamped to `[1, 8]` -- each `codekb-clang-driver`
+        /// invocation can use roughly 0.5-1.5 GiB of memory, so an
+        /// unclamped default on a very wide machine risks exhausting
+        /// memory. Passing this flag always runs the update through the
+        /// direct path, even when a resident daemon is available, since the
+        /// daemon's update job has no way to honor a job count of its own.
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Report the repository's active snapshot and build-context coverage.
     Status {
@@ -180,7 +191,9 @@ fn main() -> ExitCode {
 
     match cli.command {
         Command::Init { dir } => finish(commands::init::run(dir.as_deref())),
-        Command::Update { dir, full } => finish(commands::update::run(dir.as_deref(), full)),
+        Command::Update { dir, full, jobs } => {
+            finish(commands::update::run(dir.as_deref(), full, jobs))
+        }
         Command::Status { dir, semantic } => {
             finish(commands::status::run(dir.as_deref(), semantic))
         }

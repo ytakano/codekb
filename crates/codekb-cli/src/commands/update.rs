@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::Duration;
 
 use codekb_build_rust::{RustBuildContext, SystemRunner, TargetKind};
@@ -131,6 +133,14 @@ pub struct UpdateSummary {
     /// `[scip]`/build-context discovery itself produced). Extraction is
     /// optional until the driver is packaged with the `codekb` binary.
     pub cxx_extraction_skipped: bool,
+    /// The effective `--jobs` value C++ extraction ran with (plan/codekb.md
+    /// item 5's "parallel extraction" lever): how many
+    /// `codekb-clang-driver` processes [`materialize_cxx`] ran at once.
+    /// `0` when no C++ build contexts needed fresh extraction at all --
+    /// either nothing was discovered, every shard was reused, or
+    /// [`Self::cxx_extraction_skipped`] is `true` -- since no driver phase
+    /// ever ran in that case.
+    pub cxx_extraction_jobs: usize,
     /// Total number of Rust facts ingested from `codekb-ra-worker` output
     /// (symbols, relations, and call sites summed across every batch of
     /// every crate instance; `plan/codekb.md` Phase 4/6).
@@ -255,17 +265,31 @@ const MAX_INVALIDATION_LINES: usize = 10;
 /// falls back to running the update directly, with the Phase 0 flock
 /// (`acquire_run_lock`) still protecting it against a concurrent daemon job.
 ///
+/// `jobs`, when `Some`, is `codekb update --jobs`: the number of
+/// `codekb-clang-driver` processes [`materialize_cxx`] runs concurrently
+/// during C++ extraction (plan/codekb.md item 5's "parallel extraction"
+/// lever). `None` (no flag given) uses [`default_cxx_jobs`].
+///
+/// An explicit `--jobs` always takes the direct path below, skipping the
+/// daemon dispatch entirely: the daemon's `run_update` job
+/// (`commands::daemon::CliUpdateRunner`) has no `jobs` parameter on its wire
+/// protocol and always runs [`run_update_and_render`] (which uses
+/// [`default_cxx_jobs`]), so honoring the flag would otherwise mean silently
+/// ignoring it whenever a daemon happens to be reachable.
+///
 /// # Errors
 ///
 /// Returns [`CliError`] if repository discovery, configuration loading,
 /// opening the snapshot database, or the update transaction itself
 /// ([`run_update`]) fails, or [`CliError::RemoteUpdateFailed`] if the
 /// daemon ran the update and it failed.
-pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
+pub fn run(dir: Option<&Path>, full: bool, jobs: Option<usize>) -> Result<(), CliError> {
     let target = resolve_dir(dir)?;
     let repo = RepoRoot::discover(&target)?;
 
-    if let Some(outcome) = super::daemon::remote_run_update(&repo, full) {
+    if jobs.is_none()
+        && let Some(outcome) = super::daemon::remote_run_update(&repo, full)
+    {
         return match outcome {
             Ok(rendered) => {
                 print!("{rendered}");
@@ -275,9 +299,33 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
         };
     }
 
-    let rendered = run_update_and_render(&target, full)?;
+    let rendered =
+        run_update_and_render_with_jobs(&target, full, jobs.unwrap_or_else(default_cxx_jobs))?;
     print!("{rendered}");
     Ok(())
+}
+
+/// Upper clamp for [`default_cxx_jobs`]'s host-parallelism probe.
+///
+/// Each `codekb-clang-driver` invocation can use roughly 0.5-1.5 GiB of
+/// resident memory on a large translation unit, so letting the default
+/// scale unboundedly with a very wide machine's core count risks exhausting
+/// memory well before more parallelism would help; 8 concurrent drivers
+/// (4-12 GiB) is a reasonable ceiling for the default. `--jobs` overrides
+/// this explicitly for anyone who wants more (or less).
+const MAX_DEFAULT_CXX_JOBS: usize = 8;
+
+/// The default `--jobs` value for `codekb update`'s C++ extraction phase
+/// (plan/codekb.md item 5): the host's available parallelism, clamped to
+/// `[1, MAX_DEFAULT_CXX_JOBS]`. Falls back to `1` if the host's parallelism
+/// cannot be determined ([`std::thread::available_parallelism`]'s own
+/// documented failure case) -- a sequential default is always a safe
+/// (if unexciting) choice, unlike guessing a number the platform did not
+/// report.
+fn default_cxx_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .clamp(1, MAX_DEFAULT_CXX_JOBS)
 }
 
 /// The direct-path update orchestration, factored out of [`run`] so the
@@ -296,12 +344,35 @@ pub fn run(dir: Option<&Path>, full: bool) -> Result<(), CliError> {
 /// (the daemon's job thread) that has no `--dir` flag of its own -- the
 /// daemon already resolved its own repository root once, at startup.
 ///
+/// Always runs C++ extraction with [`default_cxx_jobs`] -- neither the
+/// daemon's `run_update` job nor the file-watcher path (both of which call
+/// this function, never [`run_update_and_render_with_jobs`] directly) has a
+/// way to ask for a different job count (see [`run`]'s doc comment for why
+/// `--jobs` does not reach the daemon path at all).
+///
 /// # Errors
 ///
 /// Returns [`CliError`] if repository discovery, configuration loading,
 /// opening the snapshot database, the update transaction itself
 /// ([`run_update`]), or rendering the summary fails.
 pub(crate) fn run_update_and_render(target: &Path, full: bool) -> Result<String, CliError> {
+    run_update_and_render_with_jobs(target, full, default_cxx_jobs())
+}
+
+/// [`run_update_and_render`], parameterized over the C++ extraction job
+/// count -- split out so [`run`]'s direct path can pass an explicit
+/// `--jobs` value while [`run_update_and_render`] itself keeps the
+/// zero-argument-beyond-`full` signature the daemon/watcher paths already
+/// depend on.
+///
+/// # Errors
+///
+/// See [`run_update_and_render`].
+fn run_update_and_render_with_jobs(
+    target: &Path,
+    full: bool,
+    jobs: usize,
+) -> Result<String, CliError> {
     let repo = RepoRoot::discover(target)?;
     let config = Config::load(&repo.config_path())?;
 
@@ -328,6 +399,7 @@ pub(crate) fn run_update_and_render(target: &Path, full: bool) -> Result<String,
         cxx_driver.as_ref(),
         ra_worker.as_ref(),
         full,
+        jobs,
     )?;
 
     render_summary(&config, &summary)
@@ -597,6 +669,14 @@ fn write_extraction_summary(
             )
             .map_err(CliError::SummaryRender)?;
         }
+        if summary.cxx_extraction_jobs > 0 {
+            writeln!(
+                out,
+                "  C++ extraction jobs: {}",
+                summary.cxx_extraction_jobs
+            )
+            .map_err(CliError::SummaryRender)?;
+        }
     }
     if config.rust.enabled && !summary.rust_skipped_no_manifest {
         writeln!(out, "  Rust facts ingested: {}", summary.rust_facts)
@@ -744,12 +824,15 @@ pub fn run_update(
     cxx_driver: Option<&DriverConfig>,
     ra_worker: Option<&RaWorkerConfig>,
     full: bool,
+    jobs: usize,
 ) -> Result<UpdateSummary, CliError> {
     let orphaned_snapshots = demote_orphaned_snapshots(store)?;
     let snapshot =
         store.create_snapshot(codekb_schema::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"))?;
 
-    match extract_into_snapshot(repo, config, store, snapshot, cxx_driver, ra_worker, full) {
+    match extract_into_snapshot(
+        repo, config, store, snapshot, cxx_driver, ra_worker, full, jobs,
+    ) {
         Ok(mut summary) => {
             summary.orphaned_snapshots = orphaned_snapshots;
             let gc_started = std::time::Instant::now();
@@ -942,6 +1025,13 @@ fn demote_failed_snapshot(store: &Store, snapshot: SnapshotId) {
 /// all: the decide pass alone is enough to know whether *anything* needs
 /// materializing, across both languages, before either language's
 /// (comparatively expensive) reuse-copy or extraction work begins.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the update transaction's own dependency-injected inputs \
+              (repo/config/store/snapshot/both extractors/full/jobs) through the decide/\
+              materialize split; splitting further would need its own bundling struct for \
+              no real gain over the existing IngestSink pattern"
+)]
 fn extract_into_snapshot(
     repo: &RepoRoot,
     config: &Config,
@@ -950,6 +1040,7 @@ fn extract_into_snapshot(
     cxx_driver: Option<&DriverConfig>,
     ra_worker: Option<&RaWorkerConfig>,
     full: bool,
+    jobs: usize,
 ) -> Result<UpdateSummary, CliError> {
     store.advance_snapshot(snapshot, SnapshotState::Extracting)?;
 
@@ -1044,6 +1135,7 @@ fn extract_into_snapshot(
         cxx_started,
         rust_decision,
         rust_started,
+        jobs,
     )?;
 
     Ok(summary)
@@ -1071,6 +1163,7 @@ fn new_update_summary(snapshot: SnapshotId) -> UpdateSummary {
         cxx_facts: 0,
         cxx_failed_shards: 0,
         cxx_extraction_skipped: false,
+        cxx_extraction_jobs: 0,
         rust_facts: 0,
         rust_failed_shards: 0,
         rust_extraction_skipped: false,
@@ -1157,9 +1250,18 @@ fn materialize_and_activate(
     cxx_started: std::time::Instant,
     rust_decision: Option<RustDecisionSet>,
     rust_started: std::time::Instant,
+    jobs: usize,
 ) -> Result<(), CliError> {
     if let Some(decision_set) = cxx_decision {
-        materialize_cxx(repo, cxx_driver, store, snapshot, summary, decision_set)?;
+        materialize_cxx(
+            repo,
+            cxx_driver,
+            store,
+            snapshot,
+            summary,
+            decision_set,
+            jobs,
+        )?;
         summary
             .phase_timings
             .push(("cxx extraction", cxx_started.elapsed()));
@@ -1529,17 +1631,37 @@ fn expand_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Result<Vec<P
 /// Acts on every decision [`decide_cxx`] made, in the same per-context
 /// order: copies a reused shard's facts across
 /// ([`incremental::reuse_shard`]), or records the context's main file
-/// content hash and -- when `cxx_driver` is `Some` -- runs
-/// `codekb-clang-driver` against it and ingests the resulting facts
-/// ([`extract_cxx_shard`]).
+/// content hash and -- when `cxx_driver` is `Some` -- ingests the fact
+/// batches [`run_cxx_driver_phase`] already collected for it
+/// ([`ingest_cxx_extraction`]).
+///
+/// # Parallel extraction, sequential ingestion (plan/codekb.md item 5)
+///
+/// `codekb-clang-driver` runs are the dominant cost of `codekb update` on a
+/// large C++ repository (Autoware: 774 translation units at roughly 2.7s
+/// each, serially). [`run_cxx_driver_phase`] runs every `Extract`-decided
+/// context's driver invocation in parallel, in windows of up to `jobs` at
+/// once -- but only the *driver* phase. Every store write below (this
+/// function's own loop, `record_main_file`, and everything
+/// [`ingest_cxx_extraction`] does: `ingest_session`, `record_shard_files`,
+/// `record_extractor_run`) still runs on this thread alone, in the exact
+/// per-context order [`decide_cxx`] produced. `ingest_session`/
+/// `reuse_session` each derive the ids they assign from whatever the
+/// snapshot already holds at the moment they are called
+/// (`plan/codekb.md` item 21's registration-order determinism), so
+/// preserving that call order is what keeps every golden `--json` output
+/// byte-identical to serial extraction for any `jobs` value -- parallelism
+/// changes wall-clock time, never fact-id assignment.
 ///
 /// A driver-level error ([`codekb_extract_cxx::ExtractCxxError`]: the
 /// driver could not be spawned, its output violated the wire protocol, or
-/// it timed out) is propagated with `?`, which fails the whole update the
-/// same way any other extraction failure does (the new snapshot is demoted,
-/// the previously active one is untouched). A driver session that completes
-/// but reports `summary.failed` (the translation unit itself failed to
-/// parse or compile) is *not* an error: it is recorded as a
+/// it timed out) is propagated with `?` exactly when this loop reaches the
+/// entry it belongs to -- the same point serial (single-threaded)
+/// extraction would have failed at -- which fails the whole update the same
+/// way any other extraction failure does (the new snapshot is demoted, the
+/// previously active one is untouched). A driver session that completes but
+/// reports `summary.failed` (the translation unit itself failed to parse or
+/// compile) is *not* an error: it is recorded as a
 /// [`codekb_store::ExtractorRunStatus::Failed`] extractor run and counted
 /// in [`UpdateSummary::cxx_failed_shards`], and extraction continues with
 /// the next context, so one bad translation unit does not take down an
@@ -1549,7 +1671,8 @@ fn expand_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Result<Vec<P
 /// # Errors
 ///
 /// Propagates [`CliError`] from [`incremental::reuse_shard`],
-/// [`record_main_file`], or [`extract_cxx_shard`].
+/// [`record_main_file`], a driver-level failure surfaced by
+/// [`run_cxx_driver_phase`], or [`ingest_cxx_extraction`].
 fn materialize_cxx(
     repo: &RepoRoot,
     cxx_driver: Option<&DriverConfig>,
@@ -1557,10 +1680,20 @@ fn materialize_cxx(
     snapshot: SnapshotId,
     summary: &mut UpdateSummary,
     decision_set: CxxDecisionSet,
+    jobs: usize,
 ) -> Result<(), CliError> {
     let CxxDecisionSet { contexts, entries } = decision_set;
 
-    for (context, entry) in contexts.iter().zip(entries) {
+    let any_extract = entries
+        .iter()
+        .any(|entry| matches!(entry.decision, incremental::ShardDecision::Extract { .. }));
+    if cxx_driver.is_some() && any_extract {
+        summary.cxx_extraction_jobs = jobs.max(1);
+    }
+
+    let mut driver_results = run_cxx_driver_phase(repo, cxx_driver, &contexts, &entries, jobs);
+
+    for (index, (context, entry)) in contexts.iter().zip(entries).enumerate() {
         match entry.decision {
             incremental::ShardDecision::Reuse {
                 prev_snapshot,
@@ -1588,12 +1721,13 @@ fn materialize_cxx(
             incremental::ShardDecision::Extract { .. } => {
                 record_main_file(repo, &context.main_file, store, snapshot, summary)?;
 
-                if let Some(driver) = cxx_driver {
-                    extract_cxx_shard(
+                if let Some(extraction_result) =
+                    driver_results.get_mut(index).and_then(Option::take)
+                {
+                    let extraction = extraction_result?;
+                    ingest_cxx_extraction(
                         repo,
-                        driver,
-                        &entry.source,
-                        &context.main_file,
+                        &extraction,
                         entry.build_context,
                         &mut IngestSink {
                             store,
@@ -1608,10 +1742,173 @@ fn materialize_cxx(
     Ok(())
 }
 
+/// Runs `codekb-clang-driver` once for every `Extract`-decided entry of
+/// `entries`, in parallel windows of up to `jobs` invocations at a time
+/// (plan/codekb.md item 5's "parallel extraction" lever), and returns one
+/// slot per `entries` index: `Some(Ok(extraction))`/`Some(Err(_))` for an
+/// `Extract`-decided entry when `cxx_driver` is `Some`, `None` for every
+/// `Reuse`-decided entry (nothing to run there) and for every entry when
+/// `cxx_driver` is `None` (extraction skipped entirely, matching the
+/// pre-parallel behavior of never invoking a driver that could not be
+/// located).
+///
+/// # Why only this phase leaves the calling thread
+///
+/// `codekb_extract_cxx::run_driver` is pure with respect to the store: it
+/// spawns `codekb-clang-driver`, decodes its protocol session, and returns
+/// owned data -- no `Store` handle, and no ordering-sensitive side effect,
+/// crosses into a worker thread. See [`materialize_cxx`]'s doc comment for
+/// why keeping every store write on the calling thread, in original
+/// decision order, is required for fact-id determinism, not just a
+/// convenient simplification.
+///
+/// # Errors are collected in-order, never short-circuited early
+///
+/// A driver-level failure for one entry does not stop this function from
+/// running every other window (every entry's driver phase runs regardless
+/// of any other entry's outcome) -- and it does not fail this function
+/// itself either: the `Err` is stored in that entry's slot, for
+/// [`materialize_cxx`]'s sequential pass to propagate with `?` exactly when
+/// it reaches that entry, matching the point serial (single-threaded)
+/// extraction would have failed at. Running later entries' drivers despite
+/// an earlier one having already failed is wasted work compared to serial
+/// code (which would have stopped immediately) -- an accepted tradeoff for
+/// a simple, uniform full-buffer windowed pool rather than one that also
+/// has to watch for and react to a poison flag mid-run.
+///
+/// `--jobs 1` runs one single-spawn-then-join window per entry, which is
+/// behaviorally indistinguishable from calling `run_driver` directly in a
+/// loop (no batching, no cross-entry concurrency) -- so it needs no special
+/// case to match the pre-parallel serial path.
+///
+/// # Memory
+///
+/// Every completed extraction (every batch's facts, for every
+/// `Extract`-decided entry) is held in memory at once until
+/// [`materialize_cxx`]'s sequential pass consumes it, rather than draining
+/// window-by-window. Accepted here: post-dedup batches are small (roughly
+/// 400 facts per translation unit on a repository the size of Autoware), so
+/// even a full `compile_commands.json`'s worth of results comfortably fits
+/// in memory.
+fn run_cxx_driver_phase(
+    repo: &RepoRoot,
+    cxx_driver: Option<&DriverConfig>,
+    contexts: &[codekb_build_cxx::CxxBuildContext],
+    entries: &[CxxDecisionEntry],
+    jobs: usize,
+) -> Vec<Option<Result<codekb_extract_cxx::CxxExtraction, CliError>>> {
+    let mut results: Vec<Option<Result<codekb_extract_cxx::CxxExtraction, CliError>>> =
+        entries.iter().map(|_| None).collect();
+
+    let Some(driver) = cxx_driver else {
+        return results;
+    };
+
+    let extract_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| matches!(entry.decision, incremental::ShardDecision::Extract { .. }))
+        .map(|(index, _)| index)
+        .collect();
+
+    // `chunks` panics on a zero chunk size; `jobs` is user-controlled
+    // (`codekb update --jobs`), so clamp defensively rather than trusting
+    // the caller's validation (`--jobs 0` becomes `--jobs 1`, the most
+    // conservative reading of "at most zero concurrent drivers").
+    let window_size = jobs.max(1);
+
+    for window in extract_indices.chunks(window_size) {
+        thread::scope(|scope| {
+            let handles: Vec<(usize, thread::ScopedJoinHandle<'_, _>)> = window
+                .iter()
+                .map(|&index| {
+                    let handle = scope
+                        .spawn(move || run_one_cxx_driver(repo, driver, contexts, entries, index));
+                    (index, handle)
+                })
+                .collect();
+            for (index, handle) in handles {
+                let outcome = match handle.join() {
+                    Ok(result) => result,
+                    Err(payload) => Err(CliError::Internal(format!(
+                        "cxx extraction worker thread panicked at decision index {index}: {}",
+                        panic_message(payload.as_ref())
+                    ))),
+                };
+                if let Some(slot) = results.get_mut(index) {
+                    *slot = Some(outcome);
+                }
+            }
+        });
+    }
+
+    results
+}
+
+/// Runs `codekb-clang-driver` for the `Extract`-decided entry at `index` of
+/// `entries`/`contexts` (`contexts[i]` and `entries[i]` describe the same
+/// context, per [`CxxDecisionSet`]'s doc comment).
+///
+/// Always passes `repo`'s own path as the driver's `--repo-root`, so
+/// production extraction is scoped to the "external-header volume bound"
+/// (plan/codekb.md item 24, docs/semantic-model.md section 9.1): full facts
+/// only for entities under the repository, declaration-only stubs for
+/// anything outside it (e.g. `/usr`, `/opt/ros` headers) that repo code
+/// still references.
+///
+/// # Errors
+///
+/// Returns [`CliError::Internal`] if `index` is out of bounds for either
+/// slice -- unreachable in practice, since every caller draws `index` from
+/// `entries.iter().enumerate()` itself, but modeled as a typed error rather
+/// than an indexing panic per this project's hardening rules. Otherwise
+/// propagates [`codekb_extract_cxx::run_driver`]'s own errors.
+fn run_one_cxx_driver(
+    repo: &RepoRoot,
+    driver: &DriverConfig,
+    contexts: &[codekb_build_cxx::CxxBuildContext],
+    entries: &[CxxDecisionEntry],
+    index: usize,
+) -> Result<codekb_extract_cxx::CxxExtraction, CliError> {
+    let context = contexts.get(index).ok_or_else(|| {
+        CliError::Internal(format!(
+            "cxx driver phase: no build context at decision index {index}"
+        ))
+    })?;
+    let entry = entries.get(index).ok_or_else(|| {
+        CliError::Internal(format!(
+            "cxx driver phase: no decision entry at index {index}"
+        ))
+    })?;
+    Ok(codekb_extract_cxx::run_driver(
+        driver,
+        &entry.source,
+        &context.main_file,
+        entry.build_context,
+        Some(repo.path()),
+    )?)
+}
+
+/// Recovers a human-readable message from a caught panic's payload
+/// (`std::thread::Result`'s `Err` case), for
+/// [`run_cxx_driver_phase`]'s [`CliError::Internal`] report. `panic!`/
+/// `assert!` payloads are always either `&'static str` or `String`; any
+/// other payload type (from a custom `panic_any`) falls back to a fixed
+/// placeholder rather than guessing.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
 /// Bundles the per-snapshot state one extractor shard's ingestion updates:
 /// the store to ingest into, which snapshot, and the [`UpdateSummary`]
 /// counters to update. Exists only to keep
-/// [`extract_cxx_shard`]/[`extract_rust_shard`] under clippy's
+/// [`ingest_cxx_extraction`]/[`extract_rust_shard`] under clippy's
 /// too-many-arguments limit; it carries no state of its own beyond what its
 /// caller already owns.
 ///
@@ -1627,37 +1924,23 @@ struct IngestSink<'a> {
     summary: &'a mut UpdateSummary,
 }
 
-/// Runs `codekb-clang-driver` for `main_file` (part of the `build_context`
-/// interned from `compile_commands`), ingests every fact batch it streams
-/// back ([`codekb_store::Store::ingest_session`] shifts its ids past
-/// whatever `sink.snapshot` already holds for each fact family, so it
-/// cannot collide with a batch already ingested into it), records every
-/// file the batch's extractor session referenced ([`record_shard_files`]),
-/// and records the run's outcome. See [`materialize_cxx`]'s doc comment for
-/// the driver-error-vs-failed-shard distinction.
-///
-/// Always passes `repo`'s own path as the driver's `--repo-root`, so
-/// production extraction is scoped to the "external-header volume bound"
-/// (plan/codekb.md item 24, docs/semantic-model.md section 9.1): full facts
-/// only for entities under the repository, declaration-only stubs for
-/// anything outside it (e.g. `/usr`, `/opt/ros` headers) that repo code
-/// still references.
-fn extract_cxx_shard(
+/// Ingests every fact batch one already-completed `codekb-clang-driver`
+/// session (`extraction`, produced by [`run_one_cxx_driver`] as part of
+/// [`run_cxx_driver_phase`]'s parallel driver phase) carries
+/// ([`codekb_store::Store::ingest_session`] shifts its ids past whatever
+/// `sink.snapshot` already holds for each fact family, so it cannot collide
+/// with a batch already ingested into it), records every file the batch's
+/// extractor session referenced ([`record_shard_files`]), and records the
+/// run's outcome. See [`materialize_cxx`]'s doc comment for the
+/// driver-error-vs-failed-shard distinction, and for why this ingestion
+/// always runs on the calling thread even though the driver invocation that
+/// produced `extraction` may not have.
+fn ingest_cxx_extraction(
     repo: &RepoRoot,
-    driver: &DriverConfig,
-    compile_commands: &Path,
-    main_file: &Path,
+    extraction: &codekb_extract_cxx::CxxExtraction,
     build_context: BuildContextId,
     sink: &mut IngestSink<'_>,
 ) -> Result<(), CliError> {
-    let extraction = codekb_extract_cxx::run_driver(
-        driver,
-        compile_commands,
-        main_file,
-        build_context,
-        Some(repo.path()),
-    )?;
-
     for batch in &extraction.batches {
         let stats = sink.store.ingest_session(
             sink.snapshot,
@@ -1709,7 +1992,7 @@ fn extract_cxx_shard(
 /// reported none (a failure with no accompanying diagnostic), `reason` (its
 /// own `summary.failure_reason`), or `fallback` if that is also absent.
 /// Recorded as [`codekb_store::ExtractorRun::diagnostics`]. Shared between
-/// [`extract_cxx_shard`] and [`extract_rust_shard`], since both extractors'
+/// [`ingest_cxx_extraction`] and [`extract_rust_shard`], since both extractors'
 /// protocol sessions report failures the same way
 /// ([`codekb_schema::ExtractorDiagnostic`]/[`codekb_schema::ExtractorSummary`]).
 fn summarize_error_diagnostics(
@@ -2297,7 +2580,7 @@ fn extract_scip(
             }
 
             // `ingest_session`, exactly like the C++/Rust extraction paths
-            // (`extract_cxx_shard`/`ingest_rust_extraction`): `import.batch`
+            // (`ingest_cxx_extraction`/`ingest_rust_extraction`): `import.batch`
             // now declares its own `fact_files` table (batch-local, dense
             // 0-based ids -- `codekb_scip::import`'s doc comment) and every
             // span it emits references one of those local ids, not a
@@ -2646,7 +2929,7 @@ mod tests {
         let config = config_with_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
 
         assert_eq!(summary.cxx_contexts, 1);
         assert_eq!(summary.rust_contexts, 0);
@@ -2680,7 +2963,7 @@ mod tests {
         assert!(config.rust.enabled);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
 
         assert!(summary.rust_skipped_no_manifest);
         assert_eq!(summary.rust_contexts, 0);
@@ -2693,14 +2976,14 @@ mod tests {
         let good_config = config_with_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &good_config, &store, None, None, false).unwrap();
+        let first = run_update(&repo, &good_config, &store, None, None, false, 1).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
         bad_config.cxx.compile_commands = vec![PathBuf::from("does/not/exist.json")];
 
         let before = store.list_snapshots().unwrap();
-        let err = run_update(&repo, &bad_config, &store, None, None, false).unwrap_err();
+        let err = run_update(&repo, &bad_config, &store, None, None, false, 1).unwrap_err();
         assert!(matches!(err, CliError::CxxDiscovery(_)));
 
         // Phase 1 acceptance criterion: a failed update leaves the active
@@ -2722,7 +3005,7 @@ mod tests {
         config.cxx.compile_commands = vec![PathBuf::from("../outside.json")];
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let err = run_update(&repo, &config, &store, None, None, false).unwrap_err();
+        let err = run_update(&repo, &config, &store, None, None, false, 1).unwrap_err();
         assert!(matches!(
             err,
             CliError::PathEscapesRepo {
@@ -2754,7 +3037,7 @@ mod tests {
         ];
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
 
         // Both databases' single entry got interned as its own build
         // context, into the same snapshot -- the point of chaining
@@ -2801,7 +3084,7 @@ mod tests {
         config.cxx.compile_commands = vec![PathBuf::from("build/*/compile_commands.json")];
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
 
         assert_eq!(summary.cxx_contexts, 2);
         assert_eq!(summary.files_recorded, 2);
@@ -2832,7 +3115,7 @@ mod tests {
             .push(PathBuf::from("build/*/compile_commands.json"));
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
 
         assert_eq!(summary.cxx_contexts, 1);
         assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
@@ -2868,7 +3151,7 @@ mod tests {
         let config = config_with_scip_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
 
         // One File symbol (src/lib.rs, resolved) plus MyStruct.
         assert_eq!(summary.scip_symbols, 2);
@@ -2892,14 +3175,14 @@ mod tests {
         let good_config = config_with_scip_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &good_config, &store, None, None, false).unwrap();
+        let first = run_update(&repo, &good_config, &store, None, None, false, 1).unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
         bad_config.scip.indexes = vec![PathBuf::from("does/not/exist.scip")];
 
         let before = store.list_snapshots().unwrap();
-        let err = run_update(&repo, &bad_config, &store, None, None, false).unwrap_err();
+        let err = run_update(&repo, &bad_config, &store, None, None, false, 1).unwrap_err();
         assert!(matches!(err, CliError::Scip(_)));
 
         // A missing configured SCIP index is a hard error: it must not
@@ -3045,7 +3328,7 @@ mod tests {
         let config = config_with_member_calls_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
 
         assert!(!summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_failed_shards, 0);
@@ -3109,7 +3392,7 @@ mod tests {
         let config = config_with_broken_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
 
         assert!(!summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_failed_shards, 1);
@@ -3138,7 +3421,7 @@ mod tests {
         let config = config_with_member_calls_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
 
         assert!(summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_facts, 0);
@@ -3150,6 +3433,290 @@ mod tests {
             runs.is_empty(),
             "no extractor run should be recorded when the driver is unavailable"
         );
+    }
+
+    // --- Parallel C++ extraction (plan/codekb.md item 5's "parallel
+    // extraction" lever, `--jobs`) ---
+
+    /// Writes `n` standalone `.cpp` sources under `repo` (`src/shard_0.cpp`
+    /// .. `src/shard_{n-1}.cpp`), each defining a distinct pair of functions
+    /// so every shard contributes symbols/relations no other shard does,
+    /// and returns their repo-relative paths in the order they were
+    /// written -- the same order [`write_compile_commands`] then lists them
+    /// in, matching `decide_cxx`'s decision order for a single database.
+    ///
+    /// When `broken_index` is `Some(i)`, source `i` is a deliberate syntax
+    /// error (mirroring [`config_with_broken_cxx_fixture`]) instead of
+    /// valid C++: its driver invocation completes a protocol session with
+    /// `summary.failed = true` rather than failing to spawn or run at all,
+    /// letting a test mix a failing shard in among parallel successes.
+    fn write_n_cxx_sources(repo: &RepoRoot, n: usize, broken_index: Option<usize>) -> Vec<String> {
+        let mut sources = Vec::with_capacity(n);
+        for index in 0..n {
+            let rel = format!("src/shard_{index}.cpp");
+            let abs = repo.path().join(&rel);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            let contents = if broken_index == Some(index) {
+                "int broken( {\n".to_owned()
+            } else {
+                format!(
+                    "int helper_{index}() {{ return {index}; }}\n\
+                     int compute_{index}() {{ return helper_{index}(); }}\n"
+                )
+            };
+            fs::write(&abs, contents).unwrap();
+            sources.push(rel);
+        }
+        sources
+    }
+
+    /// Writes `n` sources ([`write_n_cxx_sources`]) plus the
+    /// `compile_commands.json` chaining all of them
+    /// ([`write_compile_commands`]), and returns a `Config` pointing at it
+    /// with Rust disabled.
+    fn config_with_many_cxx_sources(
+        repo: &RepoRoot,
+        n: usize,
+        broken_index: Option<usize>,
+    ) -> Config {
+        let sources = write_n_cxx_sources(repo, n, broken_index);
+        let source_refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+        write_compile_commands(repo, &source_refs);
+        config_with_cxx_compile_commands()
+    }
+
+    /// Sorts `items` by `id` -- the same defensive canonical ordering
+    /// `tests/determinism.rs`'s `sorted_by` applies before comparing two
+    /// independently built fact vectors, duplicated here (rather than
+    /// shared) since this module's own test helpers are already
+    /// `#[cfg(test)]`-private and not reachable from an integration test
+    /// crate.
+    fn sorted_by_id<T, K: Ord, F: Fn(&T) -> K>(mut items: Vec<T>, key: F) -> Vec<T> {
+        items.sort_by_key(key);
+        items
+    }
+
+    /// Runs [`run_update`] with `jobs` C++ extraction workers and returns
+    /// the resulting `(Store, UpdateSummary)`, over a fresh repository
+    /// vendoring `n` standalone sources ([`config_with_many_cxx_sources`]),
+    /// `broken_index` of which (if any) is a deliberate syntax error.
+    fn run_cxx_update_with_jobs(
+        tag: &str,
+        n: usize,
+        broken_index: Option<usize>,
+        jobs: usize,
+    ) -> (Store, UpdateSummary) {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo(tag);
+        let config = config_with_many_cxx_sources(&repo, n, broken_index);
+        let store = Store::open(&repo.db_path()).unwrap();
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, jobs).unwrap();
+        (store, summary)
+    }
+
+    /// Asserts every fact table `left`/`right` hold for their respective
+    /// snapshots is byte-for-byte identical -- the same comparison
+    /// `tests/determinism.rs`'s full-rebuild determinism gate makes, reused
+    /// here to check the *other* invariant this project's `--jobs` lever
+    /// must never break: fact-id assignment must be independent of how many
+    /// worker threads ran the C++ drivers that produced those facts (plan
+    /// item 5's "parallel extraction" lever, `plan/codekb.md` item 21's
+    /// registration-order determinism).
+    fn assert_fact_tables_identical(
+        left: &Store,
+        left_snapshot: SnapshotId,
+        right: &Store,
+        right_snapshot: SnapshotId,
+    ) {
+        assert_eq!(
+            left.fact_counts(left_snapshot).unwrap(),
+            right.fact_counts(right_snapshot).unwrap(),
+            "fact counts must match regardless of --jobs"
+        );
+
+        let symbols_left = sorted_by_id(left.all_symbols(left_snapshot).unwrap(), |s| s.id);
+        let symbols_right = sorted_by_id(right.all_symbols(right_snapshot).unwrap(), |s| s.id);
+        assert_eq!(
+            symbols_left, symbols_right,
+            "symbols must be byte-identical regardless of --jobs"
+        );
+
+        // `relations`/`call_targets` are already returned in a fully
+        // deterministic order by the store's own `ORDER BY` clauses over
+        // their (unique) composite primary keys (mirrors
+        // `tests/determinism.rs`).
+        assert_eq!(
+            left.all_relations(left_snapshot).unwrap(),
+            right.all_relations(right_snapshot).unwrap(),
+            "relations must be byte-identical regardless of --jobs"
+        );
+
+        let call_sites_left = sorted_by_id(left.all_call_sites(left_snapshot).unwrap(), |c| c.id);
+        let call_sites_right =
+            sorted_by_id(right.all_call_sites(right_snapshot).unwrap(), |c| c.id);
+        assert_eq!(
+            call_sites_left, call_sites_right,
+            "call sites must be byte-identical regardless of --jobs"
+        );
+
+        assert_eq!(
+            left.all_call_targets(left_snapshot).unwrap(),
+            right.all_call_targets(right_snapshot).unwrap(),
+            "call targets must be byte-identical regardless of --jobs"
+        );
+
+        let evidence_left = sorted_by_id(left.all_evidence(left_snapshot).unwrap(), |e| e.id);
+        let evidence_right = sorted_by_id(right.all_evidence(right_snapshot).unwrap(), |e| e.id);
+        assert_eq!(
+            evidence_left, evidence_right,
+            "evidence (including extractor_version strings) must be byte-identical \
+             regardless of --jobs"
+        );
+    }
+
+    #[test]
+    fn cxx_parallel_extraction_matches_serial_byte_for_byte() {
+        // 6 independent translation units, `--jobs 1` (fully serial) vs.
+        // `--jobs 4` (two windows of `[4, 2]`): the invariant this task
+        // exists to protect is that fact-id assignment never depends on how
+        // many driver processes ran concurrently, only on the per-context
+        // decision order `decide_cxx` produced -- which is identical here,
+        // since both runs vendor byte-identical sources into their own
+        // fresh repository.
+        let (store_serial, summary_serial) =
+            run_cxx_update_with_jobs("cxx-parallel-serial", 6, None, 1);
+        let (store_parallel, summary_parallel) =
+            run_cxx_update_with_jobs("cxx-parallel-jobs4", 6, None, 4);
+
+        assert_eq!(summary_serial.cxx_failed_shards, 0);
+        assert_eq!(summary_parallel.cxx_failed_shards, 0);
+        assert_eq!(summary_serial.cxx_facts, summary_parallel.cxx_facts);
+        assert!(summary_serial.cxx_facts > 0);
+        assert_eq!(summary_serial.cxx_extraction_jobs, 1);
+        assert_eq!(summary_parallel.cxx_extraction_jobs, 4);
+
+        assert_fact_tables_identical(
+            &store_serial,
+            summary_serial.snapshot,
+            &store_parallel,
+            summary_parallel.snapshot,
+        );
+    }
+
+    #[test]
+    fn cxx_parallel_extraction_running_jobs4_twice_is_deterministic() {
+        // The same `--jobs 4` update, run twice over independently vendored
+        // (but byte-identical) repositories, must produce byte-identical
+        // facts -- parallel extraction must not introduce its own
+        // nondeterminism (thread scheduling, window completion order) on
+        // top of matching the serial baseline the previous test checks.
+        let (store_first, summary_first) =
+            run_cxx_update_with_jobs("cxx-parallel-jobs4-det-a", 6, None, 4);
+        let (store_second, summary_second) =
+            run_cxx_update_with_jobs("cxx-parallel-jobs4-det-b", 6, None, 4);
+
+        assert!(summary_first.cxx_facts > 0);
+        assert_eq!(summary_first.cxx_facts, summary_second.cxx_facts);
+        assert_fact_tables_identical(
+            &store_first,
+            summary_first.snapshot,
+            &store_second,
+            summary_second.snapshot,
+        );
+    }
+
+    #[test]
+    fn cxx_parallel_extraction_window_wrap_extracts_every_shard() {
+        // 7 translation units with `--jobs 2` needs four windows
+        // (`[2, 2, 2, 1]`): the last window is smaller than `jobs`, and the
+        // decision list itself does not divide evenly by the window size,
+        // exercising `run_cxx_driver_phase`'s `chunks(window_size)` wrap.
+        let (store, summary) = run_cxx_update_with_jobs("cxx-parallel-window-wrap", 7, None, 2);
+
+        assert_eq!(summary.cxx_failed_shards, 0);
+        assert_eq!(summary.cxx_extraction_jobs, 2);
+        assert_eq!(summary.shards_extracted, 7);
+        let runs = store.extractor_runs(summary.snapshot).unwrap();
+        assert_eq!(
+            runs.len(),
+            7,
+            "every shard across every window must have run and recorded an extractor run"
+        );
+        assert!(
+            runs.iter()
+                .all(|run| run.status == ExtractorRunStatus::Succeeded)
+        );
+
+        // Every shard's distinct symbol pair must be present -- confirming
+        // no shard was silently dropped or overwritten across window
+        // boundaries.
+        let symbol_names: HashSet<String> = store
+            .all_symbols(summary.snapshot)
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.qualified_name)
+            .collect();
+        for index in 0..7 {
+            assert!(
+                symbol_names.contains(&format!("helper_{index}")),
+                "helper_{index} must be present: {symbol_names:?}"
+            );
+            assert!(
+                symbol_names.contains(&format!("compute_{index}")),
+                "compute_{index} must be present: {symbol_names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cxx_parallel_extraction_with_a_failing_shard_preserves_accounting_and_ordering() {
+        // 6 translation units, `--jobs 3` (two windows of 3), with shard 3
+        // (inside the first window, alongside two successes) a deliberate
+        // syntax error. The failure must be recorded as a failed extractor
+        // run -- not a `run_update` error -- and every other shard's facts
+        // must still be ingested, matching serial extraction's
+        // one-bad-translation-unit-does-not-take-down-the-update contract
+        // (`materialize_cxx`'s doc comment) even though the failing shard's
+        // driver ran concurrently with two succeeding ones.
+        let (store, summary) =
+            run_cxx_update_with_jobs("cxx-parallel-failing-shard", 6, Some(3), 3);
+
+        assert_eq!(summary.cxx_extraction_jobs, 3);
+        assert_eq!(summary.cxx_failed_shards, 1);
+        assert_eq!(summary.shards_extracted, 6);
+        assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
+
+        let runs = store.extractor_runs(summary.snapshot).unwrap();
+        assert_eq!(runs.len(), 6);
+        let failed = runs
+            .iter()
+            .filter(|run| run.status == ExtractorRunStatus::Failed)
+            .count();
+        assert_eq!(failed, 1);
+        let succeeded = runs
+            .iter()
+            .filter(|run| run.status == ExtractorRunStatus::Succeeded)
+            .count();
+        assert_eq!(succeeded, 5);
+
+        // The five successful shards' symbols must all be present -- the
+        // one failure did not poison or block ingestion of its
+        // concurrently-run window-mates or any later window.
+        let symbol_names: HashSet<String> = store
+            .all_symbols(summary.snapshot)
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.qualified_name)
+            .collect();
+        for index in 0..6 {
+            if index == 3 {
+                continue;
+            }
+            assert!(
+                symbol_names.contains(&format!("helper_{index}")),
+                "helper_{index} must be present: {symbol_names:?}"
+            );
+        }
     }
 
     // --- Rust semantic extraction wiring (plan/codekb.md Phase 4/6) ---
@@ -3294,7 +3861,7 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
 
         assert!(!summary.rust_extraction_skipped);
         assert_eq!(summary.rust_failed_shards, 0);
@@ -3339,7 +3906,7 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
 
         assert!(summary.rust_extraction_skipped);
         assert_eq!(summary.rust_facts, 0);
@@ -3542,7 +4109,7 @@ mod tests {
 
         // (a) First update: no previous active snapshot, so both shards are
         // extracted fresh.
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
         assert_eq!(first.cxx_contexts, 2);
         assert_eq!(first.shards_reused, 0);
         assert_eq!(first.shards_extracted, 2);
@@ -3576,7 +4143,7 @@ mod tests {
         // O-1 no-change short-circuit (plan/codekb.md Phase 11) triggers
         // instead of materializing anything at all -- the previously
         // active snapshot simply remains active.
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
         assert!(
             second.unchanged,
             "a genuinely unchanged repo must short-circuit"
@@ -3603,7 +4170,7 @@ mod tests {
         // (c) Third update: `shard_a.cpp`'s body changes. Exactly one shard
         // is extracted (the changed one), the other reused.
         write_two_cxx_sources(&repo, 42);
-        let third = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        let third = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
         assert_eq!(third.shards_reused, 1);
         assert_eq!(third.shards_extracted, 1);
         assert_eq!(third.invalidation_reasons.len(), 1);
@@ -3654,7 +4221,7 @@ mod tests {
         let relations_third = relation_stable_projection(&store, third.snapshot);
         let call_sites_third = call_site_stable_counts(&store, third.snapshot);
 
-        let fourth = run_update(&repo, &config, &store, Some(&driver), None, true).unwrap();
+        let fourth = run_update(&repo, &config, &store, Some(&driver), None, true, 1).unwrap();
         assert_eq!(fourth.shards_reused, 0);
         assert_eq!(fourth.shards_extracted, 2);
         assert!(
@@ -3685,7 +4252,7 @@ mod tests {
         let config = config_with_cxx_compile_commands();
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
         assert_eq!(first.cxx_contexts, 2);
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
@@ -3694,7 +4261,7 @@ mod tests {
         fs::remove_file(repo.path().join("src/shard_b.cpp")).unwrap();
         write_compile_commands(&repo, &["src/shard_a.cpp"]);
 
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
         assert_eq!(second.cxx_contexts, 1);
         assert_eq!(second.shards_reused, 1);
         assert_eq!(store.active_snapshot().unwrap(), Some(second.snapshot));
@@ -3723,7 +4290,7 @@ mod tests {
         let config = config_with_cxx_compile_commands();
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
         let active = store.active_snapshot().unwrap().unwrap();
         assert_eq!(active, summary.snapshot);
 
@@ -3764,11 +4331,11 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
         assert!(!first.unchanged);
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
-        let second = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
         assert!(
             second.unchanged,
             "an unmodified rust fixture must short-circuit on the second update"
@@ -3792,7 +4359,7 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
 
         fs::write(
             repo.path().join("rustproj").join("src").join("lib.rs"),
@@ -3800,7 +4367,7 @@ mod tests {
         )
         .unwrap();
 
-        let second = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
         assert!(
             !second.unchanged,
             "an edited source file must prevent the short-circuit"
@@ -3854,7 +4421,7 @@ mod tests {
         let config = config_with_rust_fixture_two_targets(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
         assert_eq!(first.rust_contexts, 2);
 
         fs::remove_file(
@@ -3866,7 +4433,7 @@ mod tests {
         )
         .unwrap();
 
-        let second = run_update(&repo, &config, &store, None, Some(&worker), false).unwrap();
+        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
         assert!(
             !second.unchanged,
             "removing a context must prevent the short-circuit even though the \
@@ -3976,7 +4543,7 @@ mod tests {
             .advance_snapshot(orphan, SnapshotState::Extracting)
             .unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
         assert_eq!(summary.orphaned_snapshots, 1);
         assert_eq!(
             summary.gc_removed, 1,
@@ -3999,14 +4566,14 @@ mod tests {
 
         let mut bad_config = good_config.clone();
         bad_config.cxx.compile_commands = vec![PathBuf::from("does/not/exist.json")];
-        let err = run_update(&repo, &bad_config, &store, None, None, false).unwrap_err();
+        let err = run_update(&repo, &bad_config, &store, None, None, false, 1).unwrap_err();
         assert!(matches!(err, CliError::CxxDiscovery(_)));
 
         let after_failure = store.list_snapshots().unwrap();
         assert_eq!(after_failure.len(), 1);
         assert_eq!(after_failure[0].1, SnapshotState::Failed);
 
-        let summary = run_update(&repo, &good_config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &good_config, &store, None, None, false, 1).unwrap();
         let snapshots = store.list_snapshots().unwrap();
         assert_eq!(
             snapshots,
@@ -4049,7 +4616,7 @@ mod tests {
         .unwrap();
         assert!(orphan_cache_file.is_file());
 
-        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
         assert_eq!(summary.gc_removed, 1, "the orphan must be gc'd away");
 
         assert!(
