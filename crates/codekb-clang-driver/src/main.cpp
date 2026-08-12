@@ -368,6 +368,17 @@ int run(const Cli &cli) {
   // regardless of how many `-Werror`/`-Werror=<group>` flags preceded it.
   tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster(
       "-Wno-error", clang::tooling::ArgumentInsertPosition::END));
+  // Same policy, one grade further: clang 16 hardened
+  // enum-constexpr-conversion from a warning into a default error, which
+  // rejects a well-known Boost.Geometry constant-evaluation pattern
+  // (`udt_builtin_mixture` casts -1 into a [0,3] enum) that gcc -- the
+  // compiler that actually built the indexed project -- accepts. Clang 18
+  // still honors the downgrade flag; on Autoware it recovers 19 otherwise
+  // well-formed translation units (plan/codekb.md item 24). If a future
+  // LLVM removes the flag, an unknown `-Wno-*` is a warning, not an error.
+  tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster(
+      "-Wno-enum-constexpr-conversion",
+      clang::tooling::ArgumentInsertPosition::END));
 
   const int tool_result = tool.run(&factory);
 
