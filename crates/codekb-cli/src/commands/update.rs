@@ -167,6 +167,19 @@ pub struct UpdateSummary {
     /// `[scip]`/build-context discovery itself produced). Extraction is
     /// optional until the worker is packaged with the `codekb` binary.
     pub rust_extraction_skipped: bool,
+    /// The effective concurrency [`run_rust_batch_groups`]'s windowed
+    /// execution ran `codekb-ra-worker` batch groups with (plan/codekb.md
+    /// item O-C's "parallelize Rust extraction across batch groups" lever):
+    /// `--jobs` clamped to [`MAX_RUST_GROUP_JOBS`], since each group
+    /// invocation loads a full rust-analyzer workspace (1-2 GiB resident) --
+    /// see that constant's doc comment for why Rust concurrency is clamped
+    /// independently of C++'s `--jobs` value. `0` when fewer than two groups
+    /// needed fresh extraction: with at most one group there is no
+    /// concurrency dimension to report (mirrors
+    /// [`Self::cxx_extraction_jobs`] staying `0` when no C++ context needed
+    /// extraction at all), so [`write_extraction_summary`] only prints this
+    /// when it is nonzero.
+    pub rust_extraction_jobs: usize,
     /// Number of Rust crate-instance shards whose extractor-run header
     /// reported `active_cfgs` with no `target_arch` atom -- the signature of
     /// the cargo/rustc cfg-probe collapse a custom target-spec JSON
@@ -722,6 +735,14 @@ fn write_extraction_summary(
             )
             .map_err(CliError::SummaryRender)?;
         }
+        if summary.rust_extraction_jobs > 0 {
+            writeln!(
+                out,
+                "  Rust extraction jobs: {}",
+                summary.rust_extraction_jobs
+            )
+            .map_err(CliError::SummaryRender)?;
+        }
     }
     Ok(())
 }
@@ -1192,6 +1213,7 @@ fn new_update_summary(snapshot: SnapshotId) -> UpdateSummary {
         rust_facts: 0,
         rust_failed_shards: 0,
         rust_extraction_skipped: false,
+        rust_extraction_jobs: 0,
         degraded_cfg_shards: 0,
         norm_session_symbols: 0,
         norm_symbols: 0,
@@ -1292,7 +1314,15 @@ fn materialize_and_activate(
             .push(("cxx extraction".into(), cxx_started.elapsed()));
     }
     if let Some(decision_set) = rust_decision {
-        materialize_rust(repo, ra_worker, store, snapshot, summary, decision_set)?;
+        materialize_rust(
+            repo,
+            ra_worker,
+            store,
+            snapshot,
+            summary,
+            decision_set,
+            jobs,
+        )?;
         summary.phase_timings.push((
             "rust extraction (incl. discovery)".into(),
             rust_started.elapsed(),
@@ -2515,6 +2545,11 @@ fn decide_rust(
 /// otherwise-successful update (mirrors [`materialize_cxx`]'s treatment of
 /// a failed translation unit).
 ///
+/// `jobs` is the same `--jobs` lever [`materialize_cxx`] uses for C++
+/// extraction concurrency; [`run_rust_batch_groups`] clamps it further
+/// (see [`MAX_RUST_GROUP_JOBS`]) before running Rust batch groups in
+/// parallel.
+///
 /// # Errors
 ///
 /// Propagates [`CliError`] from [`reuse_rust_shard`], [`record_main_file`],
@@ -2526,6 +2561,7 @@ fn materialize_rust(
     snapshot: SnapshotId,
     summary: &mut UpdateSummary,
     decision_set: RustDecisionSet,
+    jobs: usize,
 ) -> Result<(), CliError> {
     let RustDecisionSet {
         workspace_root,
@@ -2584,6 +2620,10 @@ fn materialize_rust(
         .phase_timings
         .push(("rust shard reuse (registration)".into(), reuse_total));
 
+    if groups.len() > 1 {
+        summary.rust_extraction_jobs = jobs.clamp(1, MAX_RUST_GROUP_JOBS);
+    }
+
     if let Some(worker) = ra_worker {
         run_rust_batch_groups(
             repo,
@@ -2595,47 +2635,228 @@ fn materialize_rust(
                 snapshot,
                 summary,
             },
+            jobs,
         )?;
     }
     Ok(())
 }
 
-/// Runs one [`codekb_extract_rust::run_worker_batch`] call per entry of
-/// `groups` and ingests every resulting extraction, in group order.
-/// Factored out of [`materialize_rust`] purely to keep that function under
-/// the workspace's function-length lint; carries no state of its own beyond
-/// what its caller already owns.
+/// Upper clamp on how many `codekb-ra-worker` batch-group processes
+/// [`run_rust_batch_groups`] runs concurrently, regardless of `--jobs`.
+///
+/// Each batch-group invocation loads a full rust-analyzer workspace, which
+/// this project has measured at roughly 1-2 GiB of resident memory per load
+/// (unlike a single `codekb-clang-driver` translation unit, whose 0.5-1.5
+/// GiB [`MAX_DEFAULT_CXX_JOBS`]'s doc comment cites). The development
+/// machine this clamp was sized on has 62 GiB of RAM but only 2 GiB of
+/// swap, and has previously hit a kernel OOM kill from over-parallel
+/// extraction -- so unlike C++'s `--jobs` (which can scale up to
+/// [`MAX_DEFAULT_CXX_JOBS`] concurrent drivers by default, and further via
+/// an explicit `--jobs` override), Rust batch-group concurrency is clamped
+/// here independently of whatever `--jobs` value the C++ side is using,
+/// and this clamp is never bypassed by a larger `--jobs`: at most 3
+/// concurrent `codekb-ra-worker` processes, ever.
+const MAX_RUST_GROUP_JOBS: usize = 3;
+
+/// Runs every entry of `groups`' worker invocation in parallel, in windows
+/// of up to `jobs.clamp(1, `[`MAX_RUST_GROUP_JOBS`]`)` at once
+/// ([`run_rust_worker_phase`]), then ingests every resulting extraction
+/// sequentially, in `groups`' `BTreeMap` order. Factored out of
+/// [`materialize_rust`] purely to keep that function under the workspace's
+/// function-length lint.
+///
+/// # Parallel extraction, sequential ingestion (mirrors [`materialize_cxx`])
+///
+/// Only the worker *process* phase runs off the calling thread
+/// ([`run_rust_worker_phase`]/[`run_one_rust_group`] touch no `Store`
+/// handle and have no ordering-sensitive side effect). Every store write --
+/// this function's own [`ingest_rust_extraction`] calls -- still runs on
+/// this thread alone, in `groups`' exact `BTreeMap` order, which is what
+/// keeps every golden `--json` output byte-identical to serial extraction
+/// for any `--jobs` value: `ingest_session` derives the ids it assigns from
+/// whatever the snapshot already holds at the moment it is called
+/// (`plan/codekb.md` item 21's registration-order determinism), so
+/// parallelizing the worker *processes* changes wall-clock time only, never
+/// fact-id assignment, exactly as [`materialize_cxx`]'s doc comment argues
+/// for C++.
+///
+/// # Errors
+///
+/// A group-level worker error ([`codekb_extract_rust::ExtractRustError`])
+/// is surfaced with `?` exactly when this function's sequential ingest pass
+/// reaches that group's position -- the same point serial (single-group-
+/// at-a-time) extraction would have failed at -- even though, because the
+/// worker phase runs every group's process regardless of any other group's
+/// outcome (mirrors [`run_cxx_driver_phase`]'s own no-short-circuit
+/// rationale), a group *after* the failing one in `BTreeMap` order may
+/// already have finished running its own worker process by the time this
+/// happens. Also propagates [`CliError`] from [`ingest_rust_extraction`], or
+/// [`CliError::Internal`] if [`run_rust_worker_phase`] did not fill a
+/// group's result slot (unreachable in practice: every group index in
+/// `groups` is visited by exactly one window).
 fn run_rust_batch_groups(
     repo: &RepoRoot,
     worker: &RaWorkerConfig,
     workspace_root: &Path,
     groups: BTreeMap<RustBatchGroupKey, Vec<PendingRustExtraction<'_>>>,
     sink: &mut IngestSink<'_>,
+    jobs: usize,
 ) -> Result<(), CliError> {
-    for (key, pending) in groups {
-        let entries: Vec<codekb_extract_rust::BatchEntry> = pending
-            .iter()
-            .map(|entry| codekb_extract_rust::BatchEntry {
-                build_context: entry.build_context,
-                package: entry.context.package_name.clone(),
-                target: rust_target_for(entry.context),
-            })
-            .collect();
-        let extractions = codekb_extract_rust::run_worker_batch(
-            worker,
-            workspace_root,
-            &entries,
-            &key.spec_features,
-            key.spec_no_default_features,
-            key.explicit_target.as_deref(),
-            key.run_build_scripts,
-            &key.spec_packages,
-        )?;
+    // `BTreeMap::into_iter` yields entries in key order, same as iterating
+    // the map by reference -- collecting into a `Vec` here just gives the
+    // worker phase below indexable, position-stable storage to run windows
+    // over and write results back into.
+    let ordered: Vec<(RustBatchGroupKey, Vec<PendingRustExtraction<'_>>)> =
+        groups.into_iter().collect();
+    let keys: Vec<RustBatchGroupKey> = ordered.iter().map(|(key, _)| key.clone()).collect();
+    let batch_entries: Vec<Vec<codekb_extract_rust::BatchEntry>> = ordered
+        .iter()
+        .map(|(_, pending)| {
+            pending
+                .iter()
+                .map(|entry| codekb_extract_rust::BatchEntry {
+                    build_context: entry.build_context,
+                    package: entry.context.package_name.clone(),
+                    target: rust_target_for(entry.context),
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut group_results =
+        run_rust_worker_phase(worker, workspace_root, &keys, &batch_entries, jobs);
+
+    for (index, (_, pending)) in ordered.into_iter().enumerate() {
+        let slot = group_results
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or_else(|| {
+                CliError::Internal(format!(
+                    "rust batch group worker phase: no result at group index {index}"
+                ))
+            })?;
+        let extractions = slot?;
         for (extraction, entry) in extractions.into_iter().zip(pending.iter()) {
             ingest_rust_extraction(repo, workspace_root, entry.build_context, extraction, sink)?;
         }
     }
     Ok(())
+}
+
+/// Runs `codekb-ra-worker` once per entry of `keys`/`batch_entries` (same
+/// index into both, one entry per batch group [`run_rust_batch_groups`]
+/// built), in parallel windows of up to `jobs.clamp(1, `
+/// [`MAX_RUST_GROUP_JOBS`]`)` at once -- the Rust-specific memory-bound
+/// sibling of [`run_cxx_driver_phase`]'s own `--jobs`-sized windowing.
+///
+/// Touches no `Store` handle: [`run_one_rust_group`] only spawns
+/// `codekb-ra-worker` and decodes its protocol sessions, exactly as
+/// [`run_one_cxx_driver`] does for the C++ driver, so running it from a
+/// worker thread carries no ordering-sensitive side effect. Every completed
+/// group's full extraction result is held in memory until
+/// [`run_rust_batch_groups`]'s sequential ingest pass consumes it (mirrors
+/// [`run_cxx_driver_phase`]'s own memory tradeoff: post-dedup batches are
+/// small enough that a whole update's worth of results fits comfortably).
+///
+/// Returns one slot per `keys`/`batch_entries` index, always `Some` (unlike
+/// [`run_cxx_driver_phase`]'s `None`-for-`Reuse` slots: every entry passed
+/// in here already needs fresh extraction, by construction of
+/// [`run_rust_batch_groups`]'s `ordered` list) -- `None` would mean a
+/// window failed to visit that index at all, which cannot happen since
+/// `indices.chunks(window_size)` partitions the whole `0..keys.len()` range.
+///
+/// A group-level failure does not stop this function from running every
+/// other window (mirrors [`run_cxx_driver_phase`]'s own no-short-circuit
+/// rationale): the `Err` is stored in that group's slot for
+/// [`run_rust_batch_groups`]'s sequential pass to propagate with `?` when it
+/// reaches that group, matching the point serial extraction would have
+/// failed at.
+fn run_rust_worker_phase(
+    worker: &RaWorkerConfig,
+    workspace_root: &Path,
+    keys: &[RustBatchGroupKey],
+    batch_entries: &[Vec<codekb_extract_rust::BatchEntry>],
+    jobs: usize,
+) -> Vec<Option<Result<Vec<codekb_extract_rust::RustExtraction>, CliError>>> {
+    let mut results: Vec<Option<Result<Vec<codekb_extract_rust::RustExtraction>, CliError>>> =
+        keys.iter().map(|_| None).collect();
+
+    // `chunks` panics on a zero chunk size; `jobs` is user-controlled
+    // (`codekb update --jobs`), so `.max(1)` clamps defensively rather than
+    // trusting the caller's validation, mirroring
+    // `run_cxx_driver_phase`'s own `window_size`. `.min(MAX_RUST_GROUP_JOBS)`
+    // is the memory-bound clamp this function exists to enforce.
+    let window_size = jobs.clamp(1, MAX_RUST_GROUP_JOBS);
+    let indices: Vec<usize> = (0..keys.len()).collect();
+
+    for window in indices.chunks(window_size) {
+        thread::scope(|scope| {
+            let handles: Vec<(usize, thread::ScopedJoinHandle<'_, _>)> = window
+                .iter()
+                .map(|&index| {
+                    let handle = scope.spawn(move || {
+                        run_one_rust_group(worker, workspace_root, keys, batch_entries, index)
+                    });
+                    (index, handle)
+                })
+                .collect();
+            for (index, handle) in handles {
+                let outcome = match handle.join() {
+                    Ok(result) => result,
+                    Err(payload) => Err(CliError::Internal(format!(
+                        "rust extraction worker thread panicked at group index {index}: {}",
+                        panic_message(payload.as_ref())
+                    ))),
+                };
+                if let Some(slot) = results.get_mut(index) {
+                    *slot = Some(outcome);
+                }
+            }
+        });
+    }
+
+    results
+}
+
+/// Runs `codekb-ra-worker` for the batch group at `index` of
+/// `keys`/`batch_entries` (same index into both -- [`run_rust_worker_phase`]
+/// builds them in lockstep).
+///
+/// # Errors
+///
+/// Returns [`CliError::Internal`] if `index` is out of bounds for either
+/// slice -- unreachable in practice, since every caller draws `index` from
+/// `0..keys.len()` itself, but modeled as a typed error rather than an
+/// indexing panic per this project's hardening rules (mirrors
+/// [`run_one_cxx_driver`]'s own bounds check). Otherwise propagates
+/// [`codekb_extract_rust::run_worker_batch`]'s own errors.
+fn run_one_rust_group(
+    worker: &RaWorkerConfig,
+    workspace_root: &Path,
+    keys: &[RustBatchGroupKey],
+    batch_entries: &[Vec<codekb_extract_rust::BatchEntry>],
+    index: usize,
+) -> Result<Vec<codekb_extract_rust::RustExtraction>, CliError> {
+    let key = keys.get(index).ok_or_else(|| {
+        CliError::Internal(format!(
+            "rust worker phase: no batch group key at index {index}"
+        ))
+    })?;
+    let entries = batch_entries.get(index).ok_or_else(|| {
+        CliError::Internal(format!(
+            "rust worker phase: no batch entries at index {index}"
+        ))
+    })?;
+    Ok(codekb_extract_rust::run_worker_batch(
+        worker,
+        workspace_root,
+        entries,
+        &key.spec_features,
+        key.spec_no_default_features,
+        key.explicit_target.as_deref(),
+        key.run_build_scripts,
+        &key.spec_packages,
+    )?)
 }
 
 /// Rewrites every file `batch` references from
@@ -3130,8 +3351,8 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use codekb_core::{
-        CONFIG_VERSION, CxxSection, DaemonSection, RepositorySection, RustSection, ScipSection,
-        init_repository,
+        CONFIG_VERSION, CxxSection, DaemonSection, RepositorySection, RustContextSpec, RustSection,
+        ScipSection, init_repository,
     };
     use codekb_schema::{
         DispatchKind, RelationKind, Resolution, SnapshotState, StableSymbolKey, SymbolId,
@@ -4231,6 +4452,289 @@ mod tests {
         assert!(
             runs.is_empty(),
             "no extractor run should be recorded when the worker is unavailable"
+        );
+    }
+
+    // --- Rust batch-group parallel extraction (plan/codekb.md item O-C:
+    // "parallelize Rust extraction across batch groups, mirroring the
+    // established C++ pattern") ---
+
+    /// Writes a small vendored Cargo lib project (no dependencies) under
+    /// `repo` with a `[features]` table providing `f0..f{n-1}`, one
+    /// `#[cfg(feature = "fK")]`-gated function `only_fK` per feature, and
+    /// returns a `Config` with `n` `[[rust.contexts]]` specs -- each
+    /// activating exactly one of those features, generalizing
+    /// `tests/rust_contexts_golden.rs`'s two-spec `"alt"`-feature fixture to
+    /// `n` specs.
+    ///
+    /// Every spec shares identical `no_default_features`/`target`/`packages`
+    /// values, so [`RustBatchGroupKey`] separates them purely by
+    /// `context_spec_name` -- `decide_rust`/`materialize_rust` produce `n`
+    /// build contexts, each its own batch group (one `codekb-ra-worker`
+    /// process, one workspace load), rather than `n` contexts sharing one
+    /// group the way [`config_with_rust_fixture_two_targets`]'s lib+bin pair
+    /// does. Each group's own `only_fK` symbol is only present in that
+    /// group's facts, so a test can confirm no group's shard was silently
+    /// dropped, overwritten, or run under another group's configuration.
+    fn config_with_rust_fixture_n_groups(repo: &RepoRoot, n: usize) -> Config {
+        let crate_dir = repo.path().join("rustproj");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+
+        let mut cargo_toml = String::from(
+            "[package]\nname = \"rustproj\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [features]\n",
+        );
+        let mut lib_rs = String::from("pub fn f() -> i32 { g() }\npub fn g() -> i32 { 1 }\n");
+        for index in 0..n {
+            writeln!(cargo_toml, "f{index} = []").unwrap();
+            write!(
+                lib_rs,
+                "\n#[cfg(feature = \"f{index}\")]\npub fn only_f{index}() -> i32 {{ {index} }}\n"
+            )
+            .unwrap();
+        }
+        fs::write(crate_dir.join("Cargo.toml"), cargo_toml).unwrap();
+        fs::write(crate_dir.join("src").join("lib.rs"), lib_rs).unwrap();
+
+        Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection::default(),
+            rust: RustSection {
+                enabled: true,
+                workspace_root: PathBuf::from("rustproj"),
+                run_build_scripts: false,
+                contexts: (0..n)
+                    .map(|index| RustContextSpec {
+                        name: format!("group-{index}"),
+                        features: vec![format!("f{index}")],
+                        no_default_features: false,
+                        target: None,
+                        packages: Vec::new(),
+                    })
+                    .collect(),
+            },
+            scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
+        }
+    }
+
+    /// Runs [`run_update`] with `jobs` Rust batch-group workers and returns
+    /// the resulting `(Store, UpdateSummary)`, over a fresh repository
+    /// vendoring `n_groups` `[[rust.contexts]]` specs
+    /// ([`config_with_rust_fixture_n_groups`]). Mirrors
+    /// [`run_cxx_update_with_jobs`] for the Rust side.
+    fn run_rust_update_with_jobs(
+        tag: &str,
+        n_groups: usize,
+        jobs: usize,
+    ) -> (Store, UpdateSummary) {
+        let worker = real_ra_worker_config();
+        let repo = temp_repo(tag);
+        let config = config_with_rust_fixture_n_groups(&repo, n_groups);
+        let store = Store::open(&repo.db_path()).unwrap();
+        let summary = run_update(&repo, &config, &store, None, Some(&worker), false, jobs).unwrap();
+        (store, summary)
+    }
+
+    #[test]
+    fn rust_parallel_extraction_matches_serial_byte_for_byte() {
+        // 4 distinct `[[rust.contexts]]` specs over the same crate -- 4
+        // batch groups (`RustBatchGroupKey::context_spec_name` differs per
+        // spec) -- `--jobs 1` (fully serial, one `codekb-ra-worker` process
+        // at a time) vs. `--jobs 3` (one window of 3, one window of 1): the
+        // invariant this task exists to protect is that fact-id assignment
+        // never depends on how many worker processes ran concurrently, only
+        // on `decide_rust`'s per-context decision order -- which is
+        // identical here, since both runs vendor byte-identical sources
+        // into their own fresh repository.
+        let (store_serial, summary_serial) =
+            run_rust_update_with_jobs("rust-parallel-serial", 4, 1);
+        let (store_parallel, summary_parallel) =
+            run_rust_update_with_jobs("rust-parallel-jobs3", 4, 3);
+
+        assert_eq!(summary_serial.rust_failed_shards, 0);
+        assert_eq!(summary_parallel.rust_failed_shards, 0);
+        assert_eq!(summary_serial.rust_facts, summary_parallel.rust_facts);
+        assert!(summary_serial.rust_facts > 0);
+        assert_eq!(summary_serial.rust_extraction_jobs, 1);
+        assert_eq!(summary_parallel.rust_extraction_jobs, 3);
+
+        assert_fact_tables_identical(
+            &store_serial,
+            summary_serial.snapshot,
+            &store_parallel,
+            summary_parallel.snapshot,
+        );
+    }
+
+    #[test]
+    fn rust_parallel_extraction_running_jobs3_twice_is_deterministic() {
+        // The same `--jobs 3` update, run twice over independently vendored
+        // (but byte-identical) repositories, must produce byte-identical
+        // facts -- parallel extraction must not introduce its own
+        // nondeterminism (thread scheduling, window completion order) on
+        // top of matching the serial baseline the previous test checks.
+        let (store_first, summary_first) =
+            run_rust_update_with_jobs("rust-parallel-jobs3-det-a", 4, 3);
+        let (store_second, summary_second) =
+            run_rust_update_with_jobs("rust-parallel-jobs3-det-b", 4, 3);
+
+        assert!(summary_first.rust_facts > 0);
+        assert_eq!(summary_first.rust_facts, summary_second.rust_facts);
+        assert_fact_tables_identical(
+            &store_first,
+            summary_first.snapshot,
+            &store_second,
+            summary_second.snapshot,
+        );
+    }
+
+    #[test]
+    fn rust_parallel_extraction_clamps_to_three_regardless_of_jobs() {
+        // 4 batch groups with `--jobs 8`: `MAX_RUST_GROUP_JOBS` clamps the
+        // *effective* window to 3 (one window of 3, one window of 1)
+        // regardless of the much larger `--jobs` value a wide C++
+        // `compile_commands.json` might justify -- the memory-bound
+        // rationale `MAX_RUST_GROUP_JOBS`'s doc comment gives. Also
+        // exercises the window-wrap case: 4 groups do not divide evenly by
+        // a window size of 3.
+        let (store, summary) = run_rust_update_with_jobs("rust-parallel-clamped-jobs8", 4, 8);
+
+        assert_eq!(summary.rust_failed_shards, 0);
+        assert_eq!(
+            summary.rust_extraction_jobs, 3,
+            "effective Rust extraction concurrency must never exceed MAX_RUST_GROUP_JOBS"
+        );
+        assert_eq!(summary.shards_extracted, 4);
+        let runs = store.extractor_runs(summary.snapshot).unwrap();
+        assert_eq!(
+            runs.len(),
+            4,
+            "every group across every window must have run and recorded an extractor run"
+        );
+        assert!(
+            runs.iter()
+                .all(|run| run.status == ExtractorRunStatus::Succeeded)
+        );
+
+        // Every group's distinct feature-gated symbol must be present --
+        // confirming no group was silently dropped, overwritten, or run
+        // under another group's feature configuration across window
+        // boundaries.
+        let symbol_names: HashSet<String> = store
+            .all_symbols(summary.snapshot)
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.qualified_name)
+            .collect();
+        for index in 0..4 {
+            assert!(
+                symbol_names.contains(&format!("rustproj::only_f{index}")),
+                "rustproj::only_f{index} must be present: {symbol_names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_parallel_extraction_with_a_failing_group_preserves_accounting_and_ordering() {
+        // 4 batch groups, `--jobs 3` (one window of 3, one window of 1).
+        // Group index 2's only context has its `package_name` overwritten
+        // to a nonexistent package after `decide_rust` already interned it
+        // -- the same "unknown package" pattern
+        // `codekb-ra-worker/tests/batch.rs`'s
+        // `a_bad_entry_fails_its_own_session_without_sinking_the_batch`
+        // uses -- so `codekb-ra-worker` reports that one session
+        // `summary.failed` instead of the whole `run_worker_batch` call
+        // erroring. The failure must be recorded as a failed extractor run
+        // -- not a `materialize_rust` error -- and every other group's
+        // facts must still be ingested, matching serial extraction's
+        // one-bad-crate-instance-does-not-take-down-the-update contract
+        // (`materialize_rust`'s doc comment) even though the failing
+        // group's worker process ran concurrently with two succeeding ones.
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-parallel-failing-group");
+        let config = config_with_rust_fixture_n_groups(&repo, 4);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let snapshot = store
+            .create_snapshot(codekb_schema::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"))
+            .unwrap();
+        let mut summary = new_update_summary(snapshot);
+        let mut plan = incremental::ShardPlan::default();
+        let mut cache = incremental::FileHashCache::default();
+
+        let mut decision_set = decide_rust(
+            &repo,
+            &config,
+            &store,
+            snapshot,
+            Some(&worker),
+            &mut summary,
+            None,
+            false,
+            &mut plan,
+            &mut cache,
+            3,
+        )
+        .unwrap()
+        .expect("rustproj has a Cargo.toml");
+        assert_eq!(decision_set.contexts.len(), 4);
+
+        match decision_set.contexts.get_mut(2) {
+            Some(context) => context.package_name = "does_not_exist".to_owned(),
+            None => panic!("expected a context at index 2"),
+        }
+
+        materialize_rust(
+            &repo,
+            Some(&worker),
+            &store,
+            snapshot,
+            &mut summary,
+            decision_set,
+            3,
+        )
+        .unwrap();
+
+        assert_eq!(summary.rust_contexts, 4);
+        assert_eq!(summary.rust_failed_shards, 1);
+
+        let runs = store.extractor_runs(snapshot).unwrap();
+        assert_eq!(
+            runs.len(),
+            4,
+            "every group, including the failing one, must have recorded an extractor run"
+        );
+        let failed = runs
+            .iter()
+            .filter(|run| run.status == ExtractorRunStatus::Failed)
+            .count();
+        assert_eq!(failed, 1);
+        let succeeded = runs
+            .iter()
+            .filter(|run| run.status == ExtractorRunStatus::Succeeded)
+            .count();
+        assert_eq!(succeeded, 3);
+
+        // The three successful groups' feature-gated symbols must all still
+        // be present -- the failing group did not silently take any
+        // sibling group down with it.
+        let symbol_names: HashSet<String> = store
+            .all_symbols(snapshot)
+            .unwrap()
+            .into_iter()
+            .map(|symbol| symbol.qualified_name)
+            .collect();
+        for index in [0, 1, 3] {
+            assert!(
+                symbol_names.contains(&format!("rustproj::only_f{index}")),
+                "rustproj::only_f{index} must be present: {symbol_names:?}"
+            );
+        }
+        assert!(
+            !symbol_names.contains("rustproj::only_f2"),
+            "the failing group's own feature-gated symbol must not appear: {symbol_names:?}"
         );
     }
 
