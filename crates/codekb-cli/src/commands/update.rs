@@ -135,7 +135,7 @@ pub struct UpdateSummary {
     pub cxx_extraction_skipped: bool,
     /// Number of C++ compilation-database entries skipped because their
     /// main file lies outside the repository root (e.g. ament's vendored
-    /// gtest_main.cc): nothing in such a TU survives the --repo-root
+    /// `gtest_main.cc`): nothing in such a TU survives the `--repo-root`
     /// external-fact policy, so no build context is interned for it.
     pub cxx_external_tus_skipped: usize,
     /// The effective `--jobs` value C++ extraction ran with (plan/codekb.md
@@ -4016,11 +4016,11 @@ mod tests {
     /// (written by [`write_compile_commands`]), Rust disabled.
     /// Regression (plan item 24, Autoware): a compilation-database entry
     /// whose MAIN FILE lies outside the repository root (ament bakes the
-    /// vendored /opt/ros gtest_main.cc into every test target) must be
+    /// vendored /opt/ros `gtest_main.cc` into every test target) must be
     /// skipped at decision time -- interning it produces a permanently
     /// shard-less context under the --repo-root external-fact policy, and
     /// the next update's Reuse decision then fails hard with
-    /// ShardNotFound.
+    /// `ShardNotFound`.
     #[test]
     fn external_main_file_entries_are_skipped_not_interned() {
         let repo = temp_repo("cxx-external-main-skip");
