@@ -701,7 +701,7 @@ mod tests {
     }
 
     /// Third member of the invalidate-forever class (plan item 24): a
-    /// shard whose fact_files contain an EMPTY path (clang scratch buffers
+    /// shard whose `fact_files` contain an EMPTY path (clang scratch buffers
     /// can report an empty filename) must still reuse -- the empty string
     /// is a pseudo-file, not an unreadable input.
     #[test]
