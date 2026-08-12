@@ -700,6 +700,56 @@ mod tests {
         }
     }
 
+    /// Third member of the invalidate-forever class (plan item 24): a
+    /// shard whose fact_files contain an EMPTY path (clang scratch buffers
+    /// can report an empty filename) must still reuse -- the empty string
+    /// is a pseudo-file, not an unreadable input.
+    #[test]
+    fn decide_shard_reuses_a_shard_whose_files_include_an_empty_path() {
+        let repo = temp_repo("empty-path-reuse");
+        let real = "src/real.cpp";
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join(real), b"int main() { return 0; }").unwrap();
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-empty-path", "{}")
+            .unwrap();
+        let batch = two_file_batch(context, real, "app::main", "", "app::phantom");
+        store
+            .ingest_batch(prev_snapshot, &batch, "1.0.0", Some(1))
+            .unwrap();
+        let hash = hash_input_file(&repo, real).expect("hash the real file");
+        store.record_file(prev_snapshot, real, &hash).unwrap();
+        store
+            .record_extractor_run(
+                prev_snapshot,
+                Some(context),
+                "test-extractor",
+                "1.0.0",
+                None,
+                ExtractorRunStatus::Succeeded,
+                None,
+            )
+            .unwrap();
+
+        let mut cache = FileHashCache::default();
+        let decision = decide_shard(
+            &store,
+            &repo,
+            Some(prev_snapshot),
+            Language::Cxx,
+            "hash-empty-path",
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, ShardDecision::Reuse { .. }),
+            "an empty pseudo-path must not block reuse"
+        );
+    }
+
     /// Regression (plan item 24, Autoware): a build context can carry a
     /// SUCCEEDED extractor run and yet have no registered shard (an
     /// extraction that produced no ingestible facts registers nothing).

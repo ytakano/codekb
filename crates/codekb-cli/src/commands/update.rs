@@ -2782,7 +2782,12 @@ pub(super) fn hash_input_file(repo: &RepoRoot, path: &str) -> Option<String> {
 /// every update forever -- the same bug class [`hash_input_file`] fixes for
 /// external absolute paths).
 pub(super) fn is_pseudo_file_path(path: &str) -> bool {
-    path.starts_with('<')
+    // The empty string is the third member of this class: clang's
+    // SourceManager returns an empty filename for some scratch buffers,
+    // and an empty path can never name a hashable input (measured on
+    // Autoware: 1,092 of 2,592 shards carried one and re-extracted on
+    // every update until this arm existed).
+    path.is_empty() || path.starts_with('<')
 }
 
 /// Hashes and records every file `batch`'s extractor session referenced

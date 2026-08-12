@@ -274,9 +274,15 @@ uint32_t FactBuilder::intern_file(clang::SourceManager &source_manager, clang::F
   } else {
     // No backing file entry (a scratch/builtin buffer, e.g. `<built-in>` or
     // a `-D` command-line macro buffer): fall back to whatever name the
-    // `SourceManager` reports, which is always safe to call even then.
+    // `SourceManager` reports, which is always safe to call even then. An
+    // EMPTY name is normalized to a pseudo name so downstream incremental
+    // bookkeeping can classify it (an empty path can never be hashed, and
+    // used to invalidate its shard on every update -- plan item 24).
     relative_path =
         std::string(source_manager.getFilename(source_manager.getLocForStartOfFile(fid)));
+    if (relative_path.empty()) {
+      relative_path = "<unknown>";
+    }
   }
   batch_.files.push_back(FileFact{id, relative_path});
   return id;
