@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::CoreError;
 
@@ -49,11 +49,80 @@ pub struct RepositorySection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CxxSection {
-    /// Repository-relative path to `compile_commands.json`.
+    /// Repository-relative path(s) to `compile_commands.json`, or glob
+    /// pattern(s) resolved against the repository root at `codekb
+    /// update`/`codekb doctor` time. A colcon/ROS 2 workspace writes one
+    /// compilation database per package under `build/<pkg>/`, so its
+    /// natural spelling is a single glob entry:
+    /// `compile_commands = ["build/*/compile_commands.json"]`.
     ///
-    /// `None` means C++ indexing is disabled.
-    #[serde(default)]
-    pub compile_commands: Option<PathBuf>,
+    /// Accepts either a single path/pattern (a plain TOML string) or an
+    /// array of them; both forms normalize to this field's `Vec<PathBuf>`
+    /// (see [`deserialize_compile_commands`]). An empty list -- the
+    /// default -- means C++ indexing is disabled, same as a single omitted
+    /// value.
+    ///
+    /// A literal (non-glob) entry that does not resolve to an existing file
+    /// is a hard error, same as before multiple entries were supported. A
+    /// glob entry that matches zero files is only a warning: a colcon
+    /// workspace before its first build legitimately has none yet.
+    /// `codekb update`'s multi-database contexts are chained in entry
+    /// order, with one glob entry's own matches sorted lexicographically
+    /// for determinism (`commands::update::expand_compile_commands` in
+    /// `codekb-cli`).
+    ///
+    /// [`Config::save`] emits a single-element list as a plain string --
+    /// so `codekb init`'s single-path output round-trips unchanged -- and
+    /// every other length (zero, or more than one) as an array (see
+    /// [`serialize_compile_commands`]).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_compile_commands",
+        deserialize_with = "deserialize_compile_commands"
+    )]
+    pub compile_commands: Vec<PathBuf>,
+}
+
+/// On-disk shape [`CxxSection::compile_commands`] accepts: either a single
+/// path/pattern, or a list of them. Purely a deserialization helper for
+/// [`deserialize_compile_commands`]; never constructed directly.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrManyPaths {
+    One(PathBuf),
+    Many(Vec<PathBuf>),
+}
+
+/// Deserializes [`CxxSection::compile_commands`] from either a plain TOML
+/// string or an array of strings, normalizing both forms to a `Vec`. Only
+/// invoked when the `[cxx]` table has a `compile_commands` key at all --
+/// the field's `#[serde(default)]` handles the absent case (an empty
+/// `Vec`) directly, without going through [`OneOrManyPaths`].
+fn deserialize_compile_commands<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match OneOrManyPaths::deserialize(deserializer)? {
+        OneOrManyPaths::One(path) => vec![path],
+        OneOrManyPaths::Many(paths) => paths,
+    })
+}
+
+/// Serializes [`CxxSection::compile_commands`] as a plain string when it
+/// holds exactly one entry (keeping `codekb init`'s single-path output
+/// unchanged) and as an array otherwise. The field's own
+/// `skip_serializing_if = "Vec::is_empty"` keeps the empty (disabled) case
+/// from calling this at all, but `many` below still handles it correctly
+/// (as an empty array) if that ever changes.
+fn serialize_compile_commands<S>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match paths {
+        [single] => single.serialize(serializer),
+        many => many.serialize(serializer),
+    }
 }
 
 /// `[rust]` section: Rust indexing configuration.
@@ -389,7 +458,7 @@ mod tests {
         let config = Config::load(&path).unwrap();
         assert_eq!(config.version, 1);
         assert_eq!(config.repository.name, None);
-        assert_eq!(config.cxx.compile_commands, None);
+        assert_eq!(config.cxx.compile_commands, Vec::<PathBuf>::new());
         assert!(config.rust.enabled);
         assert!(!config.rust.run_build_scripts);
         assert_eq!(config.rust.workspace_root, PathBuf::from("."));
@@ -491,7 +560,7 @@ mod tests {
                 name: Some("demo".to_string()),
             },
             cxx: CxxSection {
-                compile_commands: Some(PathBuf::from("build/compile_commands.json")),
+                compile_commands: vec![PathBuf::from("build/compile_commands.json")],
             },
             rust: RustSection {
                 enabled: true,
@@ -508,6 +577,121 @@ mod tests {
         config.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn cxx_compile_commands_single_string_parses() {
+        let dir = temp_dir("cxx-cc-single-string");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[config]\nversion = 1\n[cxx]\ncompile_commands = \"build/compile_commands.json\"\n",
+        )
+        .unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.cxx.compile_commands,
+            vec![PathBuf::from("build/compile_commands.json")]
+        );
+    }
+
+    #[test]
+    fn cxx_compile_commands_array_parses() {
+        let dir = temp_dir("cxx-cc-array");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[config]\nversion = 1\n[cxx]\ncompile_commands = [\"build/a/compile_commands.json\", \"build/b/compile_commands.json\"]\n",
+        )
+        .unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.cxx.compile_commands,
+            vec![
+                PathBuf::from("build/a/compile_commands.json"),
+                PathBuf::from("build/b/compile_commands.json"),
+            ]
+        );
+    }
+
+    #[test]
+    fn cxx_compile_commands_empty_array_parses_as_disabled() {
+        let dir = temp_dir("cxx-cc-empty-array");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[config]\nversion = 1\n[cxx]\ncompile_commands = []\n",
+        )
+        .unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.cxx.compile_commands, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn cxx_compile_commands_absent_parses_as_disabled() {
+        let dir = temp_dir("cxx-cc-absent");
+        let path = dir.join("config.toml");
+        fs::write(&path, "[config]\nversion = 1\n[cxx]\n").unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.cxx.compile_commands, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn cxx_compile_commands_single_entry_round_trips_as_plain_string() {
+        let dir = temp_dir("cxx-cc-single-round-trip");
+        let path = dir.join("config.toml");
+        let mut config = Config::default_for("single");
+        config.cxx.compile_commands = vec![PathBuf::from("build/compile_commands.json")];
+
+        config.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("compile_commands = \"build/compile_commands.json\""),
+            "expected a plain string, got:\n{text}"
+        );
+
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn cxx_compile_commands_multi_entry_round_trips_as_array() {
+        let dir = temp_dir("cxx-cc-multi-round-trip");
+        let path = dir.join("config.toml");
+        let mut config = Config::default_for("multi");
+        config.cxx.compile_commands = vec![
+            PathBuf::from("build/a/compile_commands.json"),
+            PathBuf::from("build/b/compile_commands.json"),
+        ];
+
+        config.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("compile_commands = ["),
+            "expected an array, got:\n{text}"
+        );
+
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn cxx_compile_commands_empty_is_omitted_from_saved_output() {
+        let dir = temp_dir("cxx-cc-empty-omitted");
+        let path = dir.join("config.toml");
+        let config = Config::default_for("empty-cxx");
+        assert_eq!(config.cxx.compile_commands, Vec::<PathBuf>::new());
+
+        config.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("compile_commands"),
+            "expected no compile_commands key, got:\n{text}"
+        );
     }
 
     #[test]

@@ -170,7 +170,7 @@ pub(crate) fn tool_repository_overview(state: &DaemonState) -> Result<Value, Mcp
     Ok(json!({
         "repo_root": repo.path().display().to_string(),
         "config": {
-            "cxx_enabled": config.cxx.compile_commands.is_some(),
+            "cxx_enabled": !config.cxx.compile_commands.is_empty(),
             "rust_enabled": config.rust.enabled,
             "scip_indexes": config.scip.indexes.len(),
         },

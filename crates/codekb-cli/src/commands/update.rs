@@ -584,7 +584,7 @@ fn write_extraction_summary(
     config: &Config,
     summary: &UpdateSummary,
 ) -> Result<(), CliError> {
-    if config.cxx.compile_commands.is_some() {
+    if !config.cxx.compile_commands.is_empty() {
         writeln!(out, "  C++ facts ingested: {}", summary.cxx_facts)
             .map_err(CliError::SummaryRender)?;
         writeln!(out, "  C++ failed shards: {}", summary.cxx_failed_shards)
@@ -977,10 +977,13 @@ fn extract_into_snapshot(
     // --- Decide pass: intern + decide every context, both languages,
     // before anything is materialized (see this function's doc comment).
     let cxx_started = std::time::Instant::now();
-    let cxx_decision = match &config.cxx.compile_commands {
-        Some(compile_commands) => Some(decide_cxx(
+    let cxx_decision = if config.cxx.compile_commands.is_empty() {
+        None
+    } else {
+        let compile_commands = expand_compile_commands(repo, &config.cxx.compile_commands)?;
+        Some(decide_cxx(
             repo,
-            compile_commands,
+            &compile_commands,
             store,
             snapshot,
             cxx_driver,
@@ -989,8 +992,7 @@ fn extract_into_snapshot(
             full,
             &mut plan,
             &mut file_hash_cache,
-        )?),
-        None => None,
+        )?)
     };
 
     let rust_started = std::time::Instant::now();
@@ -1380,35 +1382,45 @@ fn summarize_violations(violations: &[codekb_validate::Violation]) -> String {
 
 /// One discovered C++ context's shard decision from [`decide_cxx`],
 /// carrying the [`BuildContextId`] it was already interned under (so
-/// [`materialize_cxx`] never needs to intern or decide anything itself).
+/// [`materialize_cxx`] never needs to intern or decide anything itself),
+/// and the resolved `compile_commands.json` it came from (since
+/// [`decide_cxx`] can now chain contexts from more than one database, each
+/// context must remember its own source to run the driver against the
+/// right one).
 struct CxxDecisionEntry {
     build_context: BuildContextId,
     decision: incremental::ShardDecision,
+    source: PathBuf,
 }
 
-/// [`decide_cxx`]'s result: the loaded compilation database (kept alive so
+/// [`decide_cxx`]'s result: every loaded context (kept alive so
 /// [`materialize_cxx`] can read each context's `main_file` without
-/// reloading it), the resolved `compile_commands.json` path (needed again
-/// to run the driver), and one [`CxxDecisionEntry`] per context, in
-/// discovery order.
+/// reloading it) and one [`CxxDecisionEntry`] per context, in discovery
+/// order (database order, then each database's own entry order) --
+/// `contexts[i]` and `entries[i]` describe the same context.
 struct CxxDecisionSet {
-    resolved: PathBuf,
     contexts: Vec<codekb_build_cxx::CxxBuildContext>,
     entries: Vec<CxxDecisionEntry>,
 }
 
-/// Loads `compile_commands` (resolved against `repo`), interns each
+/// Loads every database in `compile_commands` (already resolved against
+/// `repo` and glob-expanded by [`expand_compile_commands`]), interns each
 /// resulting C++ build context, and decides -- without copying any facts or
 /// recording any files yet (plan/codekb.md Phase 11 O-1; see
 /// [`extract_into_snapshot`]'s doc comment) -- whether it reuses its shard
 /// from `prev_snapshot` or needs fresh extraction
-/// ([`incremental::decide_shard`]). [`materialize_cxx`] does the actual
-/// copying/extraction, from this function's result, once the caller knows
-/// the update as a whole is not short-circuiting.
+/// ([`incremental::decide_shard`]). Contexts from every database are
+/// chained into one decision set, in `compile_commands` order: each
+/// context's `identity_hash` is keyed on its own `working_directory` and
+/// `main_file`, so contexts from different databases are naturally
+/// distinct and the existing cross-database dedup (via that same hash)
+/// still applies. [`materialize_cxx`] does the actual copying/extraction,
+/// from this function's result, once the caller knows the update as a
+/// whole is not short-circuiting.
 ///
 /// # Errors
 ///
-/// Propagates [`CliError`] from resolving/loading `compile_commands`,
+/// Propagates [`CliError`] from loading a `compile_commands` database,
 /// interning a build context, computing a context's identity/payload, or
 /// [`incremental::decide_shard`]'s own store reads.
 #[expect(
@@ -1419,7 +1431,7 @@ struct CxxDecisionSet {
 )]
 fn decide_cxx(
     repo: &RepoRoot,
-    compile_commands: &Path,
+    compile_commands: &[PathBuf],
     store: &Store,
     snapshot: SnapshotId,
     cxx_driver: Option<&DriverConfig>,
@@ -1429,48 +1441,89 @@ fn decide_cxx(
     plan: &mut incremental::ShardPlan,
     cache: &mut incremental::FileHashCache,
 ) -> Result<CxxDecisionSet, CliError> {
-    let resolved = resolve_repo_relative(repo, compile_commands, "cxx.compile_commands")?;
-    let contexts = codekb_build_cxx::load_compilation_database(&resolved)?;
-
     if cxx_driver.is_none() {
         summary.cxx_extraction_skipped = true;
     }
 
-    let mut entries = Vec::with_capacity(contexts.len());
-    for context in &contexts {
-        let identity_hash = context.identity_hash();
-        let payload = context.payload_json()?;
-        let build_context =
-            store.intern_build_context(snapshot, Language::Cxx, &identity_hash, &payload)?;
-        increment(&mut summary.cxx_contexts)?;
+    let mut contexts = Vec::new();
+    let mut entries = Vec::new();
+    for resolved in compile_commands {
+        let db_contexts = codekb_build_cxx::load_compilation_database(resolved)?;
+        for context in db_contexts {
+            let identity_hash = context.identity_hash();
+            let payload = context.payload_json()?;
+            let build_context =
+                store.intern_build_context(snapshot, Language::Cxx, &identity_hash, &payload)?;
+            increment(&mut summary.cxx_contexts)?;
 
-        let decision = incremental::decide_shard(
-            store,
-            repo,
-            prev_snapshot,
-            Language::Cxx,
-            &identity_hash,
-            full,
-            cache,
-        )?;
-        match &decision {
-            incremental::ShardDecision::Reuse { .. } => plan.reused.push(build_context),
-            incremental::ShardDecision::Extract { reason } => {
-                plan.extracted.push(build_context);
-                plan.invalidation_reasons
-                    .insert(build_context.0, reason.clone());
+            let decision = incremental::decide_shard(
+                store,
+                repo,
+                prev_snapshot,
+                Language::Cxx,
+                &identity_hash,
+                full,
+                cache,
+            )?;
+            match &decision {
+                incremental::ShardDecision::Reuse { .. } => plan.reused.push(build_context),
+                incremental::ShardDecision::Extract { reason } => {
+                    plan.extracted.push(build_context);
+                    plan.invalidation_reasons
+                        .insert(build_context.0, reason.clone());
+                }
             }
+            entries.push(CxxDecisionEntry {
+                build_context,
+                decision,
+                source: resolved.clone(),
+            });
+            contexts.push(context);
         }
-        entries.push(CxxDecisionEntry {
-            build_context,
-            decision,
-        });
     }
-    Ok(CxxDecisionSet {
-        resolved,
-        contexts,
-        entries,
-    })
+    Ok(CxxDecisionSet { contexts, entries })
+}
+
+/// Expands every `cxx.compile_commands` config entry -- each either a
+/// literal repository-relative path or a glob pattern (see
+/// [`super::is_glob_pattern`]) -- into concrete `compile_commands.json`
+/// paths [`decide_cxx`] can load, in entry order (a glob entry's own
+/// matches are sorted lexicographically for determinism by
+/// [`super::expand_glob_entry`]).
+///
+/// A literal entry is resolved via [`resolve_repo_relative`] but is *not*
+/// checked for existence here: [`decide_cxx`]'s
+/// [`codekb_build_cxx::load_compilation_database`] call already turns a
+/// missing literal file into the existing hard [`CliError::CxxDiscovery`]
+/// error, unchanged from before multiple entries were supported. A glob
+/// entry that matches zero files is different -- it is only a warning
+/// (printed to stdout), since a colcon/ROS 2 workspace before its first
+/// build legitimately has none yet, and the update continues with whatever
+/// the *other* entries contributed.
+///
+/// # Errors
+///
+/// Propagates [`CliError::PathEscapesRepo`] for a literal entry outside
+/// `repo`, or [`CliError`] from [`super::expand_glob_entry`] for a glob
+/// entry.
+fn expand_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Result<Vec<PathBuf>, CliError> {
+    let mut resolved = Vec::new();
+    for entry in entries {
+        if super::is_glob_pattern(entry) {
+            let matches = super::expand_glob_entry(repo, entry)?;
+            if matches.is_empty() {
+                println!(
+                    "warning: cxx.compile_commands pattern `{}` matched no files",
+                    entry.display()
+                );
+                continue;
+            }
+            resolved.extend(matches);
+        } else {
+            resolved.push(resolve_repo_relative(repo, entry, "cxx.compile_commands")?);
+        }
+    }
+    Ok(resolved)
 }
 
 /// Acts on every decision [`decide_cxx`] made, in the same per-context
@@ -1505,11 +1558,7 @@ fn materialize_cxx(
     summary: &mut UpdateSummary,
     decision_set: CxxDecisionSet,
 ) -> Result<(), CliError> {
-    let CxxDecisionSet {
-        resolved,
-        contexts,
-        entries,
-    } = decision_set;
+    let CxxDecisionSet { contexts, entries } = decision_set;
 
     for (context, entry) in contexts.iter().zip(entries) {
         match entry.decision {
@@ -1543,7 +1592,7 @@ fn materialize_cxx(
                     extract_cxx_shard(
                         repo,
                         driver,
-                        &resolved,
+                        &entry.source,
                         &context.main_file,
                         entry.build_context,
                         &mut IngestSink {
@@ -2523,7 +2572,7 @@ mod tests {
             version: CONFIG_VERSION,
             repository: RepositorySection::default(),
             cxx: CxxSection {
-                compile_commands: Some(PathBuf::from("compile_commands.json")),
+                compile_commands: vec![PathBuf::from("compile_commands.json")],
             },
             rust: RustSection {
                 enabled: false,
@@ -2636,7 +2685,7 @@ mod tests {
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
-        bad_config.cxx.compile_commands = Some(PathBuf::from("does/not/exist.json"));
+        bad_config.cxx.compile_commands = vec![PathBuf::from("does/not/exist.json")];
 
         let before = store.list_snapshots().unwrap();
         let err = run_update(&repo, &bad_config, &store, None, None, false).unwrap_err();
@@ -2658,7 +2707,7 @@ mod tests {
     fn escaping_compile_commands_path_is_rejected() {
         let repo = temp_repo("path-escape");
         let mut config = config_with_cxx_fixture(&repo);
-        config.cxx.compile_commands = Some(PathBuf::from("../outside.json"));
+        config.cxx.compile_commands = vec![PathBuf::from("../outside.json")];
         let store = Store::open(&repo.db_path()).unwrap();
 
         let err = run_update(&repo, &config, &store, None, None, false).unwrap_err();
@@ -2678,6 +2727,103 @@ mod tests {
                 .iter()
                 .all(|(_, state)| *state == SnapshotState::Failed)
         );
+    }
+
+    #[test]
+    fn two_compile_commands_databases_are_both_interned_in_one_snapshot() {
+        let repo = temp_repo("two-cxx-databases");
+        write_two_cxx_sources(&repo, 1);
+        write_compile_commands_at(&repo, "build/a/compile_commands.json", &["src/shard_a.cpp"]);
+        write_compile_commands_at(&repo, "build/b/compile_commands.json", &["src/shard_b.cpp"]);
+        let mut config = config_with_cxx_compile_commands();
+        config.cxx.compile_commands = vec![
+            PathBuf::from("build/a/compile_commands.json"),
+            PathBuf::from("build/b/compile_commands.json"),
+        ];
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+
+        // Both databases' single entry got interned as its own build
+        // context, into the same snapshot -- the point of chaining
+        // multiple `cxx.compile_commands` entries in one `decide_cxx` call.
+        assert_eq!(summary.cxx_contexts, 2);
+        assert_eq!(summary.files_recorded, 2);
+        let contexts = store.build_contexts(summary.snapshot).unwrap();
+        assert_eq!(contexts.len(), 2);
+        assert!(
+            contexts
+                .iter()
+                .all(|(_, language, _)| *language == Language::Cxx)
+        );
+    }
+
+    #[test]
+    fn glob_compile_commands_pattern_matches_multiple_databases_in_sorted_order() {
+        let repo = temp_repo("glob-compile-commands-sorted");
+        // Written out of lexicographic order, so a passing assertion below
+        // actually exercises the sort in `expand_compile_commands`/
+        // `super::expand_glob_entry`, not incidental filesystem order.
+        write_compile_commands_at(&repo, "build/b/compile_commands.json", &[]);
+        write_compile_commands_at(&repo, "build/a/compile_commands.json", &[]);
+
+        let entries = vec![PathBuf::from("build/*/compile_commands.json")];
+        let resolved = expand_compile_commands(&repo, &entries).unwrap();
+
+        assert_eq!(
+            resolved,
+            vec![
+                repo.path().join("build/a/compile_commands.json"),
+                repo.path().join("build/b/compile_commands.json"),
+            ]
+        );
+    }
+
+    #[test]
+    fn glob_compile_commands_pattern_drives_a_real_update() {
+        let repo = temp_repo("glob-compile-commands-update");
+        write_two_cxx_sources(&repo, 1);
+        write_compile_commands_at(&repo, "build/a/compile_commands.json", &["src/shard_a.cpp"]);
+        write_compile_commands_at(&repo, "build/b/compile_commands.json", &["src/shard_b.cpp"]);
+        let mut config = config_with_cxx_compile_commands();
+        config.cxx.compile_commands = vec![PathBuf::from("build/*/compile_commands.json")];
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+
+        assert_eq!(summary.cxx_contexts, 2);
+        assert_eq!(summary.files_recorded, 2);
+    }
+
+    #[test]
+    fn expand_compile_commands_zero_match_glob_is_skipped_not_an_error() {
+        let repo = temp_repo("expand-glob-zero-match");
+        // `build/` does not exist at all yet -- a colcon/ROS 2 workspace
+        // before its first build.
+        let entries = vec![PathBuf::from("build/*/compile_commands.json")];
+
+        let resolved = expand_compile_commands(&repo, &entries).unwrap();
+
+        assert!(resolved.is_empty());
+    }
+
+    #[test]
+    fn zero_match_glob_entry_does_not_fail_an_otherwise_valid_update() {
+        let repo = temp_repo("zero-match-glob-update");
+        let mut config = config_with_cxx_fixture(&repo);
+        // A second, glob entry that matches nothing (`build/` does not
+        // exist): only a warning, not a hard error -- the update still
+        // succeeds off the first (literal) entry alone.
+        config
+            .cxx
+            .compile_commands
+            .push(PathBuf::from("build/*/compile_commands.json"));
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, None, None, false).unwrap();
+
+        assert_eq!(summary.cxx_contexts, 1);
+        assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
     }
 
     /// A repo with SCIP indexing configured, C++ disabled and Rust disabled
@@ -2831,7 +2977,7 @@ mod tests {
             version: CONFIG_VERSION,
             repository: RepositorySection::default(),
             cxx: CxxSection {
-                compile_commands: Some(PathBuf::from("compile_commands.json")),
+                compile_commands: vec![PathBuf::from("compile_commands.json")],
             },
             rust: RustSection {
                 enabled: false,
@@ -2869,7 +3015,7 @@ mod tests {
             version: CONFIG_VERSION,
             repository: RepositorySection::default(),
             cxx: CxxSection {
-                compile_commands: Some(PathBuf::from("compile_commands.json")),
+                compile_commands: vec![PathBuf::from("compile_commands.json")],
             },
             rust: RustSection {
                 enabled: false,
@@ -3236,6 +3382,31 @@ mod tests {
         .unwrap();
     }
 
+    /// Like [`write_compile_commands`], but writes to `repo`-relative `rel`
+    /// instead of always the repo root, creating parent directories as
+    /// needed. Lets multi-database tests place more than one
+    /// `compile_commands.json` under distinct paths (e.g.
+    /// `build/a/compile_commands.json`, `build/b/compile_commands.json`,
+    /// mirroring a colcon/ROS 2 workspace's one-database-per-package
+    /// layout).
+    fn write_compile_commands_at(repo: &RepoRoot, rel: &str, sources: &[&str]) {
+        let entries: Vec<_> = sources
+            .iter()
+            .map(|source| {
+                json!({
+                    "directory": repo.path().to_string_lossy(),
+                    "file": source,
+                    "arguments": ["clang++", "-std=c++17", "-c", source],
+                })
+            })
+            .collect();
+        let path = repo.path().join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, serde_json::to_string_pretty(&entries).unwrap()).unwrap();
+    }
+
     /// A `Config` pointing `cxx.compile_commands` at `compile_commands.json`
     /// (written by [`write_compile_commands`]), Rust disabled.
     fn config_with_cxx_compile_commands() -> Config {
@@ -3243,7 +3414,7 @@ mod tests {
             version: CONFIG_VERSION,
             repository: RepositorySection::default(),
             cxx: CxxSection {
-                compile_commands: Some(PathBuf::from("compile_commands.json")),
+                compile_commands: vec![PathBuf::from("compile_commands.json")],
             },
             rust: RustSection {
                 enabled: false,
@@ -3815,7 +3986,7 @@ mod tests {
         let store = Store::open(&repo.db_path()).unwrap();
 
         let mut bad_config = good_config.clone();
-        bad_config.cxx.compile_commands = Some(PathBuf::from("does/not/exist.json"));
+        bad_config.cxx.compile_commands = vec![PathBuf::from("does/not/exist.json")];
         let err = run_update(&repo, &bad_config, &store, None, None, false).unwrap_err();
         assert!(matches!(err, CliError::CxxDiscovery(_)));
 

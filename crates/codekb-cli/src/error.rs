@@ -125,6 +125,33 @@ pub enum CliError {
         path: PathBuf,
     },
 
+    /// A `cxx.compile_commands` config entry contains a glob metacharacter
+    /// (see `commands::is_glob_pattern`) but is not a syntactically valid
+    /// glob pattern.
+    #[error("invalid glob pattern in {field} (`{pattern}`): {source}")]
+    InvalidGlobPattern {
+        /// The configuration field the pattern came from (always
+        /// `"cxx.compile_commands"` today).
+        field: &'static str,
+        /// The offending pattern, exactly as configured.
+        pattern: PathBuf,
+        /// The underlying pattern-syntax error.
+        source: glob::PatternError,
+    },
+
+    /// Iterating a `cxx.compile_commands` glob pattern's matches
+    /// (`commands::expand_glob_entry`) failed at the filesystem level --
+    /// for example, a directory the pattern would need to read is not
+    /// readable.
+    #[error("failed to expand {field} glob pattern: {source}")]
+    GlobEntryIo {
+        /// The configuration field the pattern came from (always
+        /// `"cxx.compile_commands"` today).
+        field: &'static str,
+        /// The underlying I/O failure, including which path triggered it.
+        source: glob::GlobError,
+    },
+
     /// A discovered build context's main file could not be read to compute
     /// its content hash.
     ///

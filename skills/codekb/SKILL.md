@@ -96,6 +96,20 @@ per-context `active_cfgs` (extractor-run diagnostics) is the ground truth for
 what was actually applied, and a survived-unification case surfaces as a
 `Warning` diagnostic there rather than silently.
 
+`cxx.compile_commands` accepts a single path or a list, and each entry may be
+a glob pattern — the natural shape for a colcon/ROS 2 workspace, which writes
+one `compile_commands.json` per package under `build/<pkg>/`:
+
+```toml
+[cxx]
+compile_commands = ["build/*/compile_commands.json"]
+```
+
+Every matched database's contexts are chained into the same snapshot. A
+glob that matches zero files is only a warning (a workspace before its first
+build legitimately has none yet); a literal path that does not exist is
+still a hard error.
+
 ## Recipes
 
 **Resolve a symbol first.** Every query takes a numeric norm id or an

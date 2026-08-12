@@ -11,7 +11,7 @@
 //! is appended to the returned `Vec`, so a caller sees every problem in one
 //! pass rather than one at a time across repeated invocations.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use codekb_build_rust::{CommandRunner, SystemRunner, probe_toolchain};
@@ -141,8 +141,8 @@ pub fn run_doctor(
     ];
 
     if let (Some(repo), Some(config)) = (repo, config) {
-        if let Some(compile_commands) = &config.cxx.compile_commands {
-            checks.push(check_compile_commands(repo, compile_commands));
+        if !config.cxx.compile_commands.is_empty() {
+            checks.extend(check_compile_commands(repo, &config.cxx.compile_commands));
         }
         if config.rust.enabled {
             checks.push(check_rust_workspace(repo, config));
@@ -256,7 +256,7 @@ fn check_cargo(config: Option<&Config>, runner: &dyn CommandRunner) -> CheckResu
 /// only when `cxx.compile_commands` is configured; otherwise a missing
 /// `clang++` is only a warning, since C++ extraction is simply unavailable.
 fn check_clangxx(config: Option<&Config>, runner: &dyn CommandRunner) -> CheckResult {
-    let required = config.is_some_and(|config| config.cxx.compile_commands.is_some());
+    let required = config.is_some_and(|config| !config.cxx.compile_commands.is_empty());
     match probe_version(runner, "clang++", &["--version"]) {
         Ok(detail) => CheckResult::new("clang++", CheckStatus::Ok, detail),
         Err(_) if required => CheckResult::new(
@@ -286,20 +286,66 @@ fn check_cmake(runner: &dyn CommandRunner) -> CheckResult {
     }
 }
 
-/// Check 7 (only when `cxx.compile_commands` is configured): does the file
-/// exist, parse as a compilation database, and do its entries' main files
-/// exist on disk?
-fn check_compile_commands(repo: &RepoRoot, compile_commands: &Path) -> CheckResult {
-    let resolved = repo.path().join(compile_commands);
+/// Check 7 (only when `cxx.compile_commands` is configured): for each
+/// configured entry -- a literal path or a glob pattern (see
+/// `super::is_glob_pattern`, `commands::update`'s multi-`compile_commands`
+/// support) -- does it resolve to file(s) that exist and parse as a
+/// compilation database, and do their entries' main files exist on disk?
+///
+/// Produces one [`CheckResult`] per configured `entries` value, so a
+/// multi-entry (colcon-style) configuration's problems are attributable to
+/// the specific pattern that caused them. A single-entry configuration
+/// keeps the plain `"compile_commands.json"` check name this had before
+/// multi-entry support existed.
+fn check_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Vec<CheckResult> {
+    entries
+        .iter()
+        .map(|entry| check_compile_commands_entry(repo, entry, entries.len()))
+        .collect()
+}
+
+/// One [`check_compile_commands`] entry's check, dispatching on whether
+/// `entry` is a glob pattern. `entry_count` is the total number of
+/// configured entries, used only to decide this result's `name` (see
+/// [`check_compile_commands`]'s doc comment).
+fn check_compile_commands_entry(repo: &RepoRoot, entry: &Path, entry_count: usize) -> CheckResult {
+    let name = if entry_count == 1 {
+        "compile_commands.json".to_string()
+    } else {
+        format!("compile_commands.json ({})", entry.display())
+    };
+
+    if super::is_glob_pattern(entry) {
+        match super::expand_glob_entry(repo, entry) {
+            Ok(matches) if matches.is_empty() => CheckResult::new(
+                &name,
+                CheckStatus::Warn,
+                format!("pattern `{}` matched no files", entry.display()),
+            ),
+            Ok(matches) => summarize_compile_commands_matches(&name, &matches),
+            Err(source) => CheckResult::new(
+                &name,
+                CheckStatus::Fail,
+                format!("failed to expand pattern `{}`: {source}", entry.display()),
+            ),
+        }
+    } else {
+        check_single_compile_commands_file(&name, &repo.path().join(entry))
+    }
+}
+
+/// The original (pre-multi-entry) single-file check: does `resolved` exist,
+/// parse as a compilation database, and do its entries' main files exist?
+fn check_single_compile_commands_file(name: &str, resolved: &Path) -> CheckResult {
     if !resolved.is_file() {
         return CheckResult::new(
-            "compile_commands.json",
+            name,
             CheckStatus::Fail,
             format!("not found at {}", resolved.display()),
         );
     }
 
-    match codekb_build_cxx::load_compilation_database(&resolved) {
+    match codekb_build_cxx::load_compilation_database(resolved) {
         Ok(contexts) => {
             let entry_count = contexts.len();
             let missing = contexts
@@ -308,23 +354,86 @@ fn check_compile_commands(repo: &RepoRoot, compile_commands: &Path) -> CheckResu
                 .count();
             if missing > 0 {
                 CheckResult::new(
-                    "compile_commands.json",
+                    name,
                     CheckStatus::Warn,
                     format!("{entry_count} entries ({missing} main file(s) missing)"),
                 )
             } else {
-                CheckResult::new(
-                    "compile_commands.json",
-                    CheckStatus::Ok,
-                    format!("{entry_count} entries"),
-                )
+                CheckResult::new(name, CheckStatus::Ok, format!("{entry_count} entries"))
             }
         }
         Err(source) => CheckResult::new(
-            "compile_commands.json",
+            name,
             CheckStatus::Fail,
             format!("failed to parse: {source}"),
         ),
+    }
+}
+
+/// Aggregates [`check_single_compile_commands_file`]-equivalent status
+/// across every file a glob entry's pattern matched: total matched-file
+/// count, summed compilation-database entry count, summed missing-main-file
+/// count, and any per-file parse failure.
+fn summarize_compile_commands_matches(name: &str, matches: &[PathBuf]) -> CheckResult {
+    let mut total_entries: usize = 0;
+    let mut total_missing: usize = 0;
+    let mut parse_failures = Vec::new();
+    for path in matches {
+        match codekb_build_cxx::load_compilation_database(path) {
+            Ok(contexts) => {
+                let missing = contexts
+                    .iter()
+                    .filter(|context| !context.main_file.exists())
+                    .count();
+                let Some(entries_sum) = total_entries.checked_add(contexts.len()) else {
+                    return CheckResult::new(
+                        name,
+                        CheckStatus::Fail,
+                        "entry count overflow while summarizing matches",
+                    );
+                };
+                let Some(missing_sum) = total_missing.checked_add(missing) else {
+                    return CheckResult::new(
+                        name,
+                        CheckStatus::Fail,
+                        "missing-file count overflow while summarizing matches",
+                    );
+                };
+                total_entries = entries_sum;
+                total_missing = missing_sum;
+            }
+            Err(source) => parse_failures.push(format!("{}: {source}", path.display())),
+        }
+    }
+
+    if !parse_failures.is_empty() {
+        CheckResult::new(
+            name,
+            CheckStatus::Fail,
+            format!(
+                "{} file(s) matched; failed to parse: {}",
+                matches.len(),
+                parse_failures.join("; ")
+            ),
+        )
+    } else if total_missing > 0 {
+        CheckResult::new(
+            name,
+            CheckStatus::Warn,
+            format!(
+                "{} file(s) matched ({total_entries} entries, {total_missing} main file(s) missing)",
+                matches.len()
+            ),
+        )
+    } else {
+        CheckResult::new(
+            name,
+            CheckStatus::Ok,
+            format!(
+                "{} file(s) matched ({total_entries} entries)",
+                matches.len()
+            ),
+        )
     }
 }
 
@@ -568,7 +677,7 @@ mod tests {
     fn configured_but_missing_compile_commands_fails() {
         let mut config = Config::default_for("cc-missing");
         config.cxx = CxxSection {
-            compile_commands: Some(PathBuf::from("compile_commands.json")),
+            compile_commands: vec![PathBuf::from("compile_commands.json")],
         };
         config.rust = RustSection {
             enabled: false,
@@ -587,6 +696,106 @@ mod tests {
         // Now that `cxx.compile_commands` is configured, clang++ is
         // required (but present here, so still Ok).
         assert_eq!(find(&checks, "clang++").status, CheckStatus::Ok);
+    }
+
+    /// Writes a `compile_commands.json` at `repo`-relative `rel` with one
+    /// entry naming `source` (also written, so the "main file exists" leg
+    /// of [`check_compile_commands`] reports `Ok`).
+    fn write_compile_commands_and_source(repo: &RepoRoot, rel: &str, source: &str) {
+        let source_abs = repo.path().join(source);
+        fs::create_dir_all(source_abs.parent().unwrap()).unwrap();
+        fs::write(&source_abs, "int main() { return 0; }\n").unwrap();
+
+        let entries = serde_json::json!([
+            {
+                "directory": repo.path().to_string_lossy(),
+                "file": source,
+                "arguments": ["clang++", "-std=c++17", "-c", source],
+            }
+        ]);
+        let path = repo.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_string_pretty(&entries).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn glob_compile_commands_pattern_matching_files_reports_ok() {
+        let mut config = Config::default_for("cc-glob-ok");
+        config.rust = RustSection {
+            enabled: false,
+            ..config.rust
+        };
+        let repo = temp_repo("cc-glob-ok", &config);
+        write_compile_commands_and_source(&repo, "build/a/compile_commands.json", "src/a.cpp");
+        write_compile_commands_and_source(&repo, "build/b/compile_commands.json", "src/b.cpp");
+
+        let mut loaded = Config::load(&repo.config_path()).unwrap();
+        loaded.cxx.compile_commands = vec![PathBuf::from("build/*/compile_commands.json")];
+        let runner = all_present();
+
+        let checks = run_doctor(Some(&repo), Some(&loaded), &runner);
+
+        let check = find(&checks, "compile_commands.json");
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(
+            check.detail.contains("2 file(s) matched"),
+            "unexpected detail: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn glob_compile_commands_pattern_matching_nothing_is_warn_not_fail() {
+        let mut config = Config::default_for("cc-glob-zero-match");
+        config.rust = RustSection {
+            enabled: false,
+            ..config.rust
+        };
+        let repo = temp_repo("cc-glob-zero-match", &config);
+        // `build/` does not exist at all -- a colcon/ROS 2 workspace before
+        // its first build.
+
+        let mut loaded = Config::load(&repo.config_path()).unwrap();
+        loaded.cxx.compile_commands = vec![PathBuf::from("build/*/compile_commands.json")];
+        let runner = all_present();
+
+        let checks = run_doctor(Some(&repo), Some(&loaded), &runner);
+
+        let check = find(&checks, "compile_commands.json");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check.detail.contains("matched no files"),
+            "unexpected detail: {}",
+            check.detail
+        );
+        // A zero-match glob is only a warning: it must not fail `codekb
+        // doctor` as a whole.
+        assert!(checks.iter().all(|c| c.status != CheckStatus::Fail));
+    }
+
+    #[test]
+    fn multi_entry_compile_commands_gets_one_named_check_per_entry() {
+        let mut config = Config::default_for("cc-multi-entry");
+        config.rust = RustSection {
+            enabled: false,
+            ..config.rust
+        };
+        let repo = temp_repo("cc-multi-entry", &config);
+        write_compile_commands_and_source(&repo, "a/compile_commands.json", "src/a.cpp");
+
+        let mut loaded = Config::load(&repo.config_path()).unwrap();
+        loaded.cxx.compile_commands = vec![
+            PathBuf::from("a/compile_commands.json"),
+            PathBuf::from("does/not/exist.json"),
+        ];
+        let runner = all_present();
+
+        let checks = run_doctor(Some(&repo), Some(&loaded), &runner);
+
+        let ok_check = find(&checks, "compile_commands.json (a/compile_commands.json)");
+        assert_eq!(ok_check.status, CheckStatus::Ok);
+        let fail_check = find(&checks, "compile_commands.json (does/not/exist.json)");
+        assert_eq!(fail_check.status, CheckStatus::Fail);
     }
 
     #[test]

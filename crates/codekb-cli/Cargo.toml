@@ -25,6 +25,7 @@ codekb-scip = { version = "0.1.0", path = "../codekb-scip" }
 codekb-store = { version = "0.1.0", path = "../codekb-store" }
 codekb-validate = { version = "0.1.0", path = "../codekb-validate" }
 codekb-viz = { version = "0.1.0", path = "../codekb-viz" }
+glob = "0.3.4"
 hex = "0.4"
 libc = "0.2.189"
 serde = "1.0.229"
