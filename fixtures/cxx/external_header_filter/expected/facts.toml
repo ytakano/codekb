@@ -1,0 +1,22 @@
+schema = 1
+language = "cxx"
+feature = "external_header_filter"
+note = "the driver is invoked with --repo-root scoped to this fixture's repo/ subtree (see the golden harness's per-fixture repo-root override); external/external_lib.hpp is a sibling of repo/, so it is outside repo-root even though it is inside the fixture. app::run (in repo-root) gets full facts including its definition; the ext::compute function it calls (outside repo-root) appears only as a declaration-only stub -- has_definition = false -- yet still resolves as an exact call target. This is the C++ external-header volume bound (plan/codekb.md item 24, docs/semantic-model.md section 9.1), mirroring codekb-ra-worker's sysroot bound. codekb-extract-cxx/tests/driver_integration.rs additionally asserts the negative half no expected/facts.toml assertion can express: no relation is emitted whose subject lives in the external header."
+
+[[symbol]]
+path = "app::run"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "ext::compute"
+kind = "function"
+has_definition = false
+
+[[call]]
+caller = "app::run"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "ext::compute", modality = "must" },
+]

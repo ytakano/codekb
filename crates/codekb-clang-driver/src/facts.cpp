@@ -199,12 +199,29 @@ std::string relative_or_absolute(const std::string &compile_directory,
   return absolute;
 }
 
+// Whether absolute path `path` lies at, or in a subdirectory of, absolute
+// directory `root` -- a path-component prefix match (via a following path
+// separator), not a raw string prefix, so e.g. "/repo-extra" is correctly
+// not considered under root "/repo". Shared implementation behind
+// `FactBuilder::is_external`.
+bool is_under_root(llvm::StringRef path, llvm::StringRef root) {
+  while (!root.empty() && llvm::sys::path::is_separator(root.back())) {
+    root = root.drop_back();
+  }
+  if (root.empty() || path == root) {
+    return true;
+  }
+  return path.starts_with(root) && path.size() > root.size() &&
+         llvm::sys::path::is_separator(path[root.size()]);
+}
+
 } // namespace
 
 FactBuilder::FactBuilder(uint32_t build_context, std::string extractor_version,
-                          std::string compile_directory)
+                          std::string compile_directory, std::optional<std::string> repo_root)
     : build_context_(build_context), extractor_version_(std::move(extractor_version)),
-      compile_directory_(std::move(compile_directory)), schema_version_(kSchemaVersion) {}
+      compile_directory_(std::move(compile_directory)), repo_root_(std::move(repo_root)),
+      schema_version_(kSchemaVersion) {}
 
 std::optional<uint32_t> FactBuilder::find_symbol(const clang::Decl *canonical_decl) const {
   const auto it = symbol_ids_.find(canonical_decl);
@@ -254,6 +271,29 @@ std::optional<std::string> FactBuilder::file_relative_path(uint32_t file_id) con
   }
   const auto index = static_cast<std::size_t>(file_id);
   return batch_.files.at(index).relative_path;
+}
+
+bool FactBuilder::is_external(clang::SourceManager &source_manager,
+                              clang::SourceLocation loc) const {
+  if (loc.isInvalid()) {
+    return false;
+  }
+  if (source_manager.isInSystemHeader(loc)) {
+    return true;
+  }
+  if (!repo_root_.has_value()) {
+    return false;
+  }
+  const clang::FileID file_id = source_manager.getFileID(loc);
+  if (file_id.isInvalid()) {
+    return false;
+  }
+  const clang::OptionalFileEntryRef entry = source_manager.getFileEntryRefForID(file_id);
+  if (!entry) {
+    return false; // a scratch/built-in buffer: not a real file to judge.
+  }
+  const std::string absolute = to_absolute(compile_directory_, entry->getName());
+  return !is_under_root(absolute, *repo_root_);
 }
 
 uint32_t FactBuilder::intern_type(const clang::Decl *canonical_decl, std::string name,

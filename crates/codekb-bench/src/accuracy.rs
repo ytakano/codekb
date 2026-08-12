@@ -11,12 +11,29 @@
 //! pass criterion that test enforces, exposed here as a benchable metric
 //! (pass/total) rather than a hard test failure.
 
+use std::path::PathBuf;
+
 use codekb_extract_cxx::{CxxExtraction, DriverConfig, run_driver};
 use codekb_fixtures::{Fixture, FixtureLanguage, TRANSLATION_UNIT_PLACEHOLDER};
 use codekb_schema::{BuildContextId, DiagnosticSeverity, FactBatch};
 use serde::Serialize;
 
 use crate::error::BenchError;
+
+/// The `--repo-root` this bench passes to the driver for `fixture`, mirroring
+/// `codekb-extract-cxx/tests/golden.rs`'s `repo_root_for` byte-for-byte (see
+/// that file's doc comment): the fixture's own directory, except
+/// `external_header_filter`, which is scoped to its `repo/` subdirectory so
+/// its sibling `-I`-included header is exercised as external. Kept in sync
+/// with `golden.rs` so this bench's accuracy number stays the same
+/// golden-suite pass criterion that test enforces.
+fn repo_root_for(fixture: &Fixture) -> PathBuf {
+    if fixture.name == "external_header_filter" {
+        fixture.dir.join("repo")
+    } else {
+        fixture.dir.clone()
+    }
+}
 
 /// One fixture's accuracy-check outcome.
 #[derive(Debug, Clone, Serialize)]
@@ -95,6 +112,7 @@ pub fn run_accuracy_bench(
 pub fn check_cxx_fixture(config: &DriverConfig, fixture: Fixture) -> Vec<String> {
     let mut problems = Vec::new();
     let compile_commands = fixture.dir.join("compile_commands.json");
+    let repo_root = repo_root_for(&fixture);
 
     let contexts = match codekb_build_cxx::load_compilation_database(&compile_commands) {
         Ok(contexts) => contexts,
@@ -115,6 +133,7 @@ pub fn check_cxx_fixture(config: &DriverConfig, fixture: Fixture) -> Vec<String>
             &compile_commands,
             &context.main_file,
             BuildContextId(0),
+            Some(&repo_root),
         ) {
             Ok(extraction) => extractions.push(extraction),
             Err(err) => problems.push(format!(

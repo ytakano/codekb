@@ -35,6 +35,17 @@
 //!    follows exception 1.
 //!
 //! Every other fixture is checked verbatim.
+//!
+//! Every fixture is run with `--repo-root` set (see [`repo_root_for`]):
+//! defaulting to the fixture's own directory, which matches production
+//! (`codekb update` always passes the repository root it was invoked
+//! against) and changes nothing for every existing fixture, since every
+//! file each of them references already lives under its own directory.
+//! `external_header_filter` is the deliberate exception, proving the C++
+//! "external-header volume bound" (plan/codekb.md item 24): its
+//! `--repo-root` is scoped to a *subdirectory*, so its `-I`-included header
+//! -- a sibling of that subdirectory, still inside the fixture but outside
+//! repo-root -- is treated as external.
 
 #![allow(
     clippy::unwrap_used,
@@ -44,7 +55,7 @@
     reason = "test code"
 )]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 
 use codekb_extract_cxx::{CxxExtraction, DRIVER_ENV_VAR, DriverConfig, locate_driver, run_driver};
@@ -92,6 +103,23 @@ fn driver_config() -> DriverConfig {
     DriverConfig::new(binary)
 }
 
+/// The `--repo-root` this harness passes to the driver for `fixture`: the
+/// fixture's own directory by default, matching production (`codekb
+/// update` always passes the repository root it runs against, see
+/// `codekb-cli/src/commands/update.rs::extract_cxx_shard`) -- every
+/// existing fixture is entirely self-contained under its own directory, so
+/// this changes nothing for them. `external_header_filter` is scoped to its
+/// `repo/` subdirectory specifically, so its `-I`-included header (a
+/// sibling of `repo/`) falls outside repo-root, exercising the filter this
+/// module's doc comment describes.
+fn repo_root_for(fixture: &Fixture) -> PathBuf {
+    if fixture.name == "external_header_filter" {
+        fixture.dir.join("repo")
+    } else {
+        fixture.dir.clone()
+    }
+}
+
 /// Runs the driver once per `compile_commands.json` entry of `fixture`,
 /// then checks the pooled result against `fixture.expected`, applying this
 /// fixture's harness exception (if any). Returns one human-readable problem
@@ -100,6 +128,7 @@ fn driver_config() -> DriverConfig {
 fn check_fixture(config: &DriverConfig, fixture: Fixture) -> Vec<String> {
     let mut problems = Vec::new();
     let compile_commands = fixture.dir.join("compile_commands.json");
+    let repo_root = repo_root_for(&fixture);
 
     let contexts = match codekb_build_cxx::load_compilation_database(&compile_commands) {
         Ok(contexts) => contexts,
@@ -120,6 +149,7 @@ fn check_fixture(config: &DriverConfig, fixture: Fixture) -> Vec<String> {
             &compile_commands,
             &context.main_file,
             BuildContextId(0),
+            Some(&repo_root),
         ) {
             Ok(extraction) => extractions.push(extraction),
             Err(err) => problems.push(format!(

@@ -536,6 +536,25 @@ function-pointer targets, dynamic loading, cross-DSO virtual completeness,
 template metaprogramming results not instantiated in any indexed context, modules
 (C++20 `import`) in MVP.
 
+External-header volume bound (plan/codekb.md item 24): `codekb-clang-driver`
+accepts an optional `--repo-root`. When given, full facts (definitions,
+relations, call sites) are emitted only for entities whose primary location
+resolves under it; a declaration reached from repo code but located outside it
+(e.g. a `/usr` or vendored `/opt/...` header on a real-scale target) is instead
+emitted on demand as a declaration-only stub -- same stable key/fingerprint as
+the full symbol would have, so cross-translation-unit unification still works,
+but no definition span and no `contains`/`overrides`/`specializes`/
+`instantiates` edge of its own. A relation or call site whose *own* location is
+external is dropped entirely rather than stubbed (e.g. a call inside an
+external header's inline function body). This mirrors `codekb-ra-worker`'s
+sysroot bound (a Rust ADT/trait defined in `core`/`alloc`/`std` is skipped as
+the same kind of volume bound) and exists for the same reason: without it, a
+project whose translation units each `#include` the same large external
+headers re-emits that header's declarations, in full, once per translation
+unit. Omitting `--repo-root` preserves this driver's original, narrower
+boundary: only actual system headers (`-isystem`/angle-bracket system search
+paths) get stub treatment.
+
 ### 9.2 Rust
 
 Supported: modules, visibility, re-exports, inherent impls, trait impls (incl.

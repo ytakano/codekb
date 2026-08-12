@@ -144,8 +144,14 @@ fn effects_scratch_tu_extracts_throws_allocates_and_accesses_global_state() {
     .expect("write compile_commands.json");
 
     let config = driver_config();
-    let mut extraction = run_driver(&config, &compile_commands, &source_path, BuildContextId(0))
-        .expect("run_driver completes a protocol session for a clean scratch TU");
+    let mut extraction = run_driver(
+        &config,
+        &compile_commands,
+        &source_path,
+        BuildContextId(0),
+        None,
+    )
+    .expect("run_driver completes a protocol session for a clean scratch TU");
     assert!(
         !extraction.summary.failed,
         "scratch effects.cpp is valid C++ and must not be reported failed: {:?}",

@@ -1635,6 +1635,13 @@ struct IngestSink<'a> {
 /// file the batch's extractor session referenced ([`record_shard_files`]),
 /// and records the run's outcome. See [`materialize_cxx`]'s doc comment for
 /// the driver-error-vs-failed-shard distinction.
+///
+/// Always passes `repo`'s own path as the driver's `--repo-root`, so
+/// production extraction is scoped to the "external-header volume bound"
+/// (plan/codekb.md item 24, docs/semantic-model.md section 9.1): full facts
+/// only for entities under the repository, declaration-only stubs for
+/// anything outside it (e.g. `/usr`, `/opt/ros` headers) that repo code
+/// still references.
 fn extract_cxx_shard(
     repo: &RepoRoot,
     driver: &DriverConfig,
@@ -1643,8 +1650,13 @@ fn extract_cxx_shard(
     build_context: BuildContextId,
     sink: &mut IngestSink<'_>,
 ) -> Result<(), CliError> {
-    let extraction =
-        codekb_extract_cxx::run_driver(driver, compile_commands, main_file, build_context)?;
+    let extraction = codekb_extract_cxx::run_driver(
+        driver,
+        compile_commands,
+        main_file,
+        build_context,
+        Some(repo.path()),
+    )?;
 
     for batch in &extraction.batches {
         let stats = sink.store.ingest_session(

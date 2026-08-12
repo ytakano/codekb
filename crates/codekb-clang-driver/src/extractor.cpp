@@ -421,14 +421,14 @@ using ReverseOverrideIndex =
 // same file than the call.
 class OverrideIndexBuilder : public clang::RecursiveASTVisitor<OverrideIndexBuilder> {
 public:
-  explicit OverrideIndexBuilder(clang::SourceManager &source_manager)
-      : source_manager_(source_manager) {}
+  OverrideIndexBuilder(clang::SourceManager &source_manager, const FactBuilder &builder)
+      : source_manager_(source_manager), builder_(builder) {}
 
   bool shouldVisitTemplateInstantiations() const { return false; }
   bool shouldVisitImplicitCode() const { return false; }
 
   bool VisitCXXMethodDecl(clang::CXXMethodDecl *method) {
-    if (method->isImplicit() || source_manager_.isInSystemHeader(method->getLocation())) {
+    if (method->isImplicit() || builder_.is_external(source_manager_, method->getLocation())) {
       return true;
     }
     const auto *canonical_method = llvm::cast<clang::CXXMethodDecl>(method->getCanonicalDecl());
@@ -444,6 +444,7 @@ public:
 
 private:
   clang::SourceManager &source_manager_;
+  const FactBuilder &builder_;
   ReverseOverrideIndex index_;
 };
 
@@ -509,7 +510,7 @@ public:
     if (!record->isCompleteDefinition() || record->isImplicit() || record->isTemplated()) {
       return true;
     }
-    if (source_manager_.isInSystemHeader(record->getLocation())) {
+    if (builder_.is_external(source_manager_, record->getLocation())) {
       return true;
     }
     const std::optional<uint32_t> derived_id = ensure_symbol(record);
@@ -709,12 +710,17 @@ private:
   }
 
   // A function is only a valid call/reference *caller* when it is itself
-  // TU-local, non-system code. This is a stricter condition than
-  // `ensure_symbol` alone enforces, since `ensure_symbol` still creates a
-  // declaration-only stub for a system-header symbol reached as a
-  // *callee*; that stub must never itself be treated as a caller context.
+  // TU-local, non-external code (see `FactBuilder::is_external`: a system
+  // header always, or -- when `--repo-root` is set -- anything outside it
+  // too). This is a stricter condition than `ensure_symbol` alone enforces,
+  // since `ensure_symbol` still creates a declaration-only stub for an
+  // external symbol reached as a *callee*; that stub must never itself be
+  // treated as a caller context. This is also what makes a relation/call
+  // site whose own location is external simply never get emitted: every
+  // Visit* method below that emits one first calls `current_caller()`,
+  // which is `std::nullopt` for exactly this case.
   std::optional<uint32_t> caller_symbol_for(const clang::FunctionDecl *function) {
-    if (source_manager_.isInSystemHeader(function->getLocation())) {
+    if (builder_.is_external(source_manager_, function->getLocation())) {
       return std::nullopt;
     }
     return ensure_symbol(function);
@@ -1134,13 +1140,16 @@ private:
 
   // `overrides` edges: one per direct overridden method Clang resolved,
   // object = the *canonical* overridden method's symbol. Overridden
-  // methods living in a system header are skipped entirely (no stub
-  // emitted for them) since no fixture needs one.
+  // methods that are external (a system header always, or outside
+  // `--repo-root` when set) are skipped entirely (no stub emitted for
+  // them) -- no fixture needs one, and this keeps the same conservative
+  // treatment this driver already gave a system-header override target
+  // before `--repo-root` existed.
   void emit_overrides_edges(const clang::CXXMethodDecl *method, uint32_t method_symbol,
                             uint64_t evidence) {
     for (const clang::CXXMethodDecl *overridden : method->overridden_methods()) {
       const clang::Decl *canonical_overridden = overridden->getCanonicalDecl();
-      if (source_manager_.isInSystemHeader(canonical_overridden->getLocation())) {
+      if (builder_.is_external(source_manager_, canonical_overridden->getLocation())) {
         continue;
       }
       if (const auto *overridden_named = llvm::dyn_cast<clang::NamedDecl>(canonical_overridden)) {
@@ -1243,11 +1252,18 @@ private:
       return std::nullopt;
     }
 
-    // System-header symbols still get a declaration-only stub when reached
-    // as a call target: no definition span, no `contains`/`overrides`/
-    // `specializes`/`instantiates` edge, but a full stable key/fingerprint
-    // so the stub is a stable identity.
-    const bool system = source_manager_.isInSystemHeader(decl->getLocation());
+    // External symbols (`FactBuilder::is_external`: a system header always,
+    // or -- when `--repo-root` is set -- anything outside it too) still get
+    // a declaration-only stub when reached as a call target/declared
+    // target/override or inherits endpoint/receiver or type reference: no
+    // definition span, no `contains`/`overrides`/`specializes`/
+    // `instantiates` edge, but a full stable key/fingerprint (computed
+    // exactly as for a full symbol, see `qualified`/`fingerprint` above) so
+    // the stub is a stable identity that unifies byte-identically with the
+    // same declaration's stub from another translation unit, or with its
+    // one authoritative full symbol from whichever build context does have
+    // it under its own `--repo-root`.
+    const bool external = builder_.is_external(source_manager_, decl->getLocation());
 
     const std::string qualified = qualified_name_of(decl, lang_opts_);
     std::string display = decl->getNameAsString();
@@ -1269,7 +1285,7 @@ private:
     const uint32_t id = builder_.reserve_symbol_id(canonical);
 
     const std::optional<clang::SourceRange> definition_range =
-        system ? std::nullopt : definition_range_of(canonical);
+        external ? std::nullopt : definition_range_of(canonical);
     std::optional<SourceSpan> definition_span;
     SpanPair evidence_spans;
     if (definition_range) {
@@ -1282,13 +1298,13 @@ private:
     const uint64_t evidence_id =
         builder_.add_evidence(evidence_spans.source_span, evidence_spans.expansion_span);
 
-    const Visibility visibility = system ? Visibility::Public : visibility_of(decl);
+    const Visibility visibility = external ? Visibility::Public : visibility_of(decl);
 
     StableSymbolKey key{builder_.schema_version(), qualified, *kind, fingerprint};
     builder_.push_symbol(SymbolFact{id, key, *kind, display, qualified, definition_span,
                                      builder_.build_context(), visibility, evidence_id});
 
-    if (!system) {
+    if (!external) {
       const clang::DeclContext *parent_context = decl->getDeclContext();
       if (parent_context != nullptr && is_container_kind(parent_context)) {
         if (const auto *parent = llvm::dyn_cast<clang::NamedDecl>(parent_context)) {
@@ -1457,7 +1473,7 @@ public:
     // needs to see them, so the reverse-override index is built in a
     // dedicated pre-pass, ahead of (and independent of) `SemanticVisitor`'s
     // own single traversal.
-    OverrideIndexBuilder override_index_builder(context.getSourceManager());
+    OverrideIndexBuilder override_index_builder(context.getSourceManager(), builder_);
     override_index_builder.TraverseDecl(context.getTranslationUnitDecl());
 
     SemanticVisitor visitor(builder_, context, override_index_builder.index());

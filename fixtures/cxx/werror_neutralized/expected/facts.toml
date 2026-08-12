@@ -1,0 +1,9 @@
+schema = 1
+language = "cxx"
+feature = "werror_neutralized"
+note = "compile_commands.json carries -Werror (an upstream build policy) plus -Wunused-variable, and the function body has an unused local -- clang would normally fail this translation unit with -Werror,-Wunused-variable. The driver appends a trailing -Wno-error to every command line (plan/codekb.md item 24; measured on Autoware: 20/82 shards failed for exactly this reason before the fix), so extraction still succeeds and produces this symbol."
+
+[[symbol]]
+path = "app::compute"
+kind = "function"
+has_definition = true

@@ -302,8 +302,13 @@ std::string md5_hex(std::string_view data);
 // the same decl or file without checking first.
 class FactBuilder {
 public:
+  // `repo_root`, when given, must already be an absolute, dot-normalized
+  // path (as `main.cpp`'s `resolve_path` produces for `--repo-root`) --
+  // this class never resolves or normalizes it itself. `std::nullopt`
+  // preserves this driver's original behavior: only actual system headers
+  // are treated as out of scope (see `is_external`).
   FactBuilder(uint32_t build_context, std::string extractor_version,
-              std::string compile_directory);
+              std::string compile_directory, std::optional<std::string> repo_root = std::nullopt);
 
   // Returns the `SymbolId` already interned for `canonical_decl`, if any.
   // `canonical_decl` must already be `Decl::getCanonicalDecl()`'s result;
@@ -335,6 +340,28 @@ public:
   // Returns the `relative_path` recorded for `file_id` by `intern_file`, or
   // `std::nullopt` if `file_id` was never interned by this builder.
   std::optional<std::string> file_relative_path(uint32_t file_id) const;
+
+  // Whether `loc` is out of this driver's authority to emit full facts
+  // for: a system header (this driver's original, unconditional scope
+  // boundary), or -- only when this builder was constructed with a
+  // `repo_root` -- any other location whose file does not resolve under
+  // it (the C++ "external-header volume bound", docs/semantic-model.md
+  // section 9.1 and plan/codekb.md item 24: full facts only for entities
+  // under `--repo-root`, mirroring codekb-ra-worker's sysroot bound).
+  // `extractor.cpp` calls this everywhere it used to call
+  // `SourceManager::isInSystemHeader` alone, so the two boundaries are
+  // enforced identically: a symbol classified external gets a
+  // declaration-only stub (no definition span, no `contains`/`overrides`/
+  // `specializes`/`instantiates` edge of its own) when reached as a
+  // reference target, and is never treated as a valid call/reference
+  // *caller*, which is what drops relations and call sites whose own
+  // location is external.
+  //
+  // An invalid `loc`, or one backed by no file entry (a scratch/built-in
+  // buffer), is treated as in-scope -- the same as this driver's behavior
+  // before `repo_root` existed, since `isInSystemHeader` alone never
+  // excluded those either.
+  bool is_external(clang::SourceManager &source_manager, clang::SourceLocation loc) const;
 
   // Returns the `SymbolId` of the `File`-kind symbol for `file_id`
   // (interning one on first use). Used for `includes` relations, which
@@ -428,6 +455,7 @@ private:
   uint32_t build_context_;
   std::string extractor_version_;
   std::string compile_directory_;
+  std::optional<std::string> repo_root_;
   uint32_t schema_version_;
 
   uint32_t next_file_id_ = 0;

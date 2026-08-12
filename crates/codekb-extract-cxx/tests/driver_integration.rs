@@ -135,8 +135,14 @@ fn run_driver_expect_one_batch(name: &str, main_file_relative: &str) -> (Fixture
     let compile_commands = fixture.dir.join("compile_commands.json");
     let main_file = fixture.dir.join(main_file_relative);
 
-    let mut extraction = run_driver(&config, &compile_commands, &main_file, BuildContextId(0))
-        .expect("run_driver completes a protocol session for a clean fixture");
+    let mut extraction = run_driver(
+        &config,
+        &compile_commands,
+        &main_file,
+        BuildContextId(0),
+        None,
+    )
+    .expect("run_driver completes a protocol session for a clean fixture");
 
     assert_eq!(extraction.header.language, Language::Cxx);
     assert_eq!(extraction.header.protocol_version, PROTOCOL_VERSION);
@@ -319,7 +325,14 @@ fn parse_failure_fixture_reports_a_failed_summary_and_an_error_diagnostic() {
     let compile_commands = fixture.join("compile_commands.json");
     let main_file = fixture.join("src/broken.cpp");
 
-    let extraction = run_driver(&config, &compile_commands, &main_file, BuildContextId(0)).expect(
+    let extraction = run_driver(
+        &config,
+        &compile_commands,
+        &main_file,
+        BuildContextId(0),
+        None,
+    )
+    .expect(
         "run_driver is Ok even when the translation unit fails to parse: \
              that failure is data on Done.failed, not a process error",
     );
@@ -647,6 +660,7 @@ fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limi
         &compile_commands,
         &main_file,
         BuildContextId(0),
+        None,
     );
     assert!(
         extraction.is_ok(),
@@ -662,6 +676,7 @@ fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limi
         &compile_commands,
         &main_file,
         BuildContextId(0),
+        None,
     )
     .expect_err("a 1-byte RLIMIT_AS must prevent the driver from running to completion");
     match err {
@@ -673,4 +688,89 @@ fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limi
         }
         other => panic!("expected DriverExit under a 1-byte memory limit, got {other:?}"),
     }
+}
+
+/// `--repo-root` (plan/codekb.md item 24, docs/semantic-model.md section
+/// 9.1 -- the C++ "external-header volume bound", mirroring
+/// codekb-ra-worker's sysroot bound): `fixtures/cxx/external_header_filter`
+/// includes a header outside its `repo/` subtree (a sibling directory, via
+/// `-Iexternal`). `expected/facts.toml` already asserts the positive half
+/// through the generic checker (`ext::compute` exists with
+/// `has_definition = false`, and the call from `app::run` resolves to it
+/// exactly); this test asserts the negative half no expected-facts
+/// assertion can express -- that no relation is ever emitted whose own
+/// subject is declared *inside* the external header, since a relation
+/// located outside repo-root must be dropped entirely, not stubbed.
+#[test]
+fn external_header_filter_drops_relations_located_outside_repo_root() {
+    let config = driver_config();
+    let fixture = find_cxx_fixture("external_header_filter");
+    let compile_commands = fixture.dir.join("compile_commands.json");
+    let main_file = fixture.dir.join("repo/src/main.cpp");
+    let repo_root = fixture.dir.join("repo");
+
+    let mut extraction = run_driver(
+        &config,
+        &compile_commands,
+        &main_file,
+        BuildContextId(0),
+        Some(&repo_root),
+    )
+    .expect("run_driver completes a protocol session for external_header_filter");
+    assert!(
+        !extraction.summary.failed,
+        "external_header_filter must parse cleanly: {:?}",
+        extraction.diagnostics
+    );
+    assert_eq!(extraction.batches.len(), 1);
+    let batch = extraction.batches.remove(0);
+
+    // The external function is a stub: no definition span, even though
+    // it *is* defined (inline) in `external_lib.hpp`.
+    let stub = batch
+        .symbols
+        .iter()
+        .find(|symbol| symbol.qualified_name == "ext::compute")
+        .expect("ext::compute must still be interned as a stub symbol");
+    assert!(
+        stub.definition.is_none(),
+        "ext::compute is outside --repo-root and must have no definition span"
+    );
+
+    // No relation's subject may be a symbol declared inside the external
+    // header: `ensure_symbol` never emits a `contains`/`overrides`/
+    // `specializes`/`instantiates` edge for an external decl, so the only
+    // way one could appear here is a regression in that gating.
+    for relation in &batch.relations {
+        let subject = symbol_by_id(&batch, relation.subject);
+        assert!(
+            subject.qualified_name != "ext" && !subject.qualified_name.starts_with("ext::"),
+            "relation {:?} has a subject (`{}`) declared in the external header -- \
+             relations located outside --repo-root must be dropped entirely",
+            relation.kind,
+            subject.qualified_name
+        );
+    }
+
+    // The call site itself is fully recorded: its own location is in-repo
+    // (main.cpp); only its target is the external stub.
+    let site = find_call_site(&batch, "app::run", |site| {
+        site.dispatch == DispatchKind::Direct
+    });
+    assert_eq!(site.resolution, Resolution::Exact);
+    let targets: Vec<_> = batch
+        .call_targets
+        .iter()
+        .filter(|target| target.call_site == site.id)
+        .collect();
+    assert_eq!(
+        targets.len(),
+        1,
+        "an exact call site must have exactly one target"
+    );
+    assert_eq!(
+        symbol_by_id(&batch, targets[0].target).qualified_name,
+        "ext::compute"
+    );
+    assert_eq!(targets[0].modality, EdgeModality::Must);
 }

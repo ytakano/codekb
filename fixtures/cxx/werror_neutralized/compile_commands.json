@@ -1,0 +1,14 @@
+[
+  {
+    "directory": ".",
+    "file": "src/werror_neutralized.cpp",
+    "arguments": [
+      "clang++",
+      "-std=c++17",
+      "-Wunused-variable",
+      "-Werror",
+      "-c",
+      "src/werror_neutralized.cpp"
+    ]
+  }
+]

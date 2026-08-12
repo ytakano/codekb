@@ -4,7 +4,8 @@
 //
 // Usage:
 //   codekb-clang-driver --compile-commands <path> --file <main file>
-//                        --build-context <u32> [--extra-arg <arg>]...
+//                        --build-context <u32> [--repo-root <path>]
+//                        [--extra-arg <arg>]...
 //
 // Loads the exact compile command for `--file` out of the JSON compilation
 // database at `--compile-commands`, builds the Clang AST for it under a
@@ -12,6 +13,26 @@
 // diagnostics produced while parsing, then a terminal `Done`) to stdout.
 // stdout carries only protocol frames; every human-readable message goes
 // to stderr.
+//
+// Every command line loaded from the compilation database has `-Wno-error`
+// appended (see the `ArgumentsAdjuster` installed on `tool` below): indexing
+// is a read-only analysis of the translation unit, not a rebuild of it, so a
+// warning the project's own build treats as fatal (`-Werror`, e.g. a
+// clang-only system-header deprecation gcc never warned about) must not
+// abort extraction. This is an index-vs-build policy distinction, not a
+// diagnostic-suppression choice: `Done`'s `failed` flag and any diagnostics
+// this driver forwards are computed from the (adjusted) parse exactly as
+// before, so a genuine parse error still reports failure.
+//
+// `--repo-root`, when given, scopes this driver's *full* fact emission
+// (definitions, relations, call sites located there) to entities whose
+// primary location resolves under it; anything outside is only emitted as a
+// declaration-only stub when code inside the root references it (see
+// `FactBuilder::is_external`'s doc comment, docs/semantic-model.md section
+// 9.1, and plan/codekb.md item 24 -- the "external-header volume bound",
+// mirroring codekb-ra-worker's sysroot bound). Omitting it preserves this
+// driver's original behavior, where only actual system headers get that
+// treatment.
 //
 // Exit codes:
 //   0 - a complete protocol session was streamed to stdout. This is the
@@ -25,6 +46,7 @@
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Frontend/FrontendActions.h>
+#include <clang/Tooling/ArgumentsAdjusters.h>
 #include <clang/Tooling/CompilationDatabase.h>
 #include <clang/Tooling/JSONCompilationDatabase.h>
 #include <clang/Tooling/Tooling.h>
@@ -144,6 +166,7 @@ struct Cli {
   std::string compile_commands;
   std::string file;
   uint32_t build_context = 0;
+  std::optional<std::string> repo_root;
   std::vector<std::string> extra_args;
 };
 
@@ -203,6 +226,13 @@ std::optional<Cli> parse_cli(int argc, char **argv, std::string &error) {
       }
       cli.build_context = static_cast<uint32_t>(parsed);
       has_build_context = true;
+    } else if (arg == "--repo-root") {
+      const std::optional<std::string> value = next_value(i);
+      if (!value.has_value()) {
+        error = "--repo-root requires a value";
+        return std::nullopt;
+      }
+      cli.repo_root = *value;
     } else if (arg == "--extra-arg") {
       const std::optional<std::string> value = next_value(i);
       if (!value.has_value()) {
@@ -218,7 +248,8 @@ std::optional<Cli> parse_cli(int argc, char **argv, std::string &error) {
 
   if (!has_compile_commands || !has_file || !has_build_context) {
     error = "usage: codekb-clang-driver --compile-commands <path> --file "
-            "<main file> --build-context <u32> [--extra-arg <arg>]...";
+            "<main file> --build-context <u32> [--repo-root <path>] "
+            "[--extra-arg <arg>]...";
     return std::nullopt;
   }
   return cli;
@@ -257,6 +288,14 @@ int run(const Cli &cli) {
   // working directory, since it is a path the caller typed on the command
   // line, not a field inside the database.
   const std::string requested_file = resolve_path(cwd, cli.file);
+
+  // `--repo-root` is resolved the same way as `--file`: relative to this
+  // process's own working directory, since it too is a path the caller
+  // typed on the command line rather than a compilation-database field.
+  std::optional<std::string> repo_root;
+  if (cli.repo_root.has_value()) {
+    repo_root = resolve_path(cwd, *cli.repo_root);
+  }
 
   const std::vector<clang::tooling::CompileCommand> commands =
       database->getAllCompileCommands();
@@ -309,7 +348,7 @@ int run(const Cli &cli) {
                                           "diagnostics"});
 
   codekb::FactBuilder builder(cli.build_context, std::string(codekb::kExtractorVersion),
-                               matched_directory);
+                               matched_directory, repo_root);
   codekb::SemanticActionFactory factory(builder);
 
   // `ClangTool` resolves the source paths given to its constructor to
@@ -321,6 +360,14 @@ int run(const Cli &cli) {
   // absolute, which sidesteps that entirely.
   clang::tooling::ClangTool tool(fixed_database, {requested_file});
   tool.setDiagnosticConsumer(&diagnostics);
+
+  // Index-vs-build policy (see this file's top doc comment): neutralize any
+  // `-Werror`/`-Werror=<group>` the compilation database recorded, appended
+  // after the database's own arguments so it always wins. `-Wno-error`
+  // (unlike `-Wno-error=<group>`) resets warnings-as-errors globally,
+  // regardless of how many `-Werror`/`-Werror=<group>` flags preceded it.
+  tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster(
+      "-Wno-error", clang::tooling::ArgumentInsertPosition::END));
 
   const int tool_result = tool.run(&factory);
 

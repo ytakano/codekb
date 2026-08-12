@@ -1,0 +1,13 @@
+[
+  {
+    "directory": ".",
+    "file": "repo/src/main.cpp",
+    "arguments": [
+      "clang++",
+      "-std=c++17",
+      "-Iexternal",
+      "-c",
+      "repo/src/main.cpp"
+    ]
+  }
+]

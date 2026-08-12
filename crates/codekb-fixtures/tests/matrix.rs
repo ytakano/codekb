@@ -39,6 +39,9 @@ const CXX_FEATURES: &[&str] = &[
     "parse_failure",
     "missing_build_context",
     "partial_candidates",
+    // Supplementary driver-robustness fixtures (plan/codekb.md item 24).
+    "werror_neutralized",
+    "external_header_filter",
 ];
 
 const RUST_FEATURES: &[&str] = &[

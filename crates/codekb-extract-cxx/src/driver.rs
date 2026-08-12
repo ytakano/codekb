@@ -81,6 +81,16 @@ enum ReaderMessage {
 /// Runs `codekb-clang-driver` over `compile_commands` for `main_file` under
 /// `build_context`, and decodes its extractor-protocol session.
 ///
+/// `repo_root`, when given, is forwarded as the driver's `--repo-root`: full
+/// facts (definitions, relations, call sites) are then only emitted for
+/// entities located under it, with anything outside emitted on demand as a
+/// declaration-only stub (plan/codekb.md item 24, docs/semantic-model.md
+/// section 9.1 -- the C++ "external-header volume bound", mirroring
+/// codekb-ra-worker's sysroot bound). `None` omits the flag entirely,
+/// preserving the driver's original behavior (only actual system headers
+/// get that treatment) -- the default for library users/tests that have no
+/// repository of their own.
+///
 /// # Design: timeout without unsound cross-thread signaling
 ///
 /// The driver's stdout is read on a dedicated reader thread, not the
@@ -115,6 +125,7 @@ pub fn run_driver(
     compile_commands: &Path,
     main_file: &Path,
     build_context: BuildContextId,
+    repo_root: Option<&Path>,
 ) -> Result<CxxExtraction, ExtractCxxError> {
     let mut command = Command::new(&config.binary);
     command
@@ -127,6 +138,9 @@ pub fn run_driver(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(root) = repo_root {
+        command.arg("--repo-root").arg(root);
+    }
     apply_resource_limits(&mut command, config);
     let mut child = command.spawn().map_err(|source| ExtractCxxError::Spawn {
         binary: config.binary.clone(),
