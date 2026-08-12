@@ -363,10 +363,13 @@ struct WideningOutcome {
 ///    trigger this).
 /// 2. **Degradation**: if `snapshot` has at least one `Failed`/`TimedOut`
 ///    extractor run, every `candidate_set` call site whose base
-///    completeness is not already [`CandidateCompleteness::Partial`]
+///    completeness is STRONGER than [`CandidateCompleteness::Partial`]
+///    (that is, one of the three `Complete*`/`RepositoryLocal` claims)
 ///    degrades to `Partial` (coarse and snapshot-wide: a failed build
 ///    context could hide an override anywhere, so this does not attempt
-///    finer per-file attribution -- future work).
+///    finer per-file attribution -- future work). A base already at
+///    `Partial` needs no row, and a base at `Unknown` -- WEAKER than
+///    `Partial` -- must never be "degraded" up to it.
 ///
 /// Both are derived overlays: this function never reads or writes a
 /// `call_sites`/`call_targets` row itself beyond the read-only
@@ -423,7 +426,23 @@ fn widen_candidate_sets(
             continue;
         };
 
-        if has_failed_run && base_completeness != CandidateCompleteness::Partial {
+        // Degrade only a completeness STRONGER than `Partial`. `Partial`
+        // itself needs no row (nothing to demote), and `Unknown` is WEAKER
+        // than `Partial` in the model's ordering (docs/semantic-model.md;
+        // the validator's `effective_completeness_never_stronger` rule
+        // ranks Unknown below Partial) -- writing `Partial` over an
+        // `Unknown` base would PROMOTE the claim, which the first real
+        // C++ repository (Autoware, plan item 24) immediately flagged as
+        // 11 validation violations: its driver emits Unknown-completeness
+        // candidate sets, and fixtures never combined one with a failed
+        // extractor run.
+        let degradable = matches!(
+            base_completeness,
+            CandidateCompleteness::CompleteWithinBuildContext
+                | CandidateCompleteness::CompleteWithinRepository
+                | CandidateCompleteness::RepositoryLocal
+        );
+        if has_failed_run && degradable {
             outcome
                 .effective_rows
                 .push((call_site.id, CandidateCompleteness::Partial));

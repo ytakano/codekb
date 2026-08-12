@@ -738,6 +738,32 @@ fn degradation_leaves_an_already_partial_candidate_set_unrecorded() {
 }
 
 #[test]
+fn degradation_never_promotes_an_unknown_candidate_set_to_partial() {
+    // Regression (found on the first real C++ repository, Autoware, plan
+    // item 24): `Unknown` is WEAKER than `Partial` in the completeness
+    // ordering, so a failed extractor run must leave an
+    // `Unknown`-completeness candidate set untouched -- writing `Partial`
+    // over it would promote the claim, which the validator's
+    // `effective_completeness_never_stronger` rule rejects.
+    let (store, _path) = temp_store("degrade-unknown-base");
+    let snapshot = build_widening_snapshot(
+        &store,
+        true,
+        CandidateCompleteness::Unknown,
+        Some(ExtractorRunStatus::Failed),
+    );
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.degraded_call_sites, 0);
+    assert!(
+        store
+            .all_effective_completeness(snapshot)
+            .expect("all_effective_completeness")
+            .is_empty()
+    );
+}
+
+#[test]
 fn widening_skips_and_counts_a_declared_target_with_no_norm_mapping() {
     let (store, _path) = temp_store("widen-corrupt-declared-target");
     let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
