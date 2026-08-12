@@ -7,7 +7,8 @@
 //! toolchain invocation (beyond what the test itself chooses to enable).
 //! [`run`] is the CLI-facing wrapper that discovers all three from `--dir`.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZeroUsize;
@@ -89,8 +90,13 @@ pub struct UpdateSummary {
     /// so a slow update is diagnosable from its own output instead of
     /// requiring external profiling (plan/codekb.md item 13's residual
     /// analysis: normalization and validation are deliberately O(N) per
-    /// snapshot -- this makes that cost visible per run).
-    pub phase_timings: Vec<(&'static str, std::time::Duration)>,
+    /// snapshot -- this makes that cost visible per run). The label is
+    /// `Cow<'static, str>` rather than a plain `&'static str` because the
+    /// decide-phase hashing pre-pass (plan item 24, O-B) reports the `--jobs`
+    /// value it ran with directly in its own label (e.g. "cxx input
+    /// hashing (jobs=8)"), which needs a `format!`-built owned `String`;
+    /// every other phase's label stays a borrowed literal.
+    pub phase_timings: Vec<(Cow<'static, str>, std::time::Duration)>,
     /// Number of snapshots found in a mutable ("building") lifecycle state
     /// -- `Creating`/`Extracting`/`Normalizing`/`Validating` -- before this
     /// update began, and demoted to `Failed`.
@@ -857,7 +863,7 @@ pub fn run_update(
             remove_graph_caches(repo, &removed)?;
             summary
                 .phase_timings
-                .push(("garbage collection", gc_started.elapsed()));
+                .push(("garbage collection".into(), gc_started.elapsed()));
             Ok(summary)
         }
         Err(err) => {
@@ -1098,6 +1104,7 @@ fn extract_into_snapshot(
             full,
             &mut plan,
             &mut file_hash_cache,
+            jobs,
         )?)
     };
 
@@ -1114,6 +1121,7 @@ fn extract_into_snapshot(
             full,
             &mut plan,
             &mut file_hash_cache,
+            jobs,
         )?
     } else {
         None
@@ -1127,12 +1135,13 @@ fn extract_into_snapshot(
         if cxx_decision.is_some() {
             summary
                 .phase_timings
-                .push(("cxx extraction", cxx_started.elapsed()));
+                .push(("cxx extraction".into(), cxx_started.elapsed()));
         }
         if rust_decision.is_some() {
-            summary
-                .phase_timings
-                .push(("rust extraction (incl. discovery)", rust_started.elapsed()));
+            summary.phase_timings.push((
+                "rust extraction (incl. discovery)".into(),
+                rust_started.elapsed(),
+            ));
         }
         return Ok(finish_unchanged(store, snapshot, prev, plan, summary));
     }
@@ -1280,13 +1289,14 @@ fn materialize_and_activate(
         )?;
         summary
             .phase_timings
-            .push(("cxx extraction", cxx_started.elapsed()));
+            .push(("cxx extraction".into(), cxx_started.elapsed()));
     }
     if let Some(decision_set) = rust_decision {
         materialize_rust(repo, ra_worker, store, snapshot, summary, decision_set)?;
-        summary
-            .phase_timings
-            .push(("rust extraction (incl. discovery)", rust_started.elapsed()));
+        summary.phase_timings.push((
+            "rust extraction (incl. discovery)".into(),
+            rust_started.elapsed(),
+        ));
     }
 
     let scip_started = std::time::Instant::now();
@@ -1294,7 +1304,7 @@ fn materialize_and_activate(
     if !config.scip.indexes.is_empty() {
         summary
             .phase_timings
-            .push(("scip import", scip_started.elapsed()));
+            .push(("scip import".into(), scip_started.elapsed()));
     }
 
     summary.shards_reused = plan.reused.len();
@@ -1435,7 +1445,7 @@ fn normalize_and_validate(
     let norm_stats = codekb_normalize::normalize_snapshot(store, snapshot)?;
     summary
         .phase_timings
-        .push(("normalization", norm_started.elapsed()));
+        .push(("normalization".into(), norm_started.elapsed()));
     apply_norm_stats(summary, &norm_stats);
 
     store.advance_snapshot(snapshot, SnapshotState::Validating)?;
@@ -1443,7 +1453,7 @@ fn normalize_and_validate(
     let validation = codekb_validate::validate_snapshot(store, snapshot)?;
     summary
         .phase_timings
-        .push(("validation", validate_started.elapsed()));
+        .push(("validation".into(), validate_started.elapsed()));
     summary.validation_violations = validation.violations.len();
     summary.validation_exact = validation.metrics.call_sites.exact;
     summary.validation_candidate_set = validation.metrics.call_sites.candidate_set;
@@ -1536,14 +1546,43 @@ struct CxxDecisionSet {
 /// from this function's result, once the caller knows the update as a
 /// whole is not short-circuiting.
 ///
+/// # Discovery, then a parallel hashing pre-pass, then decide (plan item 24, O-B)
+///
+/// On a large repository, [`incremental::decide_shard`]'s own file-content
+/// hashing (not the store reads around it) dominates this function's cost:
+/// Autoware's 2,592 C++ contexts reference on the order of 80,000
+/// `fact_files` rows over roughly 20,000-30,000 unique paths (many of them
+/// large system headers), and hashing those from disk one at a time, on
+/// one thread, took on the order of a minute and a half by itself. Every
+/// context is discovered up front (this used to happen in the same loop as
+/// interning/deciding) purely so its `identity_hash` is known before any
+/// interning happens; those hashes feed
+/// [`incremental::collect_hashable_paths`], which gathers the exact set of
+/// paths [`incremental::decide_shard`] would read from disk for every
+/// context whose previous shard is currently eligible for reuse, and
+/// [`prehash_input_files`] reads and hashes that set in parallel, warming
+/// `cache` before the sequential intern-then-decide loop below ever runs.
+/// That loop is otherwise unchanged: it still calls
+/// [`incremental::decide_shard`] once per context, in original discovery
+/// order (required for build-context id determinism -- see this function's
+/// existing ordering notes elsewhere in this module), and a cache hit
+/// there is indistinguishable from a cache miss except in wall-clock time.
+///
+/// Skipped entirely when `full` is set or there is no `prev_snapshot`:
+/// neither case has anything eligible for reuse (`decide_shard` returns
+/// `Extract` unconditionally for both), so there is nothing worth
+/// pre-hashing.
+///
 /// # Errors
 ///
 /// Propagates [`CliError`] from loading a `compile_commands` database,
-/// interning a build context, computing a context's identity/payload, or
+/// interning a build context, computing a context's identity/payload,
+/// [`incremental::collect_hashable_paths`]'s store reads,
+/// [`prehash_input_files`]'s worker threads, or
 /// [`incremental::decide_shard`]'s own store reads.
 #[expect(
     clippy::too_many_arguments,
-    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan) through \
+    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan/jobs) through \
               the existing per-context decision loop; splitting further would need its \
               own bundling struct for no real gain over the existing IngestSink pattern"
 )]
@@ -1558,13 +1597,17 @@ fn decide_cxx(
     full: bool,
     plan: &mut incremental::ShardPlan,
     cache: &mut incremental::FileHashCache,
+    jobs: usize,
 ) -> Result<CxxDecisionSet, CliError> {
     if cxx_driver.is_none() {
         summary.cxx_extraction_skipped = true;
     }
 
-    let mut contexts = Vec::new();
-    let mut entries = Vec::new();
+    // Discover every non-external-TU context up front, in original order,
+    // computing each one's identity hash exactly once here (used both by
+    // the hashing pre-pass below and by the intern-then-decide loop that
+    // follows) -- see this function's doc comment.
+    let mut discovered: Vec<(PathBuf, codekb_build_cxx::CxxBuildContext, String)> = Vec::new();
     for resolved in compile_commands {
         let db_contexts = codekb_build_cxx::load_compilation_database(resolved)?;
         for context in db_contexts {
@@ -1581,35 +1624,58 @@ fn decide_cxx(
                 continue;
             }
             let identity_hash = context.identity_hash();
-            let payload = context.payload_json()?;
-            let build_context =
-                store.intern_build_context(snapshot, Language::Cxx, &identity_hash, &payload)?;
-            increment(&mut summary.cxx_contexts)?;
-
-            let decision = incremental::decide_shard(
-                store,
-                repo,
-                prev_snapshot,
-                Language::Cxx,
-                &identity_hash,
-                full,
-                cache,
-            )?;
-            match &decision {
-                incremental::ShardDecision::Reuse { .. } => plan.reused.push(build_context),
-                incremental::ShardDecision::Extract { reason } => {
-                    plan.extracted.push(build_context);
-                    plan.invalidation_reasons
-                        .insert(build_context.0, reason.clone());
-                }
-            }
-            entries.push(CxxDecisionEntry {
-                build_context,
-                decision,
-                source: resolved.clone(),
-            });
-            contexts.push(context);
+            discovered.push((resolved.clone(), context, identity_hash));
         }
+    }
+
+    if let Some(prev_snapshot) = prev_snapshot.filter(|_| !full) {
+        let hash_started = std::time::Instant::now();
+        let candidate_paths = incremental::collect_hashable_paths(
+            store,
+            prev_snapshot,
+            discovered
+                .iter()
+                .map(|(_, _, identity_hash)| (Language::Cxx, identity_hash.as_str())),
+        )?;
+        let effective_jobs = jobs.max(1);
+        prehash_input_files(repo, &candidate_paths, effective_jobs, cache)?;
+        summary.phase_timings.push((
+            format!("cxx input hashing (jobs={effective_jobs})").into(),
+            hash_started.elapsed(),
+        ));
+    }
+
+    let mut contexts = Vec::new();
+    let mut entries = Vec::new();
+    for (resolved, context, identity_hash) in discovered {
+        let payload = context.payload_json()?;
+        let build_context =
+            store.intern_build_context(snapshot, Language::Cxx, &identity_hash, &payload)?;
+        increment(&mut summary.cxx_contexts)?;
+
+        let decision = incremental::decide_shard(
+            store,
+            repo,
+            prev_snapshot,
+            Language::Cxx,
+            &identity_hash,
+            full,
+            cache,
+        )?;
+        match &decision {
+            incremental::ShardDecision::Reuse { .. } => plan.reused.push(build_context),
+            incremental::ShardDecision::Extract { reason } => {
+                plan.extracted.push(build_context);
+                plan.invalidation_reasons
+                    .insert(build_context.0, reason.clone());
+            }
+        }
+        entries.push(CxxDecisionEntry {
+            build_context,
+            decision,
+            source: resolved,
+        });
+        contexts.push(context);
     }
     Ok(CxxDecisionSet { contexts, entries })
 }
@@ -1933,6 +1999,99 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// Reads and hashes every path in `paths` in parallel, using up to `jobs`
+/// worker threads (the same `--jobs` lever [`run_cxx_driver_phase`] uses to
+/// bound extraction concurrency), and warms `cache`
+/// ([`incremental::FileHashCache::warm`]) with every result before
+/// returning -- plan/codekb.md item 24's O-B decide-phase hashing-parallelism
+/// follow-up: [`decide_cxx`]/[`decide_rust`] call this once, up front,
+/// against the set [`incremental::collect_hashable_paths`] gathered, so the
+/// sequential [`incremental::decide_shard`] loop that follows hits a warm
+/// cache instead of hashing tens of thousands of files itself, one at a
+/// time, on a single thread.
+///
+/// `paths` is divided into up to `jobs` contiguous chunks (never more
+/// chunks than paths, and never fewer than one thread when `paths` is
+/// non-empty), and one thread hashes each chunk sequentially -- unlike
+/// [`run_cxx_driver_phase`]'s one-thread-per-invocation windowing (apt
+/// there because spawning an external driver process is the expensive
+/// part), hashing a single file is cheap enough that one thread per *path*
+/// would spend more on thread-spawn overhead than the hashing itself for a
+/// repository with tens of thousands of unique input files.
+///
+/// [`hash_input_file`] only reads a file and hashes its bytes: no shared
+/// mutable state and no store handle cross into a worker thread, so
+/// calling it concurrently is safe (mirrors [`run_one_cxx_driver`]'s own
+/// no-shared-state argument for why *that* phase may run off the calling
+/// thread). `cache.warm` itself runs single-threaded, back on the calling
+/// thread, only after every worker has joined.
+///
+/// # Determinism
+///
+/// Hashing is a pure function of a file's content, so the order `paths`
+/// (a [`HashSet`], with no defined iteration order) is split into chunks,
+/// the order those chunks finish in, and the order `warm` inserts results
+/// in are all irrelevant to the resulting cache contents -- see
+/// [`incremental::FileHashCache`]'s and
+/// [`incremental::collect_hashable_paths`]'s doc comments. This function
+/// never writes to the store and never assigns a fact id: it only warms a
+/// read-side cache the still-sequential decide loop consults afterward.
+///
+/// # Errors
+///
+/// Returns [`CliError::Internal`] if a worker thread panics -- unexpected,
+/// since [`hash_input_file`] itself never panics, but modeled as a typed
+/// error rather than propagating the panic across the `join`, mirroring
+/// [`run_cxx_driver_phase`]'s own panic handling.
+fn prehash_input_files(
+    repo: &RepoRoot,
+    paths: &HashSet<String>,
+    jobs: usize,
+    cache: &mut incremental::FileHashCache,
+) -> Result<(), CliError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+
+    let ordered: Vec<&str> = paths.iter().map(String::as_str).collect();
+    // Never more worker threads than paths, and always at least one
+    // (`paths` is non-empty here) -- `chunks` panics on a zero chunk size,
+    // and `jobs` is user-controlled (`codekb update --jobs`), so this
+    // clamps defensively rather than trusting the caller's validation.
+    let worker_count = jobs.max(1).min(ordered.len());
+    let chunk_size = ordered.len().div_ceil(worker_count).max(1);
+
+    let mut results: Vec<(String, Option<String>)> = Vec::with_capacity(ordered.len());
+    thread::scope(|scope| -> Result<(), CliError> {
+        let handles = ordered
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|&path| (path.to_owned(), hash_input_file(repo, path)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk_results) => results.extend(chunk_results),
+                Err(payload) => {
+                    return Err(CliError::Internal(format!(
+                        "input hashing worker thread panicked: {}",
+                        panic_message(payload.as_ref())
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    cache.warm(results);
+    Ok(())
+}
+
 /// Bundles the per-snapshot state one extractor shard's ingestion updates:
 /// the store to ingest into, which snapshot, and the [`UpdateSummary`]
 /// counters to update. Exists only to keep
@@ -2177,15 +2336,31 @@ struct RustDecisionSet {
 /// ([`UpdateSummary::rust_skipped_no_manifest`]): there is nothing to
 /// decide, and no toolchain probe or discovery ever runs.
 ///
+/// Runs the same parallel hashing pre-pass [`decide_cxx`] does (plan item
+/// 24, O-B), between discovery and the per-context decide loop: every
+/// context's identity hash is computed once, right after discovery, into
+/// `identity_hashes` (reused by the loop below instead of being
+/// recomputed per context), [`incremental::collect_hashable_paths`]
+/// gathers the file paths every currently-reusable shard would need
+/// hashed, and [`prehash_input_files`] hashes them in parallel to warm
+/// `cache` before the loop runs. Rust shard decide time was not the
+/// measured bottleneck this plan item was written for (Autoware: C++'s
+/// 2,592 contexts dominate; see [`decide_cxx`]'s doc comment), but the
+/// same pre-pass applies here for the same reason and at negligible extra
+/// cost, and keeping both languages' decide passes on one code path
+/// avoids a second, language-specific hashing strategy to maintain.
+///
 /// # Errors
 ///
 /// Propagates [`CliError`] from resolving `rust.workspace_root`, probing
 /// the toolchain, discovering contexts, interning a build context,
-/// computing a context's identity/payload, or
+/// computing a context's identity/payload,
+/// [`incremental::collect_hashable_paths`]'s store reads,
+/// [`prehash_input_files`]'s worker threads, or
 /// [`incremental::decide_shard`]'s own store reads.
 #[expect(
     clippy::too_many_arguments,
-    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan) through \
+    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan/jobs) through \
               the existing per-context decision loop; mirrors decide_cxx"
 )]
 fn decide_rust(
@@ -2199,6 +2374,7 @@ fn decide_rust(
     full: bool,
     plan: &mut incremental::ShardPlan,
     cache: &mut incremental::FileHashCache,
+    jobs: usize,
 ) -> Result<Option<RustDecisionSet>, CliError> {
     let workspace_root =
         resolve_repo_relative(repo, &config.rust.workspace_root, "rust.workspace_root")?;
@@ -2218,19 +2394,40 @@ fn decide_rust(
     )?;
     summary
         .phase_timings
-        .push(("rust context discovery", discovery_started.elapsed()));
+        .push(("rust context discovery".into(), discovery_started.elapsed()));
 
     if ra_worker.is_none() {
         summary.rust_extraction_skipped = true;
     }
 
+    let identity_hashes: Vec<String> = contexts
+        .iter()
+        .map(RustBuildContext::identity_hash)
+        .collect();
+
+    if let Some(prev_snapshot) = prev_snapshot.filter(|_| !full) {
+        let hash_started = std::time::Instant::now();
+        let candidate_paths = incremental::collect_hashable_paths(
+            store,
+            prev_snapshot,
+            identity_hashes
+                .iter()
+                .map(|identity_hash| (Language::Rust, identity_hash.as_str())),
+        )?;
+        let effective_jobs = jobs.max(1);
+        prehash_input_files(repo, &candidate_paths, effective_jobs, cache)?;
+        summary.phase_timings.push((
+            format!("rust input hashing (jobs={effective_jobs})").into(),
+            hash_started.elapsed(),
+        ));
+    }
+
     let mut entries = Vec::with_capacity(contexts.len());
     let mut decide_total = std::time::Duration::ZERO;
-    for context in &contexts {
-        let identity_hash = context.identity_hash();
+    for (context, identity_hash) in contexts.iter().zip(identity_hashes.iter()) {
         let payload = context.payload_json()?;
         let build_context =
-            store.intern_build_context(snapshot, Language::Rust, &identity_hash, &payload)?;
+            store.intern_build_context(snapshot, Language::Rust, identity_hash, &payload)?;
         increment(&mut summary.rust_contexts)?;
 
         let decide_started = std::time::Instant::now();
@@ -2239,7 +2436,7 @@ fn decide_rust(
             repo,
             prev_snapshot,
             Language::Rust,
-            &identity_hash,
+            identity_hash,
             full,
             cache,
         )?;
@@ -2259,7 +2456,7 @@ fn decide_rust(
     }
     summary
         .phase_timings
-        .push(("rust shard decide (file hashing)", decide_total));
+        .push(("rust shard decide (file hashing)".into(), decide_total));
 
     Ok(Some(RustDecisionSet {
         workspace_root,
@@ -2367,7 +2564,7 @@ fn materialize_rust(
 
     summary
         .phase_timings
-        .push(("rust shard reuse (registration)", reuse_total));
+        .push(("rust shard reuse (registration)".into(), reuse_total));
 
     if let Some(worker) = ra_worker {
         run_rust_batch_groups(

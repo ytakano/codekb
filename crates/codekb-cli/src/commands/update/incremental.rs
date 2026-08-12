@@ -81,6 +81,23 @@ impl FileHashCache {
         self.0.insert(path.to_owned(), hash.clone());
         hash
     }
+
+    /// Inserts every `(path, hash)` pair a parallel hashing pre-pass
+    /// ([`super::prehash_input_files`], plan/codekb.md item 24, O-B) already
+    /// computed, so the sequential [`decide_shard`] loop that follows hits
+    /// a warm cache via [`Self::get_or_hash`] instead of reading the file
+    /// itself. A path already present (from an earlier pre-pass batch, or
+    /// from a `get_or_hash` call before this one) is left untouched: this
+    /// type's cached hash for one path is only ever read from disk once
+    /// per cache instance (see this type's doc comment), and every
+    /// pre-pass result for the same path is the same content hash anyway,
+    /// so overwriting would be equally correct -- skipping is simply
+    /// cheaper.
+    pub(super) fn warm(&mut self, results: impl IntoIterator<Item = (String, Option<String>)>) {
+        for (path, hash) in results {
+            self.0.entry(path).or_insert(hash);
+        }
+    }
 }
 
 /// The running tally of shard-level decisions across one `codekb update`
@@ -99,6 +116,141 @@ pub(super) struct ShardPlan {
     pub(super) invalidation_reasons: std::collections::BTreeMap<u32, String>,
 }
 
+/// The outcome of [`find_reusable_shard`]'s lookup against `prev_snapshot`
+/// for one `(language, identity_hash)` pair: either a previous shard is
+/// eligible for reuse (a matching context, a succeeded run, and a
+/// registered shard all exist), carrying that shard's tracked file list,
+/// or it is not, for a human-readable reason.
+///
+/// Factored out of [`decide_shard`] so [`collect_hashable_paths`]'s
+/// hashing pre-pass (plan/codekb.md item 24's O-B decide-phase
+/// hashing-parallelism follow-up) can perform *exactly* the same
+/// eligibility lookup `decide_shard` itself uses to decide whether a
+/// shard's files matter at all -- sharing one implementation instead of
+/// two independently-written copies that could silently drift apart.
+enum ReusableShard {
+    /// `files` is the eligible shard's tracked file list
+    /// ([`codekb_store::Store::shard_file_paths`]), still possibly
+    /// containing pseudo-paths -- callers filter those themselves (see
+    /// [`is_pseudo_file_path`]), matching [`decide_shard`]'s own loop.
+    Eligible {
+        prev_context: BuildContextId,
+        extractor_version: String,
+        protocol_version: Option<u32>,
+        files: Vec<String>,
+    },
+    /// No previous shard is eligible for reuse, for `reason`.
+    Ineligible { reason: String },
+}
+
+/// Looks up whether `(language, identity_hash)` has a previous shard in
+/// `prev_snapshot` eligible for reuse, per the plan's three reuse
+/// conditions: a previous context with the same identity hash exists, its
+/// shard's last extractor run succeeded, and it registered a shard (a
+/// succeeded run does NOT guarantee a registered shard: an extraction that
+/// produced no ingestible facts registers nothing, e.g. an
+/// external-main-file TU under the C++ `--repo-root` filter -- the
+/// Autoware `gtest_main.cc` case, plan item 24. Choosing `Eligible` there
+/// would make `reuse_session` fail hard with `ShardNotFound`, so this
+/// downgrades to `Ineligible` instead).
+///
+/// Does not compare any file's content -- see [`decide_shard`] and
+/// [`collect_hashable_paths`], this lookup's two callers, for what each
+/// does with `Eligible`'s file list.
+///
+/// # Errors
+///
+/// Propagates any [`CliError`] the underlying store reads can produce.
+fn find_reusable_shard(
+    store: &Store,
+    prev_snapshot: SnapshotId,
+    language: Language,
+    identity_hash: &str,
+) -> Result<ReusableShard, CliError> {
+    let prev_context = store
+        .build_contexts(prev_snapshot)?
+        .into_iter()
+        .find(|(_, prev_language, prev_hash)| {
+            *prev_language == language && prev_hash == identity_hash
+        })
+        .map(|(id, _, _)| id);
+    let Some(prev_context) = prev_context else {
+        return Ok(ReusableShard::Ineligible {
+            reason: "new context".to_owned(),
+        });
+    };
+
+    let prev_run = store
+        .extractor_runs(prev_snapshot)?
+        .into_iter()
+        .find(|run| {
+            run.build_context == Some(prev_context) && run.status == ExtractorRunStatus::Succeeded
+        });
+    let Some(prev_run) = prev_run else {
+        return Ok(ReusableShard::Ineligible {
+            reason: "previous shard failed".to_owned(),
+        });
+    };
+
+    if !store.has_registered_shard(prev_snapshot, prev_context)? {
+        return Ok(ReusableShard::Ineligible {
+            reason: "previous run registered no shard".to_owned(),
+        });
+    }
+
+    let files = store.shard_file_paths(prev_snapshot, prev_context)?;
+    Ok(ReusableShard::Eligible {
+        prev_context,
+        extractor_version: prev_run.extractor_version,
+        protocol_version: prev_run.protocol_version,
+        files,
+    })
+}
+
+/// Collects the unique, non-pseudo file paths [`decide_shard`] would read
+/// from disk for every `(language, identity_hash)` pair in `discovered`
+/// that currently has a shard eligible for reuse (plan/codekb.md item 24, O-B):
+/// exactly the paths a hashing pre-pass should warm a [`FileHashCache`]
+/// with before the (still sequential) `decide_shard` loop consults it. A
+/// `(language, identity_hash)` pair [`find_reusable_shard`] reports
+/// `Ineligible` for contributes nothing here -- `decide_shard` would
+/// return `Extract` for that same context before ever reaching its
+/// file-comparison loop, so nothing this function could hash for it would
+/// be consulted anyway.
+///
+/// # Determinism
+///
+/// This only *reads* files to populate a cache keyed by path (see
+/// [`FileHashCache`]'s doc comment); it writes nothing to `store` and
+/// assigns no id. The arbitrary order a [`std::collections::HashSet`]
+/// yields `discovered`'s paths in, and the arbitrary order a caller's
+/// worker threads hash them in, can therefore never affect a fact id:
+/// every path's hash is a pure function of its content, independent of
+/// when or by which thread it was computed.
+///
+/// # Errors
+///
+/// Propagates any [`CliError`] the underlying store reads can produce.
+pub(super) fn collect_hashable_paths<'a>(
+    store: &Store,
+    prev_snapshot: SnapshotId,
+    discovered: impl IntoIterator<Item = (Language, &'a str)>,
+) -> Result<std::collections::HashSet<String>, CliError> {
+    let mut paths = std::collections::HashSet::new();
+    for (language, identity_hash) in discovered {
+        let files = match find_reusable_shard(store, prev_snapshot, language, identity_hash)? {
+            ReusableShard::Eligible { files, .. } => files,
+            ReusableShard::Ineligible { .. } => continue,
+        };
+        for path in files {
+            if !is_pseudo_file_path(&path) {
+                paths.insert(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
 /// Decides whether the build context identified by `(language,
 /// identity_hash)` -- already interned into the snapshot currently being
 /// extracted -- can reuse `prev_snapshot`'s matching shard, per the plan's
@@ -115,7 +267,11 @@ pub(super) struct ShardPlan {
 /// 11 O-2): pass the same [`FileHashCache`] instance across every
 /// `decide_shard` call within one `codekb update` run so a file referenced
 /// by more than one shard is hashed from disk at most once -- see that
-/// type's doc comment.
+/// type's doc comment. As of plan item 24's O-B, `cache` may already have been
+/// warmed in parallel by [`collect_hashable_paths`] plus a caller-side
+/// hashing pre-pass before this function is ever called; either way,
+/// `cache.get_or_hash` below is the only thing that can tell the
+/// difference, and it behaves identically (a hit instead of a disk read).
 ///
 /// # Errors
 ///
@@ -140,44 +296,19 @@ pub(super) fn decide_shard(
         });
     };
 
-    let prev_context = store
-        .build_contexts(prev_snapshot)?
-        .into_iter()
-        .find(|(_, prev_language, prev_hash)| {
-            *prev_language == language && prev_hash == identity_hash
-        })
-        .map(|(id, _, _)| id);
-    let Some(prev_context) = prev_context else {
-        return Ok(ShardDecision::Extract {
-            reason: "new context".to_owned(),
-        });
-    };
+    let (prev_context, extractor_version, protocol_version, prev_files) =
+        match find_reusable_shard(store, prev_snapshot, language, identity_hash)? {
+            ReusableShard::Ineligible { reason } => {
+                return Ok(ShardDecision::Extract { reason });
+            }
+            ReusableShard::Eligible {
+                prev_context,
+                extractor_version,
+                protocol_version,
+                files,
+            } => (prev_context, extractor_version, protocol_version, files),
+        };
 
-    let prev_run = store
-        .extractor_runs(prev_snapshot)?
-        .into_iter()
-        .find(|run| {
-            run.build_context == Some(prev_context) && run.status == ExtractorRunStatus::Succeeded
-        });
-    let Some(prev_run) = prev_run else {
-        return Ok(ShardDecision::Extract {
-            reason: "previous shard failed".to_owned(),
-        });
-    };
-
-    // A succeeded run does NOT guarantee a registered shard: an extraction
-    // that produced no ingestible facts registers nothing (e.g. an
-    // external-main-file TU under the C++ --repo-root filter -- the
-    // Autoware gtest_main.cc case, plan item 24). Choosing Reuse here
-    // would make reuse_session fail hard with ShardNotFound, so downgrade
-    // to a fresh extraction instead.
-    if !store.has_registered_shard(prev_snapshot, prev_context)? {
-        return Ok(ShardDecision::Extract {
-            reason: "previous run registered no shard".to_owned(),
-        });
-    }
-
-    let prev_files = store.shard_file_paths(prev_snapshot, prev_context)?;
     for relative_path in &prev_files {
         if is_pseudo_file_path(relative_path) {
             // A Clang scratch-buffer name like `<built-in>`: never recorded
@@ -211,8 +342,8 @@ pub(super) fn decide_shard(
     Ok(ShardDecision::Reuse {
         prev_snapshot,
         prev_context,
-        extractor_version: prev_run.extractor_version,
-        protocol_version: prev_run.protocol_version,
+        extractor_version,
+        protocol_version,
     })
 }
 
@@ -930,5 +1061,162 @@ mod tests {
                 panic!("context_b must also detect the changed file through the shared cache")
             }
         }
+    }
+
+    /// plan/codekb.md item 24 (O-B, decide-phase hashing parallelism): the
+    /// pre-pass collector must gather exactly the union of every eligible
+    /// shard's tracked files, deduplicated -- a file two contexts both
+    /// reference contributes only one entry.
+    #[test]
+    fn collect_hashable_paths_dedups_a_file_shared_by_two_eligible_shards() {
+        let repo = temp_repo("collect-shared");
+        let shared_path = "shared.txt";
+        fs::write(repo.path().join(shared_path), b"shared content").unwrap();
+        let only_a_path = "only_a.txt";
+        fs::write(repo.path().join(only_a_path), b"only a").unwrap();
+
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context_a = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-a", "{}")
+            .unwrap();
+        let context_b = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-b", "{}")
+            .unwrap();
+
+        let batch_a = two_file_batch(context_a, shared_path, "app::a1", only_a_path, "app::a2");
+        ingest_and_record_shard(&store, &repo, prev_snapshot, context_a, &batch_a);
+        let batch_b = one_file_batch(context_b, shared_path, "app::b");
+        ingest_and_record_shard(&store, &repo, prev_snapshot, context_b, &batch_b);
+
+        let discovered = [(Language::Cxx, "hash-a"), (Language::Cxx, "hash-b")];
+        let paths = collect_hashable_paths(&store, prev_snapshot, discovered).unwrap();
+
+        assert_eq!(
+            paths,
+            std::collections::HashSet::from([shared_path.to_owned(), only_a_path.to_owned()]),
+            "the shared file must appear exactly once despite being tracked by both shards"
+        );
+    }
+
+    /// plan item 24 (O-B): a pseudo-path (a Clang scratch-buffer name, or the
+    /// empty-path variant of the same class) in an eligible shard's file
+    /// list must never be collected -- it has no content to hash, matching
+    /// `decide_shard`'s own skip.
+    #[test]
+    fn collect_hashable_paths_excludes_pseudo_and_empty_paths() {
+        let repo = temp_repo("collect-pseudo");
+        let real_path = "src/real.cpp";
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(repo.path().join(real_path), b"real content").unwrap();
+
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-pseudo", "{}")
+            .unwrap();
+        let batch = two_file_batch(
+            context,
+            real_path,
+            "app::real",
+            "<built-in>",
+            "app::builtin",
+        );
+        ingest_and_record_shard(&store, &repo, prev_snapshot, context, &batch);
+
+        let discovered = [(Language::Cxx, "hash-pseudo")];
+        let paths = collect_hashable_paths(&store, prev_snapshot, discovered).unwrap();
+
+        assert_eq!(
+            paths,
+            std::collections::HashSet::from([real_path.to_owned()]),
+            "the pseudo file must be excluded, leaving only the real tracked file"
+        );
+    }
+
+    /// plan item 24 (O-B): a context with no matching previous context (a brand
+    /// new context) contributes nothing -- `find_reusable_shard` reports
+    /// `Ineligible` before any file list is even fetched.
+    #[test]
+    fn collect_hashable_paths_contributes_nothing_for_a_new_context() {
+        let repo = temp_repo("collect-new-context");
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+
+        let discovered = [(Language::Cxx, "never-seen-before")];
+        let paths = collect_hashable_paths(&store, prev_snapshot, discovered).unwrap();
+
+        assert!(
+            paths.is_empty(),
+            "a context with no matching previous context must contribute no paths"
+        );
+    }
+
+    /// plan item 24 (O-B): a context whose previous run succeeded but registered
+    /// no shard (plan item 24's Autoware `gtest_main.cc` case) contributes
+    /// nothing either -- exactly the case `decide_shard` itself downgrades
+    /// to `Extract` without ever consulting a file list.
+    #[test]
+    fn collect_hashable_paths_contributes_nothing_when_no_shard_was_registered() {
+        let repo = temp_repo("collect-no-shard");
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-empty", "{}")
+            .unwrap();
+        store
+            .record_extractor_run(
+                prev_snapshot,
+                Some(context),
+                "test-extractor",
+                "1.0.0",
+                None,
+                ExtractorRunStatus::Succeeded,
+                None,
+            )
+            .unwrap();
+
+        let discovered = [(Language::Cxx, "hash-empty")];
+        let paths = collect_hashable_paths(&store, prev_snapshot, discovered).unwrap();
+
+        assert!(
+            paths.is_empty(),
+            "a succeeded run with no registered shard must contribute no paths"
+        );
+    }
+
+    #[test]
+    fn file_hash_cache_warm_inserts_every_result() {
+        let repo = temp_repo("cache-warm");
+        let mut cache = FileHashCache::default();
+        cache.warm([
+            ("a.txt".to_owned(), Some("hash-a".to_owned())),
+            ("b.txt".to_owned(), None),
+        ]);
+
+        // A warmed hit never touches the filesystem: both paths return the
+        // warmed value even though neither file exists on disk.
+        assert_eq!(cache.get_or_hash(&repo, "a.txt"), Some("hash-a".to_owned()));
+        assert_eq!(cache.get_or_hash(&repo, "b.txt"), None);
+    }
+
+    #[test]
+    fn file_hash_cache_warm_does_not_overwrite_an_existing_entry() {
+        let repo = temp_repo("cache-warm-no-overwrite");
+        let path = repo.path().join("watched.txt");
+        fs::write(&path, b"version one").unwrap();
+
+        let mut cache = FileHashCache::default();
+        let original = cache.get_or_hash(&repo, "watched.txt");
+        assert!(original.is_some());
+
+        // A pre-pass result for the same path, computed after the file
+        // changed, must not clobber the value already cached.
+        cache.warm([("watched.txt".to_owned(), Some("stale-or-wrong".to_owned()))]);
+        assert_eq!(
+            cache.get_or_hash(&repo, "watched.txt"),
+            original,
+            "warm must not overwrite a path already present in the cache"
+        );
     }
 }
