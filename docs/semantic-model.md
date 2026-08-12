@@ -539,21 +539,30 @@ template metaprogramming results not instantiated in any indexed context, module
 External-header volume bound (plan/codekb.md item 24): `codekb-clang-driver`
 accepts an optional `--repo-root`. When given, full facts (definitions,
 relations, call sites) are emitted only for entities whose primary location
-resolves under it; a declaration reached from repo code but located outside it
-(e.g. a `/usr` or vendored `/opt/...` header on a real-scale target) is instead
-emitted on demand as a declaration-only stub -- same stable key/fingerprint as
-the full symbol would have, so cross-translation-unit unification still works,
-but no definition span and no `contains`/`overrides`/`specializes`/
-`instantiates` edge of its own. A relation or call site whose *own* location is
-external is dropped entirely rather than stubbed (e.g. a call inside an
-external header's inline function body). This mirrors `codekb-ra-worker`'s
-sysroot bound (a Rust ADT/trait defined in `core`/`alloc`/`std` is skipped as
-the same kind of volume bound) and exists for the same reason: without it, a
-project whose translation units each `#include` the same large external
-headers re-emits that header's declarations, in full, once per translation
-unit. Omitting `--repo-root` preserves this driver's original, narrower
-boundary: only actual system headers (`-isystem`/angle-bracket system search
-paths) get stub treatment.
+resolves under it. An entity located outside it (e.g. a `/usr` or vendored
+`/opt/...` header on a real-scale target) is recorded **only when referenced
+from indexed (in-repo) code** -- a call target, a `declared_target`, an
+override/inherits/specializes endpoint reached from an in-repo subject, or a
+receiver/type reference -- and then only as a declaration-only stub: same
+stable key/fingerprint the full symbol would have, so cross-translation-unit
+unification still works, but no definition span and no `contains`/
+`overrides`/`specializes`/`instantiates` edge of its own. Critically, this is
+on-demand, not eager: an external declaration the extractor's traversal
+merely *visits* while walking an included header's AST -- the overwhelming
+majority of them, in a header of any size -- produces no fact at all unless
+something in-repo actually names it; ordinary declaration-order traversal
+skips an external declaration outright rather than stubbing it preemptively.
+A relation or call site whose *own* location is external is dropped entirely
+rather than stubbed (e.g. a call inside an external header's inline function
+body). This mirrors `codekb-ra-worker`'s sysroot bound (a Rust ADT/trait
+defined in `core`/`alloc`/`std` is skipped as the same kind of volume bound)
+and exists for the same reason: without the on-demand restriction, a project
+whose translation units each `#include` the same large external headers
+re-emits every one of that header's declarations, in full, once per
+translation unit, regardless of whether the repository ever uses them.
+Omitting `--repo-root` preserves this driver's original, narrower boundary:
+only actual system headers (`-isystem`/angle-bracket system search paths) get
+stub treatment.
 
 ### 9.2 Rust
 

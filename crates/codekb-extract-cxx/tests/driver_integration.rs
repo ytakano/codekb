@@ -697,12 +697,28 @@ fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limi
 /// `-Iexternal`). `expected/facts.toml` already asserts the positive half
 /// through the generic checker (`ext::compute` exists with
 /// `has_definition = false`, and the call from `app::run` resolves to it
-/// exactly); this test asserts the negative half no expected-facts
-/// assertion can express -- that no relation is ever emitted whose own
-/// subject is declared *inside* the external header, since a relation
-/// located outside repo-root must be dropped entirely, not stubbed.
+/// exactly); this test asserts the two negative halves no expected-facts
+/// assertion can express:
+///
+/// 1. No relation is ever emitted whose own subject is declared *inside*
+///    the external header, since a relation located outside repo-root must
+///    be dropped entirely, not stubbed.
+/// 2. `ext::unused` -- declared in the external header but never referenced
+///    from `repo/src/main.cpp` -- does not appear in the extracted facts at
+///    all. Emission must be on demand only: an external declaration the
+///    traversal merely *visits* while walking the header's AST must not get
+///    a stub just from being visited, only from being *referenced* by
+///    in-repo code (a call target, `declared_target`, an override/
+///    inherits/specializes endpoint reached from an in-repo subject, or a
+///    receiver/type reference). `ext::compute` proves the on-demand
+///    positive case; `ext::unused` proves the eager-traversal negative case
+///    the real-scale Autoware measurement caught (plan/codekb.md item 24:
+///    ~1.5M of 1.53M session symbols were external stubs created this way,
+///    re-emitting the same ~51.6k distinct declarations ~29x per
+///    translation unit, while only ~5k relations/call targets ever
+///    referenced one).
 #[test]
-fn external_header_filter_drops_relations_located_outside_repo_root() {
+fn external_header_filter_emits_external_facts_on_demand_only() {
     let config = driver_config();
     let fixture = find_cxx_fixture("external_header_filter");
     let compile_commands = fixture.dir.join("compile_commands.json");
@@ -735,6 +751,25 @@ fn external_header_filter_drops_relations_located_outside_repo_root() {
     assert!(
         stub.definition.is_none(),
         "ext::compute is outside --repo-root and must have no definition span"
+    );
+
+    // `ext::unused` is declared in the same external header but never named
+    // by `repo/src/main.cpp`: it must be completely absent, not merely
+    // stub-shaped. `VisitNamedDecl` visits it exactly like `ext::compute`
+    // while walking the header's AST -- the only thing distinguishing them
+    // is that something in-repo *references* `ext::compute` (the call
+    // site), which is what must decide whether a stub is created at all.
+    assert!(
+        !batch
+            .symbols
+            .iter()
+            .any(|symbol| symbol.qualified_name == "ext::unused"),
+        "ext::unused is never referenced from repo code and must not be emitted at all \
+         (on-demand-only emission for external declarations), but was found: {:?}",
+        batch
+            .symbols
+            .iter()
+            .find(|symbol| symbol.qualified_name == "ext::unused")
     );
 
     // No relation's subject may be a symbol declared inside the external

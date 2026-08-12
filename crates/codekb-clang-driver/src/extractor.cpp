@@ -419,16 +419,26 @@ using ReverseOverrideIndex =
 // `SemanticASTConsumer::HandleTranslationUnit`), since a virtual call
 // site's candidate set may need to see an override declared later in the
 // same file than the call.
+//
+// Deliberately indexes *every* method, external ones included (no
+// `FactBuilder::is_external` check here, unlike `SemanticVisitor`): this
+// index never emits a fact by itself -- it is pure internal bookkeeping
+// `collect_virtual_candidates` walks -- so excluding an external method from
+// it would silently break a transitive override chain that passes through
+// external code (e.g. an in-repo `Derived` overriding an in-repo `Middle`
+// that itself overrides an external `Base`: the `Base -> Middle` edge must
+// still be indexed, keyed on `Base`, for `collect_virtual_candidates` to
+// ever reach `Middle` -> `Derived` starting from a call declared against
+// `Base`). Whether any of these methods ever gets an emitted symbol is
+// decided later, on demand, by `ensure_symbol` -- this index only has to be
+// complete, not scoped.
 class OverrideIndexBuilder : public clang::RecursiveASTVisitor<OverrideIndexBuilder> {
 public:
-  OverrideIndexBuilder(clang::SourceManager &source_manager, const FactBuilder &builder)
-      : source_manager_(source_manager), builder_(builder) {}
-
   bool shouldVisitTemplateInstantiations() const { return false; }
   bool shouldVisitImplicitCode() const { return false; }
 
   bool VisitCXXMethodDecl(clang::CXXMethodDecl *method) {
-    if (method->isImplicit() || builder_.is_external(source_manager_, method->getLocation())) {
+    if (method->isImplicit()) {
       return true;
     }
     const auto *canonical_method = llvm::cast<clang::CXXMethodDecl>(method->getCanonicalDecl());
@@ -443,8 +453,6 @@ public:
   const ReverseOverrideIndex &index() const { return index_; }
 
 private:
-  clang::SourceManager &source_manager_;
-  const FactBuilder &builder_;
   ReverseOverrideIndex index_;
 };
 
@@ -496,8 +504,29 @@ public:
   // enumerators, aliases, functions/methods/ctors/dtors/operators, fields,
   // variables, templates): `RecursiveASTVisitor`'s generated `WalkUpFrom*`
   // chain calls every ancestor class's `Visit*` method, so this single
-  // override is the whole symbol-classification entry point.
+  // override is the whole symbol-classification entry point for ordinary
+  // declaration-order traversal.
+  //
+  // An external `decl` (`FactBuilder::is_external`: a system header always,
+  // or -- when `--repo-root` is set -- anything outside it) is skipped
+  // entirely here: no symbol, no evidence, nothing. `ensure_symbol` is still
+  // reached for such a decl, but only from a *reference* site (a call
+  // target, a `declared_target`, an override/inherits/specializes endpoint
+  // reached from an in-repo subject, a receiver/type interning, or
+  // `caller_symbol_for`'s own callee-side lookup) -- i.e. on demand, when
+  // code inside `--repo-root` actually names it. Without this guard, every
+  // external declaration merely *visited* while walking an included
+  // header's AST (the vast majority of them, never referenced by anything
+  // in the repo) would still get a full stub -- exactly the eager-emission
+  // volume bound `--repo-root` exists to avoid (plan/codekb.md item 24:
+  // measured on Autoware, ~1.5M of 1.53M session symbols were external
+  // stubs from this traversal path alone, re-emitting the same ~51.6k
+  // distinct external declarations roughly 29x per translation unit, while
+  // only ~5k relations/call targets ever referenced one).
   bool VisitNamedDecl(clang::NamedDecl *decl) {
+    if (builder_.is_external(source_manager_, decl->getLocation())) {
+      return true;
+    }
     ensure_symbol(decl);
     return true;
   }
@@ -1139,19 +1168,16 @@ private:
   }
 
   // `overrides` edges: one per direct overridden method Clang resolved,
-  // object = the *canonical* overridden method's symbol. Overridden
-  // methods that are external (a system header always, or outside
-  // `--repo-root` when set) are skipped entirely (no stub emitted for
-  // them) -- no fixture needs one, and this keeps the same conservative
-  // treatment this driver already gave a system-header override target
-  // before `--repo-root` existed.
+  // object = the *canonical* overridden method's symbol. `method` (the
+  // subject) is always in-repo here -- this is only ever called from
+  // `ensure_symbol`'s own `!external` branch -- so an overridden method
+  // that is itself external (a system header, or outside `--repo-root`
+  // when set) is a reference site like any other: `ensure_symbol` still
+  // interns it, as a declaration-only stub, rather than being skipped.
   void emit_overrides_edges(const clang::CXXMethodDecl *method, uint32_t method_symbol,
                             uint64_t evidence) {
     for (const clang::CXXMethodDecl *overridden : method->overridden_methods()) {
       const clang::Decl *canonical_overridden = overridden->getCanonicalDecl();
-      if (builder_.is_external(source_manager_, canonical_overridden->getLocation())) {
-        continue;
-      }
       if (const auto *overridden_named = llvm::dyn_cast<clang::NamedDecl>(canonical_overridden)) {
         if (const std::optional<uint32_t> overridden_symbol = ensure_symbol(overridden_named)) {
           builder_.add_relation(RelationKind::Overrides, method_symbol, *overridden_symbol,
@@ -1473,7 +1499,7 @@ public:
     // needs to see them, so the reverse-override index is built in a
     // dedicated pre-pass, ahead of (and independent of) `SemanticVisitor`'s
     // own single traversal.
-    OverrideIndexBuilder override_index_builder(context.getSourceManager(), builder_);
+    OverrideIndexBuilder override_index_builder;
     override_index_builder.TraverseDecl(context.getTranslationUnitDecl());
 
     SemanticVisitor visitor(builder_, context, override_index_builder.index());

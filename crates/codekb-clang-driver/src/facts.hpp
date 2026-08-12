@@ -348,14 +348,33 @@ public:
   // it (the C++ "external-header volume bound", docs/semantic-model.md
   // section 9.1 and plan/codekb.md item 24: full facts only for entities
   // under `--repo-root`, mirroring codekb-ra-worker's sysroot bound).
-  // `extractor.cpp` calls this everywhere it used to call
-  // `SourceManager::isInSystemHeader` alone, so the two boundaries are
-  // enforced identically: a symbol classified external gets a
-  // declaration-only stub (no definition span, no `contains`/`overrides`/
-  // `specializes`/`instantiates` edge of its own) when reached as a
-  // reference target, and is never treated as a valid call/reference
-  // *caller*, which is what drops relations and call sites whose own
-  // location is external.
+  //
+  // `extractor.cpp` calls this at exactly two kinds of site, and the
+  // distinction between them is load-bearing (a real-scale Autoware
+  // measurement caught a version that blurred it: eagerly stubbing every
+  // external declaration merely *visited*, not just the ones referenced,
+  // produced ~1.5M stubs for ~51.6k distinct declarations):
+  //
+  //   1. Ordinary declaration-order traversal (`VisitNamedDecl`,
+  //      `VisitCXXRecordDecl`, `caller_symbol_for`'s own subject) calls
+  //      this on the decl *being visited*, and skips it entirely -- no
+  //      symbol, no evidence, nothing -- when external. This is what
+  //      makes emission on-demand: a declaration inside an included
+  //      external header that nothing in the repository ever names never
+  //      produces a fact at all.
+  //   2. `ensure_symbol` itself calls this on the decl it was asked to
+  //      intern, which happens either from case 1 (already filtered to
+  //      in-repo) or from a *reference* site (a call target,
+  //      `declared_target`, an override/inherits/specializes endpoint
+  //      reached from an in-repo subject, or a receiver/type reference).
+  //      There, an external decl still gets a declaration-only stub (no
+  //      definition span, no `contains`/`overrides`/`specializes`/
+  //      `instantiates` edge of its own) -- reached, and thus recorded,
+  //      only because in-repo code names it.
+  //
+  // `caller_symbol_for` returning `std::nullopt` for an external decl is
+  // also what drops relations and call sites whose own location is
+  // external: every fact-emitting `Visit*` gates on `current_caller()`.
   //
   // An invalid `loc`, or one backed by no file entry (a scratch/built-in
   // buffer), is treated as in-scope -- the same as this driver's behavior
