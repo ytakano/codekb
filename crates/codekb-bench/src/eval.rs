@@ -101,7 +101,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use codekb_core::{Config, RepoRoot};
-use codekb_query::{CallRef, QueryLimits, QueryService, Response};
+use codekb_query::{CallRef, QueryLimits, QueryService, ResolveError, Response};
 use codekb_schema::{EdgeModality, FileId, Language, SnapshotId, SymbolId, SymbolKind};
 use codekb_store::Store;
 use serde::{Deserialize, Serialize};
@@ -983,11 +983,23 @@ const LABELS_QUERY_CALLERS: &str = "callers";
 /// must = ["codekb::commands::update::acquire_run_lock"]
 /// may = []
 /// notes = "verified 2026-08-10 by grep + reading"
+///
+/// [[case]]
+/// # C++ overloads share a qualified name, so name resolution alone is
+/// # ambiguous; `definition` picks the overload whose definition
+/// # `<file>:<line>` ends with it.
+/// target = "app::Widget::init"
+/// definition = "src/widget.cpp:42"
+/// query = "callers"
+/// must = ["app::main"]
 /// ```
 ///
 /// `target` is resolved via [`codekb_query::QueryService::resolve_symbol`]
-/// (a norm id or an unambiguous qualified-name pattern); `must`/`may` are
-/// exact caller qualified-name strings. Unknown fields are rejected
+/// (a norm id or an unambiguous qualified-name pattern); when that reports
+/// ambiguity and the case carries a `definition`, the exact-name matches
+/// are filtered to the one whose definition `<file>:<line>` ends with
+/// `definition` (see [`LabelCase::definition`]). `must`/`may` are exact
+/// caller qualified-name strings. Unknown fields are rejected
 /// (`#[serde(deny_unknown_fields)]`) so a typo in the hand-authored file
 /// fails loudly instead of being silently ignored.
 #[derive(Debug, Deserialize)]
@@ -1008,6 +1020,15 @@ struct LabelCase {
     /// Name-or-norm-id, resolved via
     /// [`codekb_query::QueryService::resolve_symbol`].
     target: String,
+    /// Optional overload disambiguator: when [`LabelCase::target`] resolves
+    /// ambiguously (C++ overloads share their qualified name), the target
+    /// is instead the unique exact-name match whose definition
+    /// `<file>:<line>` ends with this string. Norm ids would also
+    /// disambiguate but are snapshot-local, so a repo-versioned labels file
+    /// must not carry them; the definition site is what a human verified
+    /// anyway.
+    #[serde(default)]
+    definition: Option<String>,
     /// Only `"callers"` is supported today; any other value is rejected by
     /// [`load_label_file`] with a clear error rather than silently doing
     /// something else.
@@ -1278,12 +1299,7 @@ pub fn run_labeled_eval(repo_root: &Path, labels_path: &Path) -> Result<LabelRep
 
     let mut case_results = Vec::with_capacity(file.cases.len());
     for case in &file.cases {
-        let norm_id = service
-            .resolve_symbol(&case.target, &limits)
-            .map_err(|source| BenchError::LabelsResolve {
-                target: case.target.clone(),
-                source,
-            })?;
+        let norm_id = resolve_label_target(&service, case, &limits)?;
         let response = service.find_callers(norm_id, true, &limits)?;
         let (reported_must, reported_may) = partition_caller_names(&response);
         let expected_must: BTreeSet<String> = case.must.iter().cloned().collect();
@@ -1305,6 +1321,57 @@ pub fn run_labeled_eval(repo_root: &Path, labels_path: &Path) -> Result<LabelRep
         metrics,
         cases: case_results,
     })
+}
+
+/// Resolves one labeled case's `target` to a norm id:
+/// [`codekb_query::QueryService::resolve_symbol`] as-is, except that an
+/// ambiguous result with a [`LabelCase::definition`] disambiguator present
+/// is retried as "the unique exact-qualified-name match whose definition
+/// `<file>:<line>` ends with the disambiguator" -- the only way a
+/// repo-versioned labels file can name one C++ overload (same qualified
+/// name, different signature) without baking in a snapshot-local norm id.
+///
+/// # Errors
+///
+/// Returns [`BenchError::LabelsResolve`] when resolution fails and no
+/// `definition` applies, and [`BenchError::LabelsDefinition`] when the
+/// disambiguator selects zero or several of the exact-name matches.
+fn resolve_label_target(
+    service: &QueryService,
+    case: &LabelCase,
+    limits: &QueryLimits,
+) -> Result<u32, BenchError> {
+    let resolve_error = match service.resolve_symbol(&case.target, limits) {
+        Ok(norm_id) => return Ok(norm_id),
+        Err(error) => error,
+    };
+    let (ResolveError::Ambiguous { .. }, Some(definition)) = (&resolve_error, &case.definition)
+    else {
+        return Err(BenchError::LabelsResolve {
+            target: case.target.clone(),
+            source: resolve_error,
+        });
+    };
+    let response = service.search_symbols(&case.target, limits)?;
+    let selected: Vec<u32> = response
+        .results
+        .iter()
+        .filter(|symbol| symbol.qualified_name == case.target)
+        .filter(|symbol| {
+            symbol.definition.as_ref().is_some_and(|location| {
+                format!("{}:{}", location.file, location.line).ends_with(definition.as_str())
+            })
+        })
+        .map(|symbol| symbol.norm_id)
+        .collect();
+    match selected.as_slice() {
+        [norm_id] => Ok(*norm_id),
+        _ => Err(BenchError::LabelsDefinition {
+            target: case.target.clone(),
+            definition: definition.clone(),
+            matched: selected.len(),
+        }),
+    }
 }
 
 /// Renders a [`LabelReport`] as a plain-text table for stdout: aggregate
@@ -1982,6 +2049,188 @@ query = "callees"
                 assert_eq!(query, "callees");
             }
             other => panic!("expected LabelsQuery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_label_file_accepts_a_definition_disambiguator() {
+        let path = write_temp_labels(
+            "definition-disambiguator",
+            r#"
+schema = 1
+repo = "autoware"
+
+[[case]]
+target = "app::Widget::init"
+definition = "src/widget.cpp:42"
+query = "callers"
+"#,
+        );
+        let file = load_label_file(&path).expect("definition field must parse");
+        let case = file.cases.first().expect("one case");
+        assert_eq!(case.definition.as_deref(), Some("src/widget.cpp:42"));
+    }
+
+    // -------------------------------------------------------------
+    // Overload disambiguation (store-backed)
+    // -------------------------------------------------------------
+
+    /// A minimal normalized store holding two C++-overload-style symbols --
+    /// same qualified name `app::Widget::init`, distinct signature
+    /// fingerprints -- defined at `src/widget.cpp:1` and `src/widget.cpp:2`
+    /// respectively, so a `definition` disambiguator can tell them apart.
+    /// Returns the opened service plus each overload's norm id in
+    /// definition-line order.
+    fn overload_service(tag: &str) -> (codekb_query::QueryService, Vec<u32>) {
+        use codekb_schema::{
+            Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language,
+            SemanticAuthority, SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId,
+            SymbolKind, Visibility,
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "codekb-bench-overload-resolve-{tag}-{}.sqlite3",
+            std::process::id()
+        ));
+        if std::fs::remove_file(&path).is_err() {
+            // first run: nothing to clean up
+        }
+        let store = std::sync::Arc::new(codekb_store::Store::open(&path).expect("open store"));
+        let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+        store
+            .advance_snapshot(snapshot, SnapshotState::Extracting)
+            .expect("creating -> extracting");
+        let build_context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern build context");
+
+        let mut symbols = Vec::new();
+        let mut evidence = Vec::new();
+        for (index, line) in [(0u32, 1u32), (1, 2)] {
+            let span = SourceSpan {
+                file: FileId(0),
+                start_line: line,
+                start_col: 1,
+                end_line: line,
+                end_col: 2,
+            };
+            symbols.push(SymbolFact {
+                id: SymbolId(index),
+                stable_key: StableSymbolKey {
+                    schema_version: 1,
+                    language: Language::Cxx,
+                    package_or_crate: "app".to_owned(),
+                    semantic_path: "app::Widget::init".to_owned(),
+                    kind: SymbolKind::Method,
+                    signature_fingerprint: u128::from(index),
+                },
+                language: Language::Cxx,
+                kind: SymbolKind::Method,
+                display_name: "app::Widget::init".to_owned(),
+                qualified_name: "app::Widget::init".to_owned(),
+                definition: Some(span),
+                build_context,
+                visibility: Visibility::Public,
+                evidence: EvidenceId(u64::from(index)),
+            });
+            evidence.push(Evidence {
+                id: EvidenceId(u64::from(index)),
+                source_span: Some(span),
+                expansion_span: None,
+                origin: FactOrigin::Clang,
+                extractor_version: "1.0.0".to_owned(),
+                build_context,
+                semantic_authority: SemanticAuthority::CompilerResolved,
+            });
+        }
+        let batch = FactBatch {
+            files: vec![FileFact {
+                id: FileId(0),
+                relative_path: "src/widget.cpp".to_owned(),
+            }],
+            types: Vec::new(),
+            symbols,
+            relations: Vec::new(),
+            call_sites: Vec::new(),
+            call_targets: Vec::new(),
+            evidence,
+        };
+        store
+            .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+            .expect("ingest batch");
+        store
+            .advance_snapshot(snapshot, SnapshotState::Normalizing)
+            .expect("extracting -> normalizing");
+        codekb_normalize::normalize_snapshot(&store, snapshot).expect("normalize snapshot");
+
+        let norm_ids = (0..2u32)
+            .map(|index| {
+                store
+                    .norm_id_of(snapshot, SymbolId(index))
+                    .expect("norm_id_of")
+                    .expect("symbol must be mapped")
+            })
+            .collect();
+        let service = codekb_query::QueryService::open(store, snapshot).expect("open service");
+        (service, norm_ids)
+    }
+
+    fn overload_case(definition: Option<&str>) -> super::LabelCase {
+        super::LabelCase {
+            target: "app::Widget::init".to_owned(),
+            definition: definition.map(str::to_owned),
+            query: "callers".to_owned(),
+            must: Vec::new(),
+            may: Vec::new(),
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn resolve_label_target_disambiguates_overloads_by_definition() {
+        let (service, norm_ids) = overload_service("disambiguates");
+        let limits = codekb_query::QueryLimits::default();
+        let resolved = super::resolve_label_target(
+            &service,
+            &overload_case(Some("src/widget.cpp:2")),
+            &limits,
+        )
+        .expect("definition must select the line-2 overload");
+        assert_eq!(Some(&resolved), norm_ids.get(1));
+    }
+
+    #[test]
+    fn resolve_label_target_without_definition_propagates_ambiguity() {
+        let (service, _norm_ids) = overload_service("no-definition");
+        let limits = codekb_query::QueryLimits::default();
+        let err = super::resolve_label_target(&service, &overload_case(None), &limits)
+            .expect_err("two overloads with no disambiguator must stay ambiguous");
+        assert!(matches!(
+            err,
+            crate::error::BenchError::LabelsResolve { .. }
+        ));
+    }
+
+    #[test]
+    fn resolve_label_target_reports_a_stale_definition() {
+        let (service, _norm_ids) = overload_service("stale-definition");
+        let limits = codekb_query::QueryLimits::default();
+        let err = super::resolve_label_target(
+            &service,
+            &overload_case(Some("src/widget.cpp:999")),
+            &limits,
+        )
+        .expect_err("a definition matching no overload must fail loudly");
+        match err {
+            crate::error::BenchError::LabelsDefinition {
+                definition,
+                matched,
+                ..
+            } => {
+                assert_eq!(definition, "src/widget.cpp:999");
+                assert_eq!(matched, 0);
+            }
+            other => panic!("expected LabelsDefinition, got {other:?}"),
         }
     }
 

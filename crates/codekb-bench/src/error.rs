@@ -181,4 +181,18 @@ pub enum BenchError {
         #[source]
         source: codekb_query::ResolveError,
     },
+
+    /// A labeled case's `definition` disambiguator did not select exactly
+    /// one of the case's same-named `target` matches (C++ overloads). Same
+    /// hard-error rationale as [`BenchError::LabelsResolve`]: a stale
+    /// disambiguator (the overload moved) must fail loudly.
+    #[error(
+        "labeled case target '{target}': definition disambiguator '{definition}' matched \
+         {matched} of the exact-name candidates (need exactly 1)"
+    )]
+    LabelsDefinition {
+        target: String,
+        definition: String,
+        matched: usize,
+    },
 }

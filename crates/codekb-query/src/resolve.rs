@@ -14,6 +14,7 @@ use codekb_store::NormSymbol;
 use crate::error::QueryError;
 use crate::limits::QueryLimits;
 use crate::service::QueryService;
+use crate::symbol::SymbolRef;
 
 /// Errors from [`QueryService::resolve_symbol`].
 #[derive(Debug, thiserror::Error)]
@@ -37,7 +38,14 @@ pub enum ResolveError {
     Ambiguous {
         /// The search pattern that matched more than one symbol.
         pattern: String,
-        /// Every match, rendered as `"<qualified_name> (norm <id>)"`.
+        /// Every match, rendered as `"<qualified_name> (norm <id>) at
+        /// <file>:<line>"` -- the definition site is what keeps two
+        /// same-named matches (C++ overloads) distinguishable, so a user
+        /// can pick one by its numeric norm id (dogfooding finding
+        /// 2026-08-13 on Autoware: the two `DefaultPlanner::initialize`
+        /// overloads rendered identically apart from the norm id). Falls
+        /// back to `"<qualified_name> (norm <id>)"` for a match with no
+        /// recorded definition.
         matches: Vec<String>,
     },
 }
@@ -54,7 +62,11 @@ impl QueryService {
     ///    superset). Wins over substring ambiguity -- `path::to::f` must
     ///    resolve to that function even though the substring search also
     ///    matches `path::to::f::{closure#0}` or `path::to::f_helper`
-    ///    (dogfooding finding 2026-08-09).
+    ///    (dogfooding finding 2026-08-09). More than one *exact* match
+    ///    (C++ overloads share a qualified name) is reported as
+    ///    [`ResolveError::Ambiguous`] right here rather than falling
+    ///    through: the later steps can only re-match the same set, and
+    ///    the exact set is the sharpest one to show.
     /// 3. **Segment-subsequence match** (plan/codekb.md item 26): `arg`'s
     ///    `::`-split segments appear, in order, as a subsequence of some
     ///    symbol's segments, anchored at both ends -- `arg`'s first segment
@@ -96,8 +108,18 @@ impl QueryService {
             .iter()
             .filter(|symbol| symbol.qualified_name == arg)
             .collect();
-        if let [symbol] = exact.as_slice() {
-            return Ok(symbol.norm_id);
+        match exact.as_slice() {
+            [] => {}
+            [symbol] => return Ok(symbol.norm_id),
+            symbols => {
+                return Err(ResolveError::Ambiguous {
+                    pattern: arg.to_owned(),
+                    matches: symbols
+                        .iter()
+                        .map(|symbol| render_ambiguity_match(symbol))
+                        .collect(),
+                });
+            }
         }
 
         let arg_segments: Vec<&str> = arg.split("::").collect();
@@ -117,8 +139,11 @@ impl QueryService {
                     pattern: arg.to_owned(),
                     matches: subsequence_matches
                         .iter()
-                        .map(|norm| format!("{} (norm {})", norm.qualified_name, norm.id))
-                        .collect(),
+                        .map(|norm| {
+                            self.symbol_ref(norm.id)
+                                .map(|symbol| render_ambiguity_match(&symbol))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
                 });
             }
         }
@@ -133,10 +158,25 @@ impl QueryService {
                 matches: response
                     .results
                     .iter()
-                    .map(|symbol| format!("{} (norm {})", symbol.qualified_name, symbol.norm_id))
+                    .map(render_ambiguity_match)
                     .collect(),
             }),
         }
+    }
+}
+
+/// Renders one [`ResolveError::Ambiguous`] candidate. The definition site
+/// is appended whenever the snapshot records one because it is what keeps
+/// two same-named matches apart -- C++ overloads share their qualified
+/// name, so `"<name> (norm <id>)"` alone gave the user nothing to choose
+/// by except the (opaque) norm id.
+fn render_ambiguity_match(symbol: &SymbolRef) -> String {
+    match &symbol.definition {
+        Some(location) => format!(
+            "{} (norm {}) at {}:{}",
+            symbol.qualified_name, symbol.norm_id, location.file, location.line
+        ),
+        None => format!("{} (norm {})", symbol.qualified_name, symbol.norm_id),
     }
 }
 

@@ -18,7 +18,10 @@ use crate::tests::fixture::build_fixture;
 /// Builds a minimal store with one symbol per `qualified_names` entry, all
 /// in the same build context with distinct stable keys (so none of them
 /// group together), normalizes it, and returns the opened store plus each
-/// symbol's own norm id, in `qualified_names` order.
+/// symbol's own norm id, in `qualified_names` order. Each symbol's
+/// definition sits on its own line (`index + 1`), so two entries may share
+/// a qualified name (C++-overload-style) and still be told apart by their
+/// definition site.
 ///
 /// Purpose-built for plan/codekb.md item 26's segment-subsequence ladder
 /// tests below: [`build_fixture`]'s shared scenario is a single flat `app::`
@@ -45,18 +48,18 @@ fn subsequence_fixture(tag: &str, qualified_names: &[&str]) -> (Arc<Store>, Snap
         id: FileId(0),
         relative_path: "src/lib.rs".to_owned(),
     };
-    let span = SourceSpan {
-        file: FileId(0),
-        start_line: 1,
-        start_col: 1,
-        end_line: 1,
-        end_col: 2,
-    };
 
     let mut symbols = Vec::new();
     let mut evidence = Vec::new();
     for (index, qualified_name) in qualified_names.iter().enumerate() {
         let local_id = u32::try_from(index).expect("fixture symbol count fits u32");
+        let span = SourceSpan {
+            file: FileId(0),
+            start_line: local_id + 1,
+            start_col: 1,
+            end_line: local_id + 1,
+            end_col: 2,
+        };
         let stable_key = StableSymbolKey {
             schema_version: 1,
             language: Language::Rust,
@@ -175,6 +178,39 @@ fn ambiguous_match_lists_every_candidate() {
         ResolveError::Ambiguous { pattern, matches } => {
             assert_eq!(pattern, "app::");
             assert!(matches.len() > 1);
+        }
+        other => panic!("expected Ambiguous, got {other:?}"),
+    }
+}
+
+/// Two symbols sharing one qualified name exactly (C++ overloads: same
+/// name, different signature fingerprints) must be reported as ambiguous
+/// at the exact-match step, and each candidate must carry its definition
+/// site -- the qualified name alone renders identically for both, so the
+/// definition line is the only thing a user can pick an overload by
+/// (dogfooding finding 2026-08-13 on Autoware's
+/// `DefaultPlanner::initialize`).
+#[test]
+fn exact_name_overloads_are_ambiguous_with_distinguishing_definitions() {
+    let (store, snapshot, norm_ids) = subsequence_fixture(
+        "exact-overloads",
+        &["app::Widget::init", "app::Widget::init"],
+    );
+    let service = QueryService::open(store, snapshot).expect("open service");
+    let err = service
+        .resolve_symbol("app::Widget::init", &QueryLimits::default())
+        .expect_err("two exact-name matches must be ambiguous");
+    match err {
+        ResolveError::Ambiguous { pattern, matches } => {
+            assert_eq!(pattern, "app::Widget::init");
+            assert_eq!(matches.len(), 2);
+            for (norm_id, line) in norm_ids.iter().zip([1u32, 2]) {
+                let expected = format!("app::Widget::init (norm {norm_id}) at src/lib.rs:{line}");
+                assert!(
+                    matches.contains(&expected),
+                    "matches must list {expected:?}: {matches:?}"
+                );
+            }
         }
         other => panic!("expected Ambiguous, got {other:?}"),
     }
