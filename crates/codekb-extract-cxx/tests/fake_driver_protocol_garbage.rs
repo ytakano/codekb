@@ -62,6 +62,7 @@ fn truncated_frame_from_a_real_child_process_is_a_clean_protocol_error() {
         &dummy_path("main.cpp"),
         BuildContextId(0),
         None,
+        None,
     )
     .expect_err("a truncated frame must not be accepted as a successful extraction");
     match err {
@@ -87,6 +88,7 @@ fn oversized_length_prefix_from_a_real_child_process_is_a_clean_protocol_error()
         &dummy_path("main.cpp"),
         BuildContextId(0),
         None,
+        None,
     )
     .expect_err("an oversized declared frame length must be rejected");
     match err {
@@ -110,6 +112,7 @@ fn non_messagepack_bytes_from_a_real_child_process_is_a_clean_protocol_error() {
         &dummy_path("compile_commands.json"),
         &dummy_path("main.cpp"),
         BuildContextId(0),
+        None,
         None,
     )
     .expect_err("non-MessagePack bytes must not decode as a header");

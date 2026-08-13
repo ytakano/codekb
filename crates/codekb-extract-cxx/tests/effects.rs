@@ -150,6 +150,7 @@ fn effects_scratch_tu_extracts_throws_allocates_and_accesses_global_state() {
         &source_path,
         BuildContextId(0),
         None,
+        None,
     )
     .expect("run_driver completes a protocol session for a clean scratch TU");
     assert!(

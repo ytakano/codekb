@@ -1,0 +1,128 @@
+schema = 1
+language = "cxx"
+feature = "pch_shared_headers"
+note = "Exercises the PCH acceleration Stage 1 scenario the fixture was built for (crates/codekb-extract-cxx/tests/pch.rs): three translation units (src/tu1.cpp, src/tu2.cpp, src/tu3.cpp) all -isystem-include the same pair of headers (external/shared/geometry.hpp, external/shared/util.hpp), so every one of them declares geom::Point/geom::add/geom::scale identically (cross-TU shared declarations, and -- being -isystem headers -- declaration-only stubs regardless of --repo-root). tu1/tu2 call into the external inline function (geom::scale) and instantiate the external function template (geom::add<int>); tu3 defines a local class (app::ScaledPoint) that derives from the external class and overrides its virtual method, calling the external inline function from inside the override. This fixture must pass unmodified (byte-identical facts) whether or not a PCH built from a prefix header covering both external headers is used for extraction -- see pch.rs's byte-equality test."
+
+[[symbol]]
+path = "app::describe_point"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "app::add_two"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "app::scaled_sum"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "app::ScaledPoint"
+kind = "class"
+has_definition = true
+
+[[symbol]]
+path = "app::ScaledPoint::magnitude_squared"
+kind = "method"
+has_definition = true
+
+[[symbol]]
+path = "app::use_scaled_point"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "geom::Point"
+kind = "class"
+has_definition = false
+
+[[symbol]]
+path = "geom::scale"
+kind = "function"
+has_definition = false
+
+[[symbol]]
+path = "geom::add<int>"
+kind = "function"
+has_definition = false
+
+[[relation]]
+kind = "inherits"
+from = "app::ScaledPoint"
+to = "geom::Point"
+
+[[relation]]
+kind = "overrides"
+from = "app::ScaledPoint::magnitude_squared"
+to = "geom::Point::magnitude_squared"
+
+[[call]]
+caller = "app::describe_point"
+dispatch = "cxx_virtual"
+resolution = "candidate_set"
+declared_target = "geom::Point::magnitude_squared"
+receiver_type = "geom::Point"
+completeness = "complete_within_build_context"
+targets = [
+    { symbol = "geom::Point::magnitude_squared", modality = "may" },
+]
+
+[[call]]
+caller = "app::describe_point"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "geom::scale", modality = "must" },
+]
+
+[[call]]
+caller = "app::add_two"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "geom::add<int>", modality = "must" },
+]
+
+[[call]]
+caller = "app::scaled_sum"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "geom::add<int>", modality = "must" },
+]
+
+[[call]]
+caller = "app::scaled_sum"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "geom::scale", modality = "must" },
+]
+
+[[call]]
+caller = "app::ScaledPoint::magnitude_squared"
+dispatch = "cxx_virtual"
+resolution = "exact"
+receiver_type = "app::ScaledPoint"
+targets = [
+    { symbol = "geom::Point::magnitude_squared", modality = "must" },
+]
+
+[[call]]
+caller = "app::ScaledPoint::magnitude_squared"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "geom::scale", modality = "must" },
+]
+
+[[call]]
+caller = "app::use_scaled_point"
+dispatch = "cxx_virtual"
+resolution = "exact"
+receiver_type = "app::ScaledPoint"
+targets = [
+    { symbol = "app::ScaledPoint::magnitude_squared", modality = "must" },
+]

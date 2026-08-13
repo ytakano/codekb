@@ -55,6 +55,24 @@ pub enum ExtractCxxError {
         stderr_tail: String,
     },
 
+    /// [`crate::run_emit_pch`] exited with a nonzero status: the prefix
+    /// header failed to compile, or the driver could not otherwise produce
+    /// the requested PCH. Carries the last bytes of its stderr output to
+    /// help diagnose why. Distinct from [`ExtractCxxError::DriverExit`]
+    /// because `--emit-pch` never produces a protocol session at all --
+    /// there is no "session" for this failure to have happened before
+    /// completing.
+    #[error(
+        "clang driver failed to emit a PCH, exiting with {status}\n\
+         --- stderr tail ---\n{stderr_tail}"
+    )]
+    PchEmitFailed {
+        /// The child process's exit status.
+        status: ExitStatus,
+        /// Up to the last few KiB of the driver's stderr output.
+        stderr_tail: String,
+    },
+
     /// An internal invariant was violated: a piped child stream was not
     /// captured, a helper thread ended without delivering a result, or
     /// waiting for/killing the child process failed for a reason other

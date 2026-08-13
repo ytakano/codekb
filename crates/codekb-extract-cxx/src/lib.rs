@@ -18,5 +18,5 @@ mod driver;
 mod error;
 
 pub use config::{DRIVER_ENV_VAR, DriverConfig, locate_driver};
-pub use driver::{CxxExtraction, run_driver};
+pub use driver::{CxxExtraction, run_driver, run_emit_pch};
 pub use error::ExtractCxxError;

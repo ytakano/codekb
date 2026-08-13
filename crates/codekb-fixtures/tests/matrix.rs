@@ -42,6 +42,9 @@ const CXX_FEATURES: &[&str] = &[
     // Supplementary driver-robustness fixtures (plan/codekb.md item 24).
     "werror_neutralized",
     "external_header_filter",
+    // Supplementary PCH-acceleration fixture (plan's PCH Stage 1;
+    // crates/codekb-extract-cxx/tests/pch.rs).
+    "pch_shared_headers",
 ];
 
 const RUST_FEATURES: &[&str] = &[

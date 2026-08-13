@@ -141,6 +141,7 @@ fn run_driver_expect_one_batch(name: &str, main_file_relative: &str) -> (Fixture
         &main_file,
         BuildContextId(0),
         None,
+        None,
     )
     .expect("run_driver completes a protocol session for a clean fixture");
 
@@ -330,6 +331,7 @@ fn parse_failure_fixture_reports_a_failed_summary_and_an_error_diagnostic() {
         &compile_commands,
         &main_file,
         BuildContextId(0),
+        None,
         None,
     )
     .expect(
@@ -661,6 +663,7 @@ fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limi
         &main_file,
         BuildContextId(0),
         None,
+        None,
     );
     assert!(
         extraction.is_ok(),
@@ -676,6 +679,7 @@ fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limi
         &compile_commands,
         &main_file,
         BuildContextId(0),
+        None,
         None,
     )
     .expect_err("a 1-byte RLIMIT_AS must prevent the driver from running to completion");
@@ -731,6 +735,7 @@ fn external_header_filter_emits_external_facts_on_demand_only() {
         &main_file,
         BuildContextId(0),
         Some(&repo_root),
+        None,
     )
     .expect("run_driver completes a protocol session for external_header_filter");
     assert!(

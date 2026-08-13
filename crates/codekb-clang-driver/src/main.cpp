@@ -5,6 +5,10 @@
 // Usage:
 //   codekb-clang-driver --compile-commands <path> --file <main file>
 //                        --build-context <u32> [--repo-root <path>]
+//                        [--pch <path>] [--extra-arg <arg>]...
+//   codekb-clang-driver --emit-pch --compile-commands <path>
+//                        --file <representative TU>
+//                        --prefix-header <path> --pch-out <path>
 //                        [--extra-arg <arg>]...
 //
 // Loads the exact compile command for `--file` out of the JSON compilation
@@ -34,14 +38,36 @@
 // driver's original behavior, where only actual system headers get that
 // treatment.
 //
+// PCH acceleration (plan's PCH acceleration plan, Stage 1) has two modes,
+// both driven by the args-building logic every mode shares
+// (`load_matched_command`):
+//
+//   * `--emit-pch` (`run_emit_pch`): builds a precompiled header from
+//     `--prefix-header`, borrowing `--file`'s own compile flags (the
+//     representative translation unit whose build context the prefix
+//     header is meant to accelerate). This mode never touches the
+//     protocol at all -- no `FrameWriter` is constructed, nothing is
+//     written to stdout -- since generating a PCH is not a translation
+//     unit extraction; a failure here is a process-level error (exit code
+//     2), not a `Done.failed`.
+//   * `--pch <path>` (consumption, extraction mode only): appends
+//     `-include-pch <path>` to the borrowed compile command. PCH is a
+//     *pure parse accelerator*: facts must be byte-identical whether or
+//     not `--pch` is given. `run`'s fallback contract (see its own doc
+//     comment) is what makes that soundness guarantee hold even when the
+//     PCH itself is stale, corrupt, or otherwise unusable.
+//
 // Exit codes:
-//   0 - a complete protocol session was streamed to stdout. This is the
-//       exit code even when the translation unit itself failed to parse:
-//       `Done.failed` records that as data, not a process error (see the
-//       comment on `main`'s try block below).
+//   0 - a complete protocol session was streamed to stdout (extraction
+//       mode), or a PCH was written to `--pch-out` (`--emit-pch` mode).
+//       This is the exit code even when the translation unit itself
+//       failed to parse: `Done.failed` records that as data, not a
+//       process error (see the comment on `main`'s try block below).
 //   2 - the driver could not even begin a session: bad CLI arguments, the
-//       compilation database could not be loaded, or no entry in it
-//       matches `--file`. Nothing is written to stdout in this case.
+//       compilation database could not be loaded, no entry in it matches
+//       `--file`, or (`--emit-pch` mode only) the prefix header itself
+//       failed to compile. Nothing is written to stdout in the extraction
+//       mode case.
 
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/SourceManager.h>
@@ -70,11 +96,31 @@ namespace {
 
 // Forwards each Clang diagnostic produced while building the AST as one
 // `Diagnostic` protocol message (plan/codekb.md Phase 3: "Preserve
-// diagnostics from failed translation units").
+// diagnostics from failed translation units") -- or, in buffering mode
+// (`set_buffering`), collects them instead so they can be discarded
+// wholesale (a failed PCH attempt, see `run`'s doc comment) or flushed in
+// order once the attempt that produced them is known to have succeeded.
 class ProtocolDiagnosticConsumer : public clang::DiagnosticConsumer {
 public:
+  // One diagnostic recorded while buffering: captured in exactly the form
+  // `emit_diagnostic` would have written it immediately, so `flush` can
+  // reproduce a streaming run's output byte-for-byte.
+  struct BufferedDiagnostic {
+    codekb::Severity severity;
+    std::string text;
+    std::optional<std::string> file;
+    std::optional<uint32_t> line;
+  };
+
   explicit ProtocolDiagnosticConsumer(codekb::FrameWriter &writer)
       : writer_(writer) {}
+
+  // Switches this consumer into buffering mode: diagnostics are recorded
+  // into `buffered()` instead of being written to the protocol stream
+  // immediately. See this file's top doc comment ("PCH acceleration") and
+  // `run`'s own doc comment for why the PCH attempt buffers rather than
+  // streams.
+  void set_buffering(bool buffering) { buffering_ = buffering; }
 
   void HandleDiagnostic(clang::DiagnosticsEngine::Level level,
                          const clang::Diagnostic &info) override {
@@ -105,10 +151,26 @@ public:
       }
     }
 
+    if (buffering_) {
+      buffered_.push_back(BufferedDiagnostic{*severity, std::string(text), file, line});
+      return;
+    }
     writer_.emit_diagnostic(*severity, std::string(text), file, line);
   }
 
   bool saw_error() const { return saw_error_; }
+
+  // Writes every buffered diagnostic to the writer, in the order they were
+  // recorded, then clears the buffer. Only meaningful in buffering mode;
+  // a harmless no-op otherwise (`buffered_` is always empty when streaming
+  // directly).
+  void flush() {
+    for (const BufferedDiagnostic &diagnostic : buffered_) {
+      writer_.emit_diagnostic(diagnostic.severity, diagnostic.text, diagnostic.file,
+                               diagnostic.line);
+    }
+    buffered_.clear();
+  }
 
 private:
   static std::optional<codekb::Severity>
@@ -130,6 +192,8 @@ private:
 
   codekb::FrameWriter &writer_;
   bool saw_error_ = false;
+  bool buffering_ = false;
+  std::vector<BufferedDiagnostic> buffered_;
 };
 
 std::string current_working_directory() {
@@ -168,6 +232,18 @@ struct Cli {
   uint32_t build_context = 0;
   std::optional<std::string> repo_root;
   std::vector<std::string> extra_args;
+  // `--emit-pch` mode (see this file's top doc comment): builds a PCH
+  // instead of running extraction. `prefix_header`/`pch_out` are required
+  // when `emit_pch` is set; `build_context` is not required (and, if
+  // given, is simply unused) in this mode, since no protocol session is
+  // ever produced.
+  bool emit_pch = false;
+  std::optional<std::string> prefix_header;
+  std::optional<std::string> pch_out;
+  // `--pch` (consumption, extraction mode only): a previously built PCH to
+  // include via `-include-pch`. See `run`'s doc comment for the fallback
+  // contract that makes this a sound pure accelerator.
+  std::optional<std::string> pch;
 };
 
 std::optional<Cli> parse_cli(int argc, char **argv, std::string &error) {
@@ -240,34 +316,95 @@ std::optional<Cli> parse_cli(int argc, char **argv, std::string &error) {
         return std::nullopt;
       }
       cli.extra_args.push_back(*value);
+    } else if (arg == "--emit-pch") {
+      cli.emit_pch = true;
+    } else if (arg == "--prefix-header") {
+      const std::optional<std::string> value = next_value(i);
+      if (!value.has_value()) {
+        error = "--prefix-header requires a value";
+        return std::nullopt;
+      }
+      cli.prefix_header = *value;
+    } else if (arg == "--pch-out") {
+      const std::optional<std::string> value = next_value(i);
+      if (!value.has_value()) {
+        error = "--pch-out requires a value";
+        return std::nullopt;
+      }
+      cli.pch_out = *value;
+    } else if (arg == "--pch") {
+      const std::optional<std::string> value = next_value(i);
+      if (!value.has_value()) {
+        error = "--pch requires a value";
+        return std::nullopt;
+      }
+      cli.pch = *value;
     } else {
       error = "unrecognized argument: " + arg.str();
       return std::nullopt;
     }
   }
 
+  if (cli.emit_pch) {
+    if (cli.pch.has_value()) {
+      error = "--emit-pch cannot be combined with --pch";
+      return std::nullopt;
+    }
+    if (!has_compile_commands || !has_file || !cli.prefix_header.has_value() ||
+        !cli.pch_out.has_value()) {
+      error = "usage: codekb-clang-driver --emit-pch --compile-commands <path> "
+              "--file <representative TU> --prefix-header <path> --pch-out <path> "
+              "[--extra-arg <arg>]...";
+      return std::nullopt;
+    }
+    return cli;
+  }
+
   if (!has_compile_commands || !has_file || !has_build_context) {
     error = "usage: codekb-clang-driver --compile-commands <path> --file "
             "<main file> --build-context <u32> [--repo-root <path>] "
-            "[--extra-arg <arg>]...";
+            "[--pch <path>] [--extra-arg <arg>]...";
     return std::nullopt;
   }
   return cli;
 }
 
-// Runs one driver session (loads the compilation database, streams the
-// extractor protocol for the matched entry) and returns the process exit
-// code. Isolated from `main` so `main` only needs one `try`/`catch`.
-int run(const Cli &cli) {
+// The result of matching one compilation-database entry: the directory the
+// matched command should be interpreted relative to, and the exact
+// argument list to run with (see `load_matched_command`'s doc comment for
+// how `args` is derived).
+struct MatchedCommand {
+  std::string matched_directory;
+  std::vector<std::string> args;
+};
+
+// Shared setup for every mode this driver has (`run`'s extraction mode and
+// `run_emit_pch`'s PCH-emit mode): loads the compilation database at
+// `compile_commands_path` and returns the matched entry's own compile
+// flags for whichever entry's resolved file equals `requested_file`
+// (already resolved to an absolute path, exactly like `--file`/
+// `--prefix-header` are resolved by their own callers).
+//
+// `matched->CommandLine` is argv[0] (the compiler) followed by flags and
+// the source file, exactly as recorded in the database ("Load the exact
+// compile command", plan/codekb.md Phase 3). `FixedCompilationDatabase`
+// supplies its own argv[0] and appends its own source file, so both are
+// stripped here to avoid passing the source file twice; `extra_args` is
+// appended afterward, exactly as `--extra-arg` always has been.
+//
+// Returns `std::nullopt` (with a human-readable message written to
+// `error`) if the database cannot be loaded or no entry matches.
+std::optional<MatchedCommand>
+load_matched_command(const std::string &compile_commands_path, const std::string &requested_file,
+                      const std::vector<std::string> &extra_args, std::string &error) {
   std::string load_error;
   const std::unique_ptr<clang::tooling::JSONCompilationDatabase> database =
       clang::tooling::JSONCompilationDatabase::loadFromFile(
-          cli.compile_commands, load_error,
+          compile_commands_path, load_error,
           clang::tooling::JSONCommandLineSyntax::AutoDetect);
   if (!database) {
-    std::cerr << "error: failed to load compilation database "
-              << cli.compile_commands << ": " << load_error << "\n";
-    return 2;
+    error = "failed to load compilation database " + compile_commands_path + ": " + load_error;
+    return std::nullopt;
   }
 
   const std::string cwd = current_working_directory();
@@ -279,32 +416,16 @@ int run(const Cli &cli) {
   // cannot look those up at all (its match trie rejects relative paths
   // outright), so this driver resolves and matches entries itself instead
   // of relying on it.
-  const std::string abs_compile_commands =
-      resolve_path(cwd, cli.compile_commands);
+  const std::string abs_compile_commands = resolve_path(cwd, compile_commands_path);
   const std::string compile_commands_dir =
       std::string(llvm::sys::path::parent_path(abs_compile_commands));
 
-  // `--file`, by contrast, is resolved relative to this process's own
-  // working directory, since it is a path the caller typed on the command
-  // line, not a field inside the database.
-  const std::string requested_file = resolve_path(cwd, cli.file);
-
-  // `--repo-root` is resolved the same way as `--file`: relative to this
-  // process's own working directory, since it too is a path the caller
-  // typed on the command line rather than a compilation-database field.
-  std::optional<std::string> repo_root;
-  if (cli.repo_root.has_value()) {
-    repo_root = resolve_path(cwd, *cli.repo_root);
-  }
-
-  const std::vector<clang::tooling::CompileCommand> commands =
-      database->getAllCompileCommands();
+  const std::vector<clang::tooling::CompileCommand> commands = database->getAllCompileCommands();
 
   const clang::tooling::CompileCommand *matched = nullptr;
   std::string matched_directory;
   for (const clang::tooling::CompileCommand &command : commands) {
-    const std::string abs_dir =
-        resolve_path(compile_commands_dir, command.Directory);
+    const std::string abs_dir = resolve_path(compile_commands_dir, command.Directory);
     const std::string abs_file = resolve_path(abs_dir, command.Filename);
     if (abs_file == requested_file) {
       matched = &command;
@@ -314,53 +435,51 @@ int run(const Cli &cli) {
   }
 
   if (matched == nullptr) {
-    std::cerr << "error: no compile command found for " << cli.file
-              << " (resolved to " << requested_file << ") in "
-              << cli.compile_commands << "\n";
-    return 2;
+    error =
+        "no compile command found for " + requested_file + " in " + compile_commands_path;
+    return std::nullopt;
   }
 
-  // `matched->CommandLine` is argv[0] (the compiler) followed by flags and
-  // the source file, exactly as recorded in the database ("Load the exact
-  // compile command", plan/codekb.md Phase 3). `FixedCompilationDatabase`
-  // supplies its own argv[0] and appends the source file itself, so both
-  // are stripped here to avoid passing the source file twice.
-  std::vector<std::string> args(matched->CommandLine.begin() + 1,
-                                 matched->CommandLine.end());
+  std::vector<std::string> args(matched->CommandLine.begin() + 1, matched->CommandLine.end());
   if (!args.empty() && args.back() == matched->Filename) {
     args.pop_back();
   }
-  for (const std::string &extra : cli.extra_args) {
+  for (const std::string &extra : extra_args) {
     args.push_back(extra);
   }
 
-  const clang::tooling::FixedCompilationDatabase fixed_database(
-      matched_directory, args);
+  return MatchedCommand{matched_directory, args};
+}
 
-  codekb::FrameWriter writer(std::cout);
-  ProtocolDiagnosticConsumer diagnostics(writer);
+// Strips `-c` and any `-o`/its value from `args` before borrowing the rest
+// of the representative TU's flags for a PCH-emit job (`run_emit_pch`): a
+// PCH job has its own input type (`-x c++-header`) and its own
+// `-o <pch-out>`, both inserted at `ArgumentInsertPosition::BEGIN` (see
+// `run_emit_pch`). A borrowed `-o` from the TU's own compile command would
+// come *after* that insertion and so would win positionally, silently
+// redirecting the PCH output back to the TU's own object-file path; `-c`
+// is simply irrelevant to a header-precompile job and dropped for the same
+// "borrow only the flags, not the job type" reason.
+std::vector<std::string> strip_output_flags(const std::vector<std::string> &args) {
+  std::vector<std::string> filtered;
+  filtered.reserve(args.size());
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (args.at(i) == "-c") {
+      continue;
+    }
+    if (args.at(i) == "-o") {
+      ++i; // also drop the output path that follows, if any.
+      continue;
+    }
+    filtered.push_back(args.at(i));
+  }
+  return filtered;
+}
 
-  // Symbols, references, calls (direct, virtual, function-pointer,
-  // member-pointer), inheritance, overrides, templates, and macro
-  // provenance are all extracted (see extractor.cpp).
-  writer.emit_header(cli.build_context, {"symbols", "references", "calls", "types", "inheritance",
-                                          "overrides", "templates", "macro_provenance",
-                                          "diagnostics"});
-
-  codekb::FactBuilder builder(cli.build_context, std::string(codekb::kExtractorVersion),
-                               matched_directory, repo_root);
-  codekb::SemanticActionFactory factory(builder);
-
-  // `ClangTool` resolves the source paths given to its constructor to
-  // absolute paths immediately, using the process's *current* working
-  // directory -- before it `chdir`s into any compile command's own
-  // `Directory` -- so a relative path here (such as `matched->Filename`,
-  // which is relative to `matched_directory`, not to this process's cwd)
-  // would resolve against the wrong base. `requested_file` is already
-  // absolute, which sidesteps that entirely.
-  clang::tooling::ClangTool tool(fixed_database, {requested_file});
-  tool.setDiagnosticConsumer(&diagnostics);
-
+// Appends this driver's index-vs-build policy adjusters (see this file's
+// top doc comment) to `tool`, in the same order `run` and `run_emit_pch`
+// have always used them in.
+void append_wno_adjusters(clang::tooling::ClangTool &tool) {
   // Index-vs-build policy (see this file's top doc comment): neutralize any
   // `-Werror`/`-Werror=<group>` the compilation database recorded, appended
   // after the database's own arguments so it always wins. `-Wno-error`
@@ -377,10 +496,138 @@ int run(const Cli &cli) {
   // well-formed translation units (plan/codekb.md item 24). If a future
   // LLVM removes the flag, an unknown `-Wno-*` is a warning, not an error.
   tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster(
-      "-Wno-enum-constexpr-conversion",
-      clang::tooling::ArgumentInsertPosition::END));
+      "-Wno-enum-constexpr-conversion", clang::tooling::ArgumentInsertPosition::END));
+}
 
-  const int tool_result = tool.run(&factory);
+// Runs one extraction attempt over `requested_file` under `fixed_database`,
+// optionally with `pch` included via `-include-pch`. Shared by both of
+// `run`'s attempts (the PCH attempt and the no-PCH fallback) so the two
+// differ only in whether the PCH adjuster is installed and in which
+// `ProtocolDiagnosticConsumer` receives the diagnostics.
+int run_one_attempt(const clang::tooling::FixedCompilationDatabase &fixed_database,
+                     const std::string &requested_file, codekb::FactBuilder &builder,
+                     ProtocolDiagnosticConsumer &diagnostics,
+                     const std::optional<std::string> &pch) {
+  codekb::SemanticActionFactory factory(builder);
+
+  // `ClangTool` resolves the source paths given to its constructor to
+  // absolute paths immediately, using the process's *current* working
+  // directory -- before it `chdir`s into any compile command's own
+  // `Directory` -- so a relative path here would resolve against the
+  // wrong base. `requested_file` is already absolute, which sidesteps
+  // that entirely.
+  clang::tooling::ClangTool tool(fixed_database, {requested_file});
+  tool.setDiagnosticConsumer(&diagnostics);
+  if (pch.has_value()) {
+    // `-include-pch`'s position relative to the rest of the command line
+    // is not order-sensitive, but `BEGIN` (right after argv0) is used
+    // uniformly with `run_emit_pch`'s own `-x`/`-o` insertions.
+    tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster(
+        {"-include-pch", *pch}, clang::tooling::ArgumentInsertPosition::BEGIN));
+  }
+  append_wno_adjusters(tool);
+  return tool.run(&factory);
+}
+
+// Runs one driver session (loads the compilation database, streams the
+// extractor protocol for the matched entry) and returns the process exit
+// code. Isolated from `main` so `main` only needs one `try`/`catch`.
+//
+// # The `--pch` fallback contract
+//
+// PCH is a pure parse *accelerator*: with or without `--pch`, this
+// function's output must be byte-identical (crates/codekb-extract-cxx/
+// tests/pch.rs's golden-equality test is the gate). When `--pch` is given,
+// this function therefore runs the PCH attempt *speculatively*: its
+// diagnostics are buffered (`ProtocolDiagnosticConsumer::set_buffering`)
+// rather than streamed, so nothing about that attempt reaches the protocol
+// stream until it is known to have succeeded. On success, the buffered
+// diagnostics are flushed (in their original order, before the `Facts`
+// frame, matching a normal run's frame order) and that attempt's facts are
+// used. On failure -- a nonzero tool result *or* any error-level
+// diagnostic, deliberately not narrowed to PCH-load errors specifically --
+// the whole attempt (diagnostics and facts alike) is discarded, and the
+// same translation unit is re-run once more, from scratch, without the
+// PCH: a fresh streaming `ProtocolDiagnosticConsumer` and a fresh
+// `FactBuilder`, exactly the code path this function has always used when
+// `--pch` is absent. Retrying on *any* failure rather than only a
+// PCH-specific one is deliberate: it is what guarantees byte-equality with
+// the no-PCH run even for a translation unit that was always going to fail
+// to parse (it simply parses -- and fails -- twice), and PCH-attempt
+// failures are rare enough that the extra work is not a concern. The
+// protocol header is emitted exactly once, before the first attempt,
+// regardless of which attempt's facts end up being used.
+int run(const Cli &cli) {
+  const std::string cwd = current_working_directory();
+  const std::string requested_file = resolve_path(cwd, cli.file);
+
+  // `--repo-root` is resolved the same way as `--file`: relative to this
+  // process's own working directory, since it too is a path the caller
+  // typed on the command line rather than a compilation-database field.
+  std::optional<std::string> repo_root;
+  if (cli.repo_root.has_value()) {
+    repo_root = resolve_path(cwd, *cli.repo_root);
+  }
+
+  std::string match_error;
+  const std::optional<MatchedCommand> matched =
+      load_matched_command(cli.compile_commands, requested_file, cli.extra_args, match_error);
+  if (!matched.has_value()) {
+    std::cerr << "error: " << match_error << "\n";
+    return 2;
+  }
+
+  const clang::tooling::FixedCompilationDatabase fixed_database(matched->matched_directory,
+                                                                  matched->args);
+
+  codekb::FrameWriter writer(std::cout);
+
+  // Symbols, references, calls (direct, virtual, function-pointer,
+  // member-pointer), inheritance, overrides, templates, and macro
+  // provenance are all extracted (see extractor.cpp).
+  writer.emit_header(cli.build_context, {"symbols", "references", "calls", "types", "inheritance",
+                                          "overrides", "templates", "macro_provenance",
+                                          "diagnostics"});
+
+  std::optional<std::string> resolved_pch;
+  if (cli.pch.has_value()) {
+    resolved_pch = resolve_path(cwd, *cli.pch);
+  }
+
+  ProtocolDiagnosticConsumer primary_diagnostics(writer);
+  primary_diagnostics.set_buffering(resolved_pch.has_value());
+  codekb::FactBuilder primary_builder(cli.build_context, std::string(codekb::kExtractorVersion),
+                                       matched->matched_directory, repo_root);
+  int tool_result =
+      run_one_attempt(fixed_database, requested_file, primary_builder, primary_diagnostics,
+                       resolved_pch);
+  bool failed = tool_result != 0 || primary_diagnostics.saw_error();
+
+  // `active_builder` names whichever attempt's facts are used below; it
+  // never refers to a builder whose diagnostics were discarded.
+  codekb::FactBuilder *active_builder = &primary_builder;
+  std::optional<codekb::FactBuilder> fallback_builder;
+
+  if (resolved_pch.has_value()) {
+    if (failed) {
+      // See this function's doc comment: discard the PCH attempt
+      // wholesale (its buffered diagnostics are simply never flushed) and
+      // re-run the same translation unit from scratch, without the PCH,
+      // through a fresh streaming consumer and a fresh `FactBuilder`.
+      ProtocolDiagnosticConsumer fallback_diagnostics(writer);
+      fallback_builder.emplace(cli.build_context, std::string(codekb::kExtractorVersion),
+                                matched->matched_directory, repo_root);
+      tool_result = run_one_attempt(fixed_database, requested_file, *fallback_builder,
+                                     fallback_diagnostics, std::nullopt);
+      failed = tool_result != 0 || fallback_diagnostics.saw_error();
+      active_builder = &*fallback_builder;
+    } else {
+      // The PCH attempt succeeded: its buffered diagnostics are exactly
+      // what a no-PCH run would have streamed, so flush them now, before
+      // the `Facts` frame below -- matching a normal run's frame order.
+      primary_diagnostics.flush();
+    }
+  }
 
   // A nonzero tool result or any error-level diagnostic means the
   // translation unit did not fully parse. That failure is *data* about
@@ -388,7 +635,6 @@ int run(const Cli &cli) {
   // this driver still exits 0, having completed a well-formed protocol
   // session (plan/codekb.md Phase 3: "Preserve diagnostics from failed
   // translation units").
-  const bool failed = tool_result != 0 || diagnostics.saw_error();
   std::optional<std::string> failure_reason;
   if (failed) {
     failure_reason = "translation unit failed to parse or compile";
@@ -399,9 +645,9 @@ int run(const Cli &cli) {
   // per `FrameWriter::emit_facts`'s doc comment.
   uint64_t batches_sent = 0;
   uint64_t facts_sent = 0;
-  if (!builder.empty()) {
-    facts_sent = builder.total_facts();
-    const codekb::FactBatch batch = builder.take_batch();
+  if (!active_builder->empty()) {
+    facts_sent = active_builder->total_facts();
+    const codekb::FactBatch batch = active_builder->take_batch();
     writer.emit_facts(batch);
     batches_sent = 1;
   }
@@ -411,23 +657,104 @@ int run(const Cli &cli) {
   return 0;
 }
 
+// Emits a PCH (`--emit-pch`; see this file's top doc comment): builds it
+// from `--prefix-header`, borrowing `--file`'s own compile flags exactly
+// like `run` does, and writes the result to `--pch-out`. No protocol
+// frames are ever emitted here -- this mode is not a translation-unit
+// extraction, so a failure is a process-level error, not a `Done.failed`.
+int run_emit_pch(const Cli &cli) {
+  const std::string cwd = current_working_directory();
+  const std::string requested_file = resolve_path(cwd, cli.file);
+  // Both `--prefix-header` and `--pch-out` are validated present by
+  // `parse_cli` before this function is ever called.
+  const std::string prefix_header = resolve_path(cwd, cli.prefix_header.value_or(std::string()));
+  const std::string pch_out = resolve_path(cwd, cli.pch_out.value_or(std::string()));
+
+  std::string match_error;
+  const std::optional<MatchedCommand> matched =
+      load_matched_command(cli.compile_commands, requested_file, cli.extra_args, match_error);
+  if (!matched.has_value()) {
+    std::cerr << "error: " << match_error << "\n";
+    return 2;
+  }
+
+  const clang::tooling::FixedCompilationDatabase fixed_database(
+      matched->matched_directory, strip_output_flags(matched->args));
+
+  // `ClangTool` resolves `prefix_header` to an absolute path using this
+  // process's own current working directory before it `chdir`s into the
+  // matched command's own `Directory`; it is already absolute here for
+  // the same reason `run`'s `requested_file` is (see `run`'s own comment).
+  clang::tooling::ClangTool tool(fixed_database, {prefix_header});
+  // `ClangTool`'s constructor installs three default adjusters of its own
+  // -- `getClangStripOutputAdjuster` (strips any `-o <path>`),
+  // `getClangSyntaxOnlyAdjuster` (forces `-fsyntax-only`), and
+  // `getClangStripDependencyFileAdjuster` -- tailored to its usual
+  // syntax-checking tools, which never want an actual output file. A PCH
+  // job is exactly the opposite: without clearing that chain first, `-o`
+  // is stripped and `-fsyntax-only` steers the driver away from a
+  // PCH-producing job entirely, so the bytes `GeneratePCHAction` writes
+  // end up on stdout instead of at `-o`'s path (`getInsertArgumentAdjuster
+  // ("-o", ...)` below would otherwise be silently undone by the very
+  // adjuster it was appended after).
+  tool.clearArgumentsAdjusters();
+  // `-x c++-header` must precede the input file so Clang parses it as a
+  // header for PCH generation rather than as an ordinary translation
+  // unit; `ArgumentInsertPosition::BEGIN` inserts right after argv0,
+  // always before the trailing input file `FixedCompilationDatabase`
+  // appends. `-o <pch-out>` is not position-sensitive; `BEGIN` is used for
+  // it too, to keep both insertions uniform.
+  tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster(
+      {"-x", "c++-header"}, clang::tooling::ArgumentInsertPosition::BEGIN));
+  tool.appendArgumentsAdjuster(clang::tooling::getInsertArgumentAdjuster(
+      {"-o", pch_out}, clang::tooling::ArgumentInsertPosition::BEGIN));
+  // Same index-vs-build policy as `run` (see this file's top doc comment):
+  // the prefix header inherits its compile flags from a real translation
+  // unit's own compile command, which may itself carry `-Werror`.
+  append_wno_adjusters(tool);
+
+  const std::unique_ptr<clang::tooling::FrontendActionFactory> factory =
+      clang::tooling::newFrontendActionFactory<clang::GeneratePCHAction>();
+  const int tool_result = tool.run(factory.get());
+  if (tool_result != 0) {
+    std::cerr << "error: failed to generate a PCH from prefix header " << prefix_header << "\n";
+    // A failed PCH-generation run may still have left a partial or empty
+    // file at `pch_out`; remove it so a later `--pch` consumer can never
+    // mistake a partial file for a usable PCH -- `--pch`'s fallback
+    // contract (see `run`'s doc comment) is soundness-critical, and a
+    // corrupt-but-present file on disk would otherwise let a later run
+    // silently attempt to load it.
+    const std::error_code remove_error =
+        llvm::sys::fs::remove(pch_out, /*IgnoreNonExisting=*/true);
+    if (remove_error) {
+      std::cerr << "warning: failed to remove partial PCH output " << pch_out << ": "
+                << remove_error.message() << "\n";
+    }
+    return 2;
+  }
+  return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   // Nothing above this point can throw (no Clang/LLVM API has run yet),
-  // and everything below is one call into `run`, so a single try/catch
-  // here is sufficient to guarantee no exception escapes `main` -- LLVM
-  // itself is built with exceptions disabled and communicates failure
-  // through return values and `llvm::Error`/`Expected`, not exceptions,
-  // but the C++ standard library calls this driver makes (`std::stoul`,
-  // `std::string` allocation, `std::vector` allocation, ...) can still
-  // throw.
+  // and everything below is one call into `run`/`run_emit_pch`, so a
+  // single try/catch here is sufficient to guarantee no exception escapes
+  // `main` -- LLVM itself is built with exceptions disabled and
+  // communicates failure through return values and `llvm::Error`/
+  // `Expected`, not exceptions, but the C++ standard library calls this
+  // driver makes (`std::stoul`, `std::string` allocation, `std::vector`
+  // allocation, ...) can still throw.
   try {
     std::string cli_error;
     const std::optional<Cli> cli = parse_cli(argc, argv, cli_error);
     if (!cli.has_value()) {
       std::cerr << "error: " << cli_error << "\n";
       return 2;
+    }
+    if (cli->emit_pch) {
+      return run_emit_pch(*cli);
     }
     return run(*cli);
   } catch (const std::exception &ex) {

@@ -134,6 +134,7 @@ pub fn check_cxx_fixture(config: &DriverConfig, fixture: Fixture) -> Vec<String>
             &context.main_file,
             BuildContextId(0),
             Some(&repo_root),
+            None,
         ) {
             Ok(extraction) => extractions.push(extraction),
             Err(err) => problems.push(format!(

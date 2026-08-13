@@ -2006,6 +2006,11 @@ fn run_cxx_driver_phase(
 /// `entries.iter().enumerate()` itself, but modeled as a typed error rather
 /// than an indexing panic per this project's hardening rules. Otherwise
 /// propagates [`codekb_extract_cxx::run_driver`]'s own errors.
+///
+/// Always passes `pch: None`: grouping build contexts that share headers
+/// into one PCH and orchestrating `codekb_extract_cxx::run_emit_pch` ahead
+/// of this phase is the PCH acceleration plan's Stage 2, not yet wired up
+/// here.
 fn run_one_cxx_driver(
     repo: &RepoRoot,
     driver: &DriverConfig,
@@ -2029,6 +2034,7 @@ fn run_one_cxx_driver(
         &context.main_file,
         entry.build_context,
         Some(repo.path()),
+        None,
     )?)
 }
 

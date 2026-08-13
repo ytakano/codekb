@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 
@@ -91,6 +91,17 @@ enum ReaderMessage {
 /// get that treatment) -- the default for library users/tests that have no
 /// repository of their own.
 ///
+/// `pch`, when given, is forwarded as the driver's `--pch`: a precompiled
+/// header (built by [`crate::run_emit_pch`]) the driver includes to skip
+/// re-parsing the headers it covers. PCH is a *pure parse accelerator*: it
+/// never changes the facts this function returns. If the PCH is stale,
+/// corrupt, or otherwise unusable, the driver transparently falls back to
+/// re-parsing `main_file` from scratch without it (see
+/// `codekb-clang-driver/src/main.cpp`'s `run` doc comment for the exact
+/// fallback contract) -- the caller never needs to detect or react to that
+/// fallback itself; `None` omits the flag entirely and is the only option
+/// when no PCH has been built yet.
+///
 /// # Design: timeout without unsound cross-thread signaling
 ///
 /// The driver's stdout is read on a dedicated reader thread, not the
@@ -126,6 +137,7 @@ pub fn run_driver(
     main_file: &Path,
     build_context: BuildContextId,
     repo_root: Option<&Path>,
+    pch: Option<&Path>,
 ) -> Result<CxxExtraction, ExtractCxxError> {
     let mut command = Command::new(&config.binary);
     command
@@ -140,6 +152,9 @@ pub fn run_driver(
         .stderr(Stdio::piped());
     if let Some(root) = repo_root {
         command.arg("--repo-root").arg(root);
+    }
+    if let Some(pch) = pch {
+        command.arg("--pch").arg(pch);
     }
     apply_resource_limits(&mut command, config);
     let mut child = command.spawn().map_err(|source| ExtractCxxError::Spawn {
@@ -167,7 +182,7 @@ pub fn run_driver(
 
     let (stderr_tx, stderr_rx) = mpsc::channel::<String>();
     thread::spawn(move || {
-        let tail = read_stderr_tail(stderr);
+        let tail = read_tail(stderr);
         if stderr_tx.send(tail).is_err() {
             // Same rationale as the reader thread above.
         }
@@ -220,6 +235,117 @@ pub fn run_driver(
             reap_child(&mut child)?;
             Err(ExtractCxxError::Internal(
                 "clang driver reader thread ended without a result".to_owned(),
+            ))
+        }
+    }
+}
+
+/// Runs `codekb-clang-driver` in `--emit-pch` mode: builds a precompiled
+/// header from `prefix_header`, borrowing `representative_file`'s own
+/// compile flags out of `compile_commands` (the translation unit whose
+/// build context the resulting PCH is meant to accelerate), and writes the
+/// result to `pch_out`.
+///
+/// Unlike [`run_driver`], this mode never produces a protocol session --
+/// `codekb-clang-driver`'s `--emit-pch` writes no frames to stdout at all
+/// (see its own top doc comment) -- so there is no session to decode here,
+/// only the process's exit status and stderr to interpret. PCH is a pure
+/// parse *accelerator*: [`run_driver`]'s own `pch` parameter falls back to
+/// re-parsing without it on any failure, so a failure here just means the
+/// caller proceeds without a PCH for `representative_file`'s build
+/// context, not that extraction itself is impossible.
+///
+/// # Errors
+///
+/// Returns [`ExtractCxxError::Spawn`] if the driver cannot be started,
+/// [`ExtractCxxError::Timeout`] if it does not exit within
+/// `config.timeout`, or [`ExtractCxxError::PchEmitFailed`] if it exits
+/// with a nonzero status (the prefix header failed to compile, or the
+/// driver could not otherwise write `pch_out`) -- the error carries the
+/// last bytes of its stderr output. [`ExtractCxxError::Internal`] signals
+/// a violated process/thread lifecycle invariant, mirroring [`run_driver`].
+pub fn run_emit_pch(
+    config: &DriverConfig,
+    compile_commands: &Path,
+    representative_file: &Path,
+    prefix_header: &Path,
+    pch_out: &Path,
+) -> Result<(), ExtractCxxError> {
+    let mut command = Command::new(&config.binary);
+    command
+        .arg("--emit-pch")
+        .arg("--compile-commands")
+        .arg(compile_commands)
+        .arg("--file")
+        .arg(representative_file)
+        .arg("--prefix-header")
+        .arg(prefix_header)
+        .arg("--pch-out")
+        .arg(pch_out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_resource_limits(&mut command, config);
+    let mut child = command.spawn().map_err(|source| ExtractCxxError::Spawn {
+        binary: config.binary.clone(),
+        source,
+    })?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ExtractCxxError::Internal("clang driver stdout was not piped".to_owned()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ExtractCxxError::Internal("clang driver stderr was not piped".to_owned()))?;
+
+    // `--emit-pch` never writes protocol frames (or anything else) to
+    // stdout; this thread only drains it so the driver can never deadlock
+    // writing to a full pipe buffer, mirroring the rationale for
+    // `run_driver`'s own stderr-draining thread. Its content is discarded:
+    // stderr, drained below, is where this mode's diagnostics go.
+    thread::spawn(move || {
+        read_tail(stdout);
+    });
+
+    // Unlike `run_driver`, there is no protocol stream to decode and race
+    // the timeout against, so the stderr-draining thread itself is the
+    // primary channel [`mpsc::Receiver::recv_timeout`] waits on here: its
+    // completion (stderr reaching end-of-stream) closely tracks the
+    // driver's own process lifetime.
+    let (stderr_tx, stderr_rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let tail = read_tail(stderr);
+        if stderr_tx.send(tail).is_err() {
+            // The caller already returned (most likely its timeout fired
+            // first); there is no one left to deliver this result to.
+        }
+    });
+
+    match stderr_rx.recv_timeout(config.timeout) {
+        Ok(stderr_tail) => {
+            let status = reap_child(&mut child)?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(ExtractCxxError::PchEmitFailed {
+                    status,
+                    stderr_tail,
+                })
+            }
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            kill_child(&mut child)?;
+            reap_child(&mut child)?;
+            Err(ExtractCxxError::Timeout {
+                seconds: config.timeout.as_secs(),
+            })
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            reap_child(&mut child)?;
+            Err(ExtractCxxError::Internal(
+                "clang driver stderr-draining thread ended without a result".to_owned(),
             ))
         }
     }
@@ -348,14 +474,19 @@ fn kill_child(child: &mut Child) -> Result<(), ExtractCxxError> {
     }
 }
 
-/// Drains `stderr` to end-of-stream, keeping only the last
+/// Drains `reader` to end-of-stream, keeping only the last
 /// [`STDERR_TAIL_LEN`] bytes so an unbounded amount of driver output cannot
-/// make this allocate without limit.
-fn read_stderr_tail(mut stderr: ChildStderr) -> String {
+/// make this allocate without limit. Generic over the stream type so it
+/// can drain a `ChildStderr` (both [`run_driver`] and [`run_emit_pch`]) or
+/// a `ChildStdout` ([`run_emit_pch`]'s own stdout-draining thread: `--emit-
+/// pch` never writes protocol frames, so that stream is only drained to
+/// prevent the driver deadlocking against a full pipe buffer, exactly like
+/// this function's usual `ChildStderr` role).
+fn read_tail<R: Read>(mut reader: R) -> String {
     let mut ring: VecDeque<u8> = VecDeque::with_capacity(STDERR_TAIL_LEN);
     let mut chunk = [0_u8; 4096];
     loop {
-        match stderr.read(&mut chunk) {
+        match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 for &byte in chunk.iter().take(n) {

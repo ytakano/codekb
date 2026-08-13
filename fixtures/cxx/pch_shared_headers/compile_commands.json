@@ -1,0 +1,38 @@
+[
+  {
+    "directory": ".",
+    "file": "src/tu1.cpp",
+    "arguments": [
+      "clang++",
+      "-std=c++17",
+      "-isystem",
+      "external",
+      "-c",
+      "src/tu1.cpp"
+    ]
+  },
+  {
+    "directory": ".",
+    "file": "src/tu2.cpp",
+    "arguments": [
+      "clang++",
+      "-std=c++17",
+      "-isystem",
+      "external",
+      "-c",
+      "src/tu2.cpp"
+    ]
+  },
+  {
+    "directory": ".",
+    "file": "src/tu3.cpp",
+    "arguments": [
+      "clang++",
+      "-std=c++17",
+      "-isystem",
+      "external",
+      "-c",
+      "src/tu3.cpp"
+    ]
+  }
+]
