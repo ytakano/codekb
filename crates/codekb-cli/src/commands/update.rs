@@ -1866,6 +1866,7 @@ fn materialize_cxx(
                         repo,
                         &extraction,
                         entry.build_context,
+                        &context.identity_hash(),
                         &mut IngestSink {
                             store,
                             snapshot,
@@ -2170,10 +2171,36 @@ struct IngestSink<'a> {
 /// driver-error-vs-failed-shard distinction, and for why this ingestion
 /// always runs on the calling thread even though the driver invocation that
 /// produced `extraction` may not have.
+///
+/// # Empty-but-succeeded extractions register an empty shard
+///
+/// A translation unit that parses successfully but yields zero facts in
+/// every family (a literally empty source file, as opposed to the
+/// already-handled external-main-file case where nothing under `--repo-root`
+/// is emitted) leaves `extraction.batches` empty -- the driver never sends a
+/// `Facts` message at all -- so the loop above never calls `ingest_session`
+/// and no `shards` row for `build_context` is ever written.
+/// [`codekb_store::Store::has_registered_shard`] is checked once the loop
+/// finishes (after any batch that *did* carry facts has already registered
+/// its shard) and, for a `Succeeded` run that still registered nothing,
+/// [`codekb_store::Store::register_empty_shard`] registers a bare, all-zero
+/// shard. Without this, `find_reusable_shard`'s defensive "previous run
+/// registered no shard" downgrade (`incremental.rs`) forces this context
+/// back to `Extract` on every subsequent `codekb update` forever -- a
+/// permanent one-context flap that also disables the whole update's
+/// no-change short-circuit, since an `Extract` decision anywhere defeats it.
+///
+/// # Errors
+///
+/// Propagates [`codekb_store::StoreError`] from `ingest_session`,
+/// `record_shard_files`, `record_extractor_run`, `has_registered_shard`, or
+/// `register_empty_shard`, and [`CliError::CountOverflow`] if a fact tally
+/// would overflow.
 fn ingest_cxx_extraction(
     repo: &RepoRoot,
     extraction: &codekb_extract_cxx::CxxExtraction,
     build_context: BuildContextId,
+    identity_hash: &str,
     sink: &mut IngestSink<'_>,
 ) -> Result<(), CliError> {
     for batch in &extraction.batches {
@@ -2219,6 +2246,21 @@ fn ingest_cxx_extraction(
         status,
         diagnostics.as_deref(),
     )?;
+
+    if status == ExtractorRunStatus::Succeeded
+        && !sink
+            .store
+            .has_registered_shard(sink.snapshot, build_context)?
+    {
+        sink.store.register_empty_shard(
+            sink.snapshot,
+            build_context,
+            Language::Cxx,
+            identity_hash,
+            &extraction.header.extractor_version,
+            Some(extraction.header.protocol_version),
+        )?;
+    }
     Ok(())
 }
 
@@ -2910,6 +2952,19 @@ fn rebase_rust_file_paths(repo: &RepoRoot, workspace_root: &Path, batch: &mut Fa
 /// context needing fresh extraction is grouped first, `run_worker_batch`
 /// runs once per group, and only then does each context's result get
 /// ingested here.
+///
+/// # Unlike the C++ side, this never needs [`codekb_store::Store::register_empty_shard`]
+///
+/// [`ingest_cxx_extraction`]'s doc comment explains why a genuinely empty
+/// but `Succeeded` extraction needs an empty-shard registration to avoid a
+/// permanent reuse flap. `codekb-ra-worker` cannot produce that shape for a
+/// crate instance: `emit::extract` unconditionally pushes the crate-root
+/// module as a `Crate`-kind symbol (with its own evidence) before it walks
+/// anything else, and fails the whole extraction (`Failed`, never
+/// `Succeeded` with an empty batch) if that push itself fails. So every
+/// `Succeeded` Rust crate-instance extraction carries at least one symbol
+/// and one evidence record -- even for a literally empty `lib.rs` -- and
+/// `ingest_session` always registers a shard for it.
 fn ingest_rust_extraction(
     repo: &RepoRoot,
     workspace_root: &Path,
@@ -3855,6 +3910,45 @@ mod tests {
         }
     }
 
+    /// As [`config_with_member_calls_fixture`], but the `.cpp` file is
+    /// literally empty -- Autoware's `autoware_system_design_examples/src/
+    /// empty.cpp` case (plan/codekb.md's "register empty shards" fix): the
+    /// translation unit parses successfully but the driver emits zero
+    /// facts of any family.
+    fn config_with_empty_cxx_fixture(repo: &RepoRoot) -> Config {
+        let source_rel = "src/empty.cpp";
+        let source_abs = repo.path().join(source_rel);
+        fs::create_dir_all(source_abs.parent().unwrap()).unwrap();
+        fs::write(&source_abs, "").unwrap();
+
+        let compile_commands = json!([
+            {
+                "directory": repo.path().to_string_lossy(),
+                "file": source_rel,
+                "arguments": ["clang++", "-std=c++17", "-c", source_rel],
+            }
+        ]);
+        fs::write(
+            repo.path().join("compile_commands.json"),
+            serde_json::to_string_pretty(&compile_commands).unwrap(),
+        )
+        .unwrap();
+
+        Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection {
+                compile_commands: vec![PathBuf::from("compile_commands.json")],
+            },
+            rust: RustSection {
+                enabled: false,
+                ..RustSection::default()
+            },
+            scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
+        }
+    }
+
     #[test]
     fn cxx_extraction_happy_path_ingests_facts_and_records_a_succeeded_run() {
         let driver = real_cxx_driver_config();
@@ -3942,6 +4036,47 @@ mod tests {
                 .is_some_and(|text| !text.is_empty()),
             "a failed shard must record a non-empty diagnostics summary"
         );
+    }
+
+    /// plan/codekb.md's "register empty shards" fix, end to end through the
+    /// real driver: a `Succeeded` extraction of a literally empty `.cpp`
+    /// registers an empty shard, so a second, unmodified `codekb update`
+    /// reuses it (and, since it is the repository's only context, the
+    /// whole update short-circuits as unchanged) instead of re-extracting
+    /// forever. Before this fix, `has_registered_shard` stayed `false`
+    /// after the first update, `find_reusable_shard`'s defensive downgrade
+    /// forced `Extract` again on the second, and the no-change
+    /// short-circuit could never trigger.
+    #[test]
+    fn cxx_empty_source_file_reuses_instead_of_flapping_on_the_second_update() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-empty-source-reuse");
+        let config = config_with_empty_cxx_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert!(!first.unchanged);
+        assert_eq!(first.cxx_failed_shards, 0);
+        assert_eq!(first.shards_extracted, 1);
+        let runs = store.extractor_runs(first.snapshot).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, ExtractorRunStatus::Succeeded);
+        let counts = store.fact_counts(first.snapshot).unwrap();
+        assert_eq!(
+            counts.symbols, 0,
+            "an empty source file contributes no facts"
+        );
+
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert!(
+            second.unchanged,
+            "an unmodified empty-source-file repository must short-circuit on the second \
+             update instead of re-extracting"
+        );
+        assert_eq!(second.snapshot, first.snapshot);
+        assert_eq!(second.shards_reused, 1);
+        assert_eq!(second.shards_extracted, 0);
+        assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
     }
 
     #[test]

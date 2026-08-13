@@ -1574,6 +1574,67 @@ fn validate_shard(snapshot: SnapshotId, shard: &PreparedShard<'_>) -> Result<(),
     Ok(())
 }
 
+/// Per-fact-family row counts stored in one `shards` row (mirrors the
+/// `shards` table's own `symbol_count`/`evidence_count`/`call_site_count`/
+/// `fact_file_count`/`fact_type_count` columns). Bundled into one struct so
+/// [`insert_shard_row`] -- shared by [`write_shard`]'s freshly-ingested
+/// counts and [`crate::reuse::register_empty_shard`]'s all-zero counts --
+/// takes one argument for them instead of five positional ones.
+pub(crate) struct ShardCounts {
+    pub(crate) symbols: i64,
+    pub(crate) evidence: i64,
+    pub(crate) call_sites: i64,
+    pub(crate) fact_files: i64,
+    pub(crate) fact_types: i64,
+}
+
+impl ShardCounts {
+    /// Every count zero: an extraction that succeeded but produced no facts
+    /// in any family (plan/codekb.md's "register empty shards" fix --
+    /// [`crate::reuse::register_empty_shard`]'s only caller-visible shape).
+    pub(crate) const ZERO: Self = Self {
+        symbols: 0,
+        evidence: 0,
+        call_sites: 0,
+        fact_files: 0,
+        fact_types: 0,
+    };
+}
+
+/// Inserts a bare `shards` row -- no fact rows of any family -- for
+/// `language`/`identity_hash` with `counts`, and returns the new shard's
+/// rowid. The single place the `shards` table's own `INSERT` is written;
+/// both [`write_shard`] (whose `counts` come from a just-prepared batch) and
+/// [`crate::reuse::register_empty_shard`] (whose `counts` is always
+/// [`ShardCounts::ZERO`]) call this instead of duplicating the statement.
+pub(crate) fn insert_shard_row(
+    tx: &Connection,
+    language: &str,
+    identity_hash: &str,
+    extractor_version: &str,
+    protocol_version: Option<u32>,
+    counts: &ShardCounts,
+) -> Result<i64, StoreError> {
+    tx.execute(
+        "INSERT INTO shards (
+            language, identity_hash, extractor_version, protocol_version,
+            symbol_count, evidence_count, call_site_count, fact_file_count, fact_type_count
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            language,
+            identity_hash,
+            extractor_version,
+            protocol_version,
+            counts.symbols,
+            counts.evidence,
+            counts.call_sites,
+            counts.fact_files,
+            counts.fact_types,
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
 /// Writes one already-validated [`PreparedShard`] as a new `shards` row plus
 /// its own fact rows, and registers it into `snapshot`
 /// ([`register_shard`]).
@@ -1591,24 +1652,20 @@ fn write_shard(
     let fact_file_count = i64_from_len(shard.files.len())?;
     let fact_type_count = i64_from_len(shard.types.len())?;
 
-    tx.execute(
-        "INSERT INTO shards (
-            language, identity_hash, extractor_version, protocol_version,
-            symbol_count, evidence_count, call_site_count, fact_file_count, fact_type_count
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            language,
-            identity_hash,
-            extractor_version,
-            protocol_version,
-            symbol_count,
-            evidence_count,
-            call_site_count,
-            fact_file_count,
-            fact_type_count,
-        ],
+    let shard_id = insert_shard_row(
+        tx,
+        &language,
+        &identity_hash,
+        extractor_version,
+        protocol_version,
+        &ShardCounts {
+            symbols: symbol_count,
+            evidence: evidence_count,
+            call_sites: call_site_count,
+            fact_files: fact_file_count,
+            fact_types: fact_type_count,
+        },
     )?;
-    let shard_id = tx.last_insert_rowid();
 
     for (local_id, file) in &shard.files {
         insert_fact_file(tx, shard_id, snapshot, *local_id, file)?;

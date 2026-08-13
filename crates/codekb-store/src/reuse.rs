@@ -31,16 +31,17 @@
 //! `facts.rs` (which do apply the translation) against.
 
 use codekb_schema::{
-    BuildContextId, CallSiteId, CallTargetFact, EvidenceId, FactBatch, FileId, SnapshotId,
-    SymbolId, TypeFact, TypeId,
+    BuildContextId, CallSiteId, CallTargetFact, EvidenceId, FactBatch, FileId, Language,
+    SnapshotId, SymbolId, TypeFact, TypeId,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::contexts::ensure_mutable;
+use crate::contexts::{ensure_mutable, language_to_text};
 use crate::error::StoreError;
 use crate::facts::{
-    call_site_from_row, enum_from_text, evidence_from_row, read_call_site_row, read_evidence_row,
-    read_relation_row, read_symbol_row, relation_from_row, symbol_from_row,
+    ShardCounts, call_site_from_row, enum_from_text, evidence_from_row, insert_shard_row,
+    read_call_site_row, read_evidence_row, read_relation_row, read_symbol_row, relation_from_row,
+    symbol_from_row,
 };
 use crate::store::{Store, build_context_id_to_sql, snapshot_id_to_sql, snapshot_state_conn};
 
@@ -388,6 +389,67 @@ impl Store {
             file_id_end,
         })
     }
+
+    /// Registers an *empty* shard for `build_context` in `snapshot`: a bare
+    /// `shards` row with every fact-family count `0`
+    /// ([`insert_shard_row`]/[`ShardCounts::ZERO`]), plus its
+    /// `snapshot_shards` registration under `snapshot`'s current running
+    /// offsets ([`register_shard`]) -- exactly like a freshly-ingested
+    /// shard, except there is nothing to write into `fact_files`/
+    /// `fact_types`/`evidence`/`symbols`/`relations`/`call_sites`/
+    /// `call_targets`.
+    ///
+    /// This closes plan/codekb.md's empty-shard flap: a build context whose
+    /// extraction genuinely succeeded but produced zero facts in every
+    /// family (a literally empty source file, distinct from the
+    /// already-handled "external main file" case) previously registered no
+    /// shard at all -- [`Store::has_registered_shard`] reported `false`
+    /// forever, so `codekb-cli`'s `decide_shard` defensive downgrade
+    /// re-extracted that one context on every single subsequent `codekb
+    /// update`, permanently disabling the no-change short-circuit too.
+    /// Registering an (empty) shard here makes the context trivially
+    /// `Reuse`-eligible from the very next update onward: zero-width
+    /// offsets mean every later shard `register_shard` registers into the
+    /// same snapshot is unaffected (`MAX(offset + 0)` degenerates to the
+    /// running total exactly as if this shard did not exist), and
+    /// [`Store::shard_file_paths`]'s existing "no rows for this shard"
+    /// behavior already treats an empty shard's file list the same as an
+    /// unregistered context's, so `decide_shard`'s file loop stays vacuous
+    /// and it decides `Reuse` -- no reader needs to change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, [`StoreError::Sqlite`] if `build_context` is already
+    /// registered in `snapshot` (the `UNIQUE (snapshot_id,
+    /// build_context_id)` constraint on `snapshot_shards`), or on any other
+    /// database failure.
+    pub fn register_empty_shard(
+        &self,
+        snapshot: SnapshotId,
+        build_context: BuildContextId,
+        language: Language,
+        identity_hash: &str,
+        extractor_version: &str,
+        protocol_version: Option<u32>,
+    ) -> Result<(), StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+
+        let shard_id = insert_shard_row(
+            &tx,
+            language_to_text(language),
+            identity_hash,
+            extractor_version,
+            protocol_version,
+            &ShardCounts::ZERO,
+        )?;
+        register_shard(&tx, snapshot, shard_id, build_context)?;
+
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 /// Resolves the shard registered for `build_context` in `snapshot`, or
@@ -530,6 +592,8 @@ mod tests {
         StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeFact, TypeId, Visibility,
     };
 
+    use crate::facts::FactCounts;
+    use crate::reuse::CopyStats;
     use crate::{Store, StoreError};
 
     fn span(file: u32, line: u32) -> SourceSpan {
@@ -843,5 +907,208 @@ mod tests {
             err,
             StoreError::FrozenSnapshot { snapshot: s, state: SnapshotState::Ready } if s == dest
         ));
+    }
+
+    /// plan/codekb.md "register empty shards so facts-less TUs stop
+    /// flapping": [`Store::register_empty_shard`] makes a context with a
+    /// genuinely-empty extraction ([`Store::has_registered_shard`] was
+    /// `false` before this fix, forever) trivially reusable -- exactly the
+    /// state `codekb-cli`'s `decide_shard` needs to choose `Reuse` instead
+    /// of re-extracting on every subsequent update.
+    #[test]
+    fn register_empty_shard_makes_a_facts_less_context_reusable() {
+        let store = open("register-empty-shard-reusable");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-empty", "{}")
+            .expect("intern");
+
+        // Before the fix: nothing was ever ingested for `context`, so no
+        // shard exists and `decide_shard`'s file loop would (correctly, but
+        // uselessly) find nothing -- the whole point is that the context
+        // must still show up as *registered* so the defensive downgrade
+        // does not treat it as shard-less.
+        assert!(
+            !store
+                .has_registered_shard(snapshot, context)
+                .expect("has_registered_shard before")
+        );
+
+        store
+            .register_empty_shard(
+                snapshot,
+                context,
+                Language::Cxx,
+                "hash-empty",
+                "1.0.0",
+                Some(1),
+            )
+            .expect("register_empty_shard");
+
+        assert!(
+            store
+                .has_registered_shard(snapshot, context)
+                .expect("has_registered_shard after"),
+            "an empty shard must still count as registered"
+        );
+        assert_eq!(
+            store
+                .shard_file_paths(snapshot, context)
+                .expect("shard_file_paths"),
+            Vec::<String>::new(),
+            "an empty shard owns no files"
+        );
+        assert_eq!(
+            store.fact_counts(snapshot).expect("fact_counts"),
+            FactCounts::default(),
+            "an empty shard contributes no facts"
+        );
+    }
+
+    #[test]
+    fn reuse_session_of_an_empty_shard_registers_zero_widths_and_no_facts() {
+        let store = open("reuse-session-empty-shard");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let context = store
+            .intern_build_context(source, Language::Cxx, "hash-empty", "{}")
+            .expect("intern source ctx");
+        store
+            .register_empty_shard(
+                source,
+                context,
+                Language::Cxx,
+                "hash-empty",
+                "1.0.0",
+                Some(1),
+            )
+            .expect("register_empty_shard");
+
+        let dest = store.create_snapshot(1, "t").expect("create dest");
+        let dest_context = store
+            .intern_build_context(dest, Language::Cxx, "hash-empty", "{}")
+            .expect("intern dest ctx");
+        let stats = store
+            .reuse_session(source, context, dest, dest_context)
+            .expect("reuse_session of an empty shard");
+
+        assert_eq!(
+            stats.copy,
+            CopyStats::default(),
+            "an empty shard's reuse copies nothing"
+        );
+        assert_eq!(
+            stats.file_id_start, stats.file_id_end,
+            "an empty shard occupies a zero-width virtual file-id range"
+        );
+        assert_eq!(
+            store.fact_counts(dest).expect("fact_counts dest"),
+            FactCounts::default()
+        );
+        assert_eq!(
+            store
+                .shard_file_paths(dest, dest_context)
+                .expect("shard_file_paths dest"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// An empty shard registered between two normal shards must not perturb
+    /// either normal shard's own facts: the offset arithmetic
+    /// ([`register_shard`]'s `MAX(offset + count)`) degenerates cleanly for
+    /// a shard whose every count is `0`.
+    #[test]
+    fn an_interleaved_empty_shard_does_not_perturb_neighboring_shards_offsets() {
+        let store = open("interleaved-empty-shard");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+
+        let context_a = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern a");
+        store
+            .ingest_batch(snapshot, &one_shard_batch(context_a, "a"), "1.0.0", Some(1))
+            .expect("ingest a");
+
+        let empty_context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-empty", "{}")
+            .expect("intern empty");
+        store
+            .register_empty_shard(
+                snapshot,
+                empty_context,
+                Language::Cxx,
+                "hash-empty",
+                "1.0.0",
+                Some(1),
+            )
+            .expect("register_empty_shard");
+
+        let context_b = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-b", "{}")
+            .expect("intern b");
+        store
+            .ingest_batch(snapshot, &one_shard_batch(context_b, "b"), "1.0.0", Some(1))
+            .expect("ingest b");
+
+        // Same snapshot, but without the empty shard interleaved at all --
+        // the two normal shards' own facts must come out identical either
+        // way (dense, `0`-based virtual ids with no gap or overlap).
+        let baseline_store = open("interleaved-empty-shard-baseline");
+        let baseline_snapshot = baseline_store
+            .create_snapshot(1, "t")
+            .expect("create baseline snapshot");
+        let baseline_a = baseline_store
+            .intern_build_context(baseline_snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern baseline a");
+        baseline_store
+            .ingest_batch(
+                baseline_snapshot,
+                &one_shard_batch(baseline_a, "a"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest baseline a");
+        let baseline_b = baseline_store
+            .intern_build_context(baseline_snapshot, Language::Cxx, "hash-b", "{}")
+            .expect("intern baseline b");
+        baseline_store
+            .ingest_batch(
+                baseline_snapshot,
+                &one_shard_batch(baseline_b, "b"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest baseline b");
+
+        // Byte-identity of `build_context` ids is *not* required here (the
+        // empty shard's own context was interned in between `a` and `b`, so
+        // `b`'s `BuildContextId` legitimately differs from the baseline's) --
+        // only dense, in-order virtual symbol ids and unperturbed content,
+        // which is what `decide_shard`/every reader in `facts.rs` actually
+        // depend on.
+        let with_empty: Vec<(u32, String)> = store
+            .all_symbols(snapshot)
+            .expect("symbols with empty shard")
+            .iter()
+            .map(|symbol| (symbol.id.0, symbol.qualified_name.clone()))
+            .collect();
+        let without_empty: Vec<(u32, String)> = baseline_store
+            .all_symbols(baseline_snapshot)
+            .expect("symbols without empty shard")
+            .iter()
+            .map(|symbol| (symbol.id.0, symbol.qualified_name.clone()))
+            .collect();
+        assert_eq!(
+            with_empty, without_empty,
+            "an interleaved empty shard must not change either normal shard's virtual symbol \
+             ids or content"
+        );
+        assert_eq!(
+            store
+                .fact_counts(snapshot)
+                .expect("fact_counts with empty shard"),
+            baseline_store
+                .fact_counts(baseline_snapshot)
+                .expect("fact_counts without empty shard"),
+        );
     }
 }
