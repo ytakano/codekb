@@ -24,7 +24,7 @@ use crate::{ExtractorRunStatus, FactCounts, IngestStats, NormSymbol, Store, Stor
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 8;
+const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -623,6 +623,92 @@ fn record_extractor_run_is_listed_with_its_fields() {
 }
 
 #[test]
+fn excluded_target_kinds_round_trips_sorted_by_kind() {
+    let (store, _path) = open_store("excluded-target-kinds-round-trip");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+
+    store
+        .record_excluded_target_kinds(
+            snapshot,
+            &[
+                ("test".to_string(), 12),
+                ("bench".to_string(), 1),
+                ("example".to_string(), 3),
+            ],
+        )
+        .expect("record excluded target kinds");
+
+    let counts = store
+        .excluded_target_kinds(snapshot)
+        .expect("read excluded target kinds");
+    assert_eq!(
+        counts,
+        vec![
+            ("bench".to_string(), 1),
+            ("example".to_string(), 3),
+            ("test".to_string(), 12),
+        ]
+    );
+}
+
+#[test]
+fn excluded_target_kinds_empty_slice_is_a_no_op() {
+    let (store, _path) = open_store("excluded-target-kinds-empty");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+
+    store
+        .record_excluded_target_kinds(snapshot, &[])
+        .expect("recording an empty slice must succeed");
+
+    assert_eq!(
+        store
+            .excluded_target_kinds(snapshot)
+            .expect("read excluded target kinds"),
+        Vec::new()
+    );
+}
+
+#[test]
+fn excluded_target_kinds_re_recording_replaces_the_stored_count() {
+    let (store, _path) = open_store("excluded-target-kinds-replace");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+
+    store
+        .record_excluded_target_kinds(snapshot, &[("test".to_string(), 4)])
+        .expect("record excluded target kinds");
+    store
+        .record_excluded_target_kinds(snapshot, &[("test".to_string(), 9)])
+        .expect("re-record excluded target kinds");
+
+    assert_eq!(
+        store
+            .excluded_target_kinds(snapshot)
+            .expect("read excluded target kinds"),
+        vec![("test".to_string(), 9)]
+    );
+}
+
+#[test]
+fn record_excluded_target_kinds_on_a_frozen_snapshot_fails() {
+    let (store, _path) = open_store("excluded-target-kinds-frozen");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .force_state_for_test(snapshot, SnapshotState::Ready)
+        .expect("force ready state");
+
+    let err = store
+        .record_excluded_target_kinds(snapshot, &[("test".to_string(), 1)])
+        .expect_err("record_excluded_target_kinds on a Ready snapshot must fail");
+    assert!(matches!(
+        err,
+        StoreError::FrozenSnapshot {
+            snapshot: s,
+            state: SnapshotState::Ready,
+        } if s == snapshot
+    ));
+}
+
+#[test]
 fn collect_garbage_removes_garbage_collectable_snapshots_and_cascades_rows() {
     let (store, _path) = open_store("gc");
 
@@ -647,6 +733,9 @@ fn collect_garbage_removes_garbage_collectable_snapshots_and_cascades_rows() {
         )
         .expect("record extractor run");
     store
+        .record_excluded_target_kinds(doomed, &[("test".to_string(), 3)])
+        .expect("record excluded target kinds");
+    store
         .force_state_for_test(doomed, SnapshotState::GarbageCollectable)
         .expect("force gc state");
 
@@ -669,6 +758,12 @@ fn collect_garbage_removes_garbage_collectable_snapshots_and_cascades_rows() {
         store
             .extractor_runs(doomed)
             .expect("extractor runs after gc"),
+        Vec::new()
+    );
+    assert_eq!(
+        store
+            .excluded_target_kinds(doomed)
+            .expect("excluded target kinds after gc"),
         Vec::new()
     );
 

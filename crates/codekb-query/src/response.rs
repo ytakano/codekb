@@ -55,7 +55,7 @@ pub struct Response<T> {
 /// Build-context coverage counts (docs/semantic-model.md section 7),
 /// derived from the snapshot's recorded extractor runs the same way
 /// `codekb status --semantic` reports them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct Coverage {
     /// Number of build contexts interned in this snapshot.
     pub requested_contexts: usize,
@@ -65,6 +65,36 @@ pub struct Coverage {
     /// Number of those build contexts with extractor runs but none that
     /// succeeded.
     pub failed_contexts: usize,
+    /// Local workspace-member Cargo targets structurally excluded from
+    /// Rust build-context discovery by their target kind (`test`/`bench`/
+    /// `example`/`custom-build`; `docs/semantic-model.md` section 2.3;
+    /// `plan/codekb.md` item 29), so a caller reading a caller/impact
+    /// count that looks complete (`requested_contexts == indexed_contexts`)
+    /// still learns that an entire class of build targets -- most notably
+    /// Rust integration tests under `tests/` -- is out of scope for this
+    /// answer, rather than silently absent from it. Empty when nothing was
+    /// excluded, when this snapshot has no Rust build contexts at all, or
+    /// for a language with no analogous blind spot (C++ discovery today).
+    ///
+    /// `#[serde(default, skip_serializing_if = "Vec::is_empty")]` keeps a
+    /// snapshot with nothing excluded's JSON identical to what it was
+    /// before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_target_kinds: Vec<ExcludedTargetKind>,
+}
+
+/// One excluded-target-kind count within [`Coverage::excluded_target_kinds`]
+/// (`plan/codekb.md` item 29): a local workspace-member Cargo target
+/// `codekb_build_rust::context::discover_contexts` never turned into a
+/// build context, purely because of its target kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExcludedTargetKind {
+    /// The excluded Cargo target kind: `"test"`, `"bench"`, `"example"`,
+    /// `"custom-build"`, or `"other"` (see `codekb_build_rust::context`'s
+    /// `excluded_kind_label`).
+    pub kind: String,
+    /// How many local workspace-member targets of this kind were excluded.
+    pub count: u32,
 }
 
 /// One unresolved call site rendered for [`Response::unresolved_frontier`]

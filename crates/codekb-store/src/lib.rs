@@ -12,7 +12,10 @@
 //!   [`Store::snapshot_meta`]);
 //! * build-context, file, and extractor-run bookkeeping scoped to a
 //!   snapshot ([`Store::intern_build_context`], [`Store::build_context_payload`],
-//!   [`Store::record_file`], [`Store::record_extractor_run`]);
+//!   [`Store::record_file`], [`Store::record_extractor_run`]), plus the
+//!   excluded-Rust-target-kind counts a query's coverage block surfaces
+//!   (`plan/codekb.md` item 29: [`Store::record_excluded_target_kinds`],
+//!   [`Store::excluded_target_kinds`]);
 //! * snapshot garbage collection ([`Store::collect_garbage`]);
 //! * semantic fact storage — evidence, symbols, relations, call sites, and
 //!   call targets — ingested per batch as one shard per build context it

@@ -43,4 +43,14 @@ pub enum RustDiscoveryError {
         /// Human-readable description of what was wrong.
         reason: String,
     },
+
+    /// [`crate::context::discover_contexts`]'s excluded-target count for
+    /// `kind` would not fit a `u32` (`plan/codekb.md` item 29): not
+    /// expected in practice, since it would require more than
+    /// [`u32::MAX`] targets of one excluded kind in a single workspace.
+    #[error("excluded target count for kind {kind:?} overflowed u32")]
+    ExcludedTargetCountOverflow {
+        /// The excluded target kind whose count would have overflowed.
+        kind: String,
+    },
 }

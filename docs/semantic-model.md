@@ -136,6 +136,29 @@ on `#[cfg(not(test))]` is invisible to the indexed context, exactly as
 not yet implemented `declares_test` contract for C++) remains extraction-side
 future work — no C++ extractor emits `declares_test` today.
 
+`cfg(test)` parity above only covers unit tests embedded in a `lib`/`bin`
+target's own source (`#[cfg(test)] mod tests { ... }`); it says nothing about
+a *separate Cargo target*: `discover_contexts` never turns a `test`, `bench`,
+`example`, or `custom-build` target (`Cargo.toml`-declared or autodiscovered
+under `tests/`/`benches/`/`examples/`) into a build context at all, so a
+function that exists only inside `crates/*/tests/*.rs` is structurally
+invisible to every query — not merely unindexed, but absent from the coverage
+denominator too, giving no signal that a whole class of call sites is out of
+scope (`plan/codekb.md` item 29's motivating incident: a caller/impact query
+against `crates/*/tests/*.rs` call sites reported full coverage with no hint
+that integration tests were never in scope). To keep "unknowns stay visible"
+(section 1) true for this exclusion, `codekb-build-rust::context::
+discover_contexts` counts every excluded local workspace-member target by
+kind (`DiscoveredContexts::excluded_targets`; never counting a target scoped
+out solely by a `[[rust.contexts]]` `packages` selection, which is
+user-chosen scope, not a blind spot), `codekb update` persists those counts
+per snapshot (`codekb_store::Store::record_excluded_target_kinds`), and every
+query's coverage block surfaces them back (section 7's
+`excluded_target_kinds`) — so a caller/impact answer against Rust code names
+the excluded classes instead of leaving them silently absent. C++ discovery
+has no analogous per-kind exclusion today, so `excluded_target_kinds` is
+always empty for a C++-only snapshot.
+
 ## 3. Resolution, completeness, and modality
 
 ### 3.1 Resolution
@@ -475,7 +498,11 @@ Every query response includes:
   "semantic_coverage": {
     "requested_contexts": 2,
     "indexed_contexts": 2,
-    "failed_contexts": 0
+    "failed_contexts": 0,
+    "excluded_target_kinds": [
+      { "kind": "test", "count": 12 },
+      { "kind": "bench", "count": 1 }
+    ]
   },
   "results": [],
   "unresolved_frontier": [],
@@ -487,6 +514,14 @@ Every query response includes:
 
 * `semantic_coverage` counts build contexts the query *needed* vs. those actually
   indexed and those that failed extraction.
+* `semantic_coverage.excluded_target_kinds` (`plan/codekb.md` item 29) names local
+  workspace-member Cargo targets structurally excluded from Rust build-context
+  discovery by their target kind (`test`/`bench`/`example`/`custom-build`; section
+  2.3), so full `requested_contexts == indexed_contexts` coverage never reads as
+  "nothing is missing" when an entire target class — most notably code under
+  `tests/` — was never in scope to begin with. Omitted (rather than present and
+  empty) when nothing was excluded, keeping a snapshot with nothing to report
+  identical to one predating this field.
 * `unresolved_frontier` lists the unresolved sites the traversal touched, each with
   file, line, and `ResolutionFailure` reason.
 * `empty_candidates` lists candidate-set call sites the traversal touched whose

@@ -11,7 +11,8 @@ mod error;
 mod toolchain;
 
 pub use context::{
-    RustBuildContext, RustContextSpec, TargetKind, discover_contexts, resolve_default_features,
+    DiscoveredContexts, RustBuildContext, RustContextSpec, TargetKind, discover_contexts,
+    resolve_default_features,
 };
 pub use error::RustDiscoveryError;
 pub use toolchain::{CommandRunner, SystemRunner, ToolchainInfo, probe_toolchain};

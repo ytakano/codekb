@@ -522,6 +522,87 @@ impl Store {
         Ok(out)
     }
 
+    /// Records `counts` -- `(kind, count)` pairs of local workspace-member
+    /// Cargo targets `codekb_build_rust::context::discover_contexts`
+    /// excluded purely because of their target kind (`test`/`bench`/
+    /// `example`/`custom-build`; `docs/semantic-model.md` section 2.3;
+    /// `plan/codekb.md` item 29) -- within `snapshot`, so a query's
+    /// coverage block can later name the excluded classes instead of
+    /// leaving them structurally invisible.
+    ///
+    /// Idempotent per `(snapshot, kind)`: recording the same kind again
+    /// (for example a `codekb update` that re-runs discovery for an
+    /// existing, still-`Creating` snapshot) replaces its stored count
+    /// rather than accumulating alongside it. An empty `counts` slice is a
+    /// documented no-op -- exactly what a language with no analogous blind
+    /// spot (C++ discovery today) records: nothing is written, so
+    /// [`Store::excluded_target_kinds`] returns an empty list for this
+    /// snapshot unless a later call records something.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state.
+    pub fn record_excluded_target_kinds(
+        &self,
+        snapshot: SnapshotId,
+        counts: &[(String, u32)],
+    ) -> Result<(), StoreError> {
+        if counts.is_empty() {
+            return Ok(());
+        }
+
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+
+        for (kind, count) in counts {
+            tx.execute(
+                "INSERT INTO excluded_target_kinds (snapshot_id, kind, count) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (snapshot_id, kind) DO UPDATE SET count = excluded.count",
+                params![snapshot_sql, kind, i64::from(*count)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists the excluded-target-kind counts [`Store::record_excluded_target_kinds`]
+    /// recorded for `snapshot`, as `(kind, count)` pairs ordered by kind
+    /// name. Empty when nothing was ever recorded for this snapshot
+    /// (`docs/semantic-model.md` section 2.3; `plan/codekb.md` item 29): a
+    /// C++-only snapshot, or a Rust discovery run that excluded nothing,
+    /// both report no blind spot rather than an absent one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::IdOverflow`] if a stored count does not fit a `u32`.
+    pub fn excluded_target_kinds(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<(String, u32)>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT kind, count FROM excluded_target_kinds \
+             WHERE snapshot_id = ?1 ORDER BY kind",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            let kind: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok((kind, count))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (kind, count) = row?;
+            out.push((kind, i64_to_u32(count)?));
+        }
+        Ok(out)
+    }
+
     /// List every extractor run recorded in `snapshot`, ordered by ID.
     ///
     /// # Errors

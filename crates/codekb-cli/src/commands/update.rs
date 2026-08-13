@@ -2921,13 +2921,21 @@ fn decide_rust(
     let discovery_started = std::time::Instant::now();
     let toolchain = codekb_build_rust::probe_toolchain(&SystemRunner)?;
     let specs = rust_context_specs(config);
-    let contexts = codekb_build_rust::discover_contexts(
+    let discovery = codekb_build_rust::discover_contexts(
         &workspace_root,
         &toolchain,
         config.rust.run_build_scripts,
         &specs,
         &SystemRunner,
     )?;
+    let contexts = discovery.contexts;
+    // plan/codekb.md item 29: persist the target-kind blind spot this
+    // discovery pass found (`test`/`bench`/`example`/`custom-build`
+    // targets discovery structurally never turns into build contexts) so
+    // `codekb query`'s coverage block can surface it later, instead of
+    // leaving it invisible. C++ discovery has no equivalent exclusion
+    // today, so nothing analogous is ever recorded for it.
+    store.record_excluded_target_kinds(snapshot, &discovery.excluded_targets)?;
     summary
         .phase_timings
         .push(("rust context discovery".into(), discovery_started.elapsed()));

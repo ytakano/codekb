@@ -508,6 +508,32 @@ CREATE TABLE file_stat_cache (
 );
 ";
 
+/// Migration 9 (`plan/codekb.md` item 29: coverage metadata hiding the
+/// Rust test-target blind spot): `excluded_target_kinds` records, per
+/// snapshot, how many local workspace-member Cargo targets
+/// `codekb_build_rust::context::discover_contexts` excluded purely because
+/// of their target kind (`test`/`bench`/`example`/`custom-build`;
+/// `docs/semantic-model.md` section 2.3), so a query's coverage block can
+/// name the excluded classes instead of leaving them structurally
+/// invisible with no signal (`crate::Store::record_excluded_target_kinds`,
+/// `crate::Store::excluded_target_kinds`).
+///
+/// Snapshot-scoped like `build_contexts`/`files` (`ON DELETE CASCADE` from
+/// `snapshots`, reclaimed the same way by `Store::collect_garbage`) --
+/// unlike `file_stat_cache` (migration 8), which is deliberately
+/// snapshot-independent. A row with `count = 0` is never written (see
+/// `Store::record_excluded_target_kinds`), so an empty table for a
+/// snapshot means "nothing excluded" (or a language with no analogous
+/// blind spot, e.g. a C++-only snapshot today), not "never checked".
+const MIGRATION_9: &str = r"
+CREATE TABLE excluded_target_kinds (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, kind)
+);
+";
+
 /// SQL executed by each migration step, in order.
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -518,6 +544,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_6,
     MIGRATION_7,
     MIGRATION_8,
+    MIGRATION_9,
 ];
 
 /// 1-based migration index (matching [`MIGRATIONS`]'s numbering) after which

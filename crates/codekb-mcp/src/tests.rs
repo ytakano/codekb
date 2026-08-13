@@ -302,3 +302,43 @@ fn query_service_cache_is_invalidated_by_a_new_active_snapshot() {
     let (_, active) = state.store_and_snapshot().expect("active snapshot");
     assert_eq!(active.0, snapshot.0);
 }
+
+/// plan/codekb.md item 29: `tool_semantic_coverage` (the MCP `semantic_
+/// coverage` tool, not a `codekb_query::QueryService` response) has its own
+/// hand-rolled coverage JSON rather than reusing `codekb_query::Coverage`,
+/// so it needs its own regression coverage proving `excluded_target_kinds`
+/// is read back from the store and serialized, the same way the CLI's
+/// coverage line does.
+#[test]
+fn semantic_coverage_reports_excluded_target_kinds() {
+    let repo = temp_repo("semantic-coverage-excluded-targets");
+    let store = Store::open(&repo.db_path()).expect("open store");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .record_excluded_target_kinds(snapshot, &[("test".to_owned(), 4)])
+        .expect("record excluded target kinds");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Validating)
+        .expect("normalizing -> validating");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Ready)
+        .expect("validating -> ready");
+    store.activate_snapshot(snapshot).expect("activate");
+    drop(store);
+
+    let state = DaemonState::open(repo).expect("open daemon state");
+    let value = crate::tools::tool_semantic_coverage(&state).expect("tool call");
+
+    let excluded = value["excluded_target_kinds"]
+        .as_array()
+        .expect("excluded_target_kinds is an array");
+    assert_eq!(excluded.len(), 1, "excluded_target_kinds: {excluded:#?}");
+    assert_eq!(excluded[0]["kind"], "test");
+    assert_eq!(excluded[0]["count"], 4);
+}

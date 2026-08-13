@@ -54,11 +54,20 @@ pub(crate) fn tool_knowledge_base_status(state: &DaemonState) -> Result<Value, M
 
 /// `semantic_coverage`: the coverage struct (requested/indexed/failed
 /// contexts, the same counts `codekb status --semantic` reports) plus every
-/// build context's own status and every recorded extractor run.
+/// build context's own status, every recorded extractor run, and
+/// (`plan/codekb.md` item 29) the local workspace-member Rust Cargo
+/// targets structurally excluded from discovery by their target kind
+/// (`test`/`bench`/`example`/`custom-build`; `docs/semantic-model.md`
+/// section 2.3).
 pub(crate) fn tool_semantic_coverage(state: &DaemonState) -> Result<Value, McpError> {
     let (store, snapshot) = state.store_and_snapshot()?;
     let contexts = store.build_contexts(snapshot)?;
     let runs = store.extractor_runs(snapshot)?;
+    let excluded_target_kinds: Vec<Value> = store
+        .excluded_target_kinds(snapshot)?
+        .into_iter()
+        .map(|(kind, count)| json!({ "kind": kind, "count": count }))
+        .collect();
 
     // A context counts as "indexed" once any run against it succeeded, and
     // "failed" only if it has runs and none succeeded -- the same rule
@@ -123,6 +132,7 @@ pub(crate) fn tool_semantic_coverage(state: &DaemonState) -> Result<Value, McpEr
         "requested_contexts": contexts.len(),
         "indexed_contexts": indexed_contexts,
         "failed_contexts": failed_contexts,
+        "excluded_target_kinds": excluded_target_kinds,
         "contexts": context_rows,
         "extractor_runs": run_rows,
     }))

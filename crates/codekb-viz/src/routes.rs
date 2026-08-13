@@ -27,7 +27,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use codekb_query::{Coverage, QueryLimits};
+use codekb_query::{Coverage, ExcludedTargetKind, QueryLimits};
 use codekb_schema::{SnapshotId, SnapshotState};
 use codekb_store::{ExtractorRunStatus, Store, StoreError};
 use serde::Serialize;
@@ -82,7 +82,10 @@ struct StatusPayload {
 /// Mirrors `codekb status --semantic`'s and `codekb_query::QueryService`'s
 /// (private) coverage computation: a build context counts as indexed when
 /// at least one extractor run against it succeeded, and as failed when it
-/// has runs and none succeeded.
+/// has runs and none succeeded. `excluded_target_kinds` is read back
+/// verbatim from [`Store::excluded_target_kinds`] (`plan/codekb.md` item
+/// 29), exactly as `codekb_query::QueryService`'s own `compute_coverage`
+/// does.
 fn compute_coverage(store: &Store, snapshot: SnapshotId) -> Result<Coverage, StoreError> {
     let contexts = store.build_contexts(snapshot)?;
     let mut indexed = BTreeSet::new();
@@ -100,10 +103,16 @@ fn compute_coverage(store: &Store, snapshot: SnapshotId) -> Result<Coverage, Sto
         }
     }
     let failed_only = failed.difference(&indexed).count();
+    let excluded_target_kinds = store
+        .excluded_target_kinds(snapshot)?
+        .into_iter()
+        .map(|(kind, count)| ExcludedTargetKind { kind, count })
+        .collect();
     Ok(Coverage {
         requested_contexts: contexts.len(),
         indexed_contexts: indexed.len(),
         failed_contexts: failed_only,
+        excluded_target_kinds,
     })
 }
 

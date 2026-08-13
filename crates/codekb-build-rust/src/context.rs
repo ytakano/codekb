@@ -299,6 +299,94 @@ pub fn resolve_default_features(features: &BTreeMap<String, Vec<String>>) -> Vec
 /// called with no explicit specs).
 const IMPLICIT_DEFAULT_CONTEXT_NAME: &str = "default";
 
+/// [`discover_contexts`]'s complete result: the discovered build contexts,
+/// plus a count of every local workspace-member Cargo target it excluded
+/// purely because of its target kind (`docs/semantic-model.md` section
+/// 2.3's `test`/`bench`/`example`/`custom-build` exclusion; `plan/
+/// codekb.md` item 29 -- coverage metadata hiding the test-target blind
+/// spot).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiscoveredContexts {
+    /// The discovered Rust build contexts, in the same order
+    /// `discover_contexts` always produced them.
+    pub contexts: Vec<RustBuildContext>,
+    /// `(kind, count)` pairs -- `kind` is `"test"`, `"bench"`, `"example"`,
+    /// `"custom-build"`, or `"other"` (see `excluded_kind_label`) -- for
+    /// every local workspace-member target the kind filter excluded,
+    /// sorted by kind name and counted once across the whole workspace,
+    /// independent of how many `[[rust.contexts]]` specs are evaluated
+    /// (the kind filter itself never varies per spec). Never counts a
+    /// target scoped out solely by a spec's `packages` selection: that is
+    /// user-chosen scope, not a structural blind spot.
+    pub excluded_targets: Vec<(String, u32)>,
+}
+
+/// Classifies an excluded target's Cargo `kind` list into the label
+/// [`DiscoveredContexts::excluded_targets`] reports, mirroring
+/// [`TargetKind::from_cargo_kinds`]'s own precedence style but for the
+/// classes that function excludes. Any combination
+/// [`TargetKind::from_cargo_kinds`] does not recognize as `Lib`/`Bin`/
+/// `ProcMacro` and that also does not match one of these four well-known
+/// exclusions (for example a `cdylib`-only crate type) is labeled
+/// `"other"`, so counting never panics on an unanticipated Cargo target
+/// kind.
+fn excluded_kind_label(kinds: &[CargoTargetKind]) -> &'static str {
+    if kinds.contains(&CargoTargetKind::Test) {
+        "test"
+    } else if kinds.contains(&CargoTargetKind::Bench) {
+        "bench"
+    } else if kinds.contains(&CargoTargetKind::Example) {
+        "example"
+    } else if kinds.contains(&CargoTargetKind::CustomBuild) {
+        "custom-build"
+    } else {
+        "other"
+    }
+}
+
+/// Counts the local workspace-member Cargo targets `discover_contexts`
+/// never turns into a build context because of their target kind, computed
+/// directly from `metadata` -- independent of `specs`/`packages`
+/// selection, since the kind filter itself never varies per spec and a
+/// `packages` selection is user-chosen scope rather than a blind spot
+/// (`plan/codekb.md` item 29). Returns `(kind, count)` pairs sorted by
+/// kind name.
+///
+/// # Errors
+///
+/// Returns [`RustDiscoveryError::ExcludedTargetCountOverflow`] if a single
+/// kind's count would not fit a `u32` (not expected in practice: it would
+/// require more than [`u32::MAX`] targets of one excluded kind in a single
+/// workspace).
+fn count_excluded_targets(metadata: &Metadata) -> Result<Vec<(String, u32)>, RustDiscoveryError> {
+    let mut counts: BTreeMap<&'static str, u32> = BTreeMap::new();
+    for member_id in &metadata.workspace_members {
+        let Some(package) = metadata
+            .packages
+            .iter()
+            .find(|package| &package.id == member_id)
+        else {
+            continue;
+        };
+        for target in &package.targets {
+            if TargetKind::from_cargo_kinds(&target.kind).is_some() {
+                continue;
+            }
+            let label = excluded_kind_label(&target.kind);
+            let entry = counts.entry(label).or_insert(0);
+            *entry = entry.checked_add(1).ok_or_else(|| {
+                RustDiscoveryError::ExcludedTargetCountOverflow {
+                    kind: label.to_owned(),
+                }
+            })?;
+        }
+    }
+    Ok(counts
+        .into_iter()
+        .map(|(kind, count)| (kind.to_owned(), count))
+        .collect())
+}
+
 /// Discovers Rust build contexts for the Cargo workspace rooted at
 /// `workspace_root` (`docs/semantic-model.md` sections 2.2 and 2.3).
 ///
@@ -337,27 +425,38 @@ const IMPLICIT_DEFAULT_CONTEXT_NAME: &str = "default";
 /// default spec used when `specs` itself is empty), so a caller that never
 /// configures package selection pays no extra `cargo tree` cost.
 ///
+/// Returns [`DiscoveredContexts`], not a bare `Vec<RustBuildContext>`:
+/// alongside the discovered contexts, [`DiscoveredContexts::excluded_targets`]
+/// counts the local workspace-member Cargo targets this function's
+/// kind filter excluded (`test`/`bench`/`example`/`custom-build`), so a
+/// caller that persists it (`codekb-cli`'s `commands::update`) can surface
+/// the structural blind spot those exclusions create instead of leaving it
+/// invisible (`plan/codekb.md` item 29).
+///
 /// # Errors
 ///
 /// Returns [`RustDiscoveryError::CargoMetadata`] if `cargo metadata` fails
 /// to run or its output cannot be parsed, [`RustDiscoveryError::MalformedOutput`]
 /// if a workspace member `cargo metadata` names is missing from its own
-/// package list, and, when a spec's `packages` is non-empty,
-/// [`RustDiscoveryError::Io`] or [`RustDiscoveryError::CommandFailed`] if
-/// that spec's `cargo tree` invocation cannot be run or fails.
+/// package list, [`RustDiscoveryError::ExcludedTargetCountOverflow`] if
+/// `count_excluded_targets` overflows, and, when a spec's `packages` is
+/// non-empty, [`RustDiscoveryError::Io`] or
+/// [`RustDiscoveryError::CommandFailed`] if that spec's `cargo tree`
+/// invocation cannot be run or fails.
 pub fn discover_contexts(
     workspace_root: &Path,
     toolchain: &ToolchainInfo,
     run_build_scripts: bool,
     specs: &[RustContextSpec],
     runner: &dyn CommandRunner,
-) -> Result<Vec<RustBuildContext>, RustDiscoveryError> {
+) -> Result<DiscoveredContexts, RustDiscoveryError> {
     let metadata = MetadataCommand::new()
         .current_dir(workspace_root)
         .exec()
         .map_err(|source| RustDiscoveryError::CargoMetadata {
             source: Box::new(source),
         })?;
+    let excluded_targets = count_excluded_targets(&metadata)?;
 
     let root_package_id = metadata.root_package().map(|package| package.id.clone());
 
@@ -472,7 +571,10 @@ pub fn discover_contexts(
         }
     }
 
-    Ok(contexts)
+    Ok(DiscoveredContexts {
+        contexts,
+        excluded_targets,
+    })
 }
 
 /// Computes `spec`'s selected-package closure by running `cargo tree
@@ -831,8 +933,9 @@ mod tests {
     fn discover_contexts_procedural_macros_fixture() {
         let workspace_root = fixture_path("procedural_macros");
         let toolchain = manual_toolchain();
-        let contexts =
-            discover_contexts(&workspace_root, &toolchain, false, &[], &SystemRunner).unwrap();
+        let contexts = discover_contexts(&workspace_root, &toolchain, false, &[], &SystemRunner)
+            .unwrap()
+            .contexts;
 
         assert_eq!(contexts.len(), 2, "contexts: {contexts:#?}");
 
@@ -874,20 +977,27 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("tool/src/main.rs"), "fn main() {}\n").unwrap();
 
-        let contexts =
+        let discovered =
             discover_contexts(&root, &manual_toolchain(), false, &[], &SystemRunner).unwrap();
+        let contexts = discovered.contexts;
         assert_eq!(contexts.len(), 1, "contexts: {contexts:#?}");
         let first = contexts.first().unwrap();
         assert_eq!(first.package_name, "tool");
         assert_eq!(first.target_kind, TargetKind::Bin);
+        assert!(
+            discovered.excluded_targets.is_empty(),
+            "excluded_targets: {:#?}",
+            discovered.excluded_targets
+        );
     }
 
     #[test]
     fn discover_contexts_trait_objects_fixture() {
         let workspace_root = fixture_path("trait_objects");
         let toolchain = manual_toolchain();
-        let contexts =
-            discover_contexts(&workspace_root, &toolchain, false, &[], &SystemRunner).unwrap();
+        let contexts = discover_contexts(&workspace_root, &toolchain, false, &[], &SystemRunner)
+            .unwrap()
+            .contexts;
 
         assert_eq!(contexts.len(), 2, "contexts: {contexts:#?}");
         assert!(
@@ -932,9 +1042,13 @@ mod tests {
         ];
 
         let with_no_specs =
-            discover_contexts(&workspace_root, &toolchain, false, &[], &SystemRunner).unwrap();
+            discover_contexts(&workspace_root, &toolchain, false, &[], &SystemRunner)
+                .unwrap()
+                .contexts;
         let with_specs =
-            discover_contexts(&workspace_root, &toolchain, false, &specs, &SystemRunner).unwrap();
+            discover_contexts(&workspace_root, &toolchain, false, &specs, &SystemRunner)
+                .unwrap()
+                .contexts;
 
         assert_eq!(
             with_specs.len(),
@@ -1019,8 +1133,9 @@ mod tests {
     fn discover_contexts_without_packages_never_invokes_the_runner() {
         let workspace_root = fixture_path("procedural_macros");
         let toolchain = manual_toolchain();
-        let contexts =
-            discover_contexts(&workspace_root, &toolchain, false, &[], &PanicRunner).unwrap();
+        let contexts = discover_contexts(&workspace_root, &toolchain, false, &[], &PanicRunner)
+            .unwrap()
+            .contexts;
         assert_eq!(contexts.len(), 2, "contexts: {contexts:#?}");
     }
 
@@ -1044,8 +1159,9 @@ mod tests {
             stdout: "fixture_derive v0.1.0 (path)|\n",
         };
 
-        let contexts =
-            discover_contexts(&workspace_root, &toolchain, false, &[spec], &runner).unwrap();
+        let contexts = discover_contexts(&workspace_root, &toolchain, false, &[spec], &runner)
+            .unwrap()
+            .contexts;
 
         assert_eq!(contexts.len(), 1, "contexts: {contexts:#?}");
         assert_eq!(contexts[0].package_name, "fixture_derive");
@@ -1075,9 +1191,12 @@ mod tests {
         };
 
         let without_packages =
-            discover_contexts(&workspace_root, &toolchain, false, &[], &PanicRunner).unwrap();
-        let with_packages =
-            discover_contexts(&workspace_root, &toolchain, false, &[spec], &runner).unwrap();
+            discover_contexts(&workspace_root, &toolchain, false, &[], &PanicRunner)
+                .unwrap()
+                .contexts;
+        let with_packages = discover_contexts(&workspace_root, &toolchain, false, &[spec], &runner)
+            .unwrap()
+            .contexts;
 
         assert_eq!(without_packages.len(), with_packages.len());
         for plain in &without_packages {
@@ -1094,5 +1213,107 @@ mod tests {
                 "packages must participate in identity_hash: {plain:#?} vs {selected:#?}"
             );
         }
+    }
+
+    #[test]
+    fn discover_contexts_counts_excluded_target_kinds() {
+        // plan/codekb.md item 29: `test`/`bench`/`example` Cargo targets
+        // are structurally invisible to `discover_contexts`'s kind filter;
+        // this proves they are at least *counted* instead of silently
+        // dropped. Uses a hermetic scratch crate (unique directory tag,
+        // per this crate's existing `discover_contexts_virtual_workspace_
+        // includes_member_bins` convention), never a `fixtures/rust/`
+        // project, so the count is pinned to exactly what this test writes.
+        let root = std::env::temp_dir().join(format!(
+            "codekb-build-rust-excluded-targets-{}",
+            std::process::id()
+        ));
+        if std::fs::remove_dir_all(&root).is_err() {
+            // first run: nothing to clean up
+        }
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::create_dir_all(root.join("benches")).unwrap();
+        std::fs::create_dir_all(root.join("examples")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fixture_excluded_targets\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn hi() {}\n").unwrap();
+        std::fs::write(root.join("tests/a.rs"), "#[test]\nfn a() {}\n").unwrap();
+        std::fs::write(root.join("tests/b.rs"), "#[test]\nfn b() {}\n").unwrap();
+        std::fs::write(root.join("benches/bench_one.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("examples/example_one.rs"), "fn main() {}\n").unwrap();
+
+        let discovered =
+            discover_contexts(&root, &manual_toolchain(), false, &[], &SystemRunner).unwrap();
+
+        assert_eq!(
+            discovered.contexts.len(),
+            1,
+            "contexts: {:#?}",
+            discovered.contexts
+        );
+        assert_eq!(discovered.contexts[0].target_kind, TargetKind::Lib);
+        assert_eq!(
+            discovered.excluded_targets,
+            vec![
+                ("bench".to_string(), 1),
+                ("example".to_string(), 1),
+                ("test".to_string(), 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn excluded_targets_are_stable_across_multiple_specs() {
+        // The kind filter never varies per spec, so evaluating two explicit
+        // `[[rust.contexts]]` specs must not double-count the excluded
+        // targets (unlike `contexts`, which does get one set per spec).
+        let root = std::env::temp_dir().join(format!(
+            "codekb-build-rust-excluded-targets-multi-spec-{}",
+            std::process::id()
+        ));
+        if std::fs::remove_dir_all(&root).is_err() {
+            // first run: nothing to clean up
+        }
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fixture_excluded_targets_multi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn hi() {}\n").unwrap();
+        std::fs::write(root.join("tests/a.rs"), "#[test]\nfn a() {}\n").unwrap();
+
+        let specs = vec![
+            RustContextSpec {
+                name: "spec-a".to_string(),
+                features: vec![],
+                no_default_features: false,
+                target: None,
+                packages: vec![],
+            },
+            RustContextSpec {
+                name: "spec-b".to_string(),
+                features: vec![],
+                no_default_features: false,
+                target: None,
+                packages: vec![],
+            },
+        ];
+
+        let discovered =
+            discover_contexts(&root, &manual_toolchain(), false, &specs, &SystemRunner).unwrap();
+
+        assert_eq!(
+            discovered.contexts.len(),
+            2,
+            "contexts: {:#?}",
+            discovered.contexts
+        );
+        assert_eq!(discovered.excluded_targets, vec![("test".to_string(), 1)]);
     }
 }

@@ -198,11 +198,18 @@ fn print_omitted_candidate(candidate: &OmittedCandidate) {
 /// Prints the coverage line every human-readable response starts with, plus
 /// a truncation notice and any diagnostics.
 fn print_header<T>(response: &Response<T>) {
-    let coverage = response.semantic_coverage;
-    println!(
+    let coverage = &response.semantic_coverage;
+    print!(
         "coverage: requested={} indexed={} failed={}",
         coverage.requested_contexts, coverage.indexed_contexts, coverage.failed_contexts
     );
+    if !coverage.excluded_target_kinds.is_empty() {
+        print!(" excluded:");
+        for excluded in &coverage.excluded_target_kinds {
+            print!(" {}={}", excluded.kind, excluded.count);
+        }
+    }
+    println!();
     if response.truncated {
         println!("truncated: results were cut off by a query limit");
     }

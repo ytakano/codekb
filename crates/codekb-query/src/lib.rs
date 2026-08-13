@@ -58,6 +58,6 @@ pub use impact::{ImpactPair, ImpactResponse};
 pub use limits::QueryLimits;
 pub use relations::Overrides;
 pub use resolve::ResolveError;
-pub use response::{Coverage, EmptyCandidateSite, FrontierSite, Response};
+pub use response::{Coverage, EmptyCandidateSite, ExcludedTargetKind, FrontierSite, Response};
 pub use service::QueryService;
 pub use symbol::{SessionSymbol, SourceLocation, SymbolDetails, SymbolRef};

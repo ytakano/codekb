@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use codekb_schema::{CandidateCompleteness, EdgeModality, SymbolKind, Visibility};
+use codekb_store::Store;
 
 use crate::limits::QueryLimits;
 use crate::service::QueryService;
@@ -405,4 +406,43 @@ fn coverage_reports_requested_indexed_and_failed_contexts() {
     assert_eq!(response.semantic_coverage.requested_contexts, 2);
     assert_eq!(response.semantic_coverage.indexed_contexts, 1);
     assert_eq!(response.semantic_coverage.failed_contexts, 1);
+    assert!(response.semantic_coverage.excluded_target_kinds.is_empty());
+}
+
+/// plan/codekb.md item 29: a snapshot [`codekb_store::Store::record_excluded_target_kinds`]
+/// recorded excluded-target counts for must surface them through
+/// [`Response::semantic_coverage`] -- sorted by kind, exactly what the
+/// store returns. Uses its own minimal store (rather than
+/// [`build_fixture`]) so it does not perturb `tests::snapshot_json`'s
+/// exact-JSON-shape assertions on the shared fixture.
+#[test]
+fn coverage_reports_excluded_target_kinds() {
+    let path = std::env::temp_dir().join(format!(
+        "codekb-query-coverage-excluded-target-kinds-{}.sqlite3",
+        std::process::id()
+    ));
+    if std::fs::remove_file(&path).is_err() {
+        // first run: nothing to clean up
+    }
+    let store = Store::open(&path).expect("open store");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .record_excluded_target_kinds(
+            snapshot,
+            &[("test".to_string(), 5), ("bench".to_string(), 1)],
+        )
+        .expect("record excluded target kinds");
+
+    let store = Arc::new(store);
+    let service = QueryService::open(Arc::clone(&store), snapshot).expect("open service");
+    let response = service
+        .search_symbols("anything", &limits())
+        .expect("search_symbols");
+
+    let excluded = &response.semantic_coverage.excluded_target_kinds;
+    assert_eq!(excluded.len(), 2, "excluded_target_kinds: {excluded:#?}");
+    assert_eq!(excluded[0].kind, "bench");
+    assert_eq!(excluded[0].count, 1);
+    assert_eq!(excluded[1].kind, "test");
+    assert_eq!(excluded[1].count, 5);
 }
