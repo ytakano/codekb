@@ -308,3 +308,25 @@ fn type_inference_failure_fixture_records_the_failure_without_a_call() {
     );
     assert_checks(&fixture.expected, &extraction);
 }
+
+/// Baseline checker pass over `fixtures/rust/test_gated_impls` (plan/codekb.md
+/// item 28): every positive assertion `expected/facts.toml` can express --
+/// symbols still indexed for both test-double impls, their `test_gated`
+/// relations, the `#[test]` functions' `declares_test` relations, and the
+/// call site's one required (but not exhaustive) target. What this checker
+/// cannot express -- that the candidate set contains ONLY `RealRunner::run`,
+/// excluding both test doubles -- is asserted separately in
+/// `tests/test_gated_impls.rs`, which inspects the raw `call_targets`
+/// directly.
+#[test]
+fn test_gated_impls_fixture_passes_the_generic_checker() {
+    let fixture = find_fixture("test_gated_impls");
+    let extraction = extract(
+        &fixture,
+        "fixture_test_gated_impls",
+        &RustTarget::Lib,
+        false,
+    );
+    assert!(!extraction.summary.failed);
+    assert_checks(&fixture.expected, &extraction);
+}

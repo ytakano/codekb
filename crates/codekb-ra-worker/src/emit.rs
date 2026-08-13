@@ -7,9 +7,11 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result, anyhow};
+use ra_ap_cfg::{CfgAtom, CfgExpr};
 use ra_ap_hir::{
-    self as hir, Adt, AsAssocItem as _, AssocItem, AssocItemContainer, DisplayTarget, HasSource,
-    HasVisibility, HirDisplay, HirFileId, Module, ModuleDef, Visibility as HirVisibility,
+    self as hir, Adt, AsAssocItem as _, AssocItem, AssocItemContainer, DisplayTarget,
+    HasAttrs as _, HasSource, HasVisibility, HirDisplay, HirFileId, Module, ModuleDef,
+    Visibility as HirVisibility,
 };
 use ra_ap_ide_db::RootDatabase;
 use ra_ap_paths::{AbsPath, Utf8Path};
@@ -1727,6 +1729,64 @@ fn emit_trait_items(emitter: &mut Emitter<'_>, trait_: hir::Trait) -> Result<()>
     Ok(())
 }
 
+/// Whether `cfg`, if present, can only ever evaluate to `true` when `test`
+/// is enabled -- i.e. the item it is attached to cannot exist in a build
+/// that disables `cfg(test)` (plan/codekb.md item 28). Deliberately
+/// stricter than `ra_ap_ide`'s own IDE-facing `has_cfg_test` heuristic
+/// (which treats `any(test, ...)` the same as `all(test, ...)`, fine for a
+/// gutter icon but wrong here): `any(test, feature = "x")` does NOT require
+/// `test` (a build with `feature = "x"` set and `test` disabled still
+/// satisfies it), so treating it as test-gated would wrongly make a real,
+/// possibly-reachable candidate disappear from a call site's `May` set --
+/// exactly the kind of unsound narrowing docs/semantic-model.md's
+/// modality contract forbids. `Not` and any bare `KeyValue` atom are
+/// conservatively `false` (never test-gated) for the same reason: erring
+/// toward *not* excluding a candidate is the safe direction.
+fn cfg_requires_test(cfg: Option<&CfgExpr>) -> bool {
+    fn requires_test(expr: &CfgExpr) -> bool {
+        match expr {
+            CfgExpr::Atom(CfgAtom::Flag(flag)) => flag.as_str() == "test",
+            CfgExpr::Atom(CfgAtom::KeyValue { .. }) | CfgExpr::Invalid | CfgExpr::Not(_) => false,
+            // `all(a, b, ..)` cannot be true unless every conjunct is, so it
+            // already requires test as soon as ANY conjunct does.
+            CfgExpr::All(exprs) => exprs.iter().any(requires_test),
+            // `any(a, b, ..)` can be true through a disjunct that does not
+            // require test, so it only requires test when EVERY disjunct
+            // does (and there is at least one).
+            CfgExpr::Any(exprs) => !exprs.is_empty() && exprs.iter().all(requires_test),
+        }
+    }
+    cfg.is_some_and(requires_test)
+}
+
+/// Whether `imp` can only exist in a build with `cfg(test)` enabled: either
+/// the impl block itself, or a module lexically containing it (walking
+/// `hir::Module::parent` up to the crate root), carries a `#[cfg(...)]`
+/// attribute [`cfg_requires_test`] recognizes (plan/codekb.md item 28).
+///
+/// Every Rust build context this worker indexes evaluates `cfg(test)` as
+/// enabled (`crate::workspace::load_workspace`), so such an impl's own
+/// associated items are still real symbols in this snapshot with their own
+/// facts -- they are simply unreachable from any binary built without
+/// `--cfg test`. Candidate-set construction must not offer them as
+/// dyn-dispatch targets for a call site reachable from non-test code; see
+/// this function's two call sites, [`emit_impl`] (marks the items
+/// themselves with `RelationKind::TestGated`) and `body::emit_trait_object_call`
+/// (excludes them from a same-crate trait-object candidate set).
+pub(crate) fn impl_is_test_gated(db: &RootDatabase, imp: hir::Impl) -> bool {
+    if cfg_requires_test(imp.attrs(db).cfgs(db)) {
+        return true;
+    }
+    let mut module = Some(imp.module(db));
+    while let Some(m) = module {
+        if cfg_requires_test(m.attrs(db).cfgs(db)) {
+            return true;
+        }
+        module = m.parent(db);
+    }
+    false
+}
+
 /// Emits every associated item of `imp` as `"Type::member"` (matching
 /// `fixtures/rust/inherent_impls/expected/facts.toml`'s convention: impl
 /// members are addressed through their self type, not through the
@@ -1740,6 +1800,7 @@ fn emit_trait_items(emitter: &mut Emitter<'_>, trait_: hir::Trait) -> Result<()>
 /// text as the path prefix instead.
 fn emit_impl(emitter: &mut Emitter<'_>, imp: hir::Impl) -> Result<()> {
     let db = emitter.db;
+    let test_gated = impl_is_test_gated(db, imp);
     let trait_ = imp.trait_(db);
     let impl_definition = match imp.source_with_range(db) {
         Some(src) => definition_span(emitter, src.file_id, src.value.0)?,
@@ -1772,13 +1833,26 @@ fn emit_impl(emitter: &mut Emitter<'_>, imp: hir::Impl) -> Result<()> {
     for item in imp.items(db) {
         match item {
             AssocItem::Function(function) => {
-                emit_impl_function(emitter, function, trait_, subject_symbol, &subject_path)?;
+                emit_impl_function(
+                    emitter,
+                    function,
+                    trait_,
+                    subject_symbol,
+                    &subject_path,
+                    test_gated,
+                )?;
             }
             AssocItem::Const(constant) => {
-                emit_impl_const(emitter, constant, subject_symbol, &subject_path)?;
+                emit_impl_const(emitter, constant, subject_symbol, &subject_path, test_gated)?;
             }
             AssocItem::TypeAlias(type_alias) => {
-                emit_impl_type_alias(emitter, type_alias, subject_symbol, &subject_path)?;
+                emit_impl_type_alias(
+                    emitter,
+                    type_alias,
+                    subject_symbol,
+                    &subject_path,
+                    test_gated,
+                )?;
             }
         }
     }
@@ -1841,6 +1915,7 @@ fn emit_impl_function(
     trait_: Option<hir::Trait>,
     subject_symbol: Option<SymbolId>,
     subject_path: &str,
+    test_gated: bool,
 ) -> Result<()> {
     let db = emitter.db;
     let name = function.name(db);
@@ -1870,6 +1945,14 @@ fn emit_impl_function(
         emitter.push_contains(subject_symbol, id, definition)?;
     }
     emitter.push_relation(emitter.crate_symbol, RelationKind::Defines, id, definition)?;
+    if test_gated {
+        emitter.push_relation(
+            emitter.crate_symbol,
+            RelationKind::TestGated,
+            id,
+            definition,
+        )?;
+    }
     // `foreign_function_stub` (which consults `functions_by_def` first):
     // an impl of a foreign crate's trait still gets its `overrides` edge,
     // against a stub normalization unifies with the defining crate's own
@@ -1893,6 +1976,7 @@ fn emit_impl_const(
     constant: hir::Const,
     subject_symbol: Option<SymbolId>,
     subject_path: &str,
+    test_gated: bool,
 ) -> Result<()> {
     let db = emitter.db;
     let Some(name) = constant.name(db) else {
@@ -1918,6 +2002,14 @@ fn emit_impl_const(
         emitter.push_contains(subject_symbol, id, definition)?;
     }
     emitter.push_relation(emitter.crate_symbol, RelationKind::Defines, id, definition)?;
+    if test_gated {
+        emitter.push_relation(
+            emitter.crate_symbol,
+            RelationKind::TestGated,
+            id,
+            definition,
+        )?;
+    }
     emitter.consts_by_def.insert(constant, (id, semantic_path));
     Ok(())
 }
@@ -1927,6 +2019,7 @@ fn emit_impl_type_alias(
     type_alias: hir::TypeAlias,
     subject_symbol: Option<SymbolId>,
     subject_path: &str,
+    test_gated: bool,
 ) -> Result<()> {
     let db = emitter.db;
     let name = type_alias.name(db);
@@ -1950,6 +2043,14 @@ fn emit_impl_type_alias(
         emitter.push_contains(subject_symbol, id, definition)?;
     }
     emitter.push_relation(emitter.crate_symbol, RelationKind::Defines, id, definition)?;
+    if test_gated {
+        emitter.push_relation(
+            emitter.crate_symbol,
+            RelationKind::TestGated,
+            id,
+            definition,
+        )?;
+    }
     emitter
         .type_aliases_by_def
         .insert(type_alias, (id, semantic_path));

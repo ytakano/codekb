@@ -129,6 +129,19 @@ pub enum RelationKind {
     AccessesGlobalState,
     DeclaresTest,
     ReferencesTestTarget,
+    /// Emitted by the Rust worker (`codekb-ra-worker`) for every associated
+    /// item of an `impl` block that only exists in a build with `cfg(test)`
+    /// enabled -- the impl itself, or a lexically containing module, carries
+    /// a `#[cfg(...)]` attribute that cannot be satisfied unless `test` is
+    /// (plan/codekb.md item 28; docs/semantic-model.md section 5.5). Subject
+    /// is the crate symbol, object is the test-gated item, mirroring
+    /// `Defines`'s convention. Distinct from `DeclaresTest` (which marks a
+    /// `#[test]`-attributed function itself): a `TestGated` impl method is
+    /// not a test function, it is production-shaped code that simply cannot
+    /// be reached outside a test binary, and must not be offered as a
+    /// dyn-dispatch candidate to a call site reachable from a non-test
+    /// binary.
+    TestGated,
 }
 
 /// The dispatch mechanism at a call site and its expected resolution contract
@@ -454,6 +467,7 @@ mod tests {
             RelationKind::AccessesGlobalState,
             RelationKind::DeclaresTest,
             RelationKind::ReferencesTestTarget,
+            RelationKind::TestGated,
         ] {
             roundtrip(&kind);
         }

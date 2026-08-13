@@ -67,6 +67,8 @@ const RUST_FEATURES: &[&str] = &[
     "dynamic_loading",
     "type_inference_failure",
     "macro_expansion_unavailable",
+    // Supplementary candidate-set correctness fixture (plan/codekb.md item 28).
+    "test_gated_impls",
 ];
 
 const SYMBOL_KINDS: &[&str] = &[
@@ -123,6 +125,7 @@ const RELATION_KINDS: &[&str] = &[
     "crosses_ffi_boundary",
     "declares_test",
     "references_test_target",
+    "test_gated",
 ];
 
 const DISPATCH_KINDS: &[&str] = &[

@@ -1,0 +1,78 @@
+schema = 1
+language = "rust"
+feature = "test_gated_impls"
+note = "a dyn Trait call site whose only production candidate is RealRunner::run; two #[cfg(test)]-only test-double impls (one gated by the impl block's own attribute, one gated only by an ancestor module two levels up) are still indexed as real symbols with a test_gated relation, never declares_test -- the checker here can only assert positive facts, so the call site's candidate set containing ONLY RealRunner::run (excluding both test doubles) is verified by a dedicated codekb-ra-worker integration test that inspects the raw call_targets directly, not by this file"
+
+[[symbol]]
+path = "fixture_test_gated_impls::Runner"
+kind = "trait"
+
+[[symbol]]
+path = "fixture_test_gated_impls::RealRunner"
+kind = "struct"
+
+[[symbol]]
+path = "fixture_test_gated_impls::RealRunner::run"
+kind = "method"
+has_definition = true
+
+[[symbol]]
+path = "fixture_test_gated_impls::call_runner"
+kind = "function"
+
+[[symbol]]
+path = "fixture_test_gated_impls::direct::DirectTestRunner"
+kind = "struct"
+
+[[symbol]]
+path = "fixture_test_gated_impls::direct::DirectTestRunner::run"
+kind = "method"
+has_definition = true
+
+[[symbol]]
+path = "fixture_test_gated_impls::tests::nested::PanicRunnerImpl"
+kind = "struct"
+
+[[symbol]]
+path = "fixture_test_gated_impls::tests::nested::PanicRunnerImpl::run"
+kind = "method"
+has_definition = true
+
+[[symbol]]
+path = "fixture_test_gated_impls::tests::real_runner_does_not_panic"
+kind = "function"
+
+[[symbol]]
+path = "fixture_test_gated_impls::tests::panic_runner_is_a_valid_test_double"
+kind = "function"
+
+[[relation]]
+kind = "test_gated"
+from = "fixture_test_gated_impls"
+to = "fixture_test_gated_impls::direct::DirectTestRunner::run"
+
+[[relation]]
+kind = "test_gated"
+from = "fixture_test_gated_impls"
+to = "fixture_test_gated_impls::tests::nested::PanicRunnerImpl::run"
+
+[[relation]]
+kind = "declares_test"
+from = "fixture_test_gated_impls::tests"
+to = "fixture_test_gated_impls::tests::real_runner_does_not_panic"
+
+[[relation]]
+kind = "declares_test"
+from = "fixture_test_gated_impls::tests"
+to = "fixture_test_gated_impls::tests::panic_runner_is_a_valid_test_double"
+
+[[call]]
+caller = "fixture_test_gated_impls::call_runner"
+dispatch = "rust_trait_object"
+resolution = "candidate_set"
+declared_target = "fixture_test_gated_impls::Runner::run"
+receiver_type = "dyn fixture_test_gated_impls::Runner"
+completeness = "repository_local"
+targets = [
+    { symbol = "fixture_test_gated_impls::RealRunner::run", modality = "may" },
+]

@@ -18,7 +18,7 @@
 //! superseded lower-authority duplicate *relation* is deferred until the
 //! query layer proves it needs that (YAGNI).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use codekb_schema::{
     CallSiteId, CandidateCompleteness, EdgeProvenance, FileId, Language, RelationKind, Resolution,
@@ -384,20 +384,41 @@ fn widen_candidate_sets(
     // overriders): built directly from `all_relations`, independent of
     // `codekb-graph`/`codekb-logic` (which build their own copies from the
     // same `RelationKind::Overrides` facts for their own purposes) -- Phase
-    // 5 normalization must not depend on later-phase crates.
+    // 5 normalization must not depend on later-phase crates. The same pass
+    // also collects every session symbol `RelationKind::TestGated` marks
+    // (plan/codekb.md item 28: a Rust `impl` that only exists in a build
+    // with `cfg(test)` enabled, e.g. a `PanicRunner`-style test double) --
+    // consulted below so widening never offers such a symbol as a
+    // cross-context candidate to a call site outside test code.
     let mut reverse_overrides: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut test_gated_symbols: HashSet<SymbolId> = HashSet::new();
     for relation in store.all_relations(snapshot)? {
-        if relation.kind != RelationKind::Overrides {
-            continue;
+        match relation.kind {
+            RelationKind::Overrides => {
+                let overriding_norm = symbol_to_norm.get(&relation.subject).copied();
+                let base_norm = symbol_to_norm.get(&relation.object).copied();
+                if let (Some(overriding_norm), Some(base_norm)) = (overriding_norm, base_norm) {
+                    reverse_overrides
+                        .entry(base_norm)
+                        .or_default()
+                        .push(overriding_norm);
+                }
+            }
+            RelationKind::TestGated => {
+                test_gated_symbols.insert(relation.object);
+            }
+            _ => {}
         }
-        let overriding_norm = symbol_to_norm.get(&relation.subject).copied();
-        let base_norm = symbol_to_norm.get(&relation.object).copied();
-        if let (Some(overriding_norm), Some(base_norm)) = (overriding_norm, base_norm) {
-            reverse_overrides
-                .entry(base_norm)
-                .or_default()
-                .push(overriding_norm);
-        }
+    }
+
+    // The reverse of `symbol_to_norm`: every session symbol normalizing to
+    // a given norm id, needed by `is_fully_test_gated` below to decide
+    // whether *every* originating session marks a candidate test-gated (a
+    // norm id unifying a real production impl in one crate with a
+    // test-double impl in another must still survive widening).
+    let mut norm_to_sessions: HashMap<u32, Vec<SymbolId>> = HashMap::new();
+    for (&symbol, &norm) in symbol_to_norm {
+        norm_to_sessions.entry(norm).or_default().push(symbol);
     }
 
     let call_targets = store.all_call_targets(snapshot)?;
@@ -467,6 +488,8 @@ fn widen_candidate_sets(
             .get(&call_site.id)
             .unwrap_or(&empty_targets);
         let mut candidates = transitive_overriders(&reverse_overrides, declared_norm);
+        candidates
+            .retain(|&norm| !is_fully_test_gated(norm, &norm_to_sessions, &test_gated_symbols));
         if !base_targets.contains(&declared_norm) {
             candidates.remove(&declared_norm);
         }
@@ -511,4 +534,30 @@ fn transitive_overriders(reverse: &HashMap<u32, Vec<u32>>, start: u32) -> BTreeS
         }
     }
     seen
+}
+
+/// Whether every session symbol normalizing to `norm` carries a
+/// `RelationKind::TestGated` relation -- i.e. `norm`'s only known origins
+/// are `#[cfg(test)]`-gated Rust `impl`s, so it must never be offered as a
+/// cross-context widening candidate to a call site reachable from
+/// non-test code (plan/codekb.md item 28). A norm id unifying a real
+/// production impl in one crate with a test-double impl in another
+/// survives, since at least one of its originating session symbols is not
+/// test-gated. `norm` having no recorded sessions at all (should not
+/// happen for a norm id `transitive_overriders` returned, since every
+/// norm id came from `symbol_to_norm`'s own value space) is conservatively
+/// "not test-gated" -- erring toward not excluding a candidate is the safe
+/// direction, matching the Rust extractor's identically-motivated
+/// `cfg_requires_test` (`codekb-ra-worker/src/emit.rs`).
+fn is_fully_test_gated(
+    norm: u32,
+    norm_to_sessions: &HashMap<u32, Vec<SymbolId>>,
+    test_gated_symbols: &HashSet<SymbolId>,
+) -> bool {
+    norm_to_sessions.get(&norm).is_some_and(|sessions| {
+        !sessions.is_empty()
+            && sessions
+                .iter()
+                .all(|symbol| test_gated_symbols.contains(symbol))
+    })
 }

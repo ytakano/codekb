@@ -1081,6 +1081,19 @@ fn emit_trait_object_call(
         if imp.trait_(w.emitter.db) != Some(dyn_trait) {
             continue;
         }
+        // Same-crate half of plan/codekb.md item 28's fix: an impl that
+        // only exists in a build with `cfg(test)` enabled (a test-double
+        // impl, e.g. a `PanicRunner`-style `CommandRunner` in a
+        // `#[cfg(test)] mod tests`) can never be constructed from a
+        // non-test binary, so it must not be offered as a candidate here.
+        // `crate::emit::impl_is_test_gated` also drives the `TestGated`
+        // relation `emit_impl` records on each of `imp`'s associated
+        // items -- `codekb-normalize`'s cross-context widening consults
+        // that relation for the other half, candidates reached only
+        // through another crate's `overrides` chain.
+        if crate::emit::impl_is_test_gated(w.emitter.db, imp) {
+            continue;
+        }
         for item in imp.items(w.emitter.db) {
             if let AssocItem::Function(f) = item
                 && f.name(w.emitter.db) == *method_name

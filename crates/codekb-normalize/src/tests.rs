@@ -872,3 +872,272 @@ fn widening_and_degradation_are_deterministic_across_identically_built_snapshots
         vec![(WIDENING_CALL_SITE, CandidateCompleteness::Partial)]
     );
 }
+
+// --- Part 3 continued: plan/codekb.md item 28's `test_gated` exclusion.
+//
+// Reuses the `Shape::area`/`Circle::area`/`Square::area`/`measure` shape
+// from the scenario above: `Square::area` overrides `Shape::area` but is
+// never one of `measure`'s own `call_target` rows, so it is only ever a
+// widening candidate, never a base target -- exactly the shape a
+// `#[cfg(test)]`-only Rust impl (a `PanicRunner`-style test double
+// overriding a real trait method) takes once `codekb-ra-worker` emits its
+// `test_gated` relation for it.
+
+/// Single build context: `Square::area` overrides `Shape::area`, and is
+/// marked `test_gated` in this, its only originating session. Mirrors
+/// `widening_scenario_batch(bc, false, completeness)` with one added
+/// relation.
+fn test_gated_widening_batch(bc: BuildContextId) -> FactBatch {
+    let shape_area_key = sample_key("app::Shape::area", SymbolKind::Method, 0x9001);
+    let circle_area_key = sample_key("app::Circle::area", SymbolKind::Method, 0x9002);
+    let square_area_key = sample_key("app::Square::area", SymbolKind::Method, 0x9003);
+    let measure_key = sample_key("app::measure", SymbolKind::Function, 0x9004);
+
+    FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/shapes.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            sample_symbol(SHAPE_AREA, &shape_area_key, bc, 0, false),
+            sample_symbol(CIRCLE_AREA, &circle_area_key, bc, 1, true),
+            sample_symbol(SQUARE_AREA, &square_area_key, bc, 2, true),
+            sample_symbol(MEASURE, &measure_key, bc, 3, true),
+        ],
+        relations: vec![
+            RelationFact {
+                subject: SymbolId(CIRCLE_AREA),
+                kind: RelationKind::Overrides,
+                object: SymbolId(SHAPE_AREA),
+                build_context: bc,
+                evidence: EvidenceId(4),
+            },
+            RelationFact {
+                subject: SymbolId(SQUARE_AREA),
+                kind: RelationKind::Overrides,
+                object: SymbolId(SHAPE_AREA),
+                build_context: bc,
+                evidence: EvidenceId(5),
+            },
+            RelationFact {
+                subject: SymbolId(MEASURE),
+                kind: RelationKind::TestGated,
+                object: SymbolId(SQUARE_AREA),
+                build_context: bc,
+                evidence: EvidenceId(6),
+            },
+        ],
+        call_sites: vec![CallSiteFact {
+            id: WIDENING_CALL_SITE,
+            caller: SymbolId(MEASURE),
+            span: sample_span(),
+            dispatch: DispatchKind::CxxVirtual,
+            declared_target: Some(SymbolId(SHAPE_AREA)),
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(CandidateCompleteness::CompleteWithinBuildContext),
+            build_context: bc,
+            evidence: EvidenceId(7),
+        }],
+        call_targets: vec![CallTargetFact {
+            call_site: WIDENING_CALL_SITE,
+            target: SymbolId(CIRCLE_AREA),
+            modality: EdgeModality::May,
+            evidence: EvidenceId(8),
+        }],
+        evidence: vec![
+            sample_evidence(0, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(1, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(2, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(3, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(4, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(5, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(6, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(7, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(8, bc, SemanticAuthority::CompilerResolved),
+        ],
+    }
+}
+
+#[test]
+fn widening_excludes_a_target_test_gated_in_its_only_originating_session() {
+    let (store, _path) = temp_store("widen-test-gated-excluded");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-test-gated", "{}")
+        .expect("intern build context");
+
+    let batch = test_gated_widening_batch(bc);
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(
+        stats.widened_call_sites, 0,
+        "Square::area is test_gated in its only session and must not widen in"
+    );
+    assert_eq!(stats.widened_targets, 0);
+    assert!(
+        store
+            .all_widened_call_targets(snapshot)
+            .expect("all_widened_call_targets")
+            .is_empty()
+    );
+}
+
+/// Two build contexts, one batch (mirroring `scenario_batch`'s mixed-`bc`
+/// shape): `bc0` has a normal, non-test `Square::area` overriding
+/// `Shape::area`; `bc1` has a *different* session symbol with the exact
+/// same stable key (`"app::Square::area"`, same kind/fingerprint), carrying
+/// `test_gated`. Normalization unifies both into one norm id -- since only
+/// ONE of its two originating sessions is `test_gated`, it must still widen
+/// in, exactly like `widening_adds_a_cross_context_override_the_call_sites_own_targets_missed`
+/// without any `test_gated` relation at all.
+fn mixed_test_gated_widening_batch(bc0: BuildContextId, bc1: BuildContextId) -> FactBatch {
+    let shape_area_key = sample_key("app::Shape::area", SymbolKind::Method, 0x9001);
+    let circle_area_key = sample_key("app::Circle::area", SymbolKind::Method, 0x9002);
+    let square_area_key = sample_key("app::Square::area", SymbolKind::Method, 0x9003);
+    let measure_key = sample_key("app::measure", SymbolKind::Function, 0x9004);
+
+    FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/shapes.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            sample_symbol(SHAPE_AREA, &shape_area_key, bc0, 0, false),
+            sample_symbol(CIRCLE_AREA, &circle_area_key, bc0, 1, true),
+            sample_symbol(SQUARE_AREA, &square_area_key, bc0, 2, true),
+            sample_symbol(MEASURE, &measure_key, bc0, 3, true),
+            // `bc1`'s own shard, one session symbol: another
+            // `Square::area`, same stable key as `bc0`'s, local id 0
+            // within this shard.
+            sample_symbol(0, &square_area_key, bc1, 0, true),
+        ],
+        relations: vec![
+            RelationFact {
+                subject: SymbolId(CIRCLE_AREA),
+                kind: RelationKind::Overrides,
+                object: SymbolId(SHAPE_AREA),
+                build_context: bc0,
+                evidence: EvidenceId(4),
+            },
+            RelationFact {
+                subject: SymbolId(SQUARE_AREA),
+                kind: RelationKind::Overrides,
+                object: SymbolId(SHAPE_AREA),
+                build_context: bc0,
+                evidence: EvidenceId(5),
+            },
+            // `bc1`'s own shard, one relation: its own `Square::area`
+            // session symbol marked `test_gated` (local ids 0/0, shard-
+            // scoped independently of `bc0`'s numbering).
+            RelationFact {
+                subject: SymbolId(0),
+                kind: RelationKind::TestGated,
+                object: SymbolId(0),
+                build_context: bc1,
+                evidence: EvidenceId(1),
+            },
+        ],
+        call_sites: vec![CallSiteFact {
+            id: WIDENING_CALL_SITE,
+            caller: SymbolId(MEASURE),
+            span: sample_span(),
+            dispatch: DispatchKind::CxxVirtual,
+            declared_target: Some(SymbolId(SHAPE_AREA)),
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(CandidateCompleteness::CompleteWithinBuildContext),
+            build_context: bc0,
+            evidence: EvidenceId(6),
+        }],
+        call_targets: vec![CallTargetFact {
+            call_site: WIDENING_CALL_SITE,
+            target: SymbolId(CIRCLE_AREA),
+            modality: EdgeModality::May,
+            evidence: EvidenceId(7),
+        }],
+        evidence: vec![
+            sample_evidence(0, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(1, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(2, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(3, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(4, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(5, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(6, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(7, bc0, SemanticAuthority::CompilerResolved),
+            // `bc1`'s own shard, dense evidence ids 0/1 for its one symbol
+            // and one relation.
+            sample_evidence(0, bc1, SemanticAuthority::CompilerResolved),
+            sample_evidence(1, bc1, SemanticAuthority::CompilerResolved),
+        ],
+    }
+}
+
+#[test]
+fn widening_still_includes_a_target_test_gated_in_only_one_of_two_unified_sessions() {
+    let (store, _path) = temp_store("widen-test-gated-survives");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc0 = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-mixed-a", "{}")
+        .expect("intern bc0");
+    let bc1 = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-mixed-b", "{}")
+        .expect("intern bc1");
+
+    let batch = mixed_test_gated_widening_batch(bc0, bc1);
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(
+        stats.widened_call_sites, 1,
+        "Square::area's norm id unifies a non-test-gated bc0 session with a \
+         test_gated bc1 session, so it must still widen in"
+    );
+    assert_eq!(stats.widened_targets, 1);
+
+    // `bc0` registers first (offset 0): its `Square::area` is virtual id 2.
+    let square_norm = store
+        .norm_id_of(snapshot, SymbolId(SQUARE_AREA))
+        .expect("norm_id_of square")
+        .expect("square is mapped");
+    assert_eq!(
+        store
+            .all_widened_call_targets(snapshot)
+            .expect("all_widened_call_targets"),
+        vec![(
+            WIDENING_CALL_SITE,
+            square_norm,
+            EdgeProvenance::CrossContext
+        )]
+    );
+
+    // Both session symbols really did unify into the one norm id widening
+    // consulted -- otherwise this test would not be exercising the mixed
+    // (one test-gated, one not) case it claims to.
+    let members = store
+        .session_symbols_of(snapshot, square_norm)
+        .expect("session_symbols_of square");
+    assert_eq!(
+        members,
+        vec![SymbolId(SQUARE_AREA), SymbolId(4)],
+        "bc0's Square::area (virtual id 2) and bc1's (virtual id 4, offset \
+         by bc0's 4-symbol shard) must unify into one norm id"
+    );
+}
