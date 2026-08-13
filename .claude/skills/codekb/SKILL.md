@@ -126,7 +126,12 @@ honestly in anything you tell the user.
   a stale index answers confidently about code that no longer exists.
 - Symbol arguments accept a norm id or an unambiguous name
   (`codekb_store::Store::ingest_batch` style paths); ambiguity errors list
-  candidates.
+  candidates. A crate-root `pub use` re-export path resolves too, even
+  though it is fully module-qualified internally (`codekb_store::store::
+  Store::ingest_batch`) — the resolver tries an exact qualified-name match,
+  then a segment-subsequence match (the argument's `::`-segments as an
+  in-order subsequence of the symbol's, anchored at both ends), then
+  substring search (plan/codekb.md item 26).
 - **Preparing a sub-agent delegation**: build the task prompt's "files to
   touch / call sites to update" list from `query callers` + `query impact`
   output, not from memory — the query result is verifiable and catches the

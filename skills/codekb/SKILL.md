@@ -115,6 +115,11 @@ still a hard error.
 **Resolve a symbol first.** Every query takes a numeric norm id or an
 unambiguous name. Start with `search_symbols` / `codekb query search-symbols
 <pattern>`; on ambiguity the error lists candidates — pick by qualified name.
+A crate-root `pub use` re-export path resolves too (e.g.
+`codekb_store::Store::ingest_batch` for the module-qualified
+`codekb_store::store::Store::ingest_batch`): resolution tries an exact
+qualified-name match, then a segment-subsequence match, then substring
+search (plan/codekb.md item 26).
 
 **Before modifying a function** (the default safety recipe):
 1. `find_callers <sym> --include-candidates` — direct blast radius, including

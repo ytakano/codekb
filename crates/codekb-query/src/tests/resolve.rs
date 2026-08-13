@@ -2,10 +2,121 @@
 
 use std::sync::Arc;
 
+use codekb_normalize::normalize_snapshot;
+use codekb_schema::{
+    Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId, Language, SemanticAuthority,
+    SnapshotId, SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind,
+    Visibility,
+};
+use codekb_store::Store;
+
 use crate::limits::QueryLimits;
 use crate::resolve::ResolveError;
 use crate::service::QueryService;
 use crate::tests::fixture::build_fixture;
+
+/// Builds a minimal store with one symbol per `qualified_names` entry, all
+/// in the same build context with distinct stable keys (so none of them
+/// group together), normalizes it, and returns the opened store plus each
+/// symbol's own norm id, in `qualified_names` order.
+///
+/// Purpose-built for plan/codekb.md item 26's segment-subsequence ladder
+/// tests below: [`build_fixture`]'s shared scenario is a single flat `app::`
+/// package with no elided-module symbols to resolve through, and growing it
+/// to cover this would risk perturbing every other test in this crate that
+/// asserts its exact symbol set/count.
+fn subsequence_fixture(tag: &str, qualified_names: &[&str]) -> (Arc<Store>, SnapshotId, Vec<u32>) {
+    let path = std::env::temp_dir().join(format!(
+        "codekb-query-resolve-subsequence-{tag}-{}.sqlite3",
+        std::process::id()
+    ));
+    if std::fs::remove_file(&path).is_err() {
+        // first run: nothing to clean up
+    }
+    let store = Store::open(&path).expect("open store");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Rust, "hash-a", "{}")
+        .expect("intern build context");
+    let file = FileFact {
+        id: FileId(0),
+        relative_path: "src/lib.rs".to_owned(),
+    };
+    let span = SourceSpan {
+        file: FileId(0),
+        start_line: 1,
+        start_col: 1,
+        end_line: 1,
+        end_col: 2,
+    };
+
+    let mut symbols = Vec::new();
+    let mut evidence = Vec::new();
+    for (index, qualified_name) in qualified_names.iter().enumerate() {
+        let local_id = u32::try_from(index).expect("fixture symbol count fits u32");
+        let stable_key = StableSymbolKey {
+            schema_version: 1,
+            language: Language::Rust,
+            package_or_crate: "app".to_owned(),
+            semantic_path: (*qualified_name).to_owned(),
+            kind: SymbolKind::Function,
+            signature_fingerprint: u128::from(local_id),
+        };
+        symbols.push(SymbolFact {
+            id: SymbolId(local_id),
+            stable_key,
+            language: Language::Rust,
+            kind: SymbolKind::Function,
+            display_name: (*qualified_name).to_owned(),
+            qualified_name: (*qualified_name).to_owned(),
+            definition: Some(span),
+            build_context,
+            visibility: Visibility::Public,
+            evidence: EvidenceId(u64::from(local_id)),
+        });
+        evidence.push(Evidence {
+            id: EvidenceId(u64::from(local_id)),
+            source_span: Some(span),
+            expansion_span: None,
+            origin: FactOrigin::RustAnalyzer,
+            extractor_version: "1.0.0".to_owned(),
+            build_context,
+            semantic_authority: SemanticAuthority::CompilerResolved,
+        });
+    }
+
+    let batch = FactBatch {
+        files: vec![file],
+        types: Vec::new(),
+        symbols,
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence,
+    };
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    normalize_snapshot(&store, snapshot).expect("normalize snapshot");
+
+    let norm_ids = (0..qualified_names.len())
+        .map(|index| {
+            let local_id = u32::try_from(index).expect("fixture symbol count fits u32");
+            store
+                .norm_id_of(snapshot, SymbolId(local_id))
+                .expect("norm_id_of")
+                .expect("symbol must be mapped")
+        })
+        .collect();
+
+    (Arc::new(store), snapshot, norm_ids)
+}
 
 #[test]
 fn numeric_argument_resolves_without_searching() {
@@ -67,4 +178,97 @@ fn ambiguous_match_lists_every_candidate() {
         }
         other => panic!("expected Ambiguous, got {other:?}"),
     }
+}
+
+/// plan/codekb.md item 26: a `pub use`-style re-export path
+/// (`codekb_store::Store::ingest_batch`) resolves to the fully
+/// module-qualified symbol it names (`codekb_store::store::Store::
+/// ingest_batch`) via the segment-subsequence ladder rung, even though it is
+/// not a substring of the qualified name at all (the exact bug this crate's
+/// own "Dogfooding codekb" guidance hit).
+#[test]
+fn segment_subsequence_resolves_a_re_export_style_path() {
+    let (store, snapshot, norm_ids) =
+        subsequence_fixture("reexport", &["codekb_store::store::Store::ingest_batch"]);
+    let service = QueryService::open(store, snapshot).expect("open service");
+    let resolved = service
+        .resolve_symbol("codekb_store::Store::ingest_batch", &QueryLimits::default())
+        .expect("re-export-style path resolves via segment subsequence");
+    assert_eq!(resolved, norm_ids[0]);
+}
+
+/// More than one interior module can be elided at once, at non-adjacent
+/// positions: `a::x::y::z` resolves `a::p::x::q::y::r::z`, skipping `p`,
+/// `q`, and `r` -- three separate gaps around the two named interior
+/// segments `x` and `y`.
+#[test]
+fn segment_subsequence_allows_multiple_elisions() {
+    let (store, snapshot, norm_ids) =
+        subsequence_fixture("multi-elision", &["a::p::x::q::y::r::z"]);
+    let service = QueryService::open(store, snapshot).expect("open service");
+    let resolved = service
+        .resolve_symbol("a::x::y::z", &QueryLimits::default())
+        .expect("multiple elisions still resolve via segment subsequence");
+    assert_eq!(resolved, norm_ids[0]);
+}
+
+/// An exact qualified-name match still wins over a *different* symbol that
+/// only satisfies the (lower-precedence) segment-subsequence rung: the
+/// ladder must not skip a step that already found a unique answer.
+#[test]
+fn exact_match_wins_over_segment_subsequence() {
+    let (store, snapshot, norm_ids) = subsequence_fixture(
+        "exact-wins",
+        &["app::Base::method", "app::sub::Base::method"],
+    );
+    let service = QueryService::open(store, snapshot).expect("open service");
+    let resolved = service
+        .resolve_symbol("app::Base::method", &QueryLimits::default())
+        .expect("exact match must win over a subsequence-only competitor");
+    assert_eq!(resolved, norm_ids[0]);
+}
+
+/// Two symbols that both satisfy the segment-subsequence rule for the same
+/// argument (one crate, two modules each re-exporting a same-suffix item)
+/// must resolve as ambiguous, exactly like substring ambiguity does --
+/// never silently pick one candidate.
+#[test]
+fn segment_subsequence_ambiguity_lists_every_candidate() {
+    let (store, snapshot, norm_ids) = subsequence_fixture(
+        "ambiguous-subsequence",
+        &["pkg::store::Thing::run", "pkg::batch::Thing::run"],
+    );
+    let service = QueryService::open(store, snapshot).expect("open service");
+    let err = service
+        .resolve_symbol("pkg::Thing::run", &QueryLimits::default())
+        .expect_err("two same-suffix symbols under one crate must be ambiguous");
+    match err {
+        ResolveError::Ambiguous { pattern, matches } => {
+            assert_eq!(pattern, "pkg::Thing::run");
+            assert_eq!(matches.len(), 2);
+            for norm_id in norm_ids {
+                assert!(
+                    matches
+                        .iter()
+                        .any(|entry| entry.contains(&format!("(norm {norm_id})"))),
+                    "matches must list norm {norm_id}: {matches:?}"
+                );
+            }
+        }
+        other => panic!("expected Ambiguous, got {other:?}"),
+    }
+}
+
+/// A subsequence match with a different tail, or one that requires a
+/// different crate entirely, must not resolve at all -- the ladder falls
+/// through to `NotFound` exactly like today's substring search does.
+#[test]
+fn segment_subsequence_does_not_match_a_different_tail_or_crate() {
+    let (store, snapshot, _norm_ids) =
+        subsequence_fixture("no-match", &["codekb_store::store::Store::ingest_batch"]);
+    let service = QueryService::open(store, snapshot).expect("open service");
+    let err = service
+        .resolve_symbol("codekb_query::Store::ingest_batch", &QueryLimits::default())
+        .expect_err("a different crate must not match");
+    assert!(matches!(err, ResolveError::NotFound { .. }));
 }
