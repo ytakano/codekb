@@ -61,10 +61,13 @@ pub fn only_alt() -> i32 {
 "#;
 
 /// A fresh scratch cargo project under the system temp dir -- never under
-/// `fixtures/`, per this test's module doc comment.
-fn scratch_project() -> PathBuf {
+/// `fixtures/`, per this test's module doc comment. `tag` must be unique
+/// per calling test: `cargo test` runs one binary's tests as parallel
+/// threads in a single process, so a PID-only path is shared by every test
+/// in this file and the `remove_dir_all` below would race.
+fn scratch_project(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "codekb-ra-worker-features-active-cfgs-test-{}",
+        "codekb-ra-worker-features-active-cfgs-test-{tag}-{}",
         std::process::id()
     ));
     if fs::remove_dir_all(&dir).is_err() {
@@ -172,9 +175,9 @@ const TARGET_JSON_NAME: &str = "aarch64-test-kernel.json";
 /// why never under `fixtures/`) carrying [`TARGET_JSON`] at its root,
 /// alongside a lib target gated on both `target_arch = "aarch64"` and a
 /// Cargo feature.
-fn scratch_project_with_target_json() -> PathBuf {
+fn scratch_project_with_target_json(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "codekb-ra-worker-target-json-active-cfgs-test-{}",
+        "codekb-ra-worker-target-json-active-cfgs-test-{tag}-{}",
         std::process::id()
     ));
     if fs::remove_dir_all(&dir).is_err() {
@@ -215,7 +218,7 @@ fn extract_with_target_json(dir: &std::path::Path, features: &[String]) -> RustE
 
 #[test]
 fn without_the_feature_only_alt_is_absent_and_uncfgd() {
-    let dir = scratch_project();
+    let dir = scratch_project("without-feature");
     let extraction = extract(&dir, &[]);
     assert!(
         !extraction.summary.failed,
@@ -245,7 +248,7 @@ fn without_the_feature_only_alt_is_absent_and_uncfgd() {
 
 #[test]
 fn with_the_feature_only_alt_is_present_and_cfgd() {
-    let dir = scratch_project();
+    let dir = scratch_project("with-feature");
     let extraction = extract(&dir, &["alt".to_owned()]);
     assert!(
         !extraction.summary.failed,
@@ -278,7 +281,7 @@ fn with_the_feature_only_alt_is_present_and_cfgd() {
 /// degradation with no error signal at all.
 #[test]
 fn with_a_target_json_only_aarch64_and_the_feature_are_present() {
-    let dir = scratch_project_with_target_json();
+    let dir = scratch_project_with_target_json("with-feature");
     let extraction = extract_with_target_json(&dir, &["widget".to_owned()]);
     assert!(
         !extraction.summary.failed,
@@ -329,7 +332,7 @@ fn with_a_target_json_only_aarch64_and_the_feature_are_present() {
 /// metadata resolution failed).
 #[test]
 fn with_a_target_json_and_no_feature_flag_only_aarch64_is_still_present() {
-    let dir = scratch_project_with_target_json();
+    let dir = scratch_project_with_target_json("no-feature");
     let extraction = extract_with_target_json(&dir, &[]);
     assert!(
         !extraction.summary.failed,
