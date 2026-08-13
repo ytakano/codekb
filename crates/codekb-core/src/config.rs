@@ -93,20 +93,32 @@ pub struct CxxSection {
 /// accelerates them with a shared precompiled header (plan/codekb.md item
 /// 30, Stage 2; `codekb-cli`'s `commands::update::pch` module).
 ///
-/// PCH acceleration is a pure parse accelerator: with either mode, the
-/// facts a `codekb update` produces are byte-identical (only wall-clock
-/// time differs) -- so this is a performance lever, not a correctness
-/// choice, and defaults to [`PchMode::Auto`].
+/// Defaults to [`PchMode::Off`] because the Autoware full-core measurement
+/// (plan item 30, Stage 3) showed shared-prefix PCH is a net loss on real
+/// code, twice over: the full index was 22% *slower* (17m41s -> 21m38s;
+/// the ~4s flat PCH deserialization cost exceeds the parse saving on
+/// average-sized TUs, and 108 PCH builds cost 415s on top), and -- worse
+/// -- the extracted facts *differed* (+11%), because a shared prefix
+/// header changes each member TU's include order and macro environment,
+/// which non-hermetic real-world headers (X11's `None`, Boost config
+/// macros) observably depend on. clangd sidesteps exactly this by using
+/// per-file preambles, which cannot be shared across TUs. `Auto` remains
+/// available for hermetic-header codebases where the per-class win
+/// measured in isolation (47% on a heavy 9-TU class) may hold, but it can
+/// change facts on header sets that are include-order sensitive -- see
+/// plan item 30's Stage 3 record before enabling it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PchMode {
     /// Build and use a shared PCH for every flag-compatibility class of
     /// this run's Extract-decided C++ translation units large enough to be
     /// worth it (`codekb-cli`'s `commands::update::pch::MIN_CLASS_MEMBERS`).
-    #[default]
+    /// See the enum-level doc comment: on include-order-sensitive header
+    /// sets this can change extracted facts; measure before enabling.
     Auto,
-    /// Never build or use a PCH; every translation unit is extracted the
-    /// same way it was before Stage 2 existed.
+    /// Never build or use a PCH (the default; see the enum-level doc
+    /// comment for the measurement that decided it).
+    #[default]
     Off,
 }
 
@@ -485,7 +497,7 @@ mod tests {
         assert_eq!(config.version, 1);
         assert_eq!(config.repository.name, None);
         assert_eq!(config.cxx.compile_commands, Vec::<PathBuf>::new());
-        assert_eq!(config.cxx.pch, PchMode::Auto);
+        assert_eq!(config.cxx.pch, PchMode::Off);
         assert!(config.rust.enabled);
         assert!(!config.rust.run_build_scripts);
         assert_eq!(config.rust.workspace_root, PathBuf::from("."));
@@ -723,13 +735,13 @@ mod tests {
     }
 
     #[test]
-    fn cxx_pch_absent_defaults_to_auto() {
+    fn cxx_pch_absent_defaults_to_off() {
         let dir = temp_dir("cxx-pch-absent");
         let path = dir.join("config.toml");
         fs::write(&path, "[config]\nversion = 1\n[cxx]\n").unwrap();
 
         let config = Config::load(&path).unwrap();
-        assert_eq!(config.cxx.pch, PchMode::Auto);
+        assert_eq!(config.cxx.pch, PchMode::Off);
     }
 
     #[test]
