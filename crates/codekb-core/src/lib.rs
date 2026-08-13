@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 
 pub use config::{
-    CONFIG_VERSION, Config, CxxSection, DaemonSection, RepositorySection, RustContextSpec,
+    CONFIG_VERSION, Config, CxxSection, DaemonSection, PchMode, RepositorySection, RustContextSpec,
     RustSection, ScipSection,
 };
 pub use error::CoreError;

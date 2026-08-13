@@ -198,6 +198,61 @@ fn push_hex_byte(out: &mut String, byte: u8) {
     out.push(char::from(low_char));
 }
 
+/// Hashes every field [`CxxBuildContext::identity_hash`] and
+/// [`CxxBuildContext::pch_compat_key`] have in common -- everything except
+/// `main_file`/`working_directory` (which only `identity_hash` covers) and
+/// `removed_flags`/`output` (which neither covers; see `identity_hash`'s
+/// doc comment for why). Factored out so both hashes provably agree on how
+/// every shared field is encoded, rather than keeping two hand-written
+/// copies of the same field list in sync by hand.
+fn hash_flags(hasher: &mut Sha256, ctx: &CxxBuildContext) {
+    hash_str(hasher, &ctx.compiler);
+    hasher.update([driver_mode_tag(ctx.driver_mode)]);
+    hash_opt_str(hasher, ctx.language_standard.as_deref());
+    hash_opt_str(hasher, ctx.target_triple.as_deref());
+    hash_opt_path(hasher, ctx.sysroot.as_deref());
+
+    hash_len(hasher, ctx.include_dirs.len());
+    for include in &ctx.include_dirs {
+        hasher.update([include_kind_tag(include.kind)]);
+        hash_path(hasher, &include.path);
+    }
+
+    hash_len(hasher, ctx.defines.len());
+    for define in &ctx.defines {
+        match define {
+            Define::Define(name) => {
+                hasher.update([0u8]);
+                hash_str(hasher, name);
+            }
+            Define::Undefine(name) => {
+                hasher.update([1u8]);
+                hash_str(hasher, name);
+            }
+        }
+    }
+
+    hash_len(hasher, ctx.module_flags.len());
+    for flag in &ctx.module_flags {
+        hash_str(hasher, flag);
+    }
+
+    hash_len(hasher, ctx.other_flags.len());
+    for flag in &ctx.other_flags {
+        hash_str(hasher, flag);
+    }
+}
+
+/// Renders a finished [`Sha256`] hasher's digest as a lowercase hex string.
+fn digest_to_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len().saturating_mul(2));
+    for byte in digest.as_slice() {
+        push_hex_byte(&mut hex, *byte);
+    }
+    hex
+}
+
 impl CxxBuildContext {
     /// Compute the docs/semantic-model.md section 2.1 identity hash of
     /// this build context, as a lowercase hex-encoded SHA-256 digest.
@@ -211,54 +266,51 @@ impl CxxBuildContext {
     /// where the compiler writes its result, not what it compiles).
     /// Every field is length- or presence-prefixed before its bytes are
     /// hashed, so the concatenation of fields is unambiguous.
+    ///
+    /// **Distinct from [`Self::pch_compat_key`]**: this hash identifies one
+    /// specific translation unit's build (it is keyed on `main_file` and
+    /// `working_directory`, which vary per translation unit); the PCH
+    /// compatibility key instead groups every translation unit whose flags
+    /// are interchangeable for PCH purposes, and deliberately excludes
+    /// both those fields. The two must never be confused for one another.
     #[must_use]
     pub fn identity_hash(&self) -> String {
         let mut hasher = Sha256::new();
-
         hash_path(&mut hasher, &self.main_file);
         hash_path(&mut hasher, &self.working_directory);
-        hash_str(&mut hasher, &self.compiler);
-        hasher.update([driver_mode_tag(self.driver_mode)]);
-        hash_opt_str(&mut hasher, self.language_standard.as_deref());
-        hash_opt_str(&mut hasher, self.target_triple.as_deref());
-        hash_opt_path(&mut hasher, self.sysroot.as_deref());
+        hash_flags(&mut hasher, self);
+        digest_to_hex(hasher)
+    }
 
-        hash_len(&mut hasher, self.include_dirs.len());
-        for include in &self.include_dirs {
-            hasher.update([include_kind_tag(include.kind)]);
-            hash_path(&mut hasher, &include.path);
-        }
-
-        hash_len(&mut hasher, self.defines.len());
-        for define in &self.defines {
-            match define {
-                Define::Define(name) => {
-                    hasher.update([0u8]);
-                    hash_str(&mut hasher, name);
-                }
-                Define::Undefine(name) => {
-                    hasher.update([1u8]);
-                    hash_str(&mut hasher, name);
-                }
-            }
-        }
-
-        hash_len(&mut hasher, self.module_flags.len());
-        for flag in &self.module_flags {
-            hash_str(&mut hasher, flag);
-        }
-
-        hash_len(&mut hasher, self.other_flags.len());
-        for flag in &self.other_flags {
-            hash_str(&mut hasher, flag);
-        }
-
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(digest.len().saturating_mul(2));
-        for byte in digest.as_slice() {
-            push_hex_byte(&mut hex, *byte);
-        }
-        hex
+    /// Compute this build context's PCH flag-compatibility key
+    /// (plan/codekb.md item 30, PCH acceleration Stage 2), as a lowercase
+    /// hex-encoded SHA-256 digest: every translation unit whose build
+    /// context shares this key can be accelerated by the same shared PCH,
+    /// since everything a PCH built under these flags would need to match
+    /// (`compiler`, `driver_mode`, `language_standard`, `target_triple`,
+    /// `sysroot`, the ordered `include_dirs`, the ordered `defines`,
+    /// `module_flags`, and `other_flags` -- exactly [`Self::identity_hash`]'s
+    /// own field list minus the two below) is identical between them.
+    ///
+    /// **Distinct from [`Self::identity_hash`]**: `identity_hash` identifies
+    /// one specific translation unit's build and is keyed on `main_file`
+    /// and `working_directory` among other fields; this key is a *grouping*
+    /// key over everything else and deliberately excludes both of those --
+    /// `main_file` is exactly what varies between translation units of the
+    /// same class, and `working_directory` is excluded because it never
+    /// affects what a PCH built under this context's flags would contain
+    /// (measured on Autoware: every `-I`/`-isystem` entry there is
+    /// absolute, so resolving them does not depend on the working
+    /// directory). A caller that mixes up these two hashes would either
+    /// build a PCH per translation unit (defeating PCH sharing entirely) or
+    /// share a PCH across translation units with genuinely different
+    /// flags (unsound) -- so this is a separate method, not an alternate
+    /// reading of `identity_hash`'s own output.
+    #[must_use]
+    pub fn pch_compat_key(&self) -> String {
+        let mut hasher = Sha256::new();
+        hash_flags(&mut hasher, self);
+        digest_to_hex(hasher)
     }
 
     /// Serialize this build context to canonical JSON for storage in

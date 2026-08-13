@@ -471,6 +471,71 @@ fn identity_hash_ignores_removed_flags_and_output() {
     assert_eq!(a.identity_hash(), b.identity_hash());
 }
 
+// ---------------------------------------------------------------------
+// PCH flag-compatibility key (plan/codekb.md item 30, Stage 2)
+// ---------------------------------------------------------------------
+
+#[test]
+fn pch_compat_key_is_stable_across_repeated_calls() {
+    let ctx = golden_context();
+    assert_eq!(ctx.pch_compat_key(), ctx.pch_compat_key());
+}
+
+#[test]
+fn pch_compat_key_ignores_main_file() {
+    let mut a = golden_context();
+    let mut b = golden_context();
+    a.main_file = PathBuf::from("/repo/src/a.cpp");
+    b.main_file = PathBuf::from("/repo/src/completely_different.cpp");
+    assert_eq!(
+        a.pch_compat_key(),
+        b.pch_compat_key(),
+        "the compat key must group translation units regardless of their own main_file"
+    );
+    assert_ne!(
+        a.identity_hash(),
+        b.identity_hash(),
+        "identity_hash, unlike the compat key, must still distinguish them"
+    );
+}
+
+#[test]
+fn pch_compat_key_ignores_working_directory() {
+    let mut a = golden_context();
+    let mut b = golden_context();
+    a.working_directory = PathBuf::from("/repo/build-a");
+    b.working_directory = PathBuf::from("/repo/build-b");
+    assert_eq!(a.pch_compat_key(), b.pch_compat_key());
+}
+
+#[test]
+fn pch_compat_key_ignores_removed_flags_and_output() {
+    let mut a = golden_context();
+    let mut b = golden_context();
+    a.removed_flags = vec!["-c".to_owned()];
+    b.removed_flags = vec!["-c".to_owned(), "-Wall".to_owned()];
+    a.output = None;
+    b.output = Some(PathBuf::from("a.o"));
+    assert_eq!(a.pch_compat_key(), b.pch_compat_key());
+}
+
+#[test]
+fn pch_compat_key_differs_when_a_define_changes() {
+    let mut changed = golden_context();
+    changed.defines.push(Define::Define("EXTRA".to_owned()));
+    assert_ne!(golden_context().pch_compat_key(), changed.pch_compat_key());
+}
+
+#[test]
+fn pch_compat_key_differs_from_identity_hash() {
+    let ctx = golden_context();
+    assert_ne!(
+        ctx.pch_compat_key(),
+        ctx.identity_hash(),
+        "the compat key and identity_hash must never collide for the same context"
+    );
+}
+
 #[test]
 fn payload_json_round_trips_and_is_stable() {
     let ctx = golden_context();

@@ -678,6 +678,7 @@ mod tests {
         let mut config = Config::default_for("cc-missing");
         config.cxx = CxxSection {
             compile_commands: vec![PathBuf::from("compile_commands.json")],
+            ..CxxSection::default()
         };
         config.rust = RustSection {
             enabled: false,

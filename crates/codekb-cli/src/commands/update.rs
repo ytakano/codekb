@@ -17,7 +17,9 @@ use std::thread;
 use std::time::Duration;
 
 use codekb_build_rust::{RustBuildContext, SystemRunner, TargetKind};
-use codekb_core::{Config, RepoRoot, UpdateLock, acquire_update_lock, try_acquire_update_lock};
+use codekb_core::{
+    Config, PchMode, RepoRoot, UpdateLock, acquire_update_lock, try_acquire_update_lock,
+};
 use codekb_extract_cxx::DriverConfig;
 use codekb_extract_rust::{RaWorkerConfig, RustTarget};
 use codekb_schema::{
@@ -29,6 +31,7 @@ use codekb_store::{ExtractorRunStatus, Store};
 use sha2::{Digest, Sha256};
 
 mod incremental;
+mod pch;
 
 /// Wall-clock budget given to one `codekb-clang-driver` invocation during
 /// `codekb update` (plan/codekb.md Phase 3/6: "run it per context with a
@@ -152,6 +155,20 @@ pub struct UpdateSummary {
     /// [`Self::cxx_extraction_skipped`] is `true` -- since no driver phase
     /// ever ran in that case.
     pub cxx_extraction_jobs: usize,
+    /// Number of PCH acceleration Stage 2 (plan/codekb.md item 30) shared
+    /// precompiled headers built successfully during this update's C++
+    /// extraction phase (`commands::update::pch::PchScheduler`). `0` when
+    /// `cxx.pch = "off"`, when no flag-compatibility class reached the
+    /// `>=3`-member threshold, or when no eligible class's members had any
+    /// angle-bracket include to build a prefix header from.
+    pub cxx_pch_built: usize,
+    /// Number of PCH builds Stage 2 attempted and that failed (the prefix
+    /// header or representative translation unit itself failed to compile
+    /// under the embedded Clang, or the run-scoped scratch directory could
+    /// not be created/written to). Never a reason the update itself fails:
+    /// every such class's members are simply extracted without a PCH (see
+    /// [`materialize_cxx`]'s doc comment on PCH being a pure accelerator).
+    pub cxx_pch_failed: usize,
     /// Total number of Rust facts ingested from `codekb-ra-worker` output
     /// (symbols, relations, and call sites summed across every batch of
     /// every crate instance; `plan/codekb.md` Phase 4/6).
@@ -711,6 +728,14 @@ fn write_extraction_summary(
             )
             .map_err(CliError::SummaryRender)?;
         }
+        if summary.cxx_pch_built > 0 {
+            writeln!(out, "  C++ PCH built: {}", summary.cxx_pch_built)
+                .map_err(CliError::SummaryRender)?;
+        }
+        if summary.cxx_pch_failed > 0 {
+            writeln!(out, "  C++ PCH build failures: {}", summary.cxx_pch_failed)
+                .map_err(CliError::SummaryRender)?;
+        }
     }
     if config.rust.enabled && !summary.rust_skipped_no_manifest {
         writeln!(out, "  Rust facts ingested: {}", summary.rust_facts)
@@ -1210,6 +1235,8 @@ fn new_update_summary(snapshot: SnapshotId) -> UpdateSummary {
         cxx_extraction_skipped: false,
         cxx_external_tus_skipped: 0,
         cxx_extraction_jobs: 0,
+        cxx_pch_built: 0,
+        cxx_pch_failed: 0,
         rust_facts: 0,
         rust_failed_shards: 0,
         rust_extraction_skipped: false,
@@ -1308,6 +1335,7 @@ fn materialize_and_activate(
             summary,
             decision_set,
             jobs,
+            config.cxx.pch,
         )?;
         summary
             .phase_timings
@@ -1792,11 +1820,37 @@ fn expand_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Result<Vec<P
 /// otherwise-successful update (`plan/codekb.md` Phase 3: "Preserve
 /// diagnostics from failed translation units").
 ///
+/// # PCH acceleration (plan/codekb.md item 30, Stage 2)
+///
+/// Before dispatching each parallel window of driver invocations,
+/// [`run_cxx_driver_phase`] asks its [`pch::PchScheduler`] to build a
+/// shared PCH for any not-yet-attempted flag-compatibility class the
+/// window's members belong to (`pch_mode`'s `PchMode::Off` -- or a class
+/// too small, or with no external includes to build a prefix header from --
+/// makes the scheduler a no-op). PCH is a pure parse *accelerator*: with or
+/// without it (or on a build failure, counted in
+/// [`UpdateSummary::cxx_pch_failed`] and never propagated as an update
+/// failure), the facts this function ingests are byte-identical -- see
+/// `codekb_extract_cxx::run_driver`'s own doc comment and
+/// `crates/codekb-extract-cxx/tests/pch.rs`. Once every member of a class
+/// has been ingested (the loop below calling
+/// [`pch::PchScheduler::note_ingested`]), that class's `.pch` file is
+/// deleted eagerly rather than waiting for the whole run's scratch
+/// directory to be removed, keeping this update's PCH disk high-water small
+/// even when many classes are built across a full re-index.
+///
 /// # Errors
 ///
 /// Propagates [`CliError`] from [`incremental::reuse_shard`],
 /// [`record_main_file`], a driver-level failure surfaced by
 /// [`run_cxx_driver_phase`], or [`ingest_cxx_extraction`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the decide pass's already-computed decision set plus the extraction-\
+              controlling levers (jobs, pch_mode) through the materialize step; splitting \
+              further would need its own bundling struct for no real gain over the existing \
+              IngestSink pattern"
+)]
 fn materialize_cxx(
     repo: &RepoRoot,
     cxx_driver: Option<&DriverConfig>,
@@ -1805,6 +1859,7 @@ fn materialize_cxx(
     summary: &mut UpdateSummary,
     decision_set: CxxDecisionSet,
     jobs: usize,
+    pch_mode: PchMode,
 ) -> Result<(), CliError> {
     let CxxDecisionSet { contexts, entries } = decision_set;
 
@@ -1815,7 +1870,22 @@ fn materialize_cxx(
         summary.cxx_extraction_jobs = jobs.max(1);
     }
 
-    let mut driver_results = run_cxx_driver_phase(repo, cxx_driver, &contexts, &entries, jobs);
+    let mut pch_scheduler = pch::PchScheduler::plan(pch_mode, &contexts, &entries);
+
+    let mut driver_results = run_cxx_driver_phase(
+        repo,
+        cxx_driver,
+        &contexts,
+        &entries,
+        jobs,
+        &mut pch_scheduler,
+    )?;
+
+    increment_by(&mut summary.cxx_pch_built, pch_scheduler.built_count())?;
+    increment_by(&mut summary.cxx_pch_failed, pch_scheduler.failed_count())?;
+    summary
+        .phase_timings
+        .push(("cxx pch (build)".into(), pch_scheduler.build_duration()));
 
     // Timed separately from the rest of this loop (mirroring
     // `materialize_rust`'s "rust shard reuse (registration)" bucket) so a
@@ -1873,6 +1943,7 @@ fn materialize_cxx(
                             summary,
                         },
                     )?;
+                    pch_scheduler.note_ingested(index);
                 }
             }
         }
@@ -1933,18 +2004,38 @@ fn materialize_cxx(
 /// 400 facts per translation unit on a repository the size of Autoware), so
 /// even a full `compile_commands.json`'s worth of results comfortably fits
 /// in memory.
+///
+/// # PCH acceleration (plan/codekb.md item 30, Stage 2)
+///
+/// Before spawning each window's driver invocations, this function asks
+/// `pch_scheduler` to build a shared PCH (in parallel, across the same
+/// `jobs` budget) for every not-yet-attempted flag-compatibility class the
+/// window's members belong to ([`pch::PchScheduler::classes_needing_build`]/
+/// [`pch::PchScheduler::build_missing`]), then passes
+/// [`pch::PchScheduler::pch_path_for`] through to [`run_one_cxx_driver`] for
+/// every member of a class whose PCH built successfully -- `None`
+/// otherwise, exactly as before Stage 2 existed.
+///
+/// # Errors
+///
+/// Propagates [`CliError::CountOverflow`] if `pch_scheduler`'s own
+/// built/failed tallies would overflow `usize` -- not expected in practice.
+/// Every other failure here (a driver-level error, or a PCH build failure)
+/// is captured per-entry/per-class instead of failing this function; see
+/// this doc comment and [`materialize_cxx`]'s.
 fn run_cxx_driver_phase(
     repo: &RepoRoot,
     cxx_driver: Option<&DriverConfig>,
     contexts: &[codekb_build_cxx::CxxBuildContext],
     entries: &[CxxDecisionEntry],
     jobs: usize,
-) -> Vec<Option<Result<codekb_extract_cxx::CxxExtraction, CliError>>> {
+    pch_scheduler: &mut pch::PchScheduler,
+) -> Result<Vec<Option<Result<codekb_extract_cxx::CxxExtraction, CliError>>>, CliError> {
     let mut results: Vec<Option<Result<codekb_extract_cxx::CxxExtraction, CliError>>> =
         entries.iter().map(|_| None).collect();
 
     let Some(driver) = cxx_driver else {
-        return results;
+        return Ok(results);
     };
 
     let extract_indices: Vec<usize> = entries
@@ -1961,12 +2052,26 @@ fn run_cxx_driver_phase(
     let window_size = jobs.max(1);
 
     for window in extract_indices.chunks(window_size) {
+        let to_build = pch_scheduler.classes_needing_build(window);
+        if !to_build.is_empty() {
+            pch_scheduler.build_missing(repo, driver, contexts, entries, &to_build, window_size)?;
+        }
+
         thread::scope(|scope| {
             let handles: Vec<(usize, thread::ScopedJoinHandle<'_, _>)> = window
                 .iter()
                 .map(|&index| {
-                    let handle = scope
-                        .spawn(move || run_one_cxx_driver(repo, driver, contexts, entries, index));
+                    let pch_path = pch_scheduler.pch_path_for(index).map(Path::to_path_buf);
+                    let handle = scope.spawn(move || {
+                        run_one_cxx_driver(
+                            repo,
+                            driver,
+                            contexts,
+                            entries,
+                            index,
+                            pch_path.as_deref(),
+                        )
+                    });
                     (index, handle)
                 })
                 .collect();
@@ -1985,7 +2090,7 @@ fn run_cxx_driver_phase(
         });
     }
 
-    results
+    Ok(results)
 }
 
 /// Runs `codekb-clang-driver` for the `Extract`-decided entry at `index` of
@@ -1999,6 +2104,14 @@ fn run_cxx_driver_phase(
 /// anything outside it (e.g. `/usr`, `/opt/ros` headers) that repo code
 /// still references.
 ///
+/// `pch`, forwarded verbatim to [`codekb_extract_cxx::run_driver`], is
+/// [`pch::PchScheduler::pch_path_for`]'s result for `index` (plan/codekb.md
+/// item 30, Stage 2): `Some` when `index` belongs to a flag-compatibility
+/// class whose shared PCH was already built successfully by
+/// [`run_cxx_driver_phase`], `None` otherwise -- including whenever PCH
+/// acceleration is disabled entirely, matching this function's pre-Stage-2
+/// behavior exactly.
+///
 /// # Errors
 ///
 /// Returns [`CliError::Internal`] if `index` is out of bounds for either
@@ -2006,17 +2119,13 @@ fn run_cxx_driver_phase(
 /// `entries.iter().enumerate()` itself, but modeled as a typed error rather
 /// than an indexing panic per this project's hardening rules. Otherwise
 /// propagates [`codekb_extract_cxx::run_driver`]'s own errors.
-///
-/// Always passes `pch: None`: grouping build contexts that share headers
-/// into one PCH and orchestrating `codekb_extract_cxx::run_emit_pch` ahead
-/// of this phase is the PCH acceleration plan's Stage 2, not yet wired up
-/// here.
 fn run_one_cxx_driver(
     repo: &RepoRoot,
     driver: &DriverConfig,
     contexts: &[codekb_build_cxx::CxxBuildContext],
     entries: &[CxxDecisionEntry],
     index: usize,
+    pch: Option<&Path>,
 ) -> Result<codekb_extract_cxx::CxxExtraction, CliError> {
     let context = contexts.get(index).ok_or_else(|| {
         CliError::Internal(format!(
@@ -2034,7 +2143,7 @@ fn run_one_cxx_driver(
         &context.main_file,
         entry.build_context,
         Some(repo.path()),
-        None,
+        pch,
     )?)
 }
 
@@ -3401,6 +3510,15 @@ fn increment(counter: &mut usize) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Like [`increment`], but by an arbitrary `delta` rather than always `1` --
+/// used to fold a [`pch::PchScheduler`]'s own built/failed tallies into
+/// [`UpdateSummary`] without a manual `checked_add`/`ok_or` at each call
+/// site.
+fn increment_by(counter: &mut usize, delta: usize) -> Result<(), CliError> {
+    *counter = counter.checked_add(delta).ok_or(CliError::CountOverflow)?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -3464,6 +3582,7 @@ mod tests {
             repository: RepositorySection::default(),
             cxx: CxxSection {
                 compile_commands: vec![PathBuf::from("compile_commands.json")],
+                ..CxxSection::default()
             },
             rust: RustSection {
                 enabled: false,
@@ -3869,6 +3988,7 @@ mod tests {
             repository: RepositorySection::default(),
             cxx: CxxSection {
                 compile_commands: vec![PathBuf::from("compile_commands.json")],
+                ..CxxSection::default()
             },
             rust: RustSection {
                 enabled: false,
@@ -3907,6 +4027,7 @@ mod tests {
             repository: RepositorySection::default(),
             cxx: CxxSection {
                 compile_commands: vec![PathBuf::from("compile_commands.json")],
+                ..CxxSection::default()
             },
             rust: RustSection {
                 enabled: false,
@@ -3946,6 +4067,7 @@ mod tests {
             repository: RepositorySection::default(),
             cxx: CxxSection {
                 compile_commands: vec![PathBuf::from("compile_commands.json")],
+                ..CxxSection::default()
             },
             rust: RustSection {
                 enabled: false,
@@ -5006,6 +5128,7 @@ mod tests {
             repository: RepositorySection::default(),
             cxx: CxxSection {
                 compile_commands: vec![PathBuf::from("compile_commands.json")],
+                ..CxxSection::default()
             },
             rust: RustSection {
                 enabled: false,

@@ -82,6 +82,32 @@ pub struct CxxSection {
         deserialize_with = "deserialize_compile_commands"
     )]
     pub compile_commands: Vec<PathBuf>,
+    /// Whether PCH-accelerated C++ extraction (plan/codekb.md item 30,
+    /// Stage 2) is enabled. See [`PchMode`].
+    #[serde(default)]
+    pub pch: PchMode,
+}
+
+/// `cxx.pch`: whether `codekb update`'s C++ extraction path groups
+/// Extract-decided translation units into flag-compatibility classes and
+/// accelerates them with a shared precompiled header (plan/codekb.md item
+/// 30, Stage 2; `codekb-cli`'s `commands::update::pch` module).
+///
+/// PCH acceleration is a pure parse accelerator: with either mode, the
+/// facts a `codekb update` produces are byte-identical (only wall-clock
+/// time differs) -- so this is a performance lever, not a correctness
+/// choice, and defaults to [`PchMode::Auto`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PchMode {
+    /// Build and use a shared PCH for every flag-compatibility class of
+    /// this run's Extract-decided C++ translation units large enough to be
+    /// worth it (`codekb-cli`'s `commands::update::pch::MIN_CLASS_MEMBERS`).
+    #[default]
+    Auto,
+    /// Never build or use a PCH; every translation unit is extracted the
+    /// same way it was before Stage 2 existed.
+    Off,
 }
 
 /// On-disk shape [`CxxSection::compile_commands`] accepts: either a single
@@ -459,6 +485,7 @@ mod tests {
         assert_eq!(config.version, 1);
         assert_eq!(config.repository.name, None);
         assert_eq!(config.cxx.compile_commands, Vec::<PathBuf>::new());
+        assert_eq!(config.cxx.pch, PchMode::Auto);
         assert!(config.rust.enabled);
         assert!(!config.rust.run_build_scripts);
         assert_eq!(config.rust.workspace_root, PathBuf::from("."));
@@ -561,6 +588,7 @@ mod tests {
             },
             cxx: CxxSection {
                 compile_commands: vec![PathBuf::from("build/compile_commands.json")],
+                pch: PchMode::Off,
             },
             rust: RustSection {
                 enabled: true,
@@ -692,6 +720,61 @@ mod tests {
             !text.contains("compile_commands"),
             "expected no compile_commands key, got:\n{text}"
         );
+    }
+
+    #[test]
+    fn cxx_pch_absent_defaults_to_auto() {
+        let dir = temp_dir("cxx-pch-absent");
+        let path = dir.join("config.toml");
+        fs::write(&path, "[config]\nversion = 1\n[cxx]\n").unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.cxx.pch, PchMode::Auto);
+    }
+
+    #[test]
+    fn cxx_pch_parses_auto() {
+        let dir = temp_dir("cxx-pch-auto");
+        let path = dir.join("config.toml");
+        fs::write(&path, "[config]\nversion = 1\n[cxx]\npch = \"auto\"\n").unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.cxx.pch, PchMode::Auto);
+    }
+
+    #[test]
+    fn cxx_pch_parses_off() {
+        let dir = temp_dir("cxx-pch-off");
+        let path = dir.join("config.toml");
+        fs::write(&path, "[config]\nversion = 1\n[cxx]\npch = \"off\"\n").unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.cxx.pch, PchMode::Off);
+    }
+
+    #[test]
+    fn cxx_pch_rejects_garbage_value() {
+        let dir = temp_dir("cxx-pch-garbage");
+        let path = dir.join("config.toml");
+        fs::write(&path, "[config]\nversion = 1\n[cxx]\npch = \"bogus\"\n").unwrap();
+
+        assert!(matches!(
+            Config::load(&path),
+            Err(CoreError::ConfigParse { .. })
+        ));
+    }
+
+    #[test]
+    fn cxx_pch_round_trips_through_save_and_load() {
+        let dir = temp_dir("cxx-pch-round-trip");
+        let path = dir.join("config.toml");
+        let mut config = Config::default_for("pch-round-trip");
+        config.cxx.pch = PchMode::Off;
+
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.cxx.pch, PchMode::Off);
     }
 
     #[test]
