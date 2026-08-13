@@ -13,6 +13,18 @@ thiserror = "2.0.19"
 [lints]
 workspace = true
 
+[[bin]]
+name = "codekb-fake-driver-truncated"
+path = "src/bin/fake_driver_truncated.rs"
+
+[[bin]]
+name = "codekb-fake-driver-oversized"
+path = "src/bin/fake_driver_oversized.rs"
+
+[[bin]]
+name = "codekb-fake-driver-garbage"
+path = "src/bin/fake_driver_garbage.rs"
+
 [dev-dependencies]
 codekb-build-cxx = { version = "0.1.0", path = "../codekb-build-cxx" }
 codekb-fixtures = { version = "0.1.0", path = "../codekb-fixtures" }
