@@ -42,10 +42,17 @@
 //!   fact row; [`Store::shard_file_paths`], the lightweight file-path-only
 //!   projection `codekb status`'s staleness check and the incremental
 //!   update path's own invalidation decision use instead of decoding a
-//!   whole shard just to read its file list; [`Store::shard_batch`], kept
-//!   as this crate's own translation-test oracle; and [`Store::file_hash`],
-//!   the discovery-time file-hash lookup those same invalidation decisions
-//!   compare a fresh read against -- see the `reuse` module docs).
+//!   whole shard just to read its file list; [`Store::all_shard_file_paths`],
+//!   the same projection batched for every registered shard in a snapshot at
+//!   once; [`Store::shard_batch`], kept as this crate's own translation-test
+//!   oracle; and [`Store::file_hash`], the discovery-time file-hash lookup
+//!   those same invalidation decisions compare a fresh read against -- see
+//!   the `reuse` module docs);
+//! * the persistent, snapshot-independent stat-based hash cache
+//!   ([`Store::load_stat_cache`], [`Store::upsert_stat_cache`],
+//!   [`StatCacheEntry`]) that lets `codekb update` skip re-reading and
+//!   re-hashing a file whose `stat(2)` identity has not changed since the
+//!   last update -- see the `stat_cache` module docs.
 
 mod contexts;
 mod error;
@@ -53,6 +60,7 @@ mod facts;
 mod migrations;
 mod norm;
 mod reuse;
+mod stat_cache;
 mod store;
 mod widen;
 
@@ -64,4 +72,5 @@ pub use error::StoreError;
 pub use facts::{FactCounts, IngestStats};
 pub use norm::NormSymbol;
 pub use reuse::{CopyStats, ReuseStats};
+pub use stat_cache::StatCacheEntry;
 pub use store::{SnapshotMeta, Store};

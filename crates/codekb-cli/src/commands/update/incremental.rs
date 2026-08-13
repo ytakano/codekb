@@ -11,9 +11,11 @@
 //! `hash_input_file`, `is_pseudo_file_path`) as an ordinary parent-module
 //! privacy relationship, not a public API of this crate.
 
+use std::collections::HashMap;
+
 use codekb_core::RepoRoot;
 use codekb_schema::{BuildContextId, Language, SnapshotId};
-use codekb_store::{ExtractorRunStatus, Store};
+use codekb_store::{ExtractorRunStatus, StatCacheEntry, Store};
 
 use super::{IngestSink, hash_input_file, increment, is_pseudo_file_path};
 use crate::error::CliError;
@@ -64,21 +66,83 @@ pub(super) enum ShardDecision {
 /// update (matching [`hash_input_file`]'s own documented single-read
 /// TOCTOU stance), so re-attempting the read would not learn anything a
 /// second decision could act on differently.
+///
+/// # Persistent stat-based hash cache (plan/codekb.md's incremental-update
+/// performance work, Part A)
+///
+/// This type also owns the *persistent*, cross-run stat cache
+/// (`codekb_store::StatCacheEntry`/`file_stat_cache`): a file whose current
+/// `stat(2)` identity (size, mtime in nanoseconds, inode) matches an entry
+/// [`Self::new`] already loaded from the store can reuse that entry's hash
+/// without ever being read, even on the *first* [`decide_shard`] call that
+/// touches it in this run -- unlike the in-memory `content` map above, which
+/// only ever helps a file referenced by more than one shard within the same
+/// `codekb update`. [`super::prehash_input_files`] is the only caller that
+/// consults the stat cache directly (via [`Self::stat_lookup`]/
+/// [`Self::record_stat_hit`]/[`Self::record_stat_miss`]/
+/// [`Self::queue_stat_upsert`]) and warms `content` with the result either
+/// way, so [`Self::get_or_hash`]'s callers (`decide_shard`) never need to
+/// know which layer answered a hit.
 #[derive(Debug, Default)]
-pub(super) struct FileHashCache(std::collections::HashMap<String, Option<String>>);
+pub(super) struct FileHashCache {
+    content: HashMap<String, Option<String>>,
+    /// The whole persistent stat cache, loaded once by [`Self::new`].
+    /// Read-only for the lifetime of this instance: every path that turns
+    /// out to need a fresh entry is recorded in `pending_upserts` instead,
+    /// and only written back to the store by [`Self::flush_stat_cache`].
+    stat_cache: HashMap<String, StatCacheEntry>,
+    /// New or changed stat-cache entries, accumulated across every
+    /// [`super::prehash_input_files`] call this update makes and written
+    /// back in one [`codekb_store::Store::upsert_stat_cache`] call by
+    /// [`Self::flush_stat_cache`].
+    pending_upserts: HashMap<String, StatCacheEntry>,
+    stat_hits: usize,
+    stat_misses: usize,
+    /// Set from `CODEKB_NO_STAT_CACHE=1` (checked once, in [`Self::new`]):
+    /// bypasses both reads (`stat_cache` is never loaded) and writes
+    /// (`flush_stat_cache` never upserts) of the persistent cache, without
+    /// touching the per-run `content` memoization above.
+    stat_cache_disabled: bool,
+}
 
 impl FileHashCache {
+    /// Creates a cache for one `codekb update` run: loads the persistent
+    /// stat cache from `store` up front (one query --
+    /// [`codekb_store::Store::load_stat_cache`]), unless `no_stat_cache` is
+    /// set, in which case the persistent cache is neither loaded here nor
+    /// written back by [`Self::flush_stat_cache`] -- the
+    /// `CODEKB_NO_STAT_CACHE=1` escape hatch, checked once by
+    /// [`super::extract_into_snapshot`] and threaded through as this plain
+    /// `bool` rather than re-reading the environment at every call site.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`CliError`] from [`codekb_store::Store::load_stat_cache`].
+    pub(super) fn new(store: &Store, no_stat_cache: bool) -> Result<Self, CliError> {
+        if no_stat_cache {
+            return Ok(Self {
+                stat_cache_disabled: true,
+                ..Self::default()
+            });
+        }
+        let stat_cache = store.load_stat_cache()?;
+        Ok(Self {
+            stat_cache,
+            ..Self::default()
+        })
+    }
+
     /// Returns `repo`-relative `path`'s content hash, reading and hashing
     /// it from disk at most once per cache instance; every subsequent call
     /// for the same `path` (through this same cache) returns the stored
     /// value without touching the filesystem again -- see this type's doc
     /// comment.
     fn get_or_hash(&mut self, repo: &RepoRoot, path: &str) -> Option<String> {
-        if let Some(cached) = self.0.get(path) {
+        if let Some(cached) = self.content.get(path) {
             return cached.clone();
         }
         let hash = hash_input_file(repo, path);
-        self.0.insert(path.to_owned(), hash.clone());
+        self.content.insert(path.to_owned(), hash.clone());
         hash
     }
 
@@ -95,8 +159,88 @@ impl FileHashCache {
     /// cheaper.
     pub(super) fn warm(&mut self, results: impl IntoIterator<Item = (String, Option<String>)>) {
         for (path, hash) in results {
-            self.0.entry(path).or_insert(hash);
+            self.content.entry(path).or_insert(hash);
         }
+    }
+
+    /// Whether the persistent stat cache is active this run -- `false` only
+    /// when `CODEKB_NO_STAT_CACHE=1` was set (see [`Self::new`]).
+    pub(super) fn stat_cache_enabled(&self) -> bool {
+        !self.stat_cache_disabled
+    }
+
+    /// The persistent cache's entry for `path`, if any -- `None` either
+    /// because `path` was never recorded, or because the cache is disabled
+    /// (which loads nothing in the first place, so every lookup misses).
+    pub(super) fn stat_lookup(&self, path: &str) -> Option<&StatCacheEntry> {
+        self.stat_cache.get(path)
+    }
+
+    /// Records that a candidate path's current stat identity matched a
+    /// loaded [`StatCacheEntry`] (its hash was reused without a read).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::CountOverflow`] if the running tally would
+    /// overflow `usize`.
+    pub(super) fn record_stat_hit(&mut self) -> Result<(), CliError> {
+        self.stat_hits = self
+            .stat_hits
+            .checked_add(1)
+            .ok_or(CliError::CountOverflow)?;
+        Ok(())
+    }
+
+    /// Records that a candidate path needed a full read+hash: either it had
+    /// no matching (or no) stat-cache entry, or its metadata could not even
+    /// be read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::CountOverflow`] if the running tally would
+    /// overflow `usize`.
+    pub(super) fn record_stat_miss(&mut self) -> Result<(), CliError> {
+        self.stat_misses = self
+            .stat_misses
+            .checked_add(1)
+            .ok_or(CliError::CountOverflow)?;
+        Ok(())
+    }
+
+    /// Queues `(path, entry)` to be written back by [`Self::flush_stat_cache`].
+    /// A later call for the same `path` (impossible within one
+    /// [`super::prehash_input_files`] call, since each candidate path is
+    /// hashed at most once, but harmless either way) simply replaces the
+    /// earlier queued entry.
+    pub(super) fn queue_stat_upsert(&mut self, path: String, entry: StatCacheEntry) {
+        self.pending_upserts.insert(path, entry);
+    }
+
+    /// This run's cumulative `(hits, misses)` against the persistent stat
+    /// cache, for [`super::UpdateSummary::stat_cache_hits`]/
+    /// [`super::UpdateSummary::stat_cache_misses`]. Both stay `0` when the
+    /// cache is disabled (see [`Self::stat_cache_enabled`]): a disabled
+    /// cache is never consulted at all, rather than being consulted and
+    /// always missing.
+    pub(super) fn stat_counts(&self) -> (usize, usize) {
+        (self.stat_hits, self.stat_misses)
+    }
+
+    /// Writes every entry queued by [`Self::queue_stat_upsert`] back to the
+    /// persistent stat cache in one transaction
+    /// ([`codekb_store::Store::upsert_stat_cache`]), then clears the queue.
+    /// A no-op when the cache is disabled, or when nothing was queued.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`CliError`] from [`codekb_store::Store::upsert_stat_cache`].
+    pub(super) fn flush_stat_cache(&mut self, store: &Store) -> Result<(), CliError> {
+        if self.stat_cache_disabled || self.pending_upserts.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<(String, StatCacheEntry)> = self.pending_upserts.drain().collect();
+        store.upsert_stat_cache(&entries)?;
+        Ok(())
     }
 }
 
@@ -143,8 +287,95 @@ enum ReusableShard {
     Ineligible { reason: String },
 }
 
+/// A whole-snapshot, precomputed view of `prev_snapshot`'s build contexts,
+/// their most recent *succeeded* extractor run, and their registered
+/// shard's tracked file list -- everything [`find_reusable_shard`] needs,
+/// loaded with exactly three queries total
+/// ([`codekb_store::Store::build_contexts`],
+/// [`codekb_store::Store::extractor_runs`],
+/// [`codekb_store::Store::all_shard_file_paths`]) instead of the same three
+/// queries repeated once per candidate build context.
+///
+/// # Why this exists (plan/codekb.md's incremental-update performance work, Part B)
+///
+/// Before this type existed, [`find_reusable_shard`] took `store` and
+/// `prev_snapshot` directly and called `build_contexts(prev_snapshot)` /
+/// `extractor_runs(prev_snapshot)` -- each a full read of that *entire*
+/// table -- itself, once per call. It is called (via
+/// [`collect_hashable_paths`] and [`decide_shard`]) once per discovered
+/// build context, twice over: on a repository the size of Autoware (2,592
+/// C++ contexts alone), that meant thousands of calls each re-reading and
+/// re-parsing the same thousands-of-rows tables from scratch just to answer
+/// one context's "is your previous shard reusable" question -- an
+/// `O(contexts * total_rows)` cost, measured at roughly 16s of `codekb
+/// update`'s decide phase. [`Self::load`] pays for those two whole-table reads exactly once
+/// per update (shared across both `decide_cxx` and `decide_rust`, since both
+/// query the same `prev_snapshot`), and every per-context lookup after that
+/// is an in-memory `HashMap` lookup.
+///
+/// This is purely a data-source change: [`find_reusable_shard`]'s decision
+/// for any given `(language, identity_hash)` is identical to what it always
+/// was, built from the exact same three conditions (a previous context with
+/// this identity hash exists, its shard's last extractor run succeeded, and
+/// it registered a shard) -- see that function's doc comment.
+pub(super) struct PrevSnapshotIndex {
+    /// `(language, identity_hash) -> build context id`, from
+    /// [`codekb_store::Store::build_contexts`].
+    contexts: HashMap<(Language, String), BuildContextId>,
+    /// `build context id -> (extractor_version, protocol_version)` for its
+    /// FIRST `Succeeded` run, in id order -- matching the old per-context
+    /// `find_reusable_shard`'s `.find()` over
+    /// [`codekb_store::Store::extractor_runs`], which likewise stopped at
+    /// the first `Succeeded` match rather than the most recent one. In
+    /// practice each build context gets at most one extractor run per
+    /// snapshot, so "first" and "only" coincide.
+    succeeded_runs: HashMap<BuildContextId, (String, Option<u32>)>,
+    /// `build context id -> tracked file list`, from
+    /// [`codekb_store::Store::all_shard_file_paths`]. A key's ABSENCE means
+    /// no shard is registered for that build context at all (see that
+    /// method's doc comment); a key present with an empty `Vec` means a
+    /// shard is registered but tracks zero files.
+    shard_files: HashMap<BuildContextId, Vec<String>>,
+}
+
+impl PrevSnapshotIndex {
+    /// Loads every piece of `prev_snapshot` [`find_reusable_shard`] can ever
+    /// need, in three whole-snapshot queries -- see this type's doc comment.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`CliError`] the underlying store reads can produce.
+    pub(super) fn load(store: &Store, prev_snapshot: SnapshotId) -> Result<Self, CliError> {
+        let mut contexts = HashMap::new();
+        for (id, language, identity_hash) in store.build_contexts(prev_snapshot)? {
+            contexts.insert((language, identity_hash), id);
+        }
+
+        let mut succeeded_runs: HashMap<BuildContextId, (String, Option<u32>)> = HashMap::new();
+        for run in store.extractor_runs(prev_snapshot)? {
+            if run.status != ExtractorRunStatus::Succeeded {
+                continue;
+            }
+            let Some(build_context) = run.build_context else {
+                continue;
+            };
+            succeeded_runs
+                .entry(build_context)
+                .or_insert((run.extractor_version, run.protocol_version));
+        }
+
+        let shard_files = store.all_shard_file_paths(prev_snapshot)?;
+
+        Ok(Self {
+            contexts,
+            succeeded_runs,
+            shard_files,
+        })
+    }
+}
+
 /// Looks up whether `(language, identity_hash)` has a previous shard in
-/// `prev_snapshot` eligible for reuse, per the plan's three reuse
+/// `index`'s snapshot eligible for reuse, per the plan's three reuse
 /// conditions: a previous context with the same identity hash exists, its
 /// shard's last extractor run succeeded, and it registered a shard (a
 /// succeeded run does NOT guarantee a registered shard: an extraction that
@@ -156,55 +387,41 @@ enum ReusableShard {
 ///
 /// Does not compare any file's content -- see [`decide_shard`] and
 /// [`collect_hashable_paths`], this lookup's two callers, for what each
-/// does with `Eligible`'s file list.
-///
-/// # Errors
-///
-/// Propagates any [`CliError`] the underlying store reads can produce.
+/// does with `Eligible`'s file list. Purely an in-memory lookup against
+/// `index` (see [`PrevSnapshotIndex`]'s doc comment): this used to read the
+/// store directly and could fail, but every failure mode moved into
+/// [`PrevSnapshotIndex::load`], so this function cannot fail at all.
 fn find_reusable_shard(
-    store: &Store,
-    prev_snapshot: SnapshotId,
+    index: &PrevSnapshotIndex,
     language: Language,
     identity_hash: &str,
-) -> Result<ReusableShard, CliError> {
-    let prev_context = store
-        .build_contexts(prev_snapshot)?
-        .into_iter()
-        .find(|(_, prev_language, prev_hash)| {
-            *prev_language == language && prev_hash == identity_hash
-        })
-        .map(|(id, _, _)| id);
-    let Some(prev_context) = prev_context else {
-        return Ok(ReusableShard::Ineligible {
+) -> ReusableShard {
+    let key = (language, identity_hash.to_owned());
+    let Some(&prev_context) = index.contexts.get(&key) else {
+        return ReusableShard::Ineligible {
             reason: "new context".to_owned(),
-        });
+        };
     };
 
-    let prev_run = store
-        .extractor_runs(prev_snapshot)?
-        .into_iter()
-        .find(|run| {
-            run.build_context == Some(prev_context) && run.status == ExtractorRunStatus::Succeeded
-        });
-    let Some(prev_run) = prev_run else {
-        return Ok(ReusableShard::Ineligible {
+    let Some((extractor_version, protocol_version)) = index.succeeded_runs.get(&prev_context)
+    else {
+        return ReusableShard::Ineligible {
             reason: "previous shard failed".to_owned(),
-        });
+        };
     };
 
-    if !store.has_registered_shard(prev_snapshot, prev_context)? {
-        return Ok(ReusableShard::Ineligible {
+    let Some(files) = index.shard_files.get(&prev_context) else {
+        return ReusableShard::Ineligible {
             reason: "previous run registered no shard".to_owned(),
-        });
-    }
+        };
+    };
 
-    let files = store.shard_file_paths(prev_snapshot, prev_context)?;
-    Ok(ReusableShard::Eligible {
+    ReusableShard::Eligible {
         prev_context,
-        extractor_version: prev_run.extractor_version,
-        protocol_version: prev_run.protocol_version,
-        files,
-    })
+        extractor_version: extractor_version.clone(),
+        protocol_version: *protocol_version,
+        files: files.clone(),
+    }
 }
 
 /// Collects the unique, non-pseudo file paths [`decide_shard`] would read
@@ -220,25 +437,21 @@ fn find_reusable_shard(
 ///
 /// # Determinism
 ///
-/// This only *reads* files to populate a cache keyed by path (see
-/// [`FileHashCache`]'s doc comment); it writes nothing to `store` and
-/// assigns no id. The arbitrary order a [`std::collections::HashSet`]
+/// This only reads from the already-loaded `index` (see
+/// [`FileHashCache`]'s doc comment for why the *result* of hashing those
+/// paths is likewise order-independent); it never touches the store or
+/// assigns an id. The arbitrary order a [`std::collections::HashSet`]
 /// yields `discovered`'s paths in, and the arbitrary order a caller's
 /// worker threads hash them in, can therefore never affect a fact id:
 /// every path's hash is a pure function of its content, independent of
 /// when or by which thread it was computed.
-///
-/// # Errors
-///
-/// Propagates any [`CliError`] the underlying store reads can produce.
 pub(super) fn collect_hashable_paths<'a>(
-    store: &Store,
-    prev_snapshot: SnapshotId,
+    index: &PrevSnapshotIndex,
     discovered: impl IntoIterator<Item = (Language, &'a str)>,
-) -> Result<std::collections::HashSet<String>, CliError> {
+) -> std::collections::HashSet<String> {
     let mut paths = std::collections::HashSet::new();
     for (language, identity_hash) in discovered {
-        let files = match find_reusable_shard(store, prev_snapshot, language, identity_hash)? {
+        let files = match find_reusable_shard(index, language, identity_hash) {
             ReusableShard::Eligible { files, .. } => files,
             ReusableShard::Ineligible { .. } => continue,
         };
@@ -248,7 +461,7 @@ pub(super) fn collect_hashable_paths<'a>(
             }
         }
     }
-    Ok(paths)
+    paths
 }
 
 /// Decides whether the build context identified by `(language,
@@ -273,13 +486,22 @@ pub(super) fn collect_hashable_paths<'a>(
 /// `cache.get_or_hash` below is the only thing that can tell the
 /// difference, and it behaves identically (a hit instead of a disk read).
 ///
+/// `prev` bundles the previous active snapshot together with its
+/// precomputed [`PrevSnapshotIndex`] (plan/codekb.md's incremental-update
+/// performance work, Part B) so the two can never desync: `None` means
+/// either there is no previous snapshot at all, or the caller chose not to
+/// build an index for it (both cases [`super::extract_into_snapshot`]
+/// already treats identically -- see its own construction of this value),
+/// and either way this decides `Extract` for reason `"new context"` exactly
+/// as the old plain `prev_snapshot: Option<SnapshotId>` parameter did.
+///
 /// # Errors
 ///
 /// Propagates any [`CliError`] the underlying store reads can produce.
 pub(super) fn decide_shard(
     store: &Store,
     repo: &RepoRoot,
-    prev_snapshot: Option<SnapshotId>,
+    prev: Option<(SnapshotId, &PrevSnapshotIndex)>,
     language: Language,
     identity_hash: &str,
     full: bool,
@@ -290,14 +512,14 @@ pub(super) fn decide_shard(
             reason: "full update requested".to_owned(),
         });
     }
-    let Some(prev_snapshot) = prev_snapshot else {
+    let Some((prev_snapshot, prev_index)) = prev else {
         return Ok(ShardDecision::Extract {
             reason: "new context".to_owned(),
         });
     };
 
     let (prev_context, extractor_version, protocol_version, prev_files) =
-        match find_reusable_shard(store, prev_snapshot, language, identity_hash)? {
+        match find_reusable_shard(prev_index, language, identity_hash) {
             ReusableShard::Ineligible { reason } => {
                 return Ok(ShardDecision::Extract { reason });
             }
@@ -691,11 +913,12 @@ mod tests {
         let batch = one_file_batch(context, &external_path, "app::external");
         ingest_and_record_shard(&store, &repo, prev_snapshot, context, &batch);
 
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
             &store,
             &repo,
-            Some(prev_snapshot),
+            Some((prev_snapshot, &prev_index)),
             Language::Cxx,
             "hash-external",
             false,
@@ -737,11 +960,12 @@ mod tests {
 
         fs::write(&external_file, b"edited external content, now different").unwrap();
 
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
             &store,
             &repo,
-            Some(prev_snapshot),
+            Some((prev_snapshot, &prev_index)),
             Language::Cxx,
             "hash-external-changed",
             false,
@@ -784,11 +1008,12 @@ mod tests {
 
         fs::remove_file(&external_file).unwrap();
 
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
             &store,
             &repo,
-            Some(prev_snapshot),
+            Some((prev_snapshot, &prev_index)),
             Language::Cxx,
             "hash-external-deleted",
             false,
@@ -839,11 +1064,12 @@ mod tests {
         let tracked = store.shard_file_paths(prev_snapshot, context).unwrap();
         assert!(tracked.iter().any(|path| path == "<built-in>"));
 
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
             &store,
             &repo,
-            Some(prev_snapshot),
+            Some((prev_snapshot, &prev_index)),
             Language::Cxx,
             "hash-pseudo",
             false,
@@ -891,11 +1117,12 @@ mod tests {
             )
             .unwrap();
 
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
             &store,
             &repo,
-            Some(prev_snapshot),
+            Some((prev_snapshot, &prev_index)),
             Language::Cxx,
             "hash-empty-path",
             false,
@@ -935,11 +1162,12 @@ mod tests {
             )
             .unwrap();
 
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
             &store,
             &repo,
-            Some(prev_snapshot),
+            Some((prev_snapshot, &prev_index)),
             Language::Cxx,
             "hash-empty",
             false,
@@ -982,11 +1210,12 @@ mod tests {
             )
             .unwrap();
 
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
             &store,
             &repo,
-            Some(prev_snapshot),
+            Some((prev_snapshot, &prev_index)),
             Language::Cxx,
             "hash-failed",
             false,
@@ -1022,11 +1251,12 @@ mod tests {
             .intern_build_context(prev_snapshot, Language::Cxx, "hash-unrelated", "{}")
             .unwrap();
 
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
             &store,
             &repo,
-            Some(prev_snapshot),
+            Some((prev_snapshot, &prev_index)),
             Language::Cxx,
             "hash-brand-new",
             false,
@@ -1138,12 +1368,13 @@ mod tests {
         // Change the shared file on disk after both shards were recorded.
         fs::write(&absolute, b"changed content, definitely different now").unwrap();
 
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
 
         let decision_a = decide_shard(
             &store,
             &repo,
-            Some(prev_snapshot),
+            Some((prev_snapshot, &prev_index)),
             Language::Cxx,
             "hash-a",
             false,
@@ -1160,7 +1391,7 @@ mod tests {
         let decision_b = decide_shard(
             &store,
             &repo,
-            Some(prev_snapshot),
+            Some((prev_snapshot, &prev_index)),
             Language::Cxx,
             "hash-b",
             false,
@@ -1204,7 +1435,8 @@ mod tests {
         ingest_and_record_shard(&store, &repo, prev_snapshot, context_b, &batch_b);
 
         let discovered = [(Language::Cxx, "hash-a"), (Language::Cxx, "hash-b")];
-        let paths = collect_hashable_paths(&store, prev_snapshot, discovered).unwrap();
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
+        let paths = collect_hashable_paths(&prev_index, discovered);
 
         assert_eq!(
             paths,
@@ -1239,7 +1471,8 @@ mod tests {
         ingest_and_record_shard(&store, &repo, prev_snapshot, context, &batch);
 
         let discovered = [(Language::Cxx, "hash-pseudo")];
-        let paths = collect_hashable_paths(&store, prev_snapshot, discovered).unwrap();
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
+        let paths = collect_hashable_paths(&prev_index, discovered);
 
         assert_eq!(
             paths,
@@ -1258,7 +1491,8 @@ mod tests {
         let prev_snapshot = store.create_snapshot(1, "test").unwrap();
 
         let discovered = [(Language::Cxx, "never-seen-before")];
-        let paths = collect_hashable_paths(&store, prev_snapshot, discovered).unwrap();
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
+        let paths = collect_hashable_paths(&prev_index, discovered);
 
         assert!(
             paths.is_empty(),
@@ -1291,7 +1525,8 @@ mod tests {
             .unwrap();
 
         let discovered = [(Language::Cxx, "hash-empty")];
-        let paths = collect_hashable_paths(&store, prev_snapshot, discovered).unwrap();
+        let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
+        let paths = collect_hashable_paths(&prev_index, discovered);
 
         assert!(
             paths.is_empty(),

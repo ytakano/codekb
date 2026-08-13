@@ -8,10 +8,11 @@
 //! [`run`] is the CLI-facing wrapper that discovers all three from `--dir`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZeroUsize;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -284,6 +285,20 @@ pub struct UpdateSummary {
     /// be verified unchanged on a later incremental update, so the shard
     /// that referenced it is always re-extracted.
     pub touched_files_unreadable: usize,
+    /// Number of candidate input files whose current `stat(2)` identity
+    /// (size, mtime, inode) matched a persistent stat-cache entry, so their
+    /// content hash was reused without ever reading the file
+    /// (plan/codekb.md's incremental-update performance work, Part A; see
+    /// [`incremental::FileHashCache`]'s doc comment). `0` whenever
+    /// `CODEKB_NO_STAT_CACHE=1` disables the cache.
+    pub stat_cache_hits: usize,
+    /// Number of candidate input files that needed a full read+hash despite
+    /// the persistent stat cache being consulted: no entry existed for that
+    /// path, its stat identity did not match, or its metadata could not be
+    /// read at all. `0` whenever `CODEKB_NO_STAT_CACHE=1` disables the
+    /// cache (every candidate is a plain read+hash in that case, and none of
+    /// them is counted as a stat-cache miss).
+    pub stat_cache_misses: usize,
 }
 
 /// Maximum number of invalidated-shard reasons [`run`] prints, per
@@ -509,6 +524,12 @@ fn write_unchanged_summary(out: &mut String, summary: &UpdateSummary) -> Result<
         summary.shards_reused, summary.shards_extracted
     )
     .map_err(CliError::SummaryRender)?;
+    writeln!(
+        out,
+        "  Stat cache: hits={} misses={}",
+        summary.stat_cache_hits, summary.stat_cache_misses
+    )
+    .map_err(CliError::SummaryRender)?;
     if summary.orphaned_snapshots > 0 {
         writeln!(
             out,
@@ -577,6 +598,12 @@ fn write_summary_head(out: &mut String, summary: &UpdateSummary) -> Result<(), C
         out,
         "  Shards reused: {} extracted: {}",
         summary.shards_reused, summary.shards_extracted
+    )
+    .map_err(CliError::SummaryRender)?;
+    writeln!(
+        out,
+        "  Stat cache: hits={} misses={}",
+        summary.stat_cache_hits, summary.stat_cache_misses
     )
     .map_err(CliError::SummaryRender)?;
     if !summary.invalidation_reasons.is_empty() {
@@ -1052,6 +1079,123 @@ fn demote_failed_snapshot(store: &Store, snapshot: SnapshotId) {
     }
 }
 
+/// A same-thread-reentrant mutual-exclusion lock: [`ReentrantEnvLock::enter`]
+/// blocks until no *other* thread holds it, but a thread that already holds
+/// it may enter again without blocking on itself.
+///
+/// Exists solely for [`no_stat_cache_env_lock`] (plan/codekb.md's
+/// incremental-update performance work, Part A): `CODEKB_NO_STAT_CACHE`'s
+/// read site ([`extract_into_snapshot`]) is reached by every `codekb
+/// update`, so a test that needs the variable to stay set across several
+/// `run_update` calls (`tests::rust_stat_cache_can_be_disabled_via_env_var`)
+/// must hold this lock for that *whole* sequence to keep any other,
+/// concurrently-running test's `extract_into_snapshot` from observing the
+/// variable mid-sequence -- but each of those nested `run_update` calls
+/// reaches `extract_into_snapshot`'s own brief acquisition of the *same*
+/// lock, on the *same* thread. A plain [`std::sync::Mutex`] is not
+/// reentrant: a thread relocking one it already holds blocks forever on
+/// itself (this was measured directly -- an earlier, non-reentrant version
+/// of this lock hung the entire `codekb-cli` test binary the first time
+/// `rust_stat_cache_can_be_disabled_via_env_var`'s outer guard and its own
+/// first `run_update` call's inner acquisition landed on the same thread,
+/// which is every time, since both run on the test's own thread). This type
+/// makes that pattern safe instead of routing around it, using only
+/// [`std::sync::Mutex`]/[`std::sync::Condvar`]/[`std::thread::ThreadId`].
+struct ReentrantEnvLock {
+    owner: std::sync::Mutex<Option<std::thread::ThreadId>>,
+    released: std::sync::Condvar,
+}
+
+impl ReentrantEnvLock {
+    const fn new() -> Self {
+        Self {
+            owner: std::sync::Mutex::new(None),
+            released: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Blocks until this lock is free or already held by the calling
+    /// thread, then returns a guard that releases it on drop -- except when
+    /// this call found it already held by the calling thread, in which case
+    /// the returned guard is a no-op (the *outer* guard, from the call that
+    /// actually acquired it, is the one that releases it).
+    fn enter(&self) -> ReentrantEnvGuard<'_> {
+        let this_thread = std::thread::current().id();
+        let mut owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match *owner {
+                Some(holder) if holder == this_thread => {
+                    return ReentrantEnvGuard {
+                        lock: self,
+                        releases: false,
+                    };
+                }
+                None => {
+                    *owner = Some(this_thread);
+                    return ReentrantEnvGuard {
+                        lock: self,
+                        releases: true,
+                    };
+                }
+                Some(_) => {
+                    owner = self
+                        .released
+                        .wait(owner)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard returned by [`ReentrantEnvLock::enter`].
+struct ReentrantEnvGuard<'a> {
+    lock: &'a ReentrantEnvLock,
+    /// Whether dropping this guard should actually release the lock (`true`
+    /// for the outermost `enter` call on this thread) or is a no-op nested
+    /// re-entry (`false`).
+    releases: bool,
+}
+
+impl Drop for ReentrantEnvGuard<'_> {
+    fn drop(&mut self) {
+        if self.releases {
+            let mut owner = self
+                .lock
+                .owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *owner = None;
+            drop(owner);
+            self.lock.released.notify_all();
+        }
+    }
+}
+
+/// Serializes every read of `CODEKB_NO_STAT_CACHE` (plan/codekb.md's
+/// incremental-update performance work, Part A): `std::env::var` is
+/// process-global state, and [`extract_into_snapshot`] -- unlike a helper
+/// only one test-support function calls (contrast
+/// `tests::ra_worker_env_lock`, which only guards `real_ra_worker_config`'s
+/// own brief `CODEKB_RA_WORKER` lookup) -- is reached by every `codekb
+/// update`, so a caller that mutates this variable across more than one
+/// update needs every *other* concurrently-running update's read of it
+/// serialized against that mutation too, not merely serialized against
+/// other writers. Production code enters and immediately leaves this lock
+/// for the duration of one `std::env::var` call; a test that needs the
+/// variable to stay set across several `run_update` calls
+/// (`tests::rust_stat_cache_can_be_disabled_via_env_var`) holds it for that
+/// whole sequence instead -- reentrant (see [`ReentrantEnvLock`]) so that
+/// outer hold does not deadlock against the inner per-call acquisitions its
+/// own `run_update` calls make on the same thread.
+fn no_stat_cache_env_lock() -> &'static ReentrantEnvLock {
+    static LOCK: ReentrantEnvLock = ReentrantEnvLock::new();
+    &LOCK
+}
+
 /// The extraction-through-activation body of [`run_update`], factored out
 /// so `run_update` can uniformly demote `snapshot` on any error this
 /// function returns.
@@ -1092,6 +1236,20 @@ fn demote_failed_snapshot(store: &Store, snapshot: SnapshotId) {
 /// all: the decide pass alone is enough to know whether *anything* needs
 /// materializing, across both languages, before either language's
 /// (comparatively expensive) reuse-copy or extraction work begins.
+///
+/// # `CODEKB_NO_STAT_CACHE` and process-global environment state
+///
+/// This function reads `CODEKB_NO_STAT_CACHE` (plan/codekb.md's incremental-
+/// update performance work, Part A) under [`no_stat_cache_env_lock`] rather
+/// than with a bare `std::env::var`: `std::env::var` reads process-global
+/// state, and this function is on every `codekb update`'s hot path, so any
+/// test that mutates this variable across more than one `run_update` call
+/// (`tests::rust_stat_cache_can_be_disabled_via_env_var`) needs every other
+/// concurrently-running test's read of it serialized against that mutation,
+/// not merely serialized against other *writers*. Production callers pay a
+/// single uncontended lock/unlock for the duration of one `std::env::var`
+/// call -- negligible next to the extraction work this function goes on to
+/// do.
 #[expect(
     clippy::too_many_arguments,
     reason = "threads the update transaction's own dependency-injected inputs \
@@ -1125,12 +1283,48 @@ fn extract_into_snapshot(
     // into `summary` once extraction finishes below.
     let mut plan = incremental::ShardPlan::default();
 
+    // `CODEKB_NO_STAT_CACHE=1` bypasses both reads and writes of the
+    // persistent stat cache (plan/codekb.md's incremental-update
+    // performance work, Part A): checked exactly once, here, and threaded
+    // through as a plain `bool` from this point on rather than re-reading
+    // the environment at every call site (`FileHashCache::new`'s own doc
+    // comment). Reading it under `no_stat_cache_env_lock()` matters for test
+    // determinism: `std::env::var` is process-global, and this call site is
+    // reached by every `extract_into_snapshot` invocation in the process
+    // (unlike a helper only one test-support function calls), so a test
+    // that mutates this variable across several `run_update` calls needs
+    // every *other* concurrently-running test's read of it -- not just its
+    // own -- serialized against that mutation, or an unrelated test can
+    // transiently observe the variable set (see
+    // `tests::rust_stat_cache_can_be_disabled_via_env_var`'s doc comment).
+    let no_stat_cache = {
+        let _guard = no_stat_cache_env_lock().enter();
+        std::env::var("CODEKB_NO_STAT_CACHE").as_deref() == Ok("1")
+    };
+
     // One file-hash cache, shared across every `decide_shard` call for
     // both languages this update makes (plan/codekb.md Phase 11 O-2): a
     // file referenced by more than one shard's file list is hashed from
     // disk at most once per update instead of once per shard that
-    // references it (see [`incremental::FileHashCache`]'s doc comment).
-    let mut file_hash_cache = incremental::FileHashCache::default();
+    // references it (see [`incremental::FileHashCache`]'s doc comment). Also
+    // owns the persistent stat cache loaded from `store` up front.
+    let mut file_hash_cache = incremental::FileHashCache::new(store, no_stat_cache)?;
+
+    // The previous active snapshot's whole-snapshot reuse index (plan/
+    // codekb.md's incremental-update performance work, Part B), built once
+    // here and shared by both `decide_cxx` and `decide_rust` below instead
+    // of each language repeating the same whole-table reads for itself --
+    // see [`incremental::PrevSnapshotIndex`]'s doc comment. `None` exactly
+    // when neither language's decide pass has anything eligible for reuse
+    // either (`full`, or no previous snapshot at all): [`incremental::decide_shard`]
+    // already treats both cases identically.
+    let prev_snapshot_index = match prev_snapshot.filter(|_| !full) {
+        Some(prev) => Some((prev, incremental::PrevSnapshotIndex::load(store, prev)?)),
+        None => None,
+    };
+    let prev_ctx = prev_snapshot_index
+        .as_ref()
+        .map(|(prev, index)| (*prev, index));
 
     // --- Decide pass: intern + decide every context, both languages,
     // before anything is materialized (see this function's doc comment).
@@ -1146,7 +1340,7 @@ fn extract_into_snapshot(
             snapshot,
             cxx_driver,
             &mut summary,
-            prev_snapshot,
+            prev_ctx,
             full,
             &mut plan,
             &mut file_hash_cache,
@@ -1163,7 +1357,7 @@ fn extract_into_snapshot(
             snapshot,
             ra_worker,
             &mut summary,
-            prev_snapshot,
+            prev_ctx,
             full,
             &mut plan,
             &mut file_hash_cache,
@@ -1172,6 +1366,17 @@ fn extract_into_snapshot(
     } else {
         None
     };
+
+    // Fold the persistent stat cache's hit/miss counts into `summary` and
+    // write back every new/changed entry (plan/codekb.md's incremental-
+    // update performance work, Part A) -- unconditionally, before the
+    // short-circuit check below, so a no-change update still benefits on
+    // its *next* run and still reports how much of this one the cache
+    // covered.
+    let (stat_cache_hits, stat_cache_misses) = file_hash_cache.stat_counts();
+    summary.stat_cache_hits = stat_cache_hits;
+    summary.stat_cache_misses = stat_cache_misses;
+    file_hash_cache.flush_stat_cache(store)?;
 
     // --- Short-circuit check (see `run_update`'s "No-change short-circuit"
     // doc section for the exact trigger conditions).
@@ -1260,6 +1465,8 @@ fn new_update_summary(snapshot: SnapshotId) -> UpdateSummary {
         shards_extracted: 0,
         invalidation_reasons: BTreeMap::new(),
         touched_files_unreadable: 0,
+        stat_cache_hits: 0,
+        stat_cache_misses: 0,
     }
 }
 
@@ -1635,9 +1842,11 @@ struct CxxDecisionSet {
 ///
 /// Propagates [`CliError`] from loading a `compile_commands` database,
 /// interning a build context, computing a context's identity/payload,
-/// [`incremental::collect_hashable_paths`]'s store reads,
 /// [`prehash_input_files`]'s worker threads, or
 /// [`incremental::decide_shard`]'s own store reads.
+/// [`incremental::collect_hashable_paths`] itself cannot fail: it only reads
+/// the already-loaded [`incremental::PrevSnapshotIndex`] the caller passes
+/// in (`prev`).
 #[expect(
     clippy::too_many_arguments,
     reason = "threads the incremental-update plumbing (prev_snapshot/full/plan/jobs) through \
@@ -1651,7 +1860,7 @@ fn decide_cxx(
     snapshot: SnapshotId,
     cxx_driver: Option<&DriverConfig>,
     summary: &mut UpdateSummary,
-    prev_snapshot: Option<SnapshotId>,
+    prev: Option<(SnapshotId, &incremental::PrevSnapshotIndex)>,
     full: bool,
     plan: &mut incremental::ShardPlan,
     cache: &mut incremental::FileHashCache,
@@ -1686,15 +1895,14 @@ fn decide_cxx(
         }
     }
 
-    if let Some(prev_snapshot) = prev_snapshot.filter(|_| !full) {
+    if let Some((_, prev_index)) = prev {
         let hash_started = std::time::Instant::now();
         let candidate_paths = incremental::collect_hashable_paths(
-            store,
-            prev_snapshot,
+            prev_index,
             discovered
                 .iter()
                 .map(|(_, _, identity_hash)| (Language::Cxx, identity_hash.as_str())),
-        )?;
+        );
         let effective_jobs = jobs.max(1);
         prehash_input_files(repo, &candidate_paths, effective_jobs, cache)?;
         summary.phase_timings.push((
@@ -1714,7 +1922,7 @@ fn decide_cxx(
         let decision = incremental::decide_shard(
             store,
             repo,
-            prev_snapshot,
+            prev,
             Language::Cxx,
             &identity_hash,
             full,
@@ -2163,9 +2371,62 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Reads and hashes every path in `paths` in parallel, using up to `jobs`
-/// worker threads (the same `--jobs` lever [`run_cxx_driver_phase`] uses to
-/// bound extraction concurrency), and warms `cache`
+/// A candidate input file's `stat(2)` identity, computed fresh right before
+/// deciding whether it can reuse a persistent [`codekb_store::StatCacheEntry`]
+/// without ever being read (plan/codekb.md's incremental-update performance
+/// work, Part A). Mirrors [`hash_input_file`]'s own repo-relative-vs-
+/// absolute path resolution and its "follow symlinks" semantics
+/// (`std::fs::metadata`, which follows symlinks, unlike
+/// `std::fs::symlink_metadata`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStat {
+    size: u64,
+    mtime_ns: i64,
+    inode: u64,
+}
+
+impl FileStat {
+    /// Whether `self` describes exactly the same stat identity as a
+    /// previously-cached `entry` -- the condition under which `entry.hash`
+    /// can be reused without reading the file at all.
+    fn matches(&self, entry: &codekb_store::StatCacheEntry) -> bool {
+        self.size == entry.size && self.mtime_ns == entry.mtime_ns && self.inode == entry.inode
+    }
+}
+
+/// Reads `path`'s current size, modification time (as whole nanoseconds
+/// since the Unix epoch), and inode number -- the same identity triple
+/// `file_stat_cache` stores -- or `None` if its metadata cannot be read at
+/// all, or if its mtime cannot be represented in the cache's `i64` storage
+/// width. Either `None` case simply means the persistent stat cache cannot
+/// help with this path this run: [`prehash_input_files`] falls through to a
+/// normal read+hash attempt exactly as if the cache did not exist, and
+/// [`hash_input_file`] itself separately discovers (and reports) whether
+/// the file is actually readable.
+///
+/// `mtime_ns` is computed with checked `i128` arithmetic
+/// (`mtime * 1_000_000_000 + mtime_nsec`, per the workspace's hardening
+/// rules) before narrowing to the `i64` [`codekb_store::StatCacheEntry`]
+/// stores.
+fn stat_candidate_file(repo: &RepoRoot, path: &str) -> Option<FileStat> {
+    let candidate = Path::new(path);
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        repo.path().join(candidate)
+    };
+    let metadata = fs::metadata(&absolute).ok()?;
+    let mtime_ns_wide = i128::from(metadata.mtime())
+        .checked_mul(1_000_000_000)?
+        .checked_add(i128::from(metadata.mtime_nsec()))?;
+    Some(FileStat {
+        size: metadata.len(),
+        mtime_ns: i64::try_from(mtime_ns_wide).ok()?,
+        inode: metadata.ino(),
+    })
+}
+
+/// Determines the content hash of every path in `paths`, warming `cache`
 /// ([`incremental::FileHashCache::warm`]) with every result before
 /// returning -- plan/codekb.md item 24's O-B decide-phase hashing-parallelism
 /// follow-up: [`decide_cxx`]/[`decide_rust`] call this once, up front,
@@ -2174,11 +2435,31 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// cache instead of hashing tens of thousands of files itself, one at a
 /// time, on a single thread.
 ///
-/// `paths` is divided into up to `jobs` contiguous chunks (never more
-/// chunks than paths, and never fewer than one thread when `paths` is
-/// non-empty), and one thread hashes each chunk sequentially -- unlike
-/// [`run_cxx_driver_phase`]'s one-thread-per-invocation windowing (apt
-/// there because spawning an external driver process is the expensive
+/// # Stat pass, then parallel hashing for misses only (plan/codekb.md's
+/// incremental-update performance work, Part A)
+///
+/// Before any file is read, every path is stat'd (sequentially -- `stat(2)`
+/// on tens of thousands of files is fast enough on its own, measured with
+/// this call's own "... input hashing" phase timing, that splitting it
+/// across worker threads was not worth the extra bookkeeping the read+hash
+/// phase below already has). A path whose current `(size, mtime_ns, inode)`
+/// matches `cache`'s persistent stat cache reuses that entry's hash without
+/// ever being read (a "hit", [`incremental::FileHashCache::record_stat_hit`]);
+/// every other path -- a miss, a path the cache disabled by
+/// `CODEKB_NO_STAT_CACHE=1` never even attempts to look up, or one whose
+/// metadata could not be read at all -- still goes through the parallel
+/// read+hash below, exactly as every candidate path did before this cache
+/// existed. A miss whose metadata *was* readable has its fresh stat
+/// identity queued ([`incremental::FileHashCache::queue_stat_upsert`]) once
+/// its hash comes back, so [`extract_into_snapshot`]'s later
+/// [`incremental::FileHashCache::flush_stat_cache`] call can persist it for
+/// the *next* `codekb update`.
+///
+/// `to_hash` (the miss set) is divided into up to `jobs` contiguous chunks
+/// (never more chunks than paths, and never fewer than one thread when
+/// `to_hash` is non-empty), and one thread hashes each chunk sequentially --
+/// unlike [`run_cxx_driver_phase`]'s one-thread-per-invocation windowing
+/// (apt there because spawning an external driver process is the expensive
 /// part), hashing a single file is cheap enough that one thread per *path*
 /// would spend more on thread-spawn overhead than the hashing itself for a
 /// repository with tens of thousands of unique input files.
@@ -2193,13 +2474,15 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// # Determinism
 ///
 /// Hashing is a pure function of a file's content, so the order `paths`
-/// (a [`HashSet`], with no defined iteration order) is split into chunks,
-/// the order those chunks finish in, and the order `warm` inserts results
-/// in are all irrelevant to the resulting cache contents -- see
-/// [`incremental::FileHashCache`]'s and
+/// (a [`HashSet`], with no defined iteration order) is stat'd and split
+/// into chunks, the order those chunks finish in, and the order `warm`
+/// inserts results in are all irrelevant to the resulting cache contents --
+/// see [`incremental::FileHashCache`]'s and
 /// [`incremental::collect_hashable_paths`]'s doc comments. This function
-/// never writes to the store and never assigns a fact id: it only warms a
-/// read-side cache the still-sequential decide loop consults afterward.
+/// never writes to the *fact* store and never assigns a fact id -- the
+/// persistent stat-cache upserts it queues are flushed later, by the
+/// caller, and are themselves keyed by path rather than by any snapshot- or
+/// shard-scoped id, so they cannot perturb one either.
 ///
 /// # Errors
 ///
@@ -2218,41 +2501,87 @@ fn prehash_input_files(
     }
 
     let ordered: Vec<&str> = paths.iter().map(String::as_str).collect();
-    // Never more worker threads than paths, and always at least one
-    // (`paths` is non-empty here) -- `chunks` panics on a zero chunk size,
-    // and `jobs` is user-controlled (`codekb update --jobs`), so this
-    // clamps defensively rather than trusting the caller's validation.
-    let worker_count = jobs.max(1).min(ordered.len());
-    let chunk_size = ordered.len().div_ceil(worker_count).max(1);
 
-    let mut results: Vec<(String, Option<String>)> = Vec::with_capacity(ordered.len());
-    thread::scope(|scope| -> Result<(), CliError> {
-        let handles = ordered
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|&path| (path.to_owned(), hash_input_file(repo, path)))
-                        .collect::<Vec<_>>()
+    let mut hashed: Vec<(String, Option<String>)> = Vec::with_capacity(ordered.len());
+    let mut to_hash: Vec<&str> = Vec::new();
+    let mut fresh_stats: HashMap<String, FileStat> = HashMap::new();
+    for &path in &ordered {
+        if !cache.stat_cache_enabled() {
+            to_hash.push(path);
+            continue;
+        }
+        let Some(stat) = stat_candidate_file(repo, path) else {
+            cache.record_stat_miss()?;
+            to_hash.push(path);
+            continue;
+        };
+        let hit_hash = match cache.stat_lookup(path) {
+            Some(entry) if stat.matches(entry) => Some(entry.hash.clone()),
+            _ => None,
+        };
+        if let Some(hash) = hit_hash {
+            cache.record_stat_hit()?;
+            hashed.push((path.to_owned(), Some(hash)));
+        } else {
+            cache.record_stat_miss()?;
+            fresh_stats.insert(path.to_owned(), stat);
+            to_hash.push(path);
+        }
+    }
+
+    if !to_hash.is_empty() {
+        // Never more worker threads than paths, and always at least one
+        // (`to_hash` is non-empty here) -- `chunks` panics on a zero chunk
+        // size, and `jobs` is user-controlled (`codekb update --jobs`), so
+        // this clamps defensively rather than trusting the caller's
+        // validation.
+        let worker_count = jobs.max(1).min(to_hash.len());
+        let chunk_size = to_hash.len().div_ceil(worker_count).max(1);
+
+        let mut miss_results: Vec<(String, Option<String>)> = Vec::with_capacity(to_hash.len());
+        thread::scope(|scope| -> Result<(), CliError> {
+            let handles = to_hash
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&path| (path.to_owned(), hash_input_file(repo, path)))
+                            .collect::<Vec<_>>()
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
-        for handle in handles {
-            match handle.join() {
-                Ok(chunk_results) => results.extend(chunk_results),
-                Err(payload) => {
-                    return Err(CliError::Internal(format!(
-                        "input hashing worker thread panicked: {}",
-                        panic_message(payload.as_ref())
-                    )));
+                .collect::<Vec<_>>();
+            for handle in handles {
+                match handle.join() {
+                    Ok(chunk_results) => miss_results.extend(chunk_results),
+                    Err(payload) => {
+                        return Err(CliError::Internal(format!(
+                            "input hashing worker thread panicked: {}",
+                            panic_message(payload.as_ref())
+                        )));
+                    }
                 }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
 
-    cache.warm(results);
+        for (path, hash) in &miss_results {
+            if let (Some(hash), Some(stat)) = (hash, fresh_stats.get(path)) {
+                cache.queue_stat_upsert(
+                    path.clone(),
+                    codekb_store::StatCacheEntry {
+                        size: stat.size,
+                        mtime_ns: stat.mtime_ns,
+                        inode: stat.inode,
+                        hash: hash.clone(),
+                    },
+                );
+            }
+        }
+        hashed.extend(miss_results);
+    }
+
+    cache.warm(hashed);
     Ok(())
 }
 
@@ -2560,9 +2889,11 @@ struct RustDecisionSet {
 /// Propagates [`CliError`] from resolving `rust.workspace_root`, probing
 /// the toolchain, discovering contexts, interning a build context,
 /// computing a context's identity/payload,
-/// [`incremental::collect_hashable_paths`]'s store reads,
 /// [`prehash_input_files`]'s worker threads, or
 /// [`incremental::decide_shard`]'s own store reads.
+/// [`incremental::collect_hashable_paths`] itself cannot fail: it only reads
+/// the already-loaded [`incremental::PrevSnapshotIndex`] the caller passes
+/// in (`prev`).
 #[expect(
     clippy::too_many_arguments,
     reason = "threads the incremental-update plumbing (prev_snapshot/full/plan/jobs) through \
@@ -2575,7 +2906,7 @@ fn decide_rust(
     snapshot: SnapshotId,
     ra_worker: Option<&RaWorkerConfig>,
     summary: &mut UpdateSummary,
-    prev_snapshot: Option<SnapshotId>,
+    prev: Option<(SnapshotId, &incremental::PrevSnapshotIndex)>,
     full: bool,
     plan: &mut incremental::ShardPlan,
     cache: &mut incremental::FileHashCache,
@@ -2610,15 +2941,14 @@ fn decide_rust(
         .map(RustBuildContext::identity_hash)
         .collect();
 
-    if let Some(prev_snapshot) = prev_snapshot.filter(|_| !full) {
+    if let Some((_, prev_index)) = prev {
         let hash_started = std::time::Instant::now();
         let candidate_paths = incremental::collect_hashable_paths(
-            store,
-            prev_snapshot,
+            prev_index,
             identity_hashes
                 .iter()
                 .map(|identity_hash| (Language::Rust, identity_hash.as_str())),
-        )?;
+        );
         let effective_jobs = jobs.max(1);
         prehash_input_files(repo, &candidate_paths, effective_jobs, cache)?;
         summary.phase_timings.push((
@@ -2639,7 +2969,7 @@ fn decide_rust(
         let decision = incremental::decide_shard(
             store,
             repo,
-            prev_snapshot,
+            prev,
             Language::Rust,
             identity_hash,
             full,
@@ -5509,6 +5839,168 @@ mod tests {
         );
         assert_ne!(second.snapshot, first.snapshot);
         assert_eq!(store.active_snapshot().unwrap(), Some(second.snapshot));
+    }
+
+    /// Plan/codekb.md's incremental-update performance work, Part A: the
+    /// persistent stat cache only has anything to compare against starting
+    /// from the SECOND update that has a previous snapshot to reuse from
+    /// (the very first update has no `prev_snapshot` at all, so
+    /// `prehash_input_files` -- and therefore the stat cache -- never runs;
+    /// see [`incremental::PrevSnapshotIndex`]'s doc comment). So: the first
+    /// update bootstraps, the second update populates `file_stat_cache` for
+    /// the first time (every candidate path is necessarily a miss), and only
+    /// the THIRD, still-unmodified update can actually hit it.
+    #[test]
+    fn rust_third_no_change_update_hits_the_persistent_stat_cache() {
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-stat-cache-hits");
+        let config = config_with_rust_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        assert_eq!(
+            first.stat_cache_hits, 0,
+            "the first update has no previous snapshot, so the stat cache never runs"
+        );
+
+        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        assert!(
+            second.unchanged,
+            "an unmodified rust fixture must still short-circuit while the stat cache warms up"
+        );
+        assert_eq!(
+            second.stat_cache_hits, 0,
+            "the persistent cache is empty until this update's own prehash pass populates it"
+        );
+        assert!(
+            second.stat_cache_misses > 0,
+            "every candidate path is a miss the first time the persistent cache is consulted"
+        );
+
+        let third = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        assert!(
+            third.unchanged,
+            "still-unmodified facts must short-circuit even once the stat cache is warm"
+        );
+        assert!(
+            third.stat_cache_hits > 0,
+            "every candidate path must reuse the entry the second update just persisted"
+        );
+        assert_eq!(
+            third.stat_cache_misses, 0,
+            "nothing changed since the second update, so nothing should miss the warm cache"
+        );
+    }
+
+    /// Plan/codekb.md's incremental-update performance work, Part A: editing
+    /// a file's CONTENT must still be detected -- and still prevent the
+    /// no-change short-circuit -- even once the persistent stat cache is
+    /// warm from a previous update. Writes both different bytes AND a
+    /// different length (not just a content edit that happens to keep the
+    /// same size) so this regression cannot pass merely by chance on a
+    /// filesystem whose mtime granularity is too coarse to distinguish two
+    /// back-to-back writes.
+    #[test]
+    fn rust_editing_a_source_file_invalidates_through_the_warm_stat_cache() {
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-stat-cache-invalidates");
+        let config = config_with_rust_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        // First update bootstraps; second update (still unmodified) is the
+        // one that actually populates `file_stat_cache` -- see
+        // `rust_third_no_change_update_hits_the_persistent_stat_cache`'s doc
+        // comment for why the first update alone is not enough to warm it.
+        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        assert!(second.unchanged);
+        assert!(
+            second.stat_cache_misses > 0,
+            "the cache must have been warmed"
+        );
+
+        let lib_rs = repo.path().join("rustproj").join("src").join("lib.rs");
+        fs::write(
+            &lib_rs,
+            "pub fn f() -> i32 { g() }\npub fn g() -> i32 { 2 }\npub fn h() -> i32 { 3 }\n",
+        )
+        .unwrap();
+
+        let third = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        assert!(
+            !third.unchanged,
+            "a changed file's content must prevent the short-circuit even with a warm stat cache"
+        );
+        assert_ne!(third.snapshot, second.snapshot);
+        assert_ne!(third.snapshot, first.snapshot);
+        assert_eq!(store.active_snapshot().unwrap(), Some(third.snapshot));
+    }
+
+    /// Plan/codekb.md's incremental-update performance work, Part A:
+    /// `CODEKB_NO_STAT_CACHE=1` bypasses both reads and writes of the
+    /// persistent stat cache end to end -- `stat_cache_hits` stays `0` no
+    /// matter how many unmodified updates run in a row -- without breaking
+    /// the update itself (the no-change short-circuit still triggers, since
+    /// that decision does not depend on the persistent cache at all).
+    ///
+    /// Holds [`super::no_stat_cache_env_lock`] -- the SAME lock
+    /// [`super::extract_into_snapshot`] itself takes for every read of this
+    /// variable, not a test-only lock -- for this whole multi-update
+    /// sequence: `std::env::var` is process-global, and this crate's test
+    /// binary runs tests in parallel by default, so any OTHER test's
+    /// `run_update` call (reached through `extract_into_snapshot`) must be
+    /// blocked from reading `CODEKB_NO_STAT_CACHE` while it is transiently
+    /// set here, not merely serialized against a second test that also
+    /// mutates it. A test-local lock that only `extract_into_snapshot`
+    /// itself did not also honor would not prevent that -- an earlier
+    /// version of this test used exactly such a lock and was observed
+    /// flaking two unrelated stat-cache tests under `cargo test`'s default
+    /// parallelism (their `run_update` calls saw this variable set for a
+    /// window this test's own lock did nothing to close off).
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "test code: std::env::set_var/remove_var are unsafe in edition 2024; \
+                  guarded by no_stat_cache_env_lock() against concurrent mutation from \
+                  and observation by other tests"
+    )]
+    fn rust_stat_cache_can_be_disabled_via_env_var() {
+        let _guard = super::no_stat_cache_env_lock().enter();
+        // SAFETY: not FFI; guarded by `no_stat_cache_env_lock` against
+        // concurrent mutation from and observation by other tests in this
+        // process, and cleared before this guard is dropped (even on an
+        // early return via `?`, since every fallible call below is
+        // `.unwrap()`ed instead).
+        unsafe {
+            std::env::set_var("CODEKB_NO_STAT_CACHE", "1");
+        }
+
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-stat-cache-disabled");
+        let config = config_with_rust_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        assert_eq!(first.stat_cache_hits, 0);
+
+        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        assert!(
+            second.unchanged,
+            "the no-change short-circuit must still work with the stat cache disabled"
+        );
+        assert_eq!(second.stat_cache_hits, 0);
+
+        let third = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        assert!(third.unchanged);
+        assert_eq!(
+            third.stat_cache_hits, 0,
+            "hits must stay 0 across every update while CODEKB_NO_STAT_CACHE=1 is set"
+        );
+
+        // SAFETY: see above.
+        unsafe {
+            std::env::remove_var("CODEKB_NO_STAT_CACHE");
+        }
     }
 
     /// As [`config_with_rust_fixture`], but the crate also has a

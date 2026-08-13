@@ -30,6 +30,8 @@
 //! which is exactly what a translation test needs to check the *readers* in
 //! `facts.rs` (which do apply the translation) against.
 
+use std::collections::HashMap;
+
 use codekb_schema::{
     BuildContextId, CallSiteId, CallTargetFact, EvidenceId, FactBatch, FileId, Language,
     SnapshotId, SymbolId, TypeFact, TypeId,
@@ -43,7 +45,10 @@ use crate::facts::{
     read_call_site_row, read_evidence_row, read_relation_row, read_symbol_row, relation_from_row,
     symbol_from_row,
 };
-use crate::store::{Store, build_context_id_to_sql, snapshot_id_to_sql, snapshot_state_conn};
+use crate::store::{
+    Store, build_context_id_to_sql, snapshot_id_to_sql, snapshot_state_conn,
+    sql_to_build_context_id,
+};
 
 /// Counts of rows a shard holds, one field per fact family, as returned by
 /// [`Store::reuse_session`] (the shard's own stored counts -- see
@@ -291,6 +296,64 @@ impl Store {
             paths.push(row?);
         }
         Ok(paths)
+    }
+
+    /// [`Store::shard_file_paths`] for every build context `snapshot` has a
+    /// registered shard for, all at once: one query instead of one per
+    /// context.
+    ///
+    /// `codekb-cli`'s incremental decide loop used to call
+    /// [`Store::shard_file_paths`] (by way of the per-context
+    /// `find_reusable_shard` lookup, alongside its own `build_contexts`/
+    /// `extractor_runs` reads) once for every candidate build context
+    /// discovered in a `codekb update` -- on a repository with thousands of
+    /// contexts, thousands of round trips just to answer the same "is this
+    /// context's previous shard reusable" question a single whole-snapshot
+    /// read can answer at once (plan/codekb.md's incremental-update
+    /// performance work, Part B). This is that single read: a build context
+    /// present as a key in the returned map has a registered shard (an
+    /// empty `Vec` means the shard tracks zero files, which is trivially
+    /// reusable -- exactly [`Store::shard_file_paths`]'s "no shard
+    /// registered" vs. "shard registered with no files" distinction, just
+    /// batched); a build context with no registered shard at all is simply
+    /// absent from the map, matching [`Store::shard_file_paths`] returning
+    /// an empty list for the same case (see that method's doc comment) --
+    /// callers that need to tell the two apart, like `find_reusable_shard`,
+    /// check `map.get(&context)` (`None` vs. `Some(&[])`) rather than the
+    /// list's own length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::SnapshotNotFound`] if `snapshot` does not
+    /// exist, or [`StoreError::Sqlite`]/[`StoreError::IdOverflow`] on any
+    /// other database failure.
+    pub fn all_shard_file_paths(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<HashMap<BuildContextId, Vec<String>>, StoreError> {
+        let guard = self.lock()?;
+        snapshot_state_conn(&guard, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT ss.build_context_id, ff.relative_path \
+             FROM snapshot_shards ss LEFT JOIN fact_files ff ON ff.shard_id = ss.shard_id \
+             WHERE ss.snapshot_id = ?1 ORDER BY ss.build_context_id, ff.id",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            let build_context_id: i64 = row.get(0)?;
+            let relative_path: Option<String> = row.get(1)?;
+            Ok((build_context_id, relative_path))
+        })?;
+        let mut out: HashMap<BuildContextId, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (build_context_id, relative_path) = row?;
+            let context = sql_to_build_context_id(build_context_id)?;
+            let entry = out.entry(context).or_default();
+            if let Some(path) = relative_path {
+                entry.push(path);
+            }
+        }
+        Ok(out)
     }
 
     /// Registers `prev_context`'s shard from `prev_snapshot` into
@@ -745,6 +808,80 @@ mod tests {
             .shard_file_paths(snapshot, context)
             .expect("shard_file_paths");
         assert_eq!(paths, Vec::<String>::new());
+    }
+
+    /// Plan/codekb.md's incremental-update performance work, Part B:
+    /// [`Store::all_shard_file_paths`]'s one-query batched answer must equal
+    /// what calling [`Store::shard_file_paths`] once per build context would
+    /// have returned, for every context in a snapshot with several shards --
+    /// including one context that was interned but never got a shard
+    /// registered at all (an empty batch, mirroring the Autoware
+    /// external-main-file case `codekb-cli`'s `find_reusable_shard` also has
+    /// to handle), which must be entirely ABSENT from the batched map rather
+    /// than present with an empty `Vec`.
+    #[test]
+    fn all_shard_file_paths_matches_the_per_context_lookup_for_every_context() {
+        let store = open("all-shard-file-paths-matches");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+
+        let context_a = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern a");
+        store
+            .ingest_batch(snapshot, &one_shard_batch(context_a, "a"), "1.0.0", Some(1))
+            .expect("ingest a");
+
+        let context_b = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-b", "{}")
+            .expect("intern b");
+        store
+            .ingest_batch(snapshot, &one_shard_batch(context_b, "b"), "1.0.0", Some(1))
+            .expect("ingest b");
+
+        let context_c = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-c", "{}")
+            .expect("intern c");
+        store
+            .ingest_batch(snapshot, &one_shard_batch(context_c, "c"), "1.0.0", Some(1))
+            .expect("ingest c");
+
+        // A fourth context, interned but never ingested: no shard is ever
+        // registered for it (mirrors the Autoware `gtest_main.cc` case).
+        let context_unregistered = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-unregistered", "{}")
+            .expect("intern unregistered");
+
+        let batched = store
+            .all_shard_file_paths(snapshot)
+            .expect("all_shard_file_paths");
+
+        for context in [context_a, context_b, context_c] {
+            let expected = store
+                .shard_file_paths(snapshot, context)
+                .expect("shard_file_paths");
+            assert_eq!(
+                batched.get(&context).cloned().unwrap_or_default(),
+                expected,
+                "batched answer for {context:?} must match the per-context lookup"
+            );
+            assert!(
+                batched.contains_key(&context),
+                "a registered shard must be present as a key, even if per chance empty"
+            );
+        }
+
+        assert!(
+            !batched.contains_key(&context_unregistered),
+            "a context with no registered shard must be absent from the batched map, \
+             not merely present with an empty Vec"
+        );
+        assert_eq!(
+            store
+                .shard_file_paths(snapshot, context_unregistered)
+                .expect("shard_file_paths"),
+            Vec::<String>::new(),
+            "the per-context lookup still reports an empty list for the same context"
+        );
     }
 
     #[test]

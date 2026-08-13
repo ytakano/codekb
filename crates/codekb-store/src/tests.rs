@@ -24,7 +24,7 @@ use crate::{ExtractorRunStatus, FactCounts, IngestStats, NormSymbol, Store, Stor
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 7;
+const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,

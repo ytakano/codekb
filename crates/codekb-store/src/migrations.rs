@@ -469,6 +469,45 @@ CREATE TABLE snapshot_shards (
 CREATE INDEX idx_snapshot_shards_shard ON snapshot_shards(shard_id);
 ";
 
+/// Migration 8 (incremental-update performance, Part A of the persistent
+/// stat-based hash cache): `file_stat_cache` lets `codekb update` skip
+/// re-reading and re-hashing a file whose `stat(2)` identity (size, mtime in
+/// nanoseconds, inode) has not changed since the last time it was hashed,
+/// instead of only memoizing hashes for the lifetime of one `codekb update`
+/// process (see `codekb-cli`'s `commands::update::incremental::FileHashCache`,
+/// which already did the latter).
+///
+/// Deliberately snapshot-INDEPENDENT: unlike every other table in this file,
+/// `file_stat_cache` carries no `snapshot_id` and is never touched by
+/// `collect_garbage` or any other snapshot-lifecycle operation. It is a pure
+/// best-effort cache keyed by `path` alone -- rows are only ever upserted
+/// (`Store::upsert_stat_cache`), never deleted, so a path that is renamed,
+/// removed from the repository, or never revisited again simply becomes a
+/// harmless stale row that nothing ever reads back (a stat-cache lookup
+/// during a later `codekb update` only succeeds when the CURRENT file at
+/// that path independently happens to match the stored size/mtime/inode
+/// triple, which a different, unrelated file at a reused path essentially
+/// never will). No index beyond the `path` primary key is needed: every
+/// access is a point lookup or upsert by `path`.
+///
+/// Freshness relies on the same stat-based change-detection contract
+/// `cargo`/`ninja`/`make` already rely on: nanosecond-granularity mtimes on
+/// Linux distinguish essentially every real edit, but a tool that
+/// deliberately preserves a file's mtime while changing its content (or
+/// forges an identical stat triple) defeats it -- exactly the failure mode
+/// those build systems accept too. `CODEKB_NO_STAT_CACHE=1` is the escape
+/// hatch for a workflow that cannot tolerate that risk: it bypasses both
+/// reads and writes of this table.
+const MIGRATION_8: &str = r"
+CREATE TABLE file_stat_cache (
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    inode INTEGER NOT NULL,
+    hash TEXT NOT NULL
+);
+";
+
 /// SQL executed by each migration step, in order.
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -478,6 +517,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_5,
     MIGRATION_6,
     MIGRATION_7,
+    MIGRATION_8,
 ];
 
 /// 1-based migration index (matching [`MIGRATIONS`]'s numbering) after which
