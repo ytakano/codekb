@@ -2,3 +2,4 @@
 /crates/codekb-clang-driver/build/
 /fixtures/**/target/
 /.codekb/
+*.profraw
