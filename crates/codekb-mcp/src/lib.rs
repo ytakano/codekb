@@ -19,11 +19,11 @@
 //! `get_context_bundle` (Phase 12's context bundle planner) delegates to
 //! `codekb-context`'s [`codekb_context::plan_bundle`] the same way every
 //! other query tool delegates to [`codekb_query::QueryService`]; see
-//! [`tools::context`]'s module docs for why its answer is still wrapped in
+//! `tools::context`'s module docs for why its answer is still wrapped in
 //! a [`codekb_query::Response`] envelope even though `plan_bundle` itself
 //! does not return one. `run_update`/`update_job_status`/`shutdown` (Phase
 //! B'-2, `plan/codekb.md` item 17) are the exception to the next section:
-//! see [`tools::daemon`] and [`state`].
+//! see `tools::daemon` and `state`.
 //!
 //! # Every query tool is read-only; three daemon-lifecycle tools are not
 //!
@@ -34,7 +34,7 @@
 //! them runs extraction, normalization, or validation directly. `run_update`
 //! is the deliberate exception (Phase B'-2 adds a way to *trigger* `codekb
 //! update` through the resident daemon, still layered so this crate itself
-//! never depends on the update pipeline -- see [`state`]'s "The
+//! never depends on the update pipeline -- see `state`'s "The
 //! `UpdateRunner` inversion of control" doc section); `update_job_status`
 //! only reads that job's progress; `shutdown` only requests the daemon
 //! process exit.
@@ -52,9 +52,9 @@
 //! # Snapshots are cache-checked on every call (Phase B'-2)
 //!
 //! Every query tool reads [`codekb_store::Store::active_snapshot`] fresh on
-//! every call, through [`DaemonState::query_service`] -- but only rebuilds
+//! every call, through `DaemonState::query_service` -- but only rebuilds
 //! the (expensive) derived [`codekb_query::QueryService`] when that id
-//! changed since the last call; see [`state`]'s module docs. A concurrent
+//! changed since the last call; see `state`'s module docs. A concurrent
 //! `codekb update` that activates a new snapshot while this server is
 //! running is still picked up by the very next tool call. If the repository
 //! has no active snapshot at all, every query tool answers with the same
@@ -64,7 +64,7 @@
 //!
 //! Every tool that accepts `limit`/`max_depth`/`max_paths` clamps it down
 //! to (never up past) [`codekb_query::QueryLimits::default`]'s value (see
-//! [`limits::clamp`]); the path-search timeout is always the default five
+//! `limits::clamp`); the path-search timeout is always the default five
 //! seconds and is not a tool parameter at all. An MCP caller can ask this
 //! server for a smaller, cheaper answer than the CLI's defaults allow, never
 //! a larger one.
@@ -80,7 +80,7 @@
 //! pool a multi-threaded runtime would spin up for no benefit. `run_update`
 //! is the one operation this crate performs that can take minutes: it never
 //! runs on the async runtime at all, only enqueues work for a dedicated
-//! `std::thread` (see [`state`]), so it does not change this runtime
+//! `std::thread` (see `state`), so it does not change this runtime
 //! requirement. `crate::daemon::serve_uds` (the resident daemon, a
 //! different entry point from `serve_stdio`) accepts concurrently from
 //! multiple clients and so is driven from `codekb-cli`'s own runtime
@@ -134,7 +134,7 @@ use rmcp::ServiceExt;
 /// updater-less [`DaemonState`] bound to `repo`, private to this one stdio
 /// session (Phase B'-2: this session still gets the same in-process
 /// `QueryService` caching the resident daemon does, for the lifetime of the
-/// stdio connection -- see [`state`]'s module docs -- but `run_update`/
+/// stdio connection -- see `state`'s module docs -- but `run_update`/
 /// `update_job_status` answer [`McpError::JobsUnavailable`], since there is
 /// no daemon process here to run an update-job worker thread on) and drives
 /// the MCP `initialize` handshake and every subsequent `tools/list`/

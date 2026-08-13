@@ -1,7 +1,7 @@
 //! Daemon version handshake (plan/codekb.md item 17, Phase B'-2).
 //!
 //! The daemon's rmcp `initialize` handshake reports [`expected_server_version`]
-//! as its `serverInfo.version` (see [`crate::server::CodekbServer::get_info`]);
+//! as its `serverInfo.version` (see `CodekbServer`'s `ServerHandler::get_info` impl);
 //! the thin CLI client (`codekb-cli`'s `commands::daemon`) computes the same
 //! string on every invocation and compares it, via [`version_matches`],
 //! against whatever server it just connected to reports. A mismatch means

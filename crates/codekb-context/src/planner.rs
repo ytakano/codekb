@@ -94,10 +94,10 @@ enum Placement {
 /// Gathers every candidate source for `request.target` (target definition,
 /// exact callers/callees, candidate dispatch edges, trait/base
 /// declarations, implementations/overrides, and referrers -- see
-/// [`candidate::gather`]), scores and deduplicates them, then greedily
+/// `candidate::gather`), scores and deduplicates them, then greedily
 /// fills `request.budget_tokens` in ranked order (see this module's
-/// "Budget" section) via [`place`], reading each included candidate's
-/// definition as a whole-line snippet (see the [`crate::snippet`] module).
+/// "Budget" section) via `place`, reading each included candidate's
+/// definition as a whole-line snippet (see the `crate::snippet` module).
 ///
 /// # Errors
 ///

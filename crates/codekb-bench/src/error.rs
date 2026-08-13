@@ -81,7 +81,7 @@ pub enum BenchError {
     CompileCommands(#[from] codekb_build_cxx::CompileCommandsError),
 
     /// A `codekb-store` operation failed while building or reading a
-    /// synthetic corpus ([`crate::synthetic`]) or one of the micro metrics.
+    /// synthetic corpus (`crate::synthetic`) or one of the micro metrics.
     #[error(transparent)]
     Store(#[from] codekb_store::StoreError),
 
@@ -105,7 +105,7 @@ pub enum BenchError {
     #[error(transparent)]
     Query(#[from] codekb_query::QueryError),
 
-    /// A baseline file ([`crate::baseline`]) could not be read or written.
+    /// A baseline file (`crate::baseline`) could not be read or written.
     #[error("baseline I/O error at {path:?}")]
     BaselineIo {
         path: PathBuf,
@@ -122,7 +122,7 @@ pub enum BenchError {
     },
 
     /// Discovering a repository, or loading its `.codekb/config.toml`,
-    /// failed ([`crate::eval`]).
+    /// failed (`crate::eval`).
     #[error(transparent)]
     Core(#[from] codekb_core::CoreError),
 
@@ -149,7 +149,7 @@ pub enum BenchError {
 
     /// An `eval --labels` file's contents were not valid TOML in the
     /// documented shape (schema version, `[[case]]` tables; unknown fields
-    /// rejected) -- see [`crate::eval`]'s labels-file-format doc comment.
+    /// rejected) -- see `crate::eval`'s labels-file-format doc comment.
     #[error("invalid labels TOML at {path:?}")]
     LabelsToml {
         path: PathBuf,

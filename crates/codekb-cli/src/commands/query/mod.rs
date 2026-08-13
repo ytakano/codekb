@@ -386,7 +386,7 @@ where
 
 /// Inserts `key: value` into `map` only when `value` is `Some` -- an
 /// absent key deserializes back to `None` for every `Option<T>` params
-/// field in [`codekb_mcp::params`] (serde's derive treats a missing key on
+/// field in `codekb_mcp`'s params types (serde's derive treats a missing key on
 /// an `Option<T>` field as `None` even without `#[serde(default)]`), so
 /// there is no need to emit an explicit `null`.
 fn insert_opt(map: &mut Map<String, Value>, key: &str, value: Option<impl Into<Value>>) {

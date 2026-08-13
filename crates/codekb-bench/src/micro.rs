@@ -128,7 +128,7 @@ impl MicroReport {
 /// Propagates any [`BenchError`] from `codekb-store`/`codekb-normalize`/
 /// `codekb-validate`/`codekb-graph`/`codekb-logic`/`codekb-query`, or
 /// [`BenchError::Internal`] if the synthetic corpus itself fails validation
-/// (a bug in [`crate::synthetic`], not in the pipeline under test).
+/// (a bug in `crate::synthetic`, not in the pipeline under test).
 pub fn run_micro_bench() -> Result<MicroReport, BenchError> {
     let mut operations = Vec::new();
 

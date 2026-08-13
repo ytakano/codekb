@@ -1440,7 +1440,7 @@ pub fn label_gates(metrics: &LabelMetrics) -> Vec<GateResult> {
 
 /// Applies this module's `DIFFERENTIAL_*_THRESHOLD` gates to `metrics`
 /// (`oracle_errors` are already excluded from `metrics`' own ratio
-/// denominators by [`aggregate_metrics`]).
+/// denominators by `aggregate_metrics`).
 #[must_use]
 pub fn differential_gates(metrics: &EvalMetrics) -> Vec<GateResult> {
     vec![

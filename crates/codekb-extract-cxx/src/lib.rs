@@ -7,7 +7,7 @@
 //! C++ semantic adapter is an isolated Clang `LibTooling` executable with a
 //! versioned IPC protocol"): locating the driver binary
 //! ([`locate_driver`]), spawning it with an exact compile command
-//! ([`run_driver`]), and decoding the [`codekb_schema::protocol`] session
+//! ([`run_driver`]), and decoding the [`codekb_schema`] protocol session
 //! it streams back, including enforcing a wall-clock timeout. The wire
 //! format itself, and the message-ordering contract that makes a malformed
 //! or truncated stream a typed error rather than corrupted data, live in

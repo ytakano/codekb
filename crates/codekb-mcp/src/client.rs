@@ -131,7 +131,7 @@ impl DaemonClient {
     /// Calls tool `name` with `arguments` (already-serialized tool
     /// parameters; `None` for tools that take no input) and returns its
     /// `structured_content` verbatim -- the same `serde_json::Value` the
-    /// tool's plain `tool_*` function in [`crate::tools`] produced.
+    /// tool's plain `tool_*` function in `crate::tools` produced.
     ///
     /// # Errors
     ///

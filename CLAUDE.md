@@ -31,6 +31,7 @@ cargo test
 cargo test <test_name>                      # single test
 cargo clippy --all-targets -- -D warnings   # must be clean
 cargo fmt
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps   # doc gate: no broken intra-doc links
 ```
 
 Before declaring any Rust change done: build, test, and clippy must all pass, and the code

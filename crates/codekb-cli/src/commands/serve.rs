@@ -76,7 +76,7 @@ fn run_mcp(dir: Option<&Path>) -> Result<(), CliError> {
 
 /// The direct, updater-less `codekb_mcp::serve_stdio` fallback (this
 /// module's doc comment and [`run_mcp`]'s dispatch rule): a fresh
-/// in-process [`codekb_mcp::DaemonState`](codekb_mcp::DaemonState) bound to
+/// in-process [`codekb_mcp::DaemonState`] bound to
 /// `repo`, private to this one stdio session -- `run_update`/
 /// `update_job_status` answer `jobs_unavailable` here, since there is no
 /// daemon process backing a job worker thread. The deterministic path every

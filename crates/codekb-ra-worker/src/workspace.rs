@@ -472,7 +472,7 @@ fn target_matches(selector: &TargetSelector, kind: TargetKind, name: &str) -> bo
 /// Finds the local `hir::Crate` whose crate-root file is exactly
 /// `target_root`.
 ///
-/// Restricting the search to [`hir::CrateOrigin::is_local`] crates before
+/// Restricting the search to local (`CrateOrigin::is_local`) crates before
 /// comparing paths keeps this cheap (rather than resolving every sysroot
 /// and dependency crate's root file) and matches this worker's contract of
 /// only ever extracting facts for the target crate instance itself, never

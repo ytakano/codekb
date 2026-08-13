@@ -356,7 +356,7 @@ pub enum CliError {
     /// and the job itself reported a failure (as opposed to a protocol- or
     /// connection-level failure, which falls back to the direct path
     /// instead -- see `commands::daemon`'s module docs). `message` is
-    /// exactly the error [`commands::update::run_update_and_render`]
+    /// exactly the error [`crate::commands::update::run_update_and_render`]
     /// produced inside the daemon's job thread.
     #[error("update failed: {0}")]
     RemoteUpdateFailed(String),

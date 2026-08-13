@@ -22,19 +22,19 @@
 //!
 //! # Layout
 //!
-//! * [`crate::routes`] -- the `/api/*` JSON route handlers, dispatched by
-//!   [`crate::routes::handle`], which never touches the network and is this
+//! * `crate::routes` -- the `/api/*` JSON route handlers, dispatched by
+//!   `crate::routes::handle`, which never touches the network and is this
 //!   crate's main unit-test surface.
-//! * [`crate::neighborhood`] / [`crate::diff`] -- the two routes complex
+//! * `crate::neighborhood` / `crate::diff` -- the two routes complex
 //!   enough to own a module (the combined callers+callees graph, and the
 //!   snapshot semantic diff).
-//! * [`crate::evidence`] -- the per-snapshot call-site index
-//!   [`crate::neighborhood`] uses to attach an evidence id and an
+//! * `crate::evidence` -- the per-snapshot call-site index
+//!   `crate::neighborhood` uses to attach an evidence id and an
 //!   unresolved-call-site flag to rendered graph edges/nodes.
-//! * [`crate::query_string`] -- the hand-rolled URL path/query parsing this
+//! * `crate::query_string` -- the hand-rolled URL path/query parsing this
 //!   crate needs (see its module docs for why no URL crate is a
 //!   dependency).
-//! * [`crate::frontend`] -- the embedded `GET /` page.
+//! * `crate::frontend` -- the embedded `GET /` page.
 
 mod diff;
 mod error;

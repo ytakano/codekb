@@ -58,7 +58,7 @@ pub struct CxxSection {
     ///
     /// Accepts either a single path/pattern (a plain TOML string) or an
     /// array of them; both forms normalize to this field's `Vec<PathBuf>`
-    /// (see [`deserialize_compile_commands`]). An empty list -- the
+    /// (see `deserialize_compile_commands`). An empty list -- the
     /// default -- means C++ indexing is disabled, same as a single omitted
     /// value.
     ///
@@ -74,7 +74,7 @@ pub struct CxxSection {
     /// [`Config::save`] emits a single-element list as a plain string --
     /// so `codekb init`'s single-path output round-trips unchanged -- and
     /// every other length (zero, or more than one) as an array (see
-    /// [`serialize_compile_commands`]).
+    /// `serialize_compile_commands`).
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",

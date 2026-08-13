@@ -9,7 +9,8 @@
 
 use crate::error::ScipImportAbort;
 
-/// Resolves a SCIP document's `relative_path` to a snapshot [`FileId`].
+/// Resolves a SCIP document's `relative_path` to a snapshot
+/// [`FileId`](codekb_schema::FileId).
 ///
 /// Implementations decide what "resolvable" means (usually: the file exists
 /// on disk under the repository root and could be hashed and recorded).

@@ -87,7 +87,7 @@ pub struct RustContextSpec {
     /// RustContextSpec::packages`'s doc comment has the full semantics).
     /// Empty means whole-workspace unification, unrestricted; non-empty
     /// restricts [`discover_contexts`] to the selected-package closure
-    /// [`selection_closure`] computes via `cargo tree`.
+    /// `selection_closure` computes via `cargo tree`.
     pub packages: Vec<String>,
 }
 
@@ -174,7 +174,7 @@ impl RustBuildContext {
     /// `Cargo.toml`.
     ///
     /// Each field is hashed followed by a separator byte
-    /// ([`FIELD_SEPARATOR`]), so field boundaries cannot be confused with
+    /// (`FIELD_SEPARATOR`), so field boundaries cannot be confused with
     /// field contents.
     #[must_use]
     pub fn identity_hash(&self) -> String {
@@ -327,7 +327,7 @@ const IMPLICIT_DEFAULT_CONTEXT_NAME: &str = "default";
 /// already satisfy the manifests, exactly as a plain `cargo build` would.
 ///
 /// When a spec's `packages` is non-empty, `runner` is used to run `cargo
-/// tree` once for that spec (see [`selection_closure`]) to compute the
+/// tree` once for that spec (see `selection_closure`) to compute the
 /// selected-package closure cargo's resolver-v2 would build for `cargo
 /// build -p <packages...>`: this context's discovered targets are then
 /// restricted to that closure's `lib`/`proc-macro` targets plus the `bin`

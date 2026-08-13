@@ -66,7 +66,7 @@ impl QueryService {
     ///    (`codekb_store::Store::ingest_batch`) to the fully
     ///    module-qualified symbol it names
     ///    (`codekb_store::store::Store::ingest_batch`) without indexing any
-    ///    alias fact -- see [`segment_subsequence_match`]. Tried against
+    ///    alias fact -- see `segment_subsequence_match`. Tried against
     ///    *every* norm symbol in the snapshot, not just
     ///    `search_symbols`'s substring results: a re-export path is, by
     ///    construction, usually not a substring of the module-qualified

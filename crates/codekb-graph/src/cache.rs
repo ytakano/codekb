@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::GraphError;
 use crate::graph::{CallGraph, load_call_graph};
 
-/// On-disk layout version of [`CachedGraph`]/[`CallGraph`]. Bump this
+/// On-disk layout version of `CachedGraph`/[`CallGraph`]. Bump this
 /// whenever a change to `CallGraph` or a type it contains would change what
 /// an old cache file decodes into -- [`load_call_graph_cached`] rejects any
 /// cache file whose `format_version` does not match the running build's,

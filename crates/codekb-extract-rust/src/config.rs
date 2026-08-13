@@ -62,9 +62,9 @@ pub struct RaWorkerConfig {
 
 impl RaWorkerConfig {
     /// Builds a config that runs `binary` with the default timeout (see
-    /// [`DEFAULT_TIMEOUT_SECS`]), build scripts disabled, and the default
-    /// resource limits (see [`DEFAULT_MEMORY_LIMIT_BYTES`],
-    /// [`DEFAULT_CPU_TIME_LIMIT_SECS`]).
+    /// `DEFAULT_TIMEOUT_SECS`), build scripts disabled, and the default
+    /// resource limits (see `DEFAULT_MEMORY_LIMIT_BYTES`,
+    /// `DEFAULT_CPU_TIME_LIMIT_SECS`).
     #[must_use]
     pub fn new(binary: PathBuf) -> Self {
         Self {

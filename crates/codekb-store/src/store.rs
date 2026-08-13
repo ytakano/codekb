@@ -163,7 +163,7 @@ impl Store {
     /// plus `{Creating, Extracting, Normalizing, Validating} -> Failed` and
     /// `{Ready, Failed} -> GarbageCollectable`. `Ready -> Active` and
     /// `Active -> GarbageCollectable` are rejected by design (see
-    /// [`LEGAL_TRANSITIONS`]): use [`Store::activate_snapshot`] instead.
+    /// `LEGAL_TRANSITIONS`): use [`Store::activate_snapshot`] instead.
     ///
     /// # Errors
     ///

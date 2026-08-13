@@ -112,7 +112,7 @@ pub fn synthetic_edges(
 
 /// A synthetic snapshot built by [`build_synthetic_snapshot`], plus the norm
 /// ids of its deliberately-placed "hot" nodes -- so the read-only metrics in
-/// [`crate::micro`] never have to guess which pseudo-randomly-connected node
+/// `crate::micro` never have to guess which pseudo-randomly-connected node
 /// has interesting call structure.
 #[derive(Debug, Clone)]
 pub struct SyntheticCorpus {

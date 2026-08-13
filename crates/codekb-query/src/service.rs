@@ -203,7 +203,7 @@ impl QueryService {
     }
 
     /// Enables the on-disk `CallGraph` cache under `dir` for this service's
-    /// lazily-built [`QueryService::graph`] (plan/codekb.md item 18, Phase
+    /// lazily-built `QueryService::graph` (plan/codekb.md item 18, Phase
     /// C-1). A builder-style method rather than a `QueryService::open`
     /// parameter so existing callers that do not care about the cache are
     /// unaffected.

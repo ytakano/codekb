@@ -3,7 +3,7 @@
 //!
 //! # What this measures
 //!
-//! * **Timing** ([`timing`]): wall-clock time for `codekb update` over a
+//! * **Timing** (`timing`): wall-clock time for `codekb update` over a
 //!   temp repository merging every `fixtures/cxx/*` fixture into one
 //!   `compile_commands.json`, and for four representative `codekb query`
 //!   subcommands (`search-symbols`, `callers`, `paths`, `impact`) -- each
@@ -12,7 +12,7 @@
 //!   subprocesses (`codekb-cli` has no library target to call directly), so
 //!   this exercises the exact code path an interactive user or an MCP
 //!   client would.
-//! * **Accuracy** ([`accuracy`]): for every C++ fixture, runs
+//! * **Accuracy** (`accuracy`): for every C++ fixture, runs
 //!   `codekb-clang-driver` directly (via `codekb-extract-cxx`, bypassing
 //!   the `codekb` binary and its store entirely) and checks the result
 //!   against the fixture's `expected/facts.toml` via
@@ -48,11 +48,11 @@
 //! `codekb-bench` binary is run with no subcommand, for backward
 //! compatibility) drive real subprocesses over the C++ fixture matrix, which
 //! makes them slow and gives them limited resolution on any one library
-//! call. The `micro` tier ([`micro`]) instead calls
+//! call. The `micro` tier (`micro`) instead calls
 //! `codekb-store`/`codekb-normalize`/`codekb-validate`/`codekb-graph`/
 //! `codekb-logic`/`codekb-query` directly, in-process, against deterministic
-//! synthetic corpora ([`synthetic`]) sized for repository-scale realism
-//! within a tight wall-clock budget. [`baseline`] saves/loads a
+//! synthetic corpora (`synthetic`) sized for repository-scale realism
+//! within a tight wall-clock budget. `baseline` saves/loads a
 //! machine-local record of each metric's median time and flags a regression
 //! beyond a documented tolerance -- see the `codekb-bench` binary's
 //! `--help` for `micro`'s `--save-baseline`/`--check`/`--tolerance`/`--out`
@@ -60,7 +60,7 @@
 //!
 //! # The eval tier
 //!
-//! [`eval`] (plan/codekb.md Remaining-work #1) is a different kind of
+//! `eval` (plan/codekb.md Remaining-work #1) is a different kind of
 //! measurement from `full`/`micro`: differential testing rather than
 //! timing. It samples real Rust function/method definitions from an
 //! already-indexed repository's active snapshot and checks `codekb`'s

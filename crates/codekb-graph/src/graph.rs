@@ -23,7 +23,7 @@ use crate::error::GraphError;
 /// A bounded semantic call graph over one snapshot's norm-id symbol space.
 ///
 /// Built by [`load_call_graph`] from a [`Store`], or (in tests) directly via
-/// [`CallGraph::from_parts`]. `Serialize`/`Deserialize` back
+/// `CallGraph::from_parts`. `Serialize`/`Deserialize` back
 /// [`crate::load_call_graph_cached`]'s on-disk cache (plan/codekb.md item
 /// 18, Phase C-1) -- see that function's module for the cache file format.
 /// `PartialEq`/`Eq` let tests compare a rebuilt graph against a cached one
@@ -148,7 +148,7 @@ impl CallGraph {
 /// Every `candidate_set` call site with zero targets *after* widening (a
 /// legitimate empty candidate set, docs/semantic-model.md section 3.1)
 /// likewise contributes no edge, but is recorded in the
-/// [`CallGraph::empty_candidates_at`] side table, keyed the same way, so it
+/// `CallGraph::empty_candidates_at` side table, keyed the same way, so it
 /// stays visible and distinguishable from the unresolved frontier -- a call
 /// site widening backfills with a cross-context target is, by construction,
 /// no longer empty.

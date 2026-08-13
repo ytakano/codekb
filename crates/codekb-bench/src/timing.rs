@@ -71,7 +71,7 @@ struct BenchCtx<'a> {
 /// responsibility), configures it for C++-only indexing, runs `codekb
 /// init` and a single, timed `codekb update` (with `$CODEKB_CLANG_DRIVER`
 /// set to `clang_driver`), then times `search-symbols`/`callers`/`paths`/
-/// `impact` [`QUERY_SAMPLES`] times each.
+/// `impact` `QUERY_SAMPLES` times each.
 ///
 /// `update` is measured once, not resampled: a second `codekb update` on an
 /// unchanged repository takes the incremental (Phase 11) path and would not

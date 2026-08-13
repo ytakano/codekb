@@ -296,11 +296,11 @@ impl Store {
     /// Registers `prev_context`'s shard from `prev_snapshot` into
     /// `snapshot` under `new_context`, without copying a single fact row:
     /// resolves which shard `prev_snapshot` referenced for `prev_context`
-    /// ([`resolve_shard`]) and adds one `snapshot_shards` row pointing
+    /// (`resolve_shard`) and adds one `snapshot_shards` row pointing
     /// `snapshot` at that same shard under a freshly assigned offset
-    /// ([`register_shard`]).
+    /// (`register_shard`).
     ///
-    /// This is the fast path [`Store::copy_shard`] used to be before this
+    /// This is the fast path `Store::copy_shard` used to be before this
     /// redesign: that method copied a shard's rows into a fresh, private
     /// range inside the destination snapshot's own (then snapshot-scoped)
     /// fact tables, which -- however cheap compared to decoding through
@@ -392,9 +392,9 @@ impl Store {
 
     /// Registers an *empty* shard for `build_context` in `snapshot`: a bare
     /// `shards` row with every fact-family count `0`
-    /// ([`insert_shard_row`]/[`ShardCounts::ZERO`]), plus its
+    /// (`insert_shard_row`/`ShardCounts::ZERO`), plus its
     /// `snapshot_shards` registration under `snapshot`'s current running
-    /// offsets ([`register_shard`]) -- exactly like a freshly-ingested
+    /// offsets (`register_shard`) -- exactly like a freshly-ingested
     /// shard, except there is nothing to write into `fact_files`/
     /// `fact_types`/`evidence`/`symbols`/`relations`/`call_sites`/
     /// `call_targets`.

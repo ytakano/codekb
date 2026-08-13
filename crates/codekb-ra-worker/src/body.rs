@@ -501,8 +501,8 @@ fn emit_signature_references(
 /// cross-crate via [`Emitter::adt_symbol_or_stub`]/[`Emitter::trait_symbol_or_stub`]/
 /// [`Emitter::type_alias_symbol_or_stub`] (each of which also silently skips
 /// a sysroot-defined target, this task's documented pragmatic volume
-/// bound). Resolving through [`hir::Semantics::resolve_path`] rather than
-/// [`hir::Semantics::resolve_type`] is what lets a type alias surface as
+/// bound). Resolving through `Semantics::resolve_path` rather than
+/// `Semantics::resolve_type` is what lets a type alias surface as
 /// its own `TypeAlias`-kind target instead of being silently expanded to
 /// whatever concrete type it names -- `resolve_type` would erase that
 /// distinction, since a `hir::Type` has no alias identity of its own.

@@ -25,7 +25,7 @@
 //! # Idle exit
 //!
 //! A background task wakes on a short interval and exits the whole process
-//! -- via [`crate::state::DaemonState::request_shutdown`]'s same signal --
+//! -- via `crate::state::DaemonState::request_shutdown`'s same signal --
 //! once zero connections have been open for at least `opts.idle_timeout`
 //! (default 30 minutes). A resident daemon that nobody is using should not
 //! outlive its usefulness indefinitely; the next CLI invocation's
@@ -34,7 +34,7 @@
 //!
 //! # Signals
 //!
-//! [`accept_loop`] selects on three Unix signals in addition to the
+//! `accept_loop` selects on three Unix signals in addition to the
 //! `shutdown` [`tokio::sync::Notify`]: `SIGTERM` and `SIGINT` both trigger
 //! the same graceful shutdown as the `shutdown` tool (unlinking the socket
 //! and pid file before exiting), while `SIGHUP` is deliberately ignored --
@@ -52,12 +52,12 @@
 //! job at a time:
 //!
 //! * **Write-class kinds only**: an event is dropped unless its kind is
-//!   create/modify/remove ([`is_write_kind`]). Read-class events (opens,
+//!   create/modify/remove (`is_write_kind`). Read-class events (opens,
 //!   reads, directory scans) are delivered by `notify` too, and an update's
 //!   own source-file reads would otherwise re-trigger the watcher forever.
 //! * **Ignore list**: an event is dropped unless at least one of its paths
 //!   is outside `.codekb/`, `target/`, `.git/`, and `fixtures/` (relative to
-//!   the repository root) -- see [`is_ignored_event`]. This is mandatory,
+//!   the repository root) -- see `is_ignored_event`. This is mandatory,
 //!   not an optimization: `codekb update` itself writes into `.codekb/`, so
 //!   without this filter the watcher would trigger an update, observe its
 //!   own output as a change, and trigger another update forever.
@@ -101,7 +101,7 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
 /// without adding measurable CPU load.
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Default quiet period [`spawn_watcher`]'s debounce loop waits for before
+/// Default quiet period `spawn_watcher`'s debounce loop waits for before
 /// acting on a burst of filesystem events (this module's "File watching" doc
 /// section).
 pub const DEFAULT_WATCH_DEBOUNCE: Duration = Duration::from_secs(2);
@@ -150,7 +150,7 @@ impl Default for DaemonOptions {
 /// `shutdown` tool, or the idle-exit timer), serving every accepted Unix
 /// domain socket connection with a fresh [`CodekbServer`] sharing one
 /// [`DaemonState`]. `updater` is injected into that state to back the
-/// `run_update` tool's job queue (see [`crate::state`]'s "The `UpdateRunner`
+/// `run_update` tool's job queue (see `crate::state`'s "The `UpdateRunner`
 /// inversion of control" doc section).
 ///
 /// # Errors
