@@ -150,6 +150,45 @@ mod tests {
         assert_eq!(dispatch_kind_text(DispatchKind::Unknown), "unknown");
     }
 
+    /// Every [`DispatchKind`] variant must render to its own distinct,
+    /// documented `snake_case` tag: this is this crate's public wire
+    /// vocabulary (agents and the CLI match against these exact strings), so
+    /// a spot check of a few variants would miss a copy-paste mistake in any
+    /// arm the spot check did not happen to cover.
+    #[test]
+    fn dispatch_kind_text_covers_every_variant_with_a_distinct_tag() {
+        let variants = [
+            DispatchKind::Direct,
+            DispatchKind::CxxVirtual,
+            DispatchKind::CxxMemberPointer,
+            DispatchKind::FunctionPointer,
+            DispatchKind::RustInherentMethod,
+            DispatchKind::RustTraitStatic,
+            DispatchKind::RustTraitObject,
+            DispatchKind::Closure,
+            DispatchKind::Constructor,
+            DispatchKind::Destructor,
+            DispatchKind::Operator,
+            DispatchKind::MacroGenerated,
+            DispatchKind::ForeignFunction,
+            DispatchKind::Unknown,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for kind in variants {
+            let text = dispatch_kind_text(kind);
+            assert!(!text.is_empty(), "{kind:?} must render a non-empty tag");
+            assert_eq!(
+                text,
+                text.to_lowercase(),
+                "{kind:?}'s tag must already be snake_case/lowercase"
+            );
+            assert!(
+                seen.insert(text.clone()),
+                "{kind:?}'s tag {text:?} collides with another variant's tag"
+            );
+        }
+    }
+
     #[test]
     fn candidate_completeness_text_matches_schema_vocabulary() {
         assert_eq!(
@@ -162,6 +201,27 @@ mod tests {
         );
     }
 
+    /// Every [`CandidateCompleteness`] variant renders to its own distinct
+    /// tag (same rationale as the `DispatchKind` exhaustiveness test above).
+    #[test]
+    fn candidate_completeness_text_covers_every_variant_with_a_distinct_tag() {
+        let variants = [
+            CandidateCompleteness::CompleteWithinBuildContext,
+            CandidateCompleteness::CompleteWithinRepository,
+            CandidateCompleteness::RepositoryLocal,
+            CandidateCompleteness::Partial,
+            CandidateCompleteness::Unknown,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for completeness in variants {
+            let text = candidate_completeness_text(completeness);
+            assert!(
+                seen.insert(text.clone()),
+                "{completeness:?}'s tag {text:?} collides with another variant's tag"
+            );
+        }
+    }
+
     #[test]
     fn resolution_failure_text_renders_other_with_message() {
         assert_eq!(
@@ -172,5 +232,35 @@ mod tests {
             resolution_failure_text(&ResolutionFailure::Other("custom".to_owned())),
             "other: custom"
         );
+    }
+
+    /// Every fixed-vocabulary [`ResolutionFailure`] variant (everything but
+    /// `Other`, whose message is caller-supplied) renders to its own
+    /// distinct tag, and none of them collides with the `"other: "`-prefixed
+    /// rendering `Other` produces.
+    #[test]
+    fn resolution_failure_text_covers_every_fixed_variant_with_a_distinct_tag() {
+        let variants = [
+            ResolutionFailure::MissingBuildContext,
+            ResolutionFailure::ParseFailure,
+            ResolutionFailure::TypeInferenceFailure,
+            ResolutionFailure::UnresolvedMacroExpansion,
+            ResolutionFailure::UnknownFunctionPointerTarget,
+            ResolutionFailure::UnsupportedDynamicLoading,
+            ResolutionFailure::IncompleteDependencySource,
+            ResolutionFailure::ExtractorFailure,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for failure in &variants {
+            let text = resolution_failure_text(failure);
+            assert!(
+                !text.starts_with("other:"),
+                "{failure:?} must not render like `Other`'s message tag"
+            );
+            assert!(
+                seen.insert(text.clone()),
+                "{failure:?}'s tag {text:?} collides with another variant's tag"
+            );
+        }
     }
 }

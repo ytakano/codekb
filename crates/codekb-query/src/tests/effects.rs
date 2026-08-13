@@ -34,6 +34,7 @@ struct EffectsFixture {
     helper: u32,
     panicker: u32,
     another_panicker: u32,
+    maybe_panics: u32,
 }
 
 fn temp_store(tag: &str) -> (Store, PathBuf) {
@@ -139,6 +140,14 @@ fn build_effects_fixture(tag: &str) -> EffectsFixture {
     const HELPER: u32 = 1;
     const PANICKER: u32 = 2;
     const ANOTHER_PANICKER: u32 = 3;
+    // Reachable from `panicker` only via a `May` (trait-object) call, with
+    // no `Must` chain to any panics source at all -- unlike `main`, whose
+    // `May` edge to `another_panicker` never surfaces the "possibly" tier
+    // because `main` is already definite via `helper`. This is the only
+    // symbol in this fixture that lands in `possibly` rather than
+    // `definitely`, exercising `explain_effect`'s `possibly_has_effect`/
+    // `May` derivation path.
+    const MAYBE_PANICS: u32 = 4;
 
     let batch = FactBatch {
         files: vec![FileFact {
@@ -157,6 +166,14 @@ fn build_effects_fixture(tag: &str) -> EffectsFixture {
                 bc0,
                 13,
                 3,
+            ),
+            symbol(
+                MAYBE_PANICS,
+                "app::maybe_panics",
+                Visibility::Private,
+                bc0,
+                17,
+                6,
             ),
         ],
         relations: vec![
@@ -204,6 +221,20 @@ fn build_effects_fixture(tag: &str) -> EffectsFixture {
                 build_context: bc0,
                 evidence: EvidenceId(12),
             },
+            // maybe_panics's only outgoing call: a candidate (`May`-only)
+            // trait-object dispatch to `panicker`, with no `Must` edge
+            // anywhere in `maybe_panics`'s own call sites.
+            CallSiteFact {
+                id: CallSiteId(3),
+                caller: SymbolId(MAYBE_PANICS),
+                span: span(file0, 18),
+                dispatch: DispatchKind::RustTraitObject,
+                declared_target: None,
+                receiver_type: None,
+                resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+                build_context: bc0,
+                evidence: EvidenceId(16),
+            },
         ],
         call_targets: vec![
             // main -> helper (must).
@@ -227,8 +258,15 @@ fn build_effects_fixture(tag: &str) -> EffectsFixture {
                 modality: EdgeModality::May,
                 evidence: EvidenceId(15),
             },
+            // maybe_panics -> panicker (may only -- no Must edge exists).
+            CallTargetFact {
+                call_site: CallSiteId(3),
+                target: SymbolId(PANICKER),
+                modality: EdgeModality::May,
+                evidence: EvidenceId(17),
+            },
         ],
-        evidence: (0..=15).map(|id| evidence(id, bc0, file0)).collect(),
+        evidence: (0..=17).map(|id| evidence(id, bc0, file0)).collect(),
     };
     store
         .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
@@ -251,6 +289,7 @@ fn build_effects_fixture(tag: &str) -> EffectsFixture {
         helper: norm_of(HELPER),
         panicker: norm_of(PANICKER),
         another_panicker: norm_of(ANOTHER_PANICKER),
+        maybe_panics: norm_of(MAYBE_PANICS),
         store: Arc::new(store),
         snapshot,
     }
@@ -285,10 +324,22 @@ fn effects_reports_direct_definite_and_possible_tiers() {
     expected_definitely.sort_unstable();
     assert_eq!(definitely, expected_definitely);
 
+    // `maybe_panics` reaches `panicker` only via a `May` edge and has no
+    // `Must` chain of its own, so it lands in `possibly`, not `definitely`
+    // -- unlike `main`'s `May` edge to `another_panicker`, which adds
+    // nothing new since `main` is already definite via `helper`.
+    let possibly: Vec<u32> = response
+        .results
+        .possibly
+        .iter()
+        .map(|s| s.norm_id)
+        .collect();
+    assert_eq!(possibly, vec![fx.maybe_panics]);
     assert!(
-        response.results.possibly.is_empty(),
-        "the May edge to another_panicker adds nothing once main is already definite: {:?}",
-        response.results.possibly
+        !response
+            .results
+            .definitely
+            .contains(&response.results.possibly[0])
     );
     assert!(!response.truncated);
 }
@@ -385,4 +436,49 @@ fn explain_effect_unknown_name_is_an_explicit_error() {
         .explain_effect("not_a_real_effect", fx.main)
         .expect_err("unknown effect name");
     assert!(matches!(err, QueryError::UnknownEffect { .. }));
+}
+
+/// `maybe_panics` reaches `panicker` only through a `May` (trait-object)
+/// call site with no `Must` chain at all -- the `possibly_has_effect`/`may`
+/// branch of `explain_effect` (and its `May`-only `render_effect_step`
+/// rendering: `reason`/`candidate_completeness` populated from the
+/// justifying candidate call site) had no test coverage before this one;
+/// every other `explain_effect` test in this module exercises only the
+/// `Must`/`definitely_has_effect` branch.
+#[test]
+fn explain_effect_possible_symbol_returns_a_may_step() {
+    let fx = build_effects_fixture("explain-possible");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
+    let response = service
+        .explain_effect("panics", fx.maybe_panics)
+        .expect("explain_effect");
+
+    let derivation = &response.results;
+    assert_eq!(derivation.relation, "possibly_has_effect");
+    assert_eq!(derivation.modality, "may");
+    assert_eq!(derivation.result.norm_id, fx.maybe_panics);
+    assert_eq!(derivation.root.norm_id, fx.panicker);
+    assert_eq!(derivation.steps.len(), 1);
+
+    let step = derivation
+        .steps
+        .first()
+        .expect("exactly one derivation step");
+    assert_eq!(step.relation, "effect_reachability");
+    assert_eq!(step.from.norm_id, fx.panicker);
+    assert_eq!(step.to.norm_id, fx.maybe_panics);
+    assert!(
+        step.source.is_some(),
+        "the justifying call site's file:line must be recorded"
+    );
+    assert_eq!(
+        step.reason.as_deref(),
+        Some("rust_trait_object"),
+        "a May step must render its call site's dispatch kind as the reason"
+    );
+    assert_eq!(
+        step.candidate_completeness.as_deref(),
+        Some("repository_local"),
+        "a May step with a direct candidate set must render its completeness"
+    );
 }

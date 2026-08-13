@@ -954,6 +954,93 @@ mod tests {
         }
     }
 
+    /// A build context whose *last* extractor run in the previous snapshot
+    /// failed (as opposed to succeeding-but-registering-no-shard, the case
+    /// above, or never existing at all) must be reported `Ineligible` with
+    /// its own distinct reason -- `find_reusable_shard`'s "previous shard
+    /// failed" branch had no test coverage before this one, and the
+    /// corresponding `ShardDecision::Extract` result is the only thing
+    /// standing between a genuinely stale/incomplete previous shard and a
+    /// silently reused one.
+    #[test]
+    fn decide_shard_extracts_when_the_previous_run_failed() {
+        let repo = temp_repo("previous-run-failed");
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        let context = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-failed", "{}")
+            .unwrap();
+        store
+            .record_extractor_run(
+                prev_snapshot,
+                Some(context),
+                "test-extractor",
+                "1.0.0",
+                None,
+                ExtractorRunStatus::Failed,
+                Some("boom"),
+            )
+            .unwrap();
+
+        let mut cache = FileHashCache::default();
+        let decision = decide_shard(
+            &store,
+            &repo,
+            Some(prev_snapshot),
+            Language::Cxx,
+            "hash-failed",
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        match decision {
+            ShardDecision::Extract { reason } => {
+                assert_eq!(reason, "previous shard failed");
+            }
+            ShardDecision::Reuse { .. } => panic!("expected Extract, got Reuse"),
+        }
+    }
+
+    /// A `(language, identity_hash)` pair with no matching build context at
+    /// all in the previous snapshot (a genuinely new context discovered in
+    /// a *later* update, as opposed to [`decide_shard`]'s own separate
+    /// "no previous snapshot exists yet" top-level check) must also decide
+    /// `Extract` for reason `"new context"`, sourced from
+    /// `find_reusable_shard` rather than `decide_shard` itself -- both
+    /// branches produce the same reason string from different code paths,
+    /// and only the top-level `prev_snapshot: None` one was exercised by
+    /// this module's own unit tests before this one (every integration test
+    /// touching a first-ever `codekb update` happens to hit only that path).
+    #[test]
+    fn decide_shard_extracts_with_reason_new_context_when_absent_from_a_real_previous_snapshot() {
+        let repo = temp_repo("new-context-later-update");
+        let store = open_store(&repo);
+        let prev_snapshot = store.create_snapshot(1, "test").unwrap();
+        // A previous snapshot exists, but has no context at all matching
+        // this identity hash.
+        store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-unrelated", "{}")
+            .unwrap();
+
+        let mut cache = FileHashCache::default();
+        let decision = decide_shard(
+            &store,
+            &repo,
+            Some(prev_snapshot),
+            Language::Cxx,
+            "hash-brand-new",
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        match decision {
+            ShardDecision::Extract { reason } => {
+                assert_eq!(reason, "new context");
+            }
+            ShardDecision::Reuse { .. } => panic!("expected Extract, got Reuse"),
+        }
+    }
+
     #[test]
     fn file_hash_cache_returns_the_stored_hash_without_re_reading() {
         let repo = temp_repo("cache-no-reread");

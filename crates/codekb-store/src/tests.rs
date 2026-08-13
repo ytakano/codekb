@@ -1186,6 +1186,166 @@ fn ingesting_two_shards_into_one_snapshot_never_collides() {
     );
 }
 
+/// A single [`FactBatch`]/[`Store::ingest_batch`] call spanning *two* build
+/// contexts at once (as opposed to two separate `ingest_batch` calls, which
+/// every other multi-shard test in this module uses): `group_by_build_context`
+/// partitions it into per-context shards, and -- since more than one group
+/// exists -- `prepare_shards` takes its `referenced_file_ids`/
+/// `referenced_type_ids` + `resolve_files`/`resolve_types` path instead of
+/// the single-group identity shortcut, renumbering each shard's own
+/// referenced files/types into a compact, shard-local id space carved out of
+/// the batch-wide raw id pool. This path had no test coverage at all before
+/// this test: every other ingest test uses one build context per batch.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "test code: one fixture batch plus its round-trip assertions for both shards"
+)]
+fn ingest_batch_spanning_two_build_contexts_resolves_each_shards_own_files_and_types() {
+    let (store, _path) = open_store("multi-context-single-batch");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context_a = store
+        .intern_build_context(snapshot, Language::Rust, "hash-multi-a", "{}")
+        .expect("intern build context a");
+    let build_context_b = store
+        .intern_build_context(snapshot, Language::Rust, "hash-multi-b", "{}")
+        .expect("intern build context b");
+
+    // Batch-wide raw file/type id pool: context A references file 0 and
+    // type 0 only, context B references file 1 only -- disjoint raw ids, as
+    // a real multi-TU/multi-crate-instance session would assign.
+    let files = vec![
+        codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: "crate_a/lib.rs".to_owned(),
+        },
+        codekb_schema::FileFact {
+            id: FileId(1),
+            relative_path: "crate_b/lib.rs".to_owned(),
+        },
+    ];
+    let types = vec![codekb_schema::TypeFact {
+        id: TypeId(0),
+        name: "crate_a::Trait".to_owned(),
+        symbol: None,
+    }];
+
+    let symbol_a = SymbolFact {
+        id: SymbolId(0),
+        stable_key: sample_key("crate_a::Foo", 0xA00),
+        language: Language::Rust,
+        kind: SymbolKind::Function,
+        display_name: "crate_a::Foo".to_owned(),
+        qualified_name: "crate_a::Foo".to_owned(),
+        definition: Some(sample_span(0, 1)),
+        build_context: build_context_a,
+        visibility: Visibility::Public,
+        evidence: EvidenceId(0),
+    };
+    let evidence_a = Evidence {
+        id: EvidenceId(0),
+        source_span: Some(sample_span(0, 1)),
+        expansion_span: None,
+        origin: FactOrigin::RustAnalyzer,
+        extractor_version: "1.0.0".to_owned(),
+        build_context: build_context_a,
+        semantic_authority: SemanticAuthority::CompilerResolved,
+    };
+    let call_site_a = CallSiteFact {
+        id: CallSiteId(0),
+        caller: symbol_a.id,
+        span: sample_span(0, 2),
+        dispatch: DispatchKind::RustTraitObject,
+        declared_target: None,
+        receiver_type: Some(TypeId(0)),
+        resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+        build_context: build_context_a,
+        evidence: EvidenceId(0),
+    };
+
+    let symbol_b = SymbolFact {
+        id: SymbolId(0),
+        stable_key: sample_key("crate_b::Bar", 0xB00),
+        language: Language::Rust,
+        kind: SymbolKind::Function,
+        display_name: "crate_b::Bar".to_owned(),
+        qualified_name: "crate_b::Bar".to_owned(),
+        definition: Some(sample_span(1, 1)),
+        build_context: build_context_b,
+        visibility: Visibility::Public,
+        evidence: EvidenceId(0),
+    };
+    let evidence_b = Evidence {
+        id: EvidenceId(0),
+        source_span: Some(sample_span(1, 1)),
+        expansion_span: None,
+        origin: FactOrigin::RustAnalyzer,
+        extractor_version: "1.0.0".to_owned(),
+        build_context: build_context_b,
+        semantic_authority: SemanticAuthority::CompilerResolved,
+    };
+
+    let batch = FactBatch {
+        files,
+        types,
+        symbols: vec![symbol_a, symbol_b],
+        relations: Vec::new(),
+        call_sites: vec![call_site_a],
+        call_targets: Vec::new(),
+        evidence: vec![evidence_a, evidence_b],
+    };
+
+    let stats = ingest(&store, snapshot, &batch).expect("ingest a two-context batch in one call");
+    assert_eq!(stats.symbols, 2);
+    assert_eq!(stats.evidence, 2);
+    assert_eq!(stats.call_sites, 1);
+
+    let symbols = store.all_symbols(snapshot).expect("all symbols");
+    assert_eq!(symbols.len(), 2);
+    let foo = symbols
+        .iter()
+        .find(|s| s.qualified_name == "crate_a::Foo")
+        .expect("crate_a::Foo present");
+    let bar = symbols
+        .iter()
+        .find(|s| s.qualified_name == "crate_b::Bar")
+        .expect("crate_b::Bar present");
+    assert_eq!(foo.build_context, build_context_a);
+    assert_eq!(bar.build_context, build_context_b);
+
+    // Each symbol's definition must resolve to *its own* context's file --
+    // proof that the shard-local file renumbering did not cross-wire context
+    // A's file 0 with context B's file 1 (the exact bug a naive shared
+    // renumbering, or an off-by-one in `resolve_files`, would produce).
+    let foo_def_file = foo.definition.as_ref().expect("foo has a definition").file;
+    let bar_def_file = bar.definition.as_ref().expect("bar has a definition").file;
+    assert_ne!(
+        foo_def_file, bar_def_file,
+        "each shard's file must resolve independently, not collide"
+    );
+    let fact_files = store.fact_files(snapshot).expect("all fact files");
+    let foo_file_path = fact_files
+        .iter()
+        .find(|file| file.id == foo_def_file)
+        .map(|file| file.relative_path.as_str())
+        .expect("foo's file recorded");
+    let bar_file_path = fact_files
+        .iter()
+        .find(|file| file.id == bar_def_file)
+        .map(|file| file.relative_path.as_str())
+        .expect("bar's file recorded");
+    assert_eq!(foo_file_path, "crate_a/lib.rs");
+    assert_eq!(bar_file_path, "crate_b/lib.rs");
+
+    // Context A's call site must still resolve its `receiver_type` to the
+    // one type context A declared (`resolve_types`'s multi-group path).
+    let call_sites = store.all_call_sites(snapshot).expect("all call sites");
+    assert_eq!(call_sites.len(), 1);
+    let call_site = call_sites.first().expect("exactly one call site");
+    assert!(call_site.receiver_type.is_some());
+    assert_eq!(call_site.caller, foo.id);
+}
+
 /// Registration offset assignment matches `MAX(offset + count)` semantics
 /// (`plan/codekb.md`'s O-3 shard-sharing redesign) across a mix of
 /// freshly-ingested and reused shards, in call order: the second shard
@@ -1360,6 +1520,159 @@ fn out_of_range_fact_type_symbol_is_rejected() {
             field: "symbol_id",
         } if s == snapshot && bc == build_context
     ));
+}
+
+/// Builds a minimal, internally-consistent one-symbol shard batch: symbol 0
+/// (defined in file 0, evidence 0), evidence 0 (spans file 0), file 0, type
+/// 0 (unowned), one self-relation, one call site referencing every family
+/// exactly once, and one call target -- so each of the fields
+/// [`validate_shard`]'s cross-reference pass checks can be corrupted one at
+/// a time by a caller without disturbing every other check.
+fn minimal_valid_shard_batch(build_context: BuildContextId) -> FactBatch {
+    let symbol = sample_symbol(0, "app::a", 0x1, build_context, 0);
+    let relation = RelationFact {
+        subject: SymbolId(0),
+        kind: RelationKind::Contains,
+        object: SymbolId(0),
+        build_context,
+        evidence: EvidenceId(0),
+    };
+    let call_site = CallSiteFact {
+        id: CallSiteId(0),
+        caller: SymbolId(0),
+        span: sample_span(0, 10),
+        dispatch: DispatchKind::CxxVirtual,
+        declared_target: Some(SymbolId(0)),
+        receiver_type: Some(TypeId(0)),
+        resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+        build_context,
+        evidence: EvidenceId(0),
+    };
+    let call_target = CallTargetFact {
+        call_site: CallSiteId(0),
+        target: SymbolId(0),
+        modality: EdgeModality::May,
+        evidence: EvidenceId(0),
+    };
+    FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: "src/a.rs".to_owned(),
+        }],
+        types: vec![codekb_schema::TypeFact {
+            id: TypeId(0),
+            name: "app::Receiver".to_owned(),
+            symbol: None,
+        }],
+        symbols: vec![symbol],
+        relations: vec![relation],
+        call_sites: vec![call_site],
+        call_targets: vec![call_target],
+        evidence: vec![sample_evidence(0, build_context)],
+    }
+}
+
+/// [`validate_shard`]'s intra-shard cross-reference pass rejects an
+/// out-of-range id in every family/field it checks, not merely the one
+/// `fact_types.symbol_id` case the test above happens to cover. Table-driven
+/// over [`minimal_valid_shard_batch`]: each case corrupts exactly one
+/// reference to id 99 (never in range for a one-symbol/one-file/one-type/
+/// one-evidence/one-call-site shard) and expects the matching
+/// `(family, field)` pair, proving `codekb-store` rejects malformed
+/// extractor output at every one of these boundaries instead of writing a
+/// dangling reference into the database.
+/// `(family, field, corruption)` -- one [`validate_shard_rejects_an_out_of_range_reference_in_every_checked_field`]
+/// table row.
+type ShardCorruptionCase = (&'static str, &'static str, fn(&mut FactBatch));
+
+#[test]
+fn validate_shard_rejects_an_out_of_range_reference_in_every_checked_field() {
+    let cases: Vec<ShardCorruptionCase> = vec![
+        ("symbols", "def_file", |batch| {
+            if let Some(symbol) = batch.symbols.first_mut()
+                && let Some(definition) = symbol.definition.as_mut()
+            {
+                definition.file = FileId(99);
+            }
+        }),
+        ("symbols", "evidence", |batch| {
+            if let Some(symbol) = batch.symbols.first_mut() {
+                symbol.evidence = EvidenceId(99);
+            }
+        }),
+        ("relations", "subject/object", |batch| {
+            if let Some(relation) = batch.relations.first_mut() {
+                relation.subject = SymbolId(99);
+            }
+        }),
+        ("call_sites", "caller", |batch| {
+            if let Some(call_site) = batch.call_sites.first_mut() {
+                call_site.caller = SymbolId(99);
+            }
+        }),
+        ("call_sites", "declared_target", |batch| {
+            if let Some(call_site) = batch.call_sites.first_mut() {
+                call_site.declared_target = Some(SymbolId(99));
+            }
+        }),
+        ("call_sites", "span_file", |batch| {
+            if let Some(call_site) = batch.call_sites.first_mut() {
+                call_site.span.file = FileId(99);
+            }
+        }),
+        ("call_sites", "receiver_type", |batch| {
+            if let Some(call_site) = batch.call_sites.first_mut() {
+                call_site.receiver_type = Some(TypeId(99));
+            }
+        }),
+        ("evidence", "source_file", |batch| {
+            if let Some(evidence) = batch.evidence.first_mut()
+                && let Some(span) = evidence.source_span.as_mut()
+            {
+                span.file = FileId(99);
+            }
+        }),
+        ("call_targets", "target", |batch| {
+            if let Some(call_target) = batch.call_targets.first_mut() {
+                call_target.target = SymbolId(99);
+            }
+        }),
+        ("call_targets", "evidence", |batch| {
+            if let Some(call_target) = batch.call_targets.first_mut() {
+                call_target.evidence = EvidenceId(99);
+            }
+        }),
+    ];
+
+    for (family, field, corrupt) in cases {
+        let tag = format!("validate-shard-{family}-{field}").replace('/', "-");
+        let (store, _path) = open_store(&tag);
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let build_context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern build context");
+        let mut batch = minimal_valid_shard_batch(build_context);
+        corrupt(&mut batch);
+
+        let err = ingest(&store, snapshot, &batch).unwrap_err();
+        match err {
+            StoreError::OutOfRangeReference {
+                snapshot: s,
+                build_context: bc,
+                family: got_family,
+                field: got_field,
+            } => {
+                assert_eq!(s, snapshot, "case {family}.{field}: wrong snapshot");
+                assert_eq!(
+                    bc, build_context,
+                    "case {family}.{field}: wrong build context"
+                );
+                assert_eq!(got_family, family, "case {family}.{field}: wrong family");
+                assert_eq!(got_field, field, "case {family}.{field}: wrong field");
+            }
+            other => panic!("case {family}.{field}: expected OutOfRangeReference, got {other:?}"),
+        }
+    }
 }
 
 /// The narrow readers ([`Store::call_sites_by_caller`], [`Store::
@@ -1647,6 +1960,74 @@ fn database_created_at_version_1_upgrades_cleanly_to_current() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+}
+
+#[test]
+fn a_failing_migration_statement_reports_migration_error_and_rolls_back_atomically() {
+    // Regression/gap coverage: `StoreError::Migration` had no test forcing it,
+    // and `apply_migration`'s whole reason for wrapping a migration's SQL in
+    // one transaction (migrations.rs's module doc) was unverified. Simulate
+    // migration 2 failing partway through by pre-creating a `relations` table
+    // with a foreign schema, so migration 2's own `CREATE TABLE evidence` and
+    // `CREATE TABLE symbols` succeed first, then its `CREATE TABLE relations`
+    // collides and fails -- the whole migration must roll back, leaving
+    // neither `evidence` nor `symbols` behind.
+    let path = temp_db_path("migration-failure-rollback");
+    {
+        let raw = rusqlite::Connection::open(&path).expect("open raw connection");
+        raw.execute_batch(crate::migrations::MIGRATION_1)
+            .expect("apply migration 1");
+        raw.execute_batch("CREATE TABLE relations (marker INTEGER NOT NULL);")
+            .expect("pre-create a colliding relations table");
+        raw.pragma_update(None, "user_version", 1_i64)
+            .expect("set user_version to 1");
+    }
+
+    let err = Store::open(&path).expect_err("colliding relations table must fail migration 2");
+    match err {
+        StoreError::Migration { from, to, .. } => {
+            assert_eq!(from, 1, "migration 2 starts from schema version 1");
+            assert_eq!(to, 2, "the failing step is migration 2");
+        }
+        other => panic!("expected StoreError::Migration, got {other:?}"),
+    }
+
+    // The failed migration must not have left partial DDL behind, and
+    // `PRAGMA user_version` must still read the pre-migration value.
+    let raw = rusqlite::Connection::open(&path).expect("reopen raw connection");
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(
+        version, 1,
+        "a rolled-back migration must not bump user_version"
+    );
+
+    let symbols_exists: bool = raw
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'symbols'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("check for symbols table");
+    assert!(
+        !symbols_exists,
+        "CREATE TABLE symbols ran before the failing statement and must be rolled back"
+    );
+
+    // The pre-existing `relations` table must be untouched by the aborted
+    // `CREATE TABLE relations` statement.
+    let relations_columns: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('relations')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("inspect relations schema");
+    assert_eq!(
+        relations_columns, 1,
+        "the pre-existing relations table's own schema must survive the failed migration"
+    );
 }
 
 #[test]

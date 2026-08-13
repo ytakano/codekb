@@ -2144,7 +2144,7 @@ fn prehash_input_files(
 /// Bundles the per-snapshot state one extractor shard's ingestion updates:
 /// the store to ingest into, which snapshot, and the [`UpdateSummary`]
 /// counters to update. Exists only to keep
-/// [`ingest_cxx_extraction`]/[`extract_rust_shard`] under clippy's
+/// [`ingest_cxx_extraction`]/[`ingest_rust_extraction`] under clippy's
 /// too-many-arguments limit; it carries no state of its own beyond what its
 /// caller already owns.
 ///
@@ -2269,7 +2269,7 @@ fn ingest_cxx_extraction(
 /// reported none (a failure with no accompanying diagnostic), `reason` (its
 /// own `summary.failure_reason`), or `fallback` if that is also absent.
 /// Recorded as [`codekb_store::ExtractorRun::diagnostics`]. Shared between
-/// [`ingest_cxx_extraction`] and [`extract_rust_shard`], since both extractors'
+/// [`ingest_cxx_extraction`] and [`ingest_rust_extraction`], since both extractors'
 /// protocol sessions report failures the same way
 /// ([`codekb_schema::ExtractorDiagnostic`]/[`codekb_schema::ExtractorSummary`]).
 fn summarize_error_diagnostics(
@@ -2923,7 +2923,7 @@ fn run_one_rust_group(
 /// discovery-time file table.
 ///
 /// `Path::join` on an already-absolute `relative_path` argument replaces
-/// the receiver entirely (a documented [`std::path::PathBuf::join`]
+/// the receiver entirely (a documented `PathBuf::join`
 /// property), so this same expression is correct for both cases without
 /// having to detect which one applies: joining `workspace_root` onto a
 /// workspace-relative path resolves it, and joining onto an already-
@@ -3135,8 +3135,9 @@ fn scip_language_tag(language: Language) -> &'static str {
 ///
 /// Mirrors [`record_main_file`]'s missing-file tolerance, but returns the
 /// [`FileId`] directly (as [`codekb_scip::FileResolver`] requires) instead
-/// of updating an [`UpdateSummary`] counter: [`ScipImport::unresolved_files`]
-/// (docs on [`codekb_scip::ScipImport`]) already reports this count back to
+/// of updating an [`UpdateSummary`] counter:
+/// [`codekb_scip::ScipImport`]'s `unresolved_files` field
+/// already reports this count back to
 /// the caller.
 struct SnapshotFileResolver<'a> {
     repo: &'a RepoRoot,
@@ -4429,11 +4430,13 @@ mod tests {
     /// `build_cxx_driver_once` above; `codekb-ra-worker` is an ordinary
     /// workspace binary (plain `cargo build`, not
     /// `tools/build-clang-driver.sh`'s `CMake` invocation).
-    fn build_ra_worker_once(release: bool) {
+    fn build_ra_worker_once(release: bool, target_dir: &std::path::Path) {
         static BUILD_ONCE: std::sync::Once = std::sync::Once::new();
         BUILD_ONCE.call_once(|| {
             let mut command = std::process::Command::new("cargo");
-            command.args(["build", "-p", "codekb-ra-worker"]);
+            command
+                .args(["build", "-p", "codekb-ra-worker", "--target-dir"])
+                .arg(target_dir);
             if release {
                 command.arg("--release");
             }
@@ -4459,6 +4462,15 @@ mod tests {
     /// The `codekb-ra-worker` binary a sibling `cargo build` places next to
     /// this test binary's own `target/{debug,release}/` directory, building
     /// it first (via [`build_ra_worker_once`]) if it is not already there.
+    ///
+    /// Passes `--target-dir` explicitly (derived from this test binary's own
+    /// `current_exe()`, rather than leaving it to `cargo build`'s ambient
+    /// default) so the built binary lands exactly where this function looks
+    /// for it even when the outer test run itself used a non-default target
+    /// directory -- `cargo llvm-cov` runs tests under `target/llvm-cov-
+    /// target/`, and without this, the sibling `cargo build` would place the
+    /// binary under the workspace's plain `target/` instead, and this
+    /// function would report it missing.
     fn built_ra_worker_binary() -> PathBuf {
         let current_exe = std::env::current_exe().unwrap();
         let profile_dir = current_exe
@@ -4467,10 +4479,14 @@ mod tests {
             .parent() // target/{debug,release}
             .unwrap()
             .to_path_buf();
+        let target_dir = profile_dir
+            .parent() // target/ (or the active --target-dir root)
+            .unwrap()
+            .to_path_buf();
         let release = profile_dir.file_name().and_then(|name| name.to_str()) == Some("release");
         let candidate = profile_dir.join("codekb-ra-worker");
         if !candidate.is_file() {
-            build_ra_worker_once(release);
+            build_ra_worker_once(release, &target_dir);
         }
         assert!(
             candidate.is_file(),
