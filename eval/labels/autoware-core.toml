@@ -1,0 +1,135 @@
+# Manually labeled ground-truth samples for the Autoware `src/core`
+# workspace (plan/codekb.md remaining-work item 1, C++ half: "labeled
+# samples on a real-scale C++ repository"). Run inside the Autoware
+# container against the indexed workspace:
+#
+#   cargo run -p codekb-bench --release -- eval \
+#     --repo /autoware_workspace --labels /codekb/eval/labels/autoware-core.toml --check
+#
+# Labeling method: every case was verified by hand on 2026-08-13 -- the
+# codekb answer cross-checked against `grep -rn` over
+# `/autoware_workspace/src/core` for every call site plus a reading of each
+# site's source and its enclosing function. Re-verify a case before editing
+# it; a label is a claim about the CODE (at the pinned checkout the item 24
+# campaign indexed), not about codekb's current answer.
+#
+# SCOPE: ground truth is defined within indexed build contexts -- the 2,592
+# translation units of `src/core` (colcon compile_commands). Calls from
+# `src/universe` and the other unindexed source trees are deliberately
+# absent from these expectations even where grep finds them. gtest
+# `TEST(suite, name)` bodies ARE in scope (unlike the self-repo Rust
+# labels' integration-test exclusion): each expands to a
+# `suite_name_Test::TestBody` method compiled into an indexed TU.
+#
+# Pure-virtual interface methods (bodyless declarations) are not labeled as
+# `callers` targets: dispatch candidates belong to the implementing
+# methods, which is what the `may` lists below assert (same convention as
+# the self-repo labels).
+
+schema = 1
+repo = "autoware-core"
+
+# --- direct calls between anonymous-namespace free functions --------------
+
+[[case]]
+target = "autoware::motion_utils::(anonymous namespace)::validCheckDecelPlan"
+query = "callers"
+must = [
+    "autoware::motion_utils::(anonymous namespace)::calcDecelDistPlanType1",
+    "autoware::motion_utils::(anonymous namespace)::calcDecelDistPlanType2",
+    "autoware::motion_utils::(anonymous namespace)::calcDecelDistPlanType3",
+]
+may = []
+notes = "3 call sites (distance.cpp:120/179/228), one inside each planner variant; grep shows nothing else"
+
+# --- macro-generated (gtest) caller ---------------------------------------
+
+[[case]]
+target = "autoware::motion_utils::VehicleArrivalChecker::isVehicleStoppedAtStopPoint"
+query = "callers"
+must = ["vehicle_arrival_checker_isVehicleStoppedAtStopPoint_Test::TestBody"]
+may = []
+notes = "called only from its own gtest TEST body (many sites, one unique caller); no production caller anywhere in src/core"
+
+# --- pluginlib interface: concrete impl called directly (test) and through
+# --- the base-class pointer (dyn dispatch, cross-context widening) --------
+
+[[case]]
+target = "autoware::mission_planner::lanelet2::DefaultPlanner::plan"
+query = "callers"
+must = ["DefaultPlannerTest_plan_Test::TestBody"]
+may = ["autoware::mission_planner::MissionPlanner::create_route"]
+notes = """DefaultPlanner is the only PlannerPlugin impl in src/core. The test calls \
+plan() on the concrete object (must); MissionPlanner::create_route calls it as \
+planner_->plan(points) through std::shared_ptr<PlannerPlugin> loaded via pluginlib \
+(mission_planner.cpp:439), so it is a May candidate via cross-context widening."""
+
+# --- C++ overloads: same qualified name, disambiguated by definition ------
+
+[[case]]
+target = "autoware::mission_planner::lanelet2::DefaultPlanner::initialize"
+definition = "src/lanelet2_plugins/default_planner.cpp:93"
+query = "callers"
+must = ["DefaultPlannerTest::SetUp"]
+may = ["autoware::mission_planner::MissionPlanner::MissionPlanner"]
+notes = """the initialize(rclcpp::Node*) overload. Test SetUp calls it on the concrete \
+planner (must); the MissionPlanner constructor calls planner_->initialize(this) \
+through the plugin base pointer (mission_planner.cpp:92, may)."""
+
+[[case]]
+target = "autoware::mission_planner::lanelet2::DefaultPlanner::initialize"
+definition = "src/lanelet2_plugins/default_planner.cpp:101"
+query = "callers"
+must = []
+may = []
+notes = """the initialize(node, LaneletMapBin msg) overload: zero callers anywhere in \
+src/core (grep confirms no two-argument initialize call). Any reported caller is a \
+false positive -- this pins overload separation."""
+
+# --- widely used cross-package utility (14 packages) ----------------------
+
+[[case]]
+target = "autoware::vehicle_info_utils::VehicleInfoUtils::getVehicleInfo"
+query = "callers"
+must = [
+    "VehicleInfoUtilTest_check_internal_pose_transformation_Test::TestBody",
+    "VehicleInfoUtilTest_check_vehicle_info_value_Test::TestBody",
+    "autoware::behavior_velocity_planner::PlannerData::PlannerData",
+    "autoware::control::simple_pure_pursuit::SimplePurePursuitNode::SimplePurePursuitNode",
+    "autoware::ground_filter::GroundFilterComponent::GroundFilterComponent",
+    "autoware::mission_planner::lanelet2::DefaultPlanner::initialize_common",
+    "autoware::motion_velocity_planner::PlannerData::PlannerData",
+    "autoware::path_generator::PathGenerator::PathGenerator",
+    "autoware::velocity_smoother::VelocitySmootherNode::VelocitySmootherNode",
+    "rviz_plugins::AutowareCandidateTrajectoriesDisplay::processMessage",
+    "rviz_plugins::AutowarePathDisplay::preProcessMessageDetail",
+    "rviz_plugins::AutowarePathWithLaneIdDisplay::preProcessMessageDetail",
+    "rviz_plugins::AutowareScoredCandidateTrajectoriesDisplay::processMessage",
+    "rviz_plugins::AutowareTrajectoryDisplay::preProcessMessageDetail",
+    "rviz_plugins::PoseHistoryFootprint::update_footprint",
+]
+may = []
+notes = """15 call sites over 15 unique callers, matched 1:1 against grep (16 hits \
+minus the definition). src/universe also calls this (e.g. \
+autoware_default_adapi_universe/src/vehicle_info.cpp) -- out of scope, not indexed."""
+
+# --- base-class method reached through two derived classes, with a
+# --- same-named decoy method on an unrelated class -------------------------
+
+[[case]]
+target = "autoware::motion_utils::VehicleStopCheckerBase::isVehicleStopped"
+query = "callers"
+must = [
+    "autoware::default_adapi::RoutingNode::on_clear_route",
+    "autoware::motion_utils::VehicleArrivalChecker::isVehicleStoppedAtStopPoint",
+    "autoware::pose_initializer::PoseInitializer::on_initialize",
+    "vehicle_arrival_checker_isVehicleStoppedAtStopPoint_Test::TestBody",
+    "vehicle_arrival_checker_isVehicleStopped_Test::TestBody",
+    "vehicle_stop_checker_isVehicleStopped_Test::TestBody",
+]
+may = []
+notes = """called through VehicleStopChecker and VehicleArrivalChecker instances \
+(both derive VehicleStopCheckerBase). A naive grep for isVehicleStopped( also hits \
+behavior_velocity's PlannerData::isVehicleStopped call sites (scene.cpp, \
+scene_module_interface.hpp) -- a DIFFERENT, independently implemented method that \
+reads its own velocity_buffer and never calls this one; those must not appear."""
