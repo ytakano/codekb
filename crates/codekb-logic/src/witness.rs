@@ -8,8 +8,11 @@
 //! only store the resulting tuples). This module reconstructs one
 //! deterministic witness chain by walking the same edge set
 //! [`crate::change_impact`]'s Ascent program consumes -- `exact_calls`,
-//! `possible_calls`, and the override-mediated extension to
-//! `possible_reverse_dependency` -- with a plain two-phase BFS from `root`.
+//! `uses` (plan/codekb.md item 32: `references`/`constructs`, folded in as
+//! `Must` predecessors exactly like `exact_calls`, since both feed
+//! `exact_reverse_dependency` identically), `possible_calls`, and the
+//! override-mediated extension to `possible_reverse_dependency` -- with a
+//! plain two-phase BFS from `root`.
 //!
 //! The two phases mirror why the Ascent program itself has two relations:
 //!
@@ -43,8 +46,8 @@ use crate::inputs::LogicInputs;
 /// Returns an empty `Vec` when `root == affected` (the trivial reflexive
 /// pair every `changed` root seeds itself with has no edges to show) or
 /// when `affected` is not reachable from `root` at all in the combined
-/// `exact_calls` ∪ `possible_calls` ∪ (`overrides`-mediated) graph -- the
-/// latter should not happen for a `(root, affected)` pair that
+/// `exact_calls` ∪ `uses` ∪ `possible_calls` ∪ (`overrides`-mediated) graph
+/// -- the latter should not happen for a `(root, affected)` pair that
 /// [`crate::change_impact`] actually derived over the same `inputs`, but
 /// this function does not have a way to signal the distinction under its
 /// `Vec`-only return type, so callers that need to tell "trivial" from
@@ -146,6 +149,12 @@ fn combined_predecessors(inputs: &LogicInputs) -> HashMap<u32, Vec<(u32, EdgeMod
             .entry(callee)
             .or_default()
             .push((caller, EdgeModality::Must));
+    }
+    for &(user, used) in &inputs.uses {
+        callers_of
+            .entry(used)
+            .or_default()
+            .push((user, EdgeModality::Must));
     }
     for &(caller, callee) in &inputs.possible_calls {
         callers_of

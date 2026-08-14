@@ -142,6 +142,87 @@ fn explain_impact_possible_pair_via_override_says_so_in_reason() {
 }
 
 #[test]
+fn change_impact_on_a_type_reports_its_constructing_and_referencing_functions() {
+    // plan/codekb.md item 32: `app::Derived` is a type, not a callable, so it
+    // has no incoming call edges at all -- yet `app::PrivateHelper`
+    // constructs it and `app::Caller` type-position-references it (see
+    // `tests/fixture.rs`'s doc comment). Both must show up as definitely
+    // affected once `uses` feeds change impact.
+    let fx = build_fixture("impact-use-edges");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
+    let response = service
+        .change_impact(&[fx.derived], &limits())
+        .expect("change_impact");
+
+    let definitely: Vec<u32> = response
+        .results
+        .definitely
+        .iter()
+        .map(|pair| pair.affected.norm_id)
+        .collect();
+    assert_eq!(definitely.len(), 3, "{definitely:?}");
+    assert!(definitely.contains(&fx.derived));
+    assert!(
+        definitely.contains(&fx.private_helper),
+        "PrivateHelper constructs Derived: {definitely:?}"
+    );
+    assert!(
+        definitely.contains(&fx.caller),
+        "Caller references Derived: {definitely:?}"
+    );
+}
+
+#[test]
+fn explain_impact_use_mediated_pair_is_not_an_internal_error() {
+    // Anti-crash regression test (plan/codekb.md item 32): before this fix,
+    // a `Must` step with no direct call edge always hit
+    // `QueryError::Internal` -- exactly the crash a use-mediated step would
+    // trigger. `PrivateHelper` constructs `Derived` with no call edge
+    // between them at all, so this exercises exactly that path.
+    let fx = build_fixture("explain-use-constructs");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
+    let response = service
+        .explain_impact(fx.derived, fx.private_helper)
+        .expect("explain_impact must not return an Internal error for a use-mediated step");
+
+    let derivation = &response.results;
+    assert_eq!(derivation.relation, "definitely_affected");
+    assert_eq!(derivation.modality, "must");
+    assert_eq!(derivation.steps.len(), 1);
+
+    let step = &derivation.steps[0];
+    assert_eq!(step.relation, "exact_reverse_dependency");
+    assert_eq!(step.from.norm_id, fx.derived);
+    assert_eq!(step.to.norm_id, fx.private_helper);
+    assert_eq!(
+        step.reason.as_deref(),
+        Some("constructs"),
+        "PrivateHelper constructs Derived, the more specific of the two relations"
+    );
+    assert!(
+        step.source.is_some(),
+        "evidence is mandatory: a use-mediated step must carry a source location"
+    );
+    assert_eq!(step.candidate_completeness, None);
+    assert_eq!(step.build_context, Some(fx.bc0.0));
+}
+
+#[test]
+fn explain_impact_use_mediated_pair_prefers_references_when_no_constructs_exists() {
+    // `Caller` only *references* `Derived` (no `constructs` relation between
+    // them), so the step's reason must name `references`, not `constructs`.
+    let fx = build_fixture("explain-use-references");
+    let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");
+    let response = service
+        .explain_impact(fx.derived, fx.caller)
+        .expect("explain_impact");
+
+    let step = &response.results.steps[0];
+    assert_eq!(step.reason.as_deref(), Some("references"));
+    assert!(step.source.is_some());
+}
+
+#[test]
 fn explain_impact_not_derivable_pair_is_an_explicit_error() {
     let fx = build_fixture("explain-not-derivable");
     let service = QueryService::open(Arc::clone(&fx.store), fx.snapshot).expect("open service");

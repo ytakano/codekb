@@ -1172,6 +1172,97 @@ fn ingest_batch_round_trips_the_full_fact_set() {
     );
 }
 
+/// [`Store::relations_between`] (plan/codekb.md item 32: `codekb-query`'s
+/// explain-step rendering needs one relation's evidence for exactly one
+/// `(subject, object)` pair, without indexing every relation's evidence
+/// eagerly) must find the relation between two symbols and its evidence's
+/// build context and source span, and must return an empty `Vec` -- never an
+/// error -- for a pair with no relation between them or an unknown symbol.
+#[test]
+fn relations_between_finds_the_relation_and_its_evidence_span() {
+    let (store, _path) = open_store("relations-between");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    let batch = full_fact_batch(build_context);
+    ingest(&store, snapshot, &batch).expect("ingest batch");
+
+    // `bar`(1) --references--> `foo`(0), evidence 1 (`sample_evidence`'s
+    // fixed span, `sample_span(0, 10)`).
+    assert_eq!(
+        store
+            .relations_between(snapshot, SymbolId(1), SymbolId(0))
+            .expect("relations between bar and foo"),
+        vec![(
+            RelationKind::References,
+            build_context,
+            Some(sample_span(0, 10))
+        )]
+    );
+    // `foo`(0) --contains--> `bar`(1), evidence 0 (the same fixed span).
+    assert_eq!(
+        store
+            .relations_between(snapshot, SymbolId(0), SymbolId(1))
+            .expect("relations between foo and bar"),
+        vec![(
+            RelationKind::Contains,
+            build_context,
+            Some(sample_span(0, 10))
+        )]
+    );
+
+    // No relation the other way around `references`' own direction.
+    assert_eq!(
+        store
+            .relations_between(snapshot, SymbolId(0), SymbolId(0))
+            .expect("relations between foo and itself"),
+        Vec::new()
+    );
+    // An unknown symbol resolves to no shard at all.
+    assert_eq!(
+        store
+            .relations_between(snapshot, SymbolId(99), SymbolId(0))
+            .expect("relations between an unknown symbol and foo"),
+        Vec::new()
+    );
+}
+
+/// Two symbols that resolve to different shards can never have a relation
+/// between them (relation rows are always shard-local), so
+/// [`Store::relations_between`] must report an empty `Vec` rather than
+/// mixing up the two shards' local id spaces.
+#[test]
+fn relations_between_is_empty_across_shards() {
+    let (store, _path) = open_store("relations-between-cross-shard");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context_a = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context a");
+    let build_context_b = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-b", "{}")
+        .expect("intern build context b");
+
+    ingest(&store, snapshot, &full_fact_batch(build_context_a)).expect("ingest first batch");
+    ingest(&store, snapshot, &full_fact_batch(build_context_b)).expect("ingest second batch");
+
+    let symbols = store.all_symbols(snapshot).expect("all symbols");
+    let mut foo_ids: Vec<SymbolId> = symbols
+        .iter()
+        .filter(|s| s.qualified_name == "app::foo")
+        .map(|s| s.id)
+        .collect();
+    foo_ids.sort_unstable();
+    assert_eq!(foo_ids.len(), 2, "one `foo` per shard");
+
+    assert_eq!(
+        store
+            .relations_between(snapshot, foo_ids[0], foo_ids[1])
+            .expect("relations between two different shards' foo symbols"),
+        Vec::new()
+    );
+}
+
 /// Regression test for the id-collision hazard the O-3 shard-sharing
 /// redesign's virtual-id offsetting exists to prevent: two extractor
 /// sessions (mirroring, for example, a Rust package's `lib` and `bin`

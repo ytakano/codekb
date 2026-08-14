@@ -384,7 +384,7 @@ compiler-resolved authority required for `Must`.
 | `contains` | container → member | lexical/semantic ownership: namespace→type, module→item, type→member, file→top-level item. Acyclic. |
 | `declares` | declaring file/scope → symbol | a declaration (not necessarily definition) of the symbol appears here. |
 | `defines` | defining file/scope → symbol | the definition appears here. A symbol has ≤1 definition per build context (C++ ODR; Rust single definition). Multiple *facts* may exist across contexts. |
-| `references` | referencing symbol/file → referenced symbol | any resolved use not covered by a more specific relation. CR. Includes type-position uses (a function's own parameter/return types, and a body's let-statement type ascriptions, turbofish generic arguments, and UFCS/`dyn Trait` bound paths) naming an ADT, trait, or type alias; the query surface's `find_references` additionally folds in `constructs` (5.3), since "who uses this type" should surface its constructor call sites too, without weakening either relation's own base-fact contract. |
+| `references` | referencing symbol/file → referenced symbol | any resolved use not covered by a more specific relation. CR. Includes type-position uses (a function's own parameter/return types, and a body's let-statement type ascriptions, turbofish generic arguments, and UFCS/`dyn Trait` bound paths) naming an ADT, trait, or type alias; the query surface's `find_references` additionally folds in `constructs` (5.3), since "who uses this type" should surface its constructor call sites too, without weakening either relation's own base-fact contract. The same union also feeds change-impact analysis as a `Must` reverse dependency (5.8). |
 | `imports` | importer → imported symbol/module | C++ `using` declarations/directives, Rust `use`. |
 | `includes` | includer file → included file | C++ preprocessor include, after header resolution in this context. |
 | `reexports` | re-exporting module → symbol | Rust `pub use`. Stores both the semantic target and the new source-facing path. |
@@ -468,6 +468,25 @@ corresponding effect does not occur.
 **Reserved** (defined in `codekb_schema::RelationKind`, no extractor emits them
 yet): `reads`, `writes`, `borrows`, `moves`, `blocks`, `locks`, `performs_io`,
 `calls_external_symbol`.
+
+### 5.8 Derived change-impact reverse dependencies
+
+`codekb-logic`'s change-impact analysis (`query impact`/`query explain`) traverses
+more than the call graph backward from a changed symbol: it also treats every
+`references`/`constructs` fact naming the changed symbol as its object as a `Must`
+reverse dependency, exactly like an exact call. This closes a structural gap a
+call-only traversal cannot avoid: a type, trait, or type alias has no incoming call
+edges at all, so walking calls alone always under-reports the blast radius of
+changing one (`plan/codekb.md` item 32 -- the motivating incident: adding a field to
+a type broke a struct-literal construction site that `query impact` reported no
+knowledge of). Because a resolved `references`/`constructs` fact is
+compiler-exact, the edge is `Must`, not `May`; ordinary `Must`/`May` transitivity
+(section 3.4) then carries impact onward from the using function through its own
+callers with no additional rule. `query explain` renders a step justified this way
+with `reason` set to `"references"` or `"constructs"` (whichever relation kind
+backs it; `"constructs"` when a pair has both, being the more specific fact) and
+`source` naming that relation's own evidence, the same way a call-mediated step
+names its call site's evidence.
 
 ## 6. Dispatch kinds and their resolution contracts
 

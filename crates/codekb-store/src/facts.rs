@@ -90,8 +90,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, Evidence, EvidenceId, FactBatch,
-    FileFact, RelationFact, Resolution, ResolutionFailure, SemanticAuthority, SnapshotId,
-    SourceSpan, StableSymbolKey, SymbolFact, SymbolId, TypeFact, TypeId,
+    FileFact, RelationFact, RelationKind, Resolution, ResolutionFailure, SemanticAuthority,
+    SnapshotId, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, TypeFact, TypeId,
 };
 use rusqlite::{Connection, OptionalExtension, named_params, params};
 use serde::Serialize;
@@ -598,6 +598,86 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             out.push(relation_from_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Every relation between `subject` and `object` in `snapshot`, together
+    /// with each relation's build context and evidence source span, ordered
+    /// by kind.
+    ///
+    /// A targeted point lookup for exactly one `(subject, object)` pair --
+    /// unlike [`Store::relations_of`] (every relation for one subject) or
+    /// [`Store::all_relations`]/[`Store::all_evidence`] (whole-snapshot
+    /// scans). Built for `codekb-query`'s explain-step rendering
+    /// (`crates/codekb-query/src/explain.rs`), which needs a
+    /// `references`/`constructs` relation's evidence for exactly one
+    /// witness-chain step, rather than every relation's evidence pre-indexed
+    /// in memory (`QueryService::open` deliberately does not do that -- real
+    /// memory cost on a large snapshot, for a query that runs rarely). Joins
+    /// `relations` and `evidence` directly, in one query -- both are
+    /// shard-local (see this module's "Fact IDs are shard-local" docs), so
+    /// `evidence_id` needs no offset translation to join against `evidence.id`
+    /// within the same shard.
+    ///
+    /// Returns an empty `Vec` (not an error) when `subject` or `object` does
+    /// not resolve to a shard-local id in `snapshot`, or when they resolve to
+    /// different shards: a relation's subject and object are always stored
+    /// local to the same shard, so two symbols in different shards can never
+    /// have a relation between them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`]/[`StoreError::IdOverflow`] if a row cannot
+    /// be decoded.
+    pub fn relations_between(
+        &self,
+        snapshot: SnapshotId,
+        subject: SymbolId,
+        object: SymbolId,
+    ) -> Result<Vec<(RelationKind, BuildContextId, Option<SourceSpan>)>, StoreError> {
+        let guard = self.lock()?;
+        let Some((subject_shard, local_subject)) = locate_symbol(&guard, snapshot, subject)? else {
+            return Ok(Vec::new());
+        };
+        let Some((object_shard, local_object)) = locate_symbol(&guard, snapshot, object)? else {
+            return Ok(Vec::new());
+        };
+        if subject_shard.shard_id != object_shard.shard_id {
+            return Ok(Vec::new());
+        }
+        let build_context = sql_to_build_context_id(subject_shard.build_context_id)?;
+        let mut stmt = guard.prepare(
+            "SELECT r.kind, e.source_file_id + :foff, e.source_start_line, e.source_start_col, \
+                    e.source_end_line, e.source_end_col \
+             FROM relations r JOIN evidence e ON e.shard_id = r.shard_id AND e.id = r.evidence_id \
+             WHERE r.shard_id = :shard AND r.subject_id = :subject AND r.object_id = :object \
+             ORDER BY r.kind",
+        )?;
+        let rows = stmt.query_map(
+            named_params! {
+                ":shard": subject_shard.shard_id,
+                ":subject": local_subject,
+                ":object": local_object,
+                ":foff": subject_shard.fact_file_offset,
+            },
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (kind, file, start_line, start_col, end_line, end_col) = row?;
+            let span = sql_to_span_opt(file, start_line, start_col, end_line, end_col)?;
+            out.push((enum_from_text(&kind)?, build_context, span));
         }
         Ok(out)
     }

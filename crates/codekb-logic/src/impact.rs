@@ -41,6 +41,32 @@
 //! possible_reverse_dependency(caller, base) <--
 //!     overrides(overriding, base), possible_calls(caller, overriding);
 //! ```
+//!
+//! A second addition beyond the plan's literal example, fixing plan/codekb.md
+//! item 32: `uses` ([`LogicInputs::uses`] -- the union of `references` and
+//! `constructs`, docs/semantic-model.md 5.1/5.3) feeds
+//! `exact_reverse_dependency` directly, exactly like `exact_calls`:
+//!
+//! ```text
+//! exact_reverse_dependency(user, used) <-- uses(user, used);
+//! ```
+//!
+//! The plan's example program only ever walks *call* edges backward, which
+//! structurally cannot report anything for a changed symbol with no incoming
+//! calls -- a struct, trait, or type alias. But the dogfooding incident that
+//! motivated this (`codekb_viz::routes::compute_coverage` genuinely fails to
+//! compile when a field is added to `Coverage`, yet `query impact --changed
+//! Coverage` reported only `Coverage` itself as affected) is exactly a
+//! `references`/`constructs` fact, not a call: `codekb-ra-worker`/
+//! `codekb-clang-driver` resolve a type-position use or a struct-literal
+//! construction with the same compiler authority they resolve an exact call
+//! with, so it is `Must` for the same reason an exact call is `Must` -- a
+//! change to the used symbol definitely requires re-examining the user, with
+//! no ambiguity to hedge with `May`. Once `exact_reverse_dependency` carries
+//! these edges, the existing `definitely_affected`/`possibly_affected`
+//! transitivity rules below need no changes at all: impact already
+//! propagates onward from the using function through its own callers,
+//! whether those calls are exact or candidate.
 
 use std::collections::BTreeSet;
 
@@ -62,6 +88,7 @@ mod program {
         relation exact_calls(u32, u32);
         relation possible_calls(u32, u32);
         relation overrides(u32, u32);
+        relation uses(u32, u32);
         relation changed(u32);
 
         relation exact_reverse_dependency(u32, u32);
@@ -70,6 +97,7 @@ mod program {
         relation possibly_affected(u32, u32);
 
         exact_reverse_dependency(caller, callee) <-- exact_calls(caller, callee);
+        exact_reverse_dependency(user, used) <-- uses(user, used);
 
         possible_reverse_dependency(caller, callee) <-- possible_calls(caller, callee);
         possible_reverse_dependency(caller, base) <--
@@ -131,6 +159,7 @@ pub fn change_impact(inputs: &LogicInputs, changed: &[u32]) -> ImpactResult {
     prog.exact_calls.clone_from(&inputs.exact_calls);
     prog.possible_calls.clone_from(&inputs.possible_calls);
     prog.overrides.clone_from(&inputs.overrides);
+    prog.uses.clone_from(&inputs.uses);
     prog.changed = changed.iter().map(|&root| (root,)).collect();
     prog.run();
 
@@ -243,6 +272,56 @@ mod tests {
         };
         let result = change_impact(&inputs, &[0]);
         assert_eq!(result.definitely, vec![(0, 0)]);
+        assert_eq!(result.possibly, vec![(0, 2)]);
+    }
+
+    #[test]
+    fn use_edge_alone_yields_definitely_not_possibly() {
+        // plan/codekb.md item 32: `user`(1) uses (references or constructs)
+        // `used`(0), with no call edge between them at all. Changing `used`
+        // must definitely -- not possibly -- affect `user`: a resolved
+        // `references`/`constructs` fact is compiler-exact, exactly like an
+        // exact call.
+        let inputs = LogicInputs {
+            uses: vec![(1, 0)],
+            ..Default::default()
+        };
+        let result = change_impact(&inputs, &[0]);
+        assert_eq!(result.definitely, vec![(0, 0), (0, 1)]);
+        assert!(result.possibly.is_empty());
+    }
+
+    #[test]
+    fn use_edge_impact_propagates_transitively_through_exact_callers() {
+        // `user`(1) uses `used`(0); `caller`(2) exactly calls `user`(1).
+        // Changing `used`(0) must definitely affect both `user` and, via the
+        // existing exact-call transitivity rule (no new rule needed),
+        // `caller` too.
+        let inputs = LogicInputs {
+            uses: vec![(1, 0)],
+            exact_calls: vec![(2, 1)],
+            ..Default::default()
+        };
+        let result = change_impact(&inputs, &[0]);
+        assert_eq!(result.definitely, vec![(0, 0), (0, 1), (0, 2)]);
+        assert!(result.possibly.is_empty());
+    }
+
+    #[test]
+    fn possible_call_into_a_using_function_stays_possibly() {
+        // `user`(1) uses `used`(0) (definite); `caller`(2) only *possibly*
+        // calls `user`(1). Modality monotonicity (docs/semantic-model.md
+        // 3.4) must still hold with a use edge as the root-adjacent step:
+        // `caller` lands in `possibly`, never `definitely`, exactly as it
+        // would if `user` were definitely affected via a call instead of a
+        // use.
+        let inputs = LogicInputs {
+            uses: vec![(1, 0)],
+            possible_calls: vec![(2, 1)],
+            ..Default::default()
+        };
+        let result = change_impact(&inputs, &[0]);
+        assert_eq!(result.definitely, vec![(0, 0), (0, 1)]);
         assert_eq!(result.possibly, vec![(0, 2)]);
     }
 

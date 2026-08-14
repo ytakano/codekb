@@ -453,6 +453,151 @@ fn end_to_end_snapshot_to_effect_reachability() {
     );
 }
 
+/// End-to-end test for `uses` (plan/codekb.md item 32, the dogfooding
+/// incident: `query impact --changed codekb_query::response::Coverage`
+/// reported only `Coverage` itself as affected, even though
+/// `codekb-viz::routes::compute_coverage`'s struct-literal construction of
+/// `Coverage { .. }` genuinely fails to compile when a field is added).
+///
+/// Scenario: `Coverage` is constructed by `ComputeCoverage` (`constructs`)
+/// and type-position-referenced by `RenderCoverage` (`references`);
+/// `CallsCompute` exactly calls `ComputeCoverage`. Changing `Coverage` must
+/// definitely affect `ComputeCoverage` and `RenderCoverage` directly (a
+/// resolved `constructs`/`references` fact is compiler-exact, like an exact
+/// call), and `CallsCompute` transitively through the existing exact-call
+/// rule, with no rule specific to `uses` needed for that last hop.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "test code: one end-to-end fixture covering ingest, normalize, load_inputs, and change_impact"
+)]
+fn end_to_end_snapshot_to_use_edge_impact() {
+    let (store, _path) = temp_store("use-edge-impact");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc0 = store
+        .intern_build_context(snapshot, Language::Rust, "hash-a", "{}")
+        .expect("intern build context");
+    let file0 = FileId(0);
+
+    const COVERAGE: u32 = 0;
+    const COMPUTE_COVERAGE: u32 = 1;
+    const RENDER_COVERAGE: u32 = 2;
+    const CALLS_COMPUTE: u32 = 3;
+
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/lib.rs".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            symbol(COVERAGE, "app::Coverage", Visibility::Public, bc0, 0),
+            symbol(
+                COMPUTE_COVERAGE,
+                "app::compute_coverage",
+                Visibility::Public,
+                bc0,
+                1,
+            ),
+            symbol(
+                RENDER_COVERAGE,
+                "app::render_coverage",
+                Visibility::Public,
+                bc0,
+                2,
+            ),
+            symbol(
+                CALLS_COMPUTE,
+                "app::calls_compute",
+                Visibility::Public,
+                bc0,
+                3,
+            ),
+        ],
+        relations: vec![
+            relation(COMPUTE_COVERAGE, RelationKind::Constructs, COVERAGE, bc0, 4),
+            relation(RENDER_COVERAGE, RelationKind::References, COVERAGE, bc0, 5),
+        ],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(CALLS_COMPUTE),
+            span: span(file0, 10),
+            dispatch: DispatchKind::Direct,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::Exact,
+            build_context: bc0,
+            evidence: EvidenceId(6),
+        }],
+        call_targets: vec![
+            // CallsCompute -> ComputeCoverage (exact).
+            CallTargetFact {
+                call_site: CallSiteId(0),
+                target: SymbolId(COMPUTE_COVERAGE),
+                modality: EdgeModality::Must,
+                evidence: EvidenceId(7),
+            },
+        ],
+        evidence: (0..=7).map(|id| evidence(id, bc0, file0)).collect(),
+    };
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    normalize_snapshot(&store, snapshot).expect("normalize snapshot");
+
+    let norm_of = |id: u32| {
+        store
+            .norm_id_of(snapshot, SymbolId(id))
+            .expect("norm_id_of")
+            .unwrap_or_else(|| panic!("symbol {id} must be mapped"))
+    };
+    let norm_coverage = norm_of(COVERAGE);
+    let norm_compute = norm_of(COMPUTE_COVERAGE);
+    let norm_render = norm_of(RENDER_COVERAGE);
+    let norm_calls_compute = norm_of(CALLS_COMPUTE);
+
+    let graph = codekb_graph::load_call_graph(&store, snapshot).expect("load call graph");
+    let inputs = load_inputs(&store, snapshot, &graph).expect("load logic inputs");
+
+    let mut uses = inputs.uses.clone();
+    uses.sort_unstable();
+    let mut expected_uses = vec![(norm_compute, norm_coverage), (norm_render, norm_coverage)];
+    expected_uses.sort_unstable();
+    assert_eq!(
+        uses, expected_uses,
+        "`constructs` and `references` must both surface in LogicInputs::uses"
+    );
+
+    let result = change_impact(&inputs, &[norm_coverage]);
+
+    let mut definitely = result.definitely.clone();
+    definitely.sort_unstable();
+    let mut expected_definitely = vec![
+        (norm_coverage, norm_coverage),
+        (norm_coverage, norm_compute),
+        (norm_coverage, norm_render),
+        (norm_coverage, norm_calls_compute),
+    ];
+    expected_definitely.sort_unstable();
+    assert_eq!(
+        definitely, expected_definitely,
+        "the constructing/referencing functions, and the constructing \
+         function's own caller, must all be definitely affected"
+    );
+    assert!(
+        result.possibly.is_empty(),
+        "every edge in this fixture is exact, so nothing should land in `possibly`: {:?}",
+        result.possibly
+    );
+}
+
 /// End-to-end test for `declares_test`/`affected_test` (plan Part 2 /
 /// dogfooding item 14): a `declares_test` relation from a module to a test
 /// function makes [`load_inputs`] populate [`crate::LogicInputs::tests`],

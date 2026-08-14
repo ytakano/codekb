@@ -52,6 +52,25 @@ pub struct LogicInputs {
     pub possible_calls: Vec<(u32, u32)>,
     /// `overrides`: overriding method -> overridden method.
     pub overrides: Vec<(u32, u32)>,
+    /// `uses`: using symbol -> used symbol -- the union of
+    /// `RelationKind::References` and `RelationKind::Constructs`, subject as
+    /// the user and object as the used symbol (the same direction those two
+    /// relations are already stored in, docs/semantic-model.md 5.1/5.3).
+    ///
+    /// This union mirrors `codekb-query`'s own `QueryService::find_references`
+    /// contract exactly (its `references_by_object` index folds `constructs`
+    /// into `references` the same way, for the same reason: "who uses this
+    /// type" should surface its constructor call sites too), so the two
+    /// surfaces can never disagree about what "uses" means -- deliberately
+    /// duplicated here rather than shared, since `codekb-query` depends on
+    /// `codekb-logic`, not the other way around (no intra-doc link: that
+    /// dependency direction means this crate cannot name that item).
+    /// Fixes plan/codekb.md item 32: a struct has no incoming call edges, so
+    /// change-impact analysis over calls alone always under-reports the
+    /// blast radius of changing a type -- see [`crate::impact::change_impact`]
+    /// for how this field is wired into that analysis as a `Must` reverse
+    /// dependency.
+    pub uses: Vec<(u32, u32)>,
     /// Norm ids of symbols declared as tests (`declares_test` objects).
     ///
     /// Populated from `RelationKind::DeclaresTest`'s object endpoint;
@@ -87,12 +106,16 @@ pub struct LogicInputs {
 /// previously this function rebuilt the graph, uncached, on every call).
 /// Every other relation is read via
 /// [`codekb_store::Store::all_relations`] and translated through the norm
-/// map directly. `public_api` cross-references
-/// [`codekb_store::Store::norm_symbols`]' canonical symbol against
-/// [`codekb_store::Store::all_symbols`]' visibility. `effect_sources` groups
-/// every relation whose kind is one of [`EffectKind::ALL`]'s eight relation
-/// kinds by [`EffectKind::from_relation_kind`], collecting each relation's
-/// subject.
+/// map directly. `uses` is populated from the same pass: every
+/// `RelationKind::References` or `RelationKind::Constructs` relation
+/// contributes its `(subject, object)` pair, translated through the norm map
+/// exactly like every other relation here (see [`LogicInputs::uses`]'s own
+/// doc comment for why the two kinds are unioned). `public_api`
+/// cross-references [`codekb_store::Store::norm_symbols`]' canonical symbol
+/// against [`codekb_store::Store::all_symbols`]' visibility. `effect_sources`
+/// groups every relation whose kind is one of [`EffectKind::ALL`]'s eight
+/// relation kinds by [`EffectKind::from_relation_kind`], collecting each
+/// relation's subject.
 ///
 /// # Errors
 ///
@@ -114,6 +137,7 @@ pub fn load_inputs(
     let mut contains = BTreeSet::new();
     let mut overrides = BTreeSet::new();
     let mut tests = BTreeSet::new();
+    let mut uses = BTreeSet::new();
     let mut effect_sources: BTreeMap<EffectKind, BTreeSet<u32>> = BTreeMap::new();
 
     for relation in store.all_relations(snapshot)? {
@@ -139,6 +163,9 @@ pub fn load_inputs(
             }
             RelationKind::DeclaresTest => {
                 tests.insert(norm_of(relation.object)?);
+            }
+            RelationKind::References | RelationKind::Constructs => {
+                uses.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
             }
             _ => {}
         }
@@ -184,6 +211,7 @@ pub fn load_inputs(
         exact_calls: exact_calls.into_iter().collect(),
         possible_calls: possible_calls.into_iter().collect(),
         overrides: overrides.into_iter().collect(),
+        uses: uses.into_iter().collect(),
         tests: tests.into_iter().collect(),
         public_api: public_api.into_iter().collect(),
         effect_sources: effect_sources
