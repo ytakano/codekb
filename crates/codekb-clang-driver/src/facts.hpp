@@ -408,6 +408,22 @@ public:
 
   void add_relation(RelationKind kind, uint32_t subject, uint32_t object, uint64_t evidence);
 
+  // Whether `add_relation(kind, subject, object, ...)` would be a no-op
+  // (the edge is already present) if called right now, without mutating any
+  // state. `add_relation` itself already dedups on `(kind, subject, object)`
+  // via `emitted_relations_`, but it does so only AFTER its caller has built
+  // an `Evidence` record for the attempt -- fine for the low-frequency paths
+  // that predate this method (inherits/overrides/...: a duplicate there is
+  // rare), but the type-position-reference traversal (extractor.cpp's
+  // `handle_type_position_reference`) makes "the same edge visited more
+  // than once in one translation unit" the NORMAL case (e.g. two
+  // parameters of one function sharing a type, or a field and a local
+  // variable elsewhere in the same class both naming it), so building,
+  // then orphaning, an `Evidence` record for every dropped duplicate would
+  // measurably inflate the evidence table. A caller on that path checks
+  // this FIRST and skips `add_evidence` entirely when it is already true.
+  bool relation_recorded(RelationKind kind, uint32_t subject, uint32_t object) const;
+
   // Appends a new `CallSiteFact` and returns its id.
   uint32_t add_call_site(uint32_t caller, SourceSpan span, DispatchKind dispatch,
                           std::optional<uint32_t> declared_target,

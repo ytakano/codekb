@@ -1,0 +1,112 @@
+schema = 1
+language = "cxx"
+feature = "type_position_references"
+note = "Plan/codekb.md item 33 Stage 1: the driver's SemanticVisitor::handle_type_position_reference (extractor.cpp) now emits `references` for a class/type-alias named in a function's own signature/body or a field's own type, mirroring codekb-ra-worker's body.rs. Covers: parameter type, return type, a local variable's type, a nested template argument (std::vector<Widget> -> Widget), a field's type (subject = the containing record), a type alias's own right-hand side plus a signature use of the alias (a two-hop chain), a namespace-scope variable's type, and a qualified name's nested-name-specifier component. The self-type-drop and base-class-exclusion negatives, and the genuinely-external case, cannot be expressed by this subset-matching checker and are asserted instead in codekb-extract-cxx/tests/driver_integration.rs (self-drop, base exclusion) and fixtures/cxx/external_header_filter (external skip)."
+
+[[symbol]]
+path = "app::Widget"
+kind = "class"
+has_definition = true
+
+[[symbol]]
+path = "app::Container"
+kind = "class"
+has_definition = true
+
+[[symbol]]
+path = "app::Base"
+kind = "class"
+has_definition = true
+
+[[symbol]]
+path = "app::Derived"
+kind = "class"
+has_definition = true
+
+[[symbol]]
+path = "app::WidgetAlias"
+kind = "type_alias"
+
+[[symbol]]
+path = "app::global_widget"
+kind = "variable"
+has_definition = true
+
+[[symbol]]
+path = "app::Outer"
+kind = "class"
+has_definition = true
+
+[[symbol]]
+path = "app::Outer::Inner"
+kind = "class"
+has_definition = true
+
+# Base-class specifier: `inherits` (the "not references" half is a
+# driver_integration.rs negative assertion).
+[[relation]]
+kind = "inherits"
+from = "app::Derived"
+to = "app::Base"
+
+# Field type: subject = the containing record, not a synthetic field
+# subject.
+[[relation]]
+kind = "references"
+from = "app::Container"
+to = "app::Widget"
+
+# Parameter type.
+[[relation]]
+kind = "references"
+from = "app::Derived::process"
+to = "app::ParamType"
+
+# Return type.
+[[relation]]
+kind = "references"
+from = "app::Derived::process"
+to = "app::ReturnType"
+
+# A local variable's type.
+[[relation]]
+kind = "references"
+from = "app::Derived::process"
+to = "app::LocalType"
+
+# A nested template argument: std::vector<Widget> -> Widget (`vector`
+# itself is a system-header type, filtered as external).
+[[relation]]
+kind = "references"
+from = "app::Derived::process"
+to = "app::Widget"
+
+# A type alias's own right-hand side.
+[[relation]]
+kind = "references"
+from = "app::WidgetAlias"
+to = "app::Widget"
+
+# A signature use of the alias itself (not silently expanded to Widget).
+[[relation]]
+kind = "references"
+from = "app::use_alias"
+to = "app::WidgetAlias"
+
+# A namespace-scope variable's type.
+[[relation]]
+kind = "references"
+from = "app::global_widget"
+to = "app::Widget"
+
+# A qualified name's nested-name-specifier component: both the named type
+# and the qualifier type get a references edge.
+[[relation]]
+kind = "references"
+from = "app::use_qualified"
+to = "app::Outer::Inner"
+
+[[relation]]
+kind = "references"
+from = "app::use_qualified"
+to = "app::Outer"

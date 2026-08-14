@@ -45,6 +45,9 @@ const CXX_FEATURES: &[&str] = &[
     // Supplementary PCH-acceleration fixture (plan's PCH Stage 1;
     // crates/codekb-extract-cxx/tests/pch.rs).
     "pch_shared_headers",
+    // Supplementary type-position-references fixture (plan/codekb.md item
+    // 33 Stage 1).
+    "type_position_references",
 ];
 
 const RUST_FEATURES: &[&str] = &[

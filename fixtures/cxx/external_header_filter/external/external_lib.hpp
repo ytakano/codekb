@@ -23,4 +23,19 @@ inline int unused() {
     return 7;
 }
 
+// A type (as opposed to a function) declared in the external header,
+// mentioned as a parameter type by `app::use_widget` in
+// `repo/src/main.cpp` (plan/codekb.md item 33's type-position `references`,
+// crates/codekb-clang-driver/src/extractor.cpp's
+// `handle_type_position_reference`): unlike a call target, an external
+// type-position mention must not get a stub at all, not even a
+// declaration-only one -- this is the C++ "external-header volume bound"
+// for TYPE mentions specifically (STL/ROS/Boost/Eigen types named as
+// parameter/return/field types are far more numerous than call targets),
+// so external-ness is decided BEFORE `ensure_symbol` ever runs for this
+// path, rather than after (contrast `ext::compute` above, whose on-demand
+// stub-when-referenced-as-a-call-target behavior is unaffected by this
+// fixture's new assertion).
+struct Widget {};
+
 }  // namespace ext

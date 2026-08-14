@@ -629,6 +629,49 @@ fn member_pointers_fixture_produces_unknown_candidate_set() {
     );
 }
 
+/// Type-position `references` (plan/codekb.md item 33): the positive cases
+/// (parameter/return/local-variable/nested-template-argument/field/alias/
+/// global-variable/qualified-name types) are asserted through the generic
+/// checker against `fixtures/cxx/type_position_references/expected/facts.toml`
+/// (`codekb-fixtures`'s own golden-suite test, `crates/codekb-fixtures/tests/
+/// matrix.rs` registers the fixture). The two negatives below cannot be
+/// expressed by that subset-matching checker (it only fails on absence, not
+/// presence) and are asserted here instead, against the same fixture's
+/// source.
+#[test]
+fn type_position_references_fixture_drops_self_type_and_base_specifier_mentions() {
+    let (_fixture, batch) = run_driver_expect_one_batch(
+        "type_position_references",
+        "src/type_position_references.cpp",
+    );
+
+    // Self-type drop: `Container::self`'s own return type re-mentions
+    // `Container` -- must not also become a `references` self-edge
+    // alongside the `contains` edge from `Container` to `self` that already
+    // exists.
+    assert!(
+        !batch.relations.iter().any(|relation| {
+            relation.kind == RelationKind::References
+                && symbol_by_id(&batch, relation.subject).qualified_name == "app::Container"
+                && symbol_by_id(&batch, relation.object).qualified_name == "app::Container"
+        }),
+        "app::Container must not carry a self-referencing `references` relation"
+    );
+
+    // Base-class specifier: `inherits` only, never `references`, even
+    // though `Derived`'s own type-context frame is active while its base
+    // specifier list is traversed.
+    assert!(
+        !batch.relations.iter().any(|relation| {
+            relation.kind == RelationKind::References
+                && symbol_by_id(&batch, relation.subject).qualified_name == "app::Derived"
+                && symbol_by_id(&batch, relation.object).qualified_name == "app::Base"
+        }),
+        "app::Derived's base-class specifier must not also carry a `references` relation \
+         to app::Base (only `inherits`)"
+    );
+}
+
 /// Resource limits (plan/codekb.md Phase 15 security requirement:
 /// "Extractor CPU, memory, and time limits"): [`DriverConfig::new`]'s
 /// default limits are generous enough that they never break a normal
@@ -694,6 +737,38 @@ fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limi
     }
 }
 
+/// Runs the driver against `external_header_filter`'s `repo/src/main.cpp`
+/// with `--repo-root` scoped to its `repo/` subtree, exactly as
+/// `external_header_filter_emits_external_facts_on_demand_only` and
+/// `external_header_filter_widget_type_reference_gets_no_stub` both need.
+/// Factored out so splitting those assertions across two `#[test]`s (kept
+/// under clippy's `too_many_lines`) does not require duplicating the
+/// driver-invocation boilerplate.
+fn run_external_header_filter() -> FactBatch {
+    let config = driver_config();
+    let fixture = find_cxx_fixture("external_header_filter");
+    let compile_commands = fixture.dir.join("compile_commands.json");
+    let main_file = fixture.dir.join("repo/src/main.cpp");
+    let repo_root = fixture.dir.join("repo");
+
+    let mut extraction = run_driver(
+        &config,
+        &compile_commands,
+        &main_file,
+        BuildContextId(0),
+        Some(&repo_root),
+        None,
+    )
+    .expect("run_driver completes a protocol session for external_header_filter");
+    assert!(
+        !extraction.summary.failed,
+        "external_header_filter must parse cleanly: {:?}",
+        extraction.diagnostics
+    );
+    assert_eq!(extraction.batches.len(), 1);
+    extraction.batches.remove(0)
+}
+
 /// `--repo-root` (plan/codekb.md item 24, docs/semantic-model.md section
 /// 9.1 -- the C++ "external-header volume bound", mirroring
 /// codekb-ra-worker's sysroot bound): `fixtures/cxx/external_header_filter`
@@ -723,28 +798,7 @@ fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limi
 ///    referenced one).
 #[test]
 fn external_header_filter_emits_external_facts_on_demand_only() {
-    let config = driver_config();
-    let fixture = find_cxx_fixture("external_header_filter");
-    let compile_commands = fixture.dir.join("compile_commands.json");
-    let main_file = fixture.dir.join("repo/src/main.cpp");
-    let repo_root = fixture.dir.join("repo");
-
-    let mut extraction = run_driver(
-        &config,
-        &compile_commands,
-        &main_file,
-        BuildContextId(0),
-        Some(&repo_root),
-        None,
-    )
-    .expect("run_driver completes a protocol session for external_header_filter");
-    assert!(
-        !extraction.summary.failed,
-        "external_header_filter must parse cleanly: {:?}",
-        extraction.diagnostics
-    );
-    assert_eq!(extraction.batches.len(), 1);
-    let batch = extraction.batches.remove(0);
+    let batch = run_external_header_filter();
 
     // File-table paths must be REPO-ROOT relative (or absolute for
     // external files), even though the compile directory is the fixture
@@ -835,4 +889,38 @@ fn external_header_filter_emits_external_facts_on_demand_only() {
         "ext::compute"
     );
     assert_eq!(targets[0].modality, EdgeModality::Must);
+}
+
+/// `app::use_widget`'s parameter type `ext::Widget` is a plan/codekb.md item
+/// 33 type-position mention of an external type: unlike `ext::compute` (an
+/// on-demand call-target stub, asserted in
+/// `external_header_filter_emits_external_facts_on_demand_only`), this must
+/// produce NO stub at all -- external-ness is decided before `ensure_symbol`
+/// ever runs for a type-position mention specifically
+/// (`SemanticVisitor::handle_type_position_reference`), since STL/ROS/Boost/
+/// Eigen-shaped type mentions are far more numerous than call targets (see
+/// `external_lib.hpp`'s doc comment on `Widget`).
+#[test]
+fn external_header_filter_widget_type_reference_gets_no_stub() {
+    let batch = run_external_header_filter();
+
+    assert!(
+        !batch
+            .symbols
+            .iter()
+            .any(|symbol| symbol.qualified_name == "ext::Widget"),
+        "ext::Widget is only ever mentioned in type position and must not be emitted at all, \
+         but was found: {:?}",
+        batch
+            .symbols
+            .iter()
+            .find(|symbol| symbol.qualified_name == "ext::Widget")
+    );
+    assert!(
+        !batch.relations.iter().any(|relation| {
+            relation.kind == RelationKind::References
+                && symbol_by_id(&batch, relation.subject).qualified_name == "app::use_widget"
+        }),
+        "app::use_widget must not carry a references relation to the external ext::Widget"
+    );
 }

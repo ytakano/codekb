@@ -400,6 +400,11 @@ void FactBuilder::add_relation(RelationKind kind, uint32_t subject, uint32_t obj
   batch_.relations.push_back(RelationFact{subject, kind, object, build_context_, evidence});
 }
 
+bool FactBuilder::relation_recorded(RelationKind kind, uint32_t subject, uint32_t object) const {
+  return emitted_relations_.find(std::make_tuple(static_cast<int>(kind), subject, object)) !=
+         emitted_relations_.end();
+}
+
 uint32_t FactBuilder::add_call_site(uint32_t caller, SourceSpan span, DispatchKind dispatch,
                                      std::optional<uint32_t> declared_target,
                                      std::optional<uint32_t> receiver_type, Resolution resolution,

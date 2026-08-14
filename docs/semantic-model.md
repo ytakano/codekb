@@ -384,7 +384,7 @@ compiler-resolved authority required for `Must`.
 | `contains` | container → member | lexical/semantic ownership: namespace→type, module→item, type→member, file→top-level item. Acyclic. |
 | `declares` | declaring file/scope → symbol | a declaration (not necessarily definition) of the symbol appears here. |
 | `defines` | defining file/scope → symbol | the definition appears here. A symbol has ≤1 definition per build context (C++ ODR; Rust single definition). Multiple *facts* may exist across contexts. |
-| `references` | referencing symbol/file → referenced symbol | any resolved use not covered by a more specific relation. CR. Includes type-position uses (a function's own parameter/return types, and a body's let-statement type ascriptions, turbofish generic arguments, and UFCS/`dyn Trait` bound paths) naming an ADT, trait, or type alias; the query surface's `find_references` additionally folds in `constructs` (5.3), since "who uses this type" should surface its constructor call sites too, without weakening either relation's own base-fact contract. The same union also feeds change-impact analysis as a `Must` reverse dependency (5.8). |
+| `references` | referencing symbol/file → referenced symbol | any resolved use not covered by a more specific relation. CR. Both extractors emit type-position uses (plan/codekb.md item 33), but their exact covered positions and exclusions differ, stated explicitly here since a query consumer cannot otherwise tell which language produced a given fact without reading both extractors' source: **Rust** (`codekb-ra-worker`'s `body.rs`) covers a function's own parameter/return types and a body's let-statement type ascriptions, turbofish generic arguments, and UFCS/`dyn Trait` bound paths, naming an ADT, trait, or type alias; excludes primitives, generic parameters, `impl Trait`, associated types, a typedef's own right-hand side, and the method's own enclosing ADT ("self-ADT drop": a method re-mentioning its own type, e.g. via `&self`-shaped parameters, would otherwise dominate volume for a fact `contains` already implies). **C++** (`codekb-clang-driver`'s `extractor.cpp`, `SemanticVisitor::handle_type_position_reference`) covers a function's own parameter/return types and body type mentions (local variable ascriptions, `sizeof`/cast/`new`/`typeid` operands, a nested template argument such as `std::vector<Widget>`'s `Widget`, a qualified name's own nested-name-specifier component), a FIELD's own type (subject = the containing record, since a field has no enclosing function), a type alias's own right-hand side (subject = the alias itself -- INCLUDED, the opposite of Rust's exclusion, since `using SharedPtr = std::shared_ptr<Widget>;` is a common idiom and dropping it would silently disconnect `Widget`'s impact graph from every `SharedPtr` consumer), and a namespace-scope variable's own type; excludes primitives/`auto`/`decltype`/template parameters, a base-class specifier's own type (already `inherits`), template default arguments, implicit template instantiations, alias templates (a recall gap, not a deliberate exclusion), and the enclosing class's own self-mention (the same "self-type drop" as Rust, scoped to a method's own frame). A class template specialization resolves to the SPECIALIZATION decl (e.g. `app::Box<Widget>`), not the primary template, consistent with how this driver already treats specializations elsewhere (`geom::add<int>` as its own call target) -- the primary template stays reachable transitively via the specialization's own `specializes`/`instantiates` edge. `Foo f;` inside a Rust/C++ body accordingly emits BOTH `constructs` (5.3) and `references` in C++ where Rust's body walk emits only `constructs`; harmless (the query surface unions both anyway) but noted since this row's own contract ("not covered by a more specific relation") would otherwise read as forbidding the overlap. The query surface's `find_references` additionally folds in `constructs`, since "who uses this type" should surface its constructor call sites too, without weakening either relation's own base-fact contract. The same union also feeds change-impact analysis as a `Must` reverse dependency (5.8). |
 | `imports` | importer → imported symbol/module | C++ `using` declarations/directives, Rust `use`. |
 | `includes` | includer file → included file | C++ preprocessor include, after header resolution in this context. |
 | `reexports` | re-exporting module → symbol | Rust `pub use`. Stores both the semantic target and the new source-facing path. |
@@ -607,6 +607,23 @@ merely *visits* while walking an included header's AST -- the overwhelming
 majority of them, in a header of any size -- produces no fact at all unless
 something in-repo actually names it; ordinary declaration-order traversal
 skips an external declaration outright rather than stubbing it preemptively.
+
+One category of "receiver/type reference" is a deliberate EXCEPTION to the
+on-demand-stub rule above rather than an instance of it: a plan/codekb.md
+item 33 type-POSITION `references` mention (a parameter/return/field/local
+type, a nested template argument, ...) that resolves to an external
+declaration gets no stub at all, not even a declaration-only one --
+external-ness is decided before the type-reference path's own
+`ensure_symbol` call ever runs, the same volume bound applied one step
+earlier than usual. A call target, override endpoint, or receiver type
+still gets the on-demand stub described above; the difference is volume:
+those are comparatively rare per translation unit, while an STL/ROS/Boost/
+Eigen-shaped type (`std::string`, `std::shared_ptr<T>`, a ROS message base
+class, ...) can appear as a parameter/return/field type in a large fraction
+of a codebase's own functions, so the same on-demand stub that is a sound,
+bounded tradeoff for calls would not be for type-position mentions
+specifically (see `crates/codekb-clang-driver/src/extractor.cpp`'s
+`SemanticVisitor::handle_type_position_reference`).
 A relation or call site whose *own* location is external is dropped entirely
 rather than stubbed (e.g. a call inside an external header's inline function
 body). This mirrors `codekb-ra-worker`'s sysroot bound (a Rust ADT/trait

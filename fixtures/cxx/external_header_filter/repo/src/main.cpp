@@ -13,4 +13,13 @@ int run() {
     return ext::compute();
 }
 
+// Names the external `ext::Widget` as a parameter type: plan/codekb.md item
+// 33's type-position `references` must NOT emit a reference (or a stub
+// symbol) for it -- see `external_lib.hpp`'s doc comment on `Widget` for
+// why this differs from `ext::compute`'s on-demand call-target stub.
+int use_widget(const ext::Widget &widget) {
+    (void)widget;
+    return 0;
+}
+
 }  // namespace app

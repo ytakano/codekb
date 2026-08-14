@@ -17,6 +17,7 @@
 #include <clang/AST/PrettyPrinter.h>
 #include <clang/AST/RecursiveASTVisitor.h>
 #include <clang/AST/Type.h>
+#include <clang/AST/TypeLoc.h>
 #include <clang/Basic/LangOptions.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/Specifiers.h>
@@ -55,6 +56,33 @@
 //     spelling-based and an expansion-based span, and a macro-generated
 //     call site reports `DispatchKind::MacroGenerated` regardless of what
 //     dispatch it would otherwise have had.
+//
+// Type-position `references` (plan/codekb.md item 33, docs/semantic-model.md
+// 5.1, mirroring codekb-ra-worker's `body.rs`): a small family of leaf
+// `VisitXTypeLoc` overrides (`VisitRecordTypeLoc`, `VisitEnumTypeLoc`,
+// `VisitTypedefTypeLoc`, `VisitUsingTypeLoc`,
+// `VisitTemplateSpecializationTypeLoc`) each resolve their own `TypeLoc`
+// kind to a `NamedDecl` and hand it to `handle_type_position_reference`,
+// which attributes it to whatever declaration `type_context_stack_`'s top
+// frame says is "currently being defined" -- a function (signature and
+// body alike), a record (covering its fields, since a field has no
+// enclosing function of its own), a type alias (its own right-hand side,
+// deliberately included: `using SharedPtr = std::shared_ptr<Widget>;`
+// keeps `Widget`'s impact graph connected through every `SharedPtr`
+// consumer), or a namespace-scope variable -- pushed and popped in
+// `TraverseDecl`/`TraverseCXXBaseSpecifier`, which also documents the
+// self-type drop and the deliberate base-specifier suppression. Generic
+// `VisitTypeLoc` is deliberately NOT overridden: Clang wraps nearly every
+// written type name in `ElaboratedType`, so a plain `VisitTypeLoc` override
+// would double-fire (once for the elaborating sugar, once for the named
+// type underneath); the five leaf kinds above are exactly the ones that can
+// resolve to a `NamedDecl` this driver models, and none of them nests
+// another one of the five as its own immediate sugar layer.
+// `handle_type_position_reference`'s doc comment covers the full filter
+// order and the class-template-specialization resolution decision;
+// namespace-scope variable/typedef right-hand-side inclusion, and the
+// template-default-argument/implicit-instantiation/alias-template
+// exclusions, are documented at `type_context_stack_`'s declaration.
 
 namespace codekb {
 
@@ -342,6 +370,17 @@ bool is_container_kind(const clang::DeclContext *context) {
          llvm::isa<clang::EnumDecl>(context);
 }
 
+// The class `function`'s own type-position references must drop as
+// self-mentions (filter-order step 3 of `handle_type_position_reference`):
+// `function`'s parent class when it is a (non-static) method, else
+// `nullptr` for a free function/static function, which has no `Self` to
+// speak of. Mirrors `codekb-ra-worker`'s `body.rs::enclosing_self_adt`,
+// which drops the same shape of self-mention on the Rust side.
+const clang::CXXRecordDecl *enclosing_self_record(const clang::FunctionDecl *function) {
+  const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(function);
+  return method != nullptr ? method->getParent() : nullptr;
+}
+
 // Recognizes a devirtualizing syntax `CXXMethodDecl::getDevirtualizedMethod`
 // itself does not cover: a qualified member call (`Base::run()`), whose
 // callee sub-expression is a `MemberExpr` with a nested-name-specifier
@@ -487,17 +526,87 @@ public:
   // covers `FunctionDecl`, `CXXMethodDecl`, `CXXConstructorDecl`,
   // `CXXConversionDecl`, and `CXXDestructorDecl` alike without needing a
   // separate override per kind.
+  //
+  // `type_context_stack_` rides alongside `function_stack_`, pushed for
+  // every kind of declaration whose own type-position mentions
+  // (plan/codekb.md item 33) should attribute to ITS symbol rather than to
+  // whatever the next enclosing pushed frame is: a `FunctionDecl` (signature
+  // and body alike -- pushing before traversing and popping after means the
+  // function's own parameter/return `TypeLoc`s, visited while
+  // `RecursiveASTVisitor::TraverseDecl(decl)` dispatches into
+  // `TraverseFunctionDecl`'s signature walk, fall strictly inside this
+  // window and attribute to `decl` itself, exactly like every other
+  // per-function fact this visitor already collects), a `CXXRecordDecl`
+  // (covers its fields and default member initializers, which have no
+  // enclosing function of their own), a `TypedefNameDecl` (a type alias's
+  // own right-hand side -- deliberately INCLUDED, unlike the analogous
+  // exclusion in the task's original filter list: `using SharedPtr =
+  // std::shared_ptr<Widget>;` is the dominant "alias wrapping a type"
+  // idiom, and dropping it would silently break the chain `Widget ->
+  // SharedPtr -> every function taking a SharedPtr` that change-impact
+  // analysis exists to answer), and a namespace-scope `VarDecl` (also
+  // deliberately included, symmetrically with the alias case; a
+  // function-local static or a class-scope static data member is NOT given
+  // its own frame here, since it stays lexically part of its enclosing
+  // function/record, which already has one -- see `is_global_var`).
+  // Everything else (a parameter, a local variable, an enum constant, ...)
+  // pushes nothing and simply inherits whatever frame is already on top,
+  // which is exactly the field/local-variable attribution rule above.
   bool TraverseDecl(clang::Decl *decl) {
     if (decl == nullptr) {
       return RecursiveASTVisitor::TraverseDecl(decl);
     }
-    if (const auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl)) {
+    if (auto *function = llvm::dyn_cast<clang::FunctionDecl>(decl)) {
       function_stack_.push_back(caller_symbol_for(function));
+      type_context_stack_.push_back(type_context_for_function(function));
       const bool result = RecursiveASTVisitor::TraverseDecl(decl);
+      type_context_stack_.pop_back();
       function_stack_.pop_back();
       return result;
     }
+    if (auto *record = llvm::dyn_cast<clang::CXXRecordDecl>(decl)) {
+      if (record->isImplicit() || record->isLambda() || !record->isCompleteDefinition()) {
+        return RecursiveASTVisitor::TraverseDecl(decl);
+      }
+      type_context_stack_.push_back(type_context_for_record(record));
+      const bool result = RecursiveASTVisitor::TraverseDecl(decl);
+      type_context_stack_.pop_back();
+      return result;
+    }
+    if (auto *alias = llvm::dyn_cast<clang::TypedefNameDecl>(decl)) {
+      type_context_stack_.push_back(TypeRefContext{attribute_symbol_if_in_repo(alias), nullptr});
+      const bool result = RecursiveASTVisitor::TraverseDecl(decl);
+      type_context_stack_.pop_back();
+      return result;
+    }
+    if (auto *var = llvm::dyn_cast<clang::VarDecl>(decl); var != nullptr && is_global_var(var)) {
+      type_context_stack_.push_back(TypeRefContext{attribute_symbol_if_in_repo(var), nullptr});
+      const bool result = RecursiveASTVisitor::TraverseDecl(decl);
+      type_context_stack_.pop_back();
+      return result;
+    }
     return RecursiveASTVisitor::TraverseDecl(decl);
+  }
+
+  // Suppresses `references` for a base-class specifier's own type
+  // (`class Derived : public Base<Foo> {...}`): `VisitCXXRecordDecl`
+  // already records the more specific `inherits` edge for `Base`
+  // (docs/semantic-model.md 5.1: "any resolved use not covered by a more
+  // specific relation"), and `RecursiveASTVisitor::TraverseCXXRecordHelper`
+  // traverses every base specifier's `TypeLoc` (including `Foo` in
+  // `Base<Foo>`) as part of the record's own subtree -- i.e. strictly
+  // inside the `type_context_for_record` frame `TraverseDecl` just pushed,
+  // so without this override both `Base` and `Foo` would inherit the
+  // record's own subject and be reported redundantly alongside `inherits`.
+  // Pushing an explicit, empty (`subject = std::nullopt`) frame -- rather
+  // than doing nothing -- is what actually suppresses this: doing nothing
+  // would leave the record's frame on top of the stack, which is exactly
+  // the behavior being suppressed here.
+  bool TraverseCXXBaseSpecifier(const clang::CXXBaseSpecifier &base) {
+    type_context_stack_.push_back(TypeRefContext{});
+    const bool result = RecursiveASTVisitor::TraverseCXXBaseSpecifier(base);
+    type_context_stack_.pop_back();
+    return result;
   }
 
   // Fires for every `NamedDecl` in the AST (namespaces, records, enums,
@@ -711,6 +820,67 @@ public:
     return true;
   }
 
+  // Type-position `references` (plan/codekb.md item 33): five LEAF
+  // `VisitXTypeLoc` overrides, one per `TypeLoc` kind that can itself name a
+  // `NamedDecl` this driver models, each just resolving its own node's decl
+  // and range and handing them to `handle_type_position_reference` (which
+  // documents the full filter order). Deliberately NOT a single overridden
+  // `VisitTypeLoc`: Clang wraps nearly every written type name in
+  // `ElaboratedType` (`RecursiveASTVisitor::TraverseElaboratedTypeLoc`
+  // always recurses into the named type underneath), so a generic
+  // `VisitTypeLoc` override fires twice for one written mention -- once for
+  // the elaborating sugar (which names nothing of its own) and once for the
+  // named type -- and Clang 18's `TraverseUsingTypeLoc`/`TraverseTypedefTypeLoc`
+  // have an EMPTY traversal body (no recursion into any wrapped type at
+  // all), so a using-introduced or typedef name would need special-casing
+  // either way. Splitting into leaf hooks makes both properties structural
+  // rather than something every call site has to remember: each hook fires
+  // exactly once per mention of its own kind, and `VisitUsingTypeLoc`
+  // specifically exists because nothing else would ever see that mention.
+  bool VisitRecordTypeLoc(clang::RecordTypeLoc loc) {
+    handle_type_position_reference(loc.getDecl(), loc.getLocalSourceRange());
+    return true;
+  }
+
+  bool VisitEnumTypeLoc(clang::EnumTypeLoc loc) {
+    handle_type_position_reference(loc.getDecl(), loc.getLocalSourceRange());
+    return true;
+  }
+
+  bool VisitTypedefTypeLoc(clang::TypedefTypeLoc loc) {
+    handle_type_position_reference(loc.getTypedefNameDecl(), loc.getLocalSourceRange());
+    return true;
+  }
+
+  // `using ns::Foo;` followed by a bare `Foo` mention introduces a
+  // `UsingType` (docs at `clang::UsingType`: sugar naming lookup through a
+  // `UsingShadowDecl`) rather than a plain `RecordType`/`EnumType`/
+  // `TypedefType` -- and, per this override's own doc comment above,
+  // `DEF_TRAVERSE_TYPELOC(UsingType, {})` never recurses into the shadowed
+  // declaration's own type either, so without this override such a mention
+  // would silently emit nothing at all rather than merely double-firing.
+  // `getFoundDecl()->getTargetDecl()` is the actual `Foo` the using-decl
+  // introduced (`UsingShadowDecl` is itself a thin indirection, never the
+  // right object to name).
+  bool VisitUsingTypeLoc(clang::UsingTypeLoc loc) {
+    clang::UsingShadowDecl *found = loc.getTypePtr()->getFoundDecl();
+    clang::NamedDecl *target = found != nullptr ? found->getTargetDecl() : nullptr;
+    handle_type_position_reference(target, loc.getLocalSourceRange());
+    return true;
+  }
+
+  // A class template specialization mention (`std::vector<Widget>`):
+  // resolution target decision documented on `handle_type_position_reference`.
+  // `getSourceRange()` (not `getLocalSourceRange()`, unlike the four leaf
+  // hooks above) is used for the evidence span so it covers the whole
+  // `Name<Args>` mention, matching how this driver spans every other
+  // multi-token fact.
+  bool VisitTemplateSpecializationTypeLoc(clang::TemplateSpecializationTypeLoc loc) {
+    clang::TemplateDecl *template_decl = loc.getTypePtr()->getTemplateName().getAsTemplateDecl();
+    handle_type_position_reference(template_decl, loc.getSourceRange());
+    return true;
+  }
+
 private:
   // A source range's spelling-location-based span, plus its
   // expansion-location-based span when (and only when) the range's
@@ -753,6 +923,204 @@ private:
       return std::nullopt;
     }
     return ensure_symbol(function);
+  }
+
+  // One `type_context_stack_` frame (plan/codekb.md item 33): `subject` is
+  // the symbol a type-position mention found while this frame is on top
+  // should be attributed to, or `std::nullopt` both when nothing is
+  // attributable (no frame at all: namespace scope with no enclosing
+  // function/record/alias/global-variable in progress) and when the
+  // current frame explicitly SUPPRESSES attribution
+  // (`TraverseCXXBaseSpecifier`'s empty frame). `self_record` drives the
+  // self-type drop and is only ever non-null for a method's own frame (its
+  // parent class) or a record's own frame (the record itself).
+  struct TypeRefContext {
+    std::optional<uint32_t> subject;
+    const clang::CXXRecordDecl *self_record = nullptr;
+  };
+
+  const TypeRefContext &current_type_context() const {
+    static const TypeRefContext empty{};
+    return type_context_stack_.empty() ? empty : type_context_stack_.back();
+  }
+
+  // Computes the type-context frame `TraverseDecl` pushes for `function`
+  // (signature and body alike): `self_record` is `function`'s own class
+  // when it is a method (drives the self-type drop below), and `subject`
+  // is ordinarily `caller_symbol_for(function)` -- EXCEPT when `function`
+  // is itself a function template's pattern (`getDescribedFunctionTemplate()
+  // != nullptr`), which `classify_kind` (line ~286's `isTemplated()`
+  // bailout) never classifies on its own, so `ensure_symbol`/
+  // `caller_symbol_for` would silently produce `std::nullopt` for it. That
+  // same blind spot already exists for CALL resolution today
+  // (`caller_symbol_for` has no such redirect), so a call made from inside
+  // a plain function template's body is already unattributed; this is a
+  // pre-existing gap this task does not fix, only avoids repeating for
+  // type-position references specifically, by attributing to the
+  // `FunctionTemplateDecl` instead (which `classify_kind` DOES classify
+  // directly). A member function *pattern* of a class template (e.g.
+  // `Container<T>::front`, `is_class_template_member_function_pattern`)
+  // needs no such redirect: `classify_kind` already special-cases it ahead
+  // of the generic bailout, so `caller_symbol_for` succeeds on it directly.
+  TypeRefContext type_context_for_function(clang::FunctionDecl *function) {
+    const clang::CXXRecordDecl *self_record = enclosing_self_record(function);
+    if (clang::FunctionTemplateDecl *described = function->getDescribedFunctionTemplate()) {
+      return TypeRefContext{attribute_symbol_if_in_repo(described), self_record};
+    }
+    return TypeRefContext{caller_symbol_for(function), self_record};
+  }
+
+  // Computes the type-context frame `TraverseDecl` pushes for a record's
+  // own complete definition: `self_record` is always `record` itself. A
+  // method pushes its OWN frame with its own `self_record` (see
+  // `type_context_for_function`), so this value is actually read by
+  // fields and any other member traversed directly inside the class body
+  // that pushes no frame of its own. `subject` redirects to
+  // `getDescribedClassTemplate()` for a class template's own pattern decl,
+  // symmetrically with the function case above (`classify_kind` classifies
+  // the `ClassTemplateDecl` directly, never the templated pattern's own
+  // `isTemplated() == true` `CXXRecordDecl`); an explicit/implicit
+  // specialization's `CXXRecordDecl` has no described template and
+  // classifies directly (`ensure_symbol` already creates symbols for these
+  // today, e.g. fixtures/cxx/explicit_specialization's `app::Describe<int>`).
+  TypeRefContext type_context_for_record(clang::CXXRecordDecl *record) {
+    if (clang::ClassTemplateDecl *described = record->getDescribedClassTemplate()) {
+      return TypeRefContext{attribute_symbol_if_in_repo(described), record};
+    }
+    return TypeRefContext{attribute_symbol_if_in_repo(record), record};
+  }
+
+  // Whether `var` gets its own `type_context_stack_` frame: a true
+  // namespace/global-scope variable only (`DeclContext::isFileContext()`),
+  // matching `handle_global_state_access`'s own "global-ness" rule below.
+  // `hasGlobalStorage()` alone is not enough to gate on: it is also true
+  // for a function-local `static` and a class-scope static data member,
+  // and giving THOSE their own frame would attribute their type to
+  // themselves instead of to their enclosing function/record --
+  // inconsistent with every other local declaration's "inherit the
+  // enclosing frame" rule, and this driver has no `contains` edge from a
+  // function to a local static (`is_container_kind` only recognizes
+  // namespace/record/enum contexts) to connect it back to its function if
+  // it did.
+  static bool is_global_var(const clang::VarDecl *var) {
+    return !llvm::isa<clang::ParmVarDecl>(var) && var->hasGlobalStorage() &&
+           var->getDeclContext()->isFileContext();
+  }
+
+  // The type-position-reference subject for a newly entered
+  // record/alias/global-variable/function-template-pattern frame:
+  // `std::nullopt` when `decl` itself is external (mirrors
+  // `caller_symbol_for`'s rule for functions), else `ensure_symbol(decl)`
+  // (which may still be `std::nullopt` for a decl kind `classify_kind`
+  // does not model -- e.g. an alias TEMPLATE's own pattern
+  // `TypedefNameDecl`, a known, undocumented-elsewhere recall gap this
+  // task does not attempt to close).
+  std::optional<uint32_t> attribute_symbol_if_in_repo(const clang::NamedDecl *decl) {
+    if (decl == nullptr || builder_.is_external(source_manager_, decl->getLocation())) {
+      return std::nullopt;
+    }
+    return ensure_symbol(decl);
+  }
+
+  // Memoized `FactBuilder::is_external`, keyed by `clang::FileID`: every
+  // location in the SAME file is external or not together (the underlying
+  // check is a `getFileEntryRefForID` plus a `--repo-root`-relative path
+  // comparison, both file-granularity operations, per `is_external`'s own
+  // doc comment), so caching by file gives the highest hit rate across
+  // every DISTINCT declaration this task's new, much higher-volume
+  // TypeLoc traversal resolves from a shared header -- not just repeated
+  // mentions of one declaration, which a `const Decl*`-keyed cache would
+  // only capture. `loc.isFileID()` gates the cache: a macro-expansion
+  // location's own bookkeeping `FileID` (from `getFileID`) is not the file
+  // `is_external`/`isInSystemHeader` actually judge (the expansion
+  // location), so a macro-sourced `loc` always takes the uncached path
+  // rather than risk caching the wrong file's answer under the wrong key.
+  bool is_external_cached(clang::SourceLocation loc) {
+    if (!loc.isFileID()) {
+      return builder_.is_external(source_manager_, loc);
+    }
+    const clang::FileID file_id = source_manager_.getFileID(loc);
+    if (file_id.isInvalid()) {
+      return builder_.is_external(source_manager_, loc);
+    }
+    if (const auto it = external_file_cache_.find(file_id); it != external_file_cache_.end()) {
+      return it->second;
+    }
+    const bool result = builder_.is_external(source_manager_, loc);
+    external_file_cache_.try_emplace(file_id, result);
+    return result;
+  }
+
+  // The single entry point every `VisitXTypeLoc` leaf hook funnels through
+  // (module doc comment). `resolved` is whatever `NamedDecl` that hook's
+  // own `TypeLoc` kind names (already `nullptr` for a shape with nothing
+  // to name, e.g. a `UsingTypeLoc` whose shadow decl could not be
+  // resolved); `range` is the span to use if a `references` relation ends
+  // up emitted. Filter order, cheapest/most-decisive first:
+  //
+  //   1. `resolved == nullptr`, or no attributable frame at all
+  //      (`current_type_context().subject` empty) -- by far the most
+  //      common outcomes (most `TypeLoc` nodes are wrapper/sugar shapes
+  //      with no `Visit*` override at all, per the module doc comment, and
+  //      most of a header's OWN declarations are traversed with no active
+  //      frame -- see `TraverseDecl`).
+  //   2. Self-type drop: `resolved`'s canonical decl is the current
+  //      frame's own `self_record` (a method or the record itself
+  //      re-mentioning its own type) -- the C++ mirror of
+  //      `codekb-ra-worker`'s `body.rs::emit_path_type_reference` self-ADT
+  //      drop, needed for the same reason: without it, every method's
+  //      mentions of its own class (starting with `&self`'s type standing
+  //      in for every by-value/by-ref parameter shaped like it) would
+  //      dominate `references` volume for a fact `contains` already
+  //      implies.
+  //   3. `ensure_symbol(resolved)`: this is also where external-ness is
+  //      actually decided (`is_external_cached`, the volume-control bound
+  //      for STL/ROS/Boost/Eigen mentions plan/codekb.md item 33 exists
+  //      for) -- checked explicitly here, BEFORE `ensure_symbol` ever
+  //      runs, rather than inside `ensure_symbol` itself, specifically so
+  //      an external type mentioned only in type position never gets a
+  //      stub at all (unlike a call target/override/inherits endpoint,
+  //      where an on-demand external stub is the intended, already-bounded
+  //      behavior -- see `ensure_symbol`'s own doc comment). Skipping
+  //      BEFORE calling `ensure_symbol` is what keeps this bound: the
+  //      volume risk plan item 24 measured was specifically about
+  //      creating a stub for an external declaration that is not
+  //      otherwise rare, and type-position mentions of `std::string`/
+  //      `std::shared_ptr`-shaped STL types are exactly that.
+  //   4. `builder_.relation_recorded(...)`: skip building `Evidence` for a
+  //      duplicate that `add_relation` would drop anyway (its own doc
+  //      comment explains why this path makes duplicates the normal case,
+  //      not the rare one).
+  void handle_type_position_reference(const clang::NamedDecl *resolved, clang::SourceRange range) {
+    if (resolved == nullptr) {
+      return;
+    }
+    const TypeRefContext &context = current_type_context();
+    if (!context.subject) {
+      return;
+    }
+    const clang::Decl *canonical = resolved->getCanonicalDecl();
+    if (context.self_record != nullptr &&
+        canonical == context.self_record->getCanonicalDecl()) {
+      return; // self-type drop.
+    }
+    if (is_external_cached(resolved->getLocation())) {
+      return; // the C++ external-header volume bound; see this function's doc comment.
+    }
+    const auto *named_canonical = llvm::dyn_cast<clang::NamedDecl>(canonical);
+    if (named_canonical == nullptr) {
+      return;
+    }
+    const std::optional<uint32_t> target = ensure_symbol(named_canonical);
+    if (!target) {
+      return;
+    }
+    if (builder_.relation_recorded(RelationKind::References, *context.subject, *target)) {
+      return; // already emitted: skip creating an orphaned Evidence record.
+    }
+    const SpanPair spans = make_span_pair(range);
+    const uint64_t evidence = builder_.add_evidence(spans.source_span, spans.expansion_span);
+    builder_.add_relation(RelationKind::References, *context.subject, *target, evidence);
   }
 
   void handle_reference(clang::ValueDecl *referenced, clang::SourceLocation loc) {
@@ -1360,6 +1728,8 @@ private:
   const clang::LangOptions &lang_opts_;
   const ReverseOverrideIndex &reverse_overrides_;
   std::vector<std::optional<uint32_t>> function_stack_;
+  std::vector<TypeRefContext> type_context_stack_;
+  llvm::DenseMap<clang::FileID, bool> external_file_cache_;
 };
 
 // Records `#include` directives as `File`-kind symbols plus `includes`

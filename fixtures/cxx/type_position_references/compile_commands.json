@@ -1,0 +1,12 @@
+[
+  {
+    "directory": ".",
+    "file": "src/type_position_references.cpp",
+    "arguments": [
+      "clang++",
+      "-std=c++17",
+      "-c",
+      "src/type_position_references.cpp"
+    ]
+  }
+]
