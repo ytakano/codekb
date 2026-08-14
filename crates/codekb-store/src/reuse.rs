@@ -41,9 +41,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::contexts::{ensure_mutable, language_to_text};
 use crate::error::StoreError;
 use crate::facts::{
-    ShardCounts, call_site_from_row, enum_from_text, evidence_from_row, insert_shard_row,
-    read_call_site_row, read_evidence_row, read_relation_row, read_symbol_row, relation_from_row,
-    symbol_from_row,
+    EVIDENCE_JOINS, SYMBOL_JOINS, ShardCounts, call_site_from_row, enum_from_text,
+    evidence_from_row, insert_shard_row, read_call_site_row, read_evidence_row, read_relation_row,
+    read_symbol_row, relation_from_row, symbol_from_row,
 };
 use crate::store::{
     Store, build_context_id_to_sql, snapshot_id_to_sql, snapshot_state_conn,
@@ -177,13 +177,18 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let mut symbols_stmt = guard.prepare(
-            "SELECT s.id, s.stable_schema_version, s.stable_language, s.stable_package, \
-             s.stable_semantic_path, s.stable_kind, s.stable_fingerprint, s.language, s.kind, \
-             s.display_name, s.qualified_name, s.def_file_id, s.def_start_line, s.def_start_col, \
+        // Same `stable_keys`/`strings` joins as `facts.rs`'s bulk readers
+        // (`SYMBOL_JOINS`) -- this is their own read oracle (see this
+        // function's doc comment), so it must reconstruct a `SymbolFact`
+        // through the exact same interned columns, just with raw shard-local
+        // ids (no `+ offset` translation) instead of virtual ones.
+        let mut symbols_stmt = guard.prepare(&format!(
+            "SELECT s.id, \
+             sk.schema_version, sk.language, sk.package, sk.semantic_path, sk.kind, sk.fingerprint, \
+             s.language, s.kind, dn.text, qn.text, s.def_file_id, s.def_start_line, s.def_start_col, \
              s.def_end_line, s.def_end_col, ?2, s.visibility, s.evidence_id \
-             FROM symbols s WHERE s.shard_id = ?1 ORDER BY s.id",
-        )?;
+             FROM {SYMBOL_JOINS} WHERE s.shard_id = ?1 ORDER BY s.id"
+        ))?;
         let symbol_rows = symbols_stmt.query_map(params![shard_id, bc_sql], read_symbol_row)?;
         let mut symbols = Vec::new();
         for row in symbol_rows {
@@ -238,13 +243,16 @@ impl Store {
             });
         }
 
-        let mut evidence_stmt = guard.prepare(
+        // Same `strings` joins as `facts.rs`'s `EVIDENCE_JOINS`, raw
+        // shard-local ids instead of virtual ones -- see the symbols query
+        // above.
+        let mut evidence_stmt = guard.prepare(&format!(
             "SELECT e.id, e.source_file_id, e.source_start_line, e.source_start_col, \
              e.source_end_line, e.source_end_col, e.expansion_file_id, e.expansion_start_line, \
-             e.expansion_start_col, e.expansion_end_line, e.expansion_end_col, e.origin, \
-             e.extractor_version, ?2, e.semantic_authority \
-             FROM evidence e WHERE e.shard_id = ?1 ORDER BY e.id",
-        )?;
+             e.expansion_start_col, e.expansion_end_line, e.expansion_end_col, og.text, \
+             ev.text, ?2, sa.text \
+             FROM {EVIDENCE_JOINS} WHERE e.shard_id = ?1 ORDER BY e.id"
+        ))?;
         let evidence_rows =
             evidence_stmt.query_map(params![shard_id, bc_sql], read_evidence_row)?;
         let mut evidence = Vec::new();

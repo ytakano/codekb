@@ -24,7 +24,7 @@ use crate::{ExtractorRunStatus, FactCounts, IngestStats, NormSymbol, Store, Stor
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 9;
+const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -2572,4 +2572,376 @@ fn widen_tables_round_trip_through_store_read_back_apis() {
         .write_effective_completeness(snapshot, &[(call_site, CandidateCompleteness::Unknown)])
         .expect_err("a repeat write_effective_completeness call must be rejected");
     assert!(matches!(err, StoreError::DuplicateFact { .. }));
+}
+
+// ---------------------------------------------------------------------
+// Interning (plan/codekb.md item 7, Stage 1+2): `stable_keys`/`strings`
+// ---------------------------------------------------------------------
+
+/// The measured caveat that shapes the whole interning schema: 100 of
+/// 109,746 real stable keys (Autoware `src/core`) have more than one
+/// distinct `qualified_name`/`display_name`/`kind`/`language` among their
+/// session symbols. Reproduces that shape directly -- two session symbols
+/// that share one `StableSymbolKey` byte-for-byte but disagree on all four
+/// of those columns -- and asserts both symbols still come back distinct
+/// and byte-for-byte correct: folding them into `stable_keys` (rather than
+/// interning the key alone) would have silently lost this data.
+#[test]
+fn interning_keeps_divergent_symbols_sharing_one_stable_key_distinct() {
+    let (store, _path) = open_store("intern-divergent-symbols");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+
+    let shared_key = sample_key("app::shared", 0xABCD);
+    let symbol_a = SymbolFact {
+        id: SymbolId(0),
+        stable_key: shared_key.clone(),
+        language: Language::Cxx,
+        kind: SymbolKind::Function,
+        display_name: "shared (free function)".to_owned(),
+        qualified_name: "app::shared_free".to_owned(),
+        definition: Some(sample_span(0, 10)),
+        build_context,
+        visibility: Visibility::Public,
+        evidence: EvidenceId(0),
+    };
+    let symbol_b = SymbolFact {
+        id: SymbolId(1),
+        stable_key: shared_key,
+        language: Language::Rust,
+        kind: SymbolKind::Method,
+        display_name: "shared (method)".to_owned(),
+        qualified_name: "app::Widget::shared_method".to_owned(),
+        definition: Some(sample_span(0, 20)),
+        build_context,
+        visibility: Visibility::Public,
+        evidence: EvidenceId(1),
+    };
+    let batch = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: "src/app.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![symbol_a.clone(), symbol_b.clone()],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![
+            sample_evidence(0, build_context),
+            sample_evidence(1, build_context),
+        ],
+    };
+    ingest(&store, snapshot, &batch).expect("ingest batch");
+
+    let mut symbols = store.all_symbols(snapshot).expect("all symbols");
+    symbols.sort_by_key(|s| s.id.0);
+    assert_eq!(
+        symbols,
+        vec![symbol_a, symbol_b],
+        "divergent qualified_name/display_name/kind/language must survive byte-for-byte, \
+         even though both symbols share one stable key"
+    );
+
+    let guard = store.lock().expect("lock connection");
+    let stable_key_rows: i64 = guard
+        .query_row("SELECT COUNT(*) FROM stable_keys", [], |row| row.get(0))
+        .expect("count stable_keys");
+    assert_eq!(
+        stable_key_rows, 1,
+        "one shared stable key must still intern to exactly one stable_keys row"
+    );
+}
+
+/// The same stable key and the same string, each referenced by symbols in
+/// two DIFFERENT shards (ingested via two separate [`Store::ingest_batch`]
+/// calls, not one batch spanning two build contexts), must intern to
+/// exactly one `stable_keys`/`strings` row apiece -- proving the
+/// process-lifetime `InternCache` on [`Store`] itself does the deduplicating
+/// across calls, not just within one.
+#[test]
+fn interning_shares_one_row_across_shards_from_separate_ingest_calls() {
+    let (store, _path) = open_store("intern-across-shards");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context_a = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context a");
+    let build_context_b = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-b", "{}")
+        .expect("intern build context b");
+
+    let key = sample_key("app::shared", 0xBEEF);
+    let make_symbol = |build_context: BuildContextId| SymbolFact {
+        id: SymbolId(0),
+        stable_key: key.clone(),
+        language: Language::Cxx,
+        kind: SymbolKind::Function,
+        display_name: "shared".to_owned(),
+        qualified_name: "app::shared".to_owned(),
+        definition: Some(sample_span(0, 10)),
+        build_context,
+        visibility: Visibility::Public,
+        evidence: EvidenceId(0),
+    };
+    let make_batch = |build_context: BuildContextId, path: &str| FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: path.to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![make_symbol(build_context)],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![sample_evidence(0, build_context)],
+    };
+
+    ingest(&store, snapshot, &make_batch(build_context_a, "src/a.cpp")).expect("ingest batch a");
+    ingest(&store, snapshot, &make_batch(build_context_b, "src/b.cpp")).expect("ingest batch b");
+
+    let guard = store.lock().expect("lock connection");
+    let stable_key_rows: i64 = guard
+        .query_row("SELECT COUNT(*) FROM stable_keys", [], |row| row.get(0))
+        .expect("count stable_keys");
+    assert_eq!(
+        stable_key_rows, 1,
+        "the same stable key ingested via two separate calls (two shards) must share one row"
+    );
+    let shared_string_rows: i64 = guard
+        .query_row(
+            "SELECT COUNT(*) FROM strings WHERE text = 'app::shared'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count strings");
+    assert_eq!(
+        shared_string_rows, 1,
+        "the same qualified/display name across two shards must share one strings row"
+    );
+    let distinct_stable_key_ids: i64 = guard
+        .query_row(
+            "SELECT COUNT(DISTINCT stable_key_id) FROM symbols",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count distinct stable_key_id");
+    assert_eq!(distinct_stable_key_ids, 1);
+}
+
+/// Within one [`Store::ingest_batch`] call, every row that references the
+/// same value gets the same id: `full_fact_batch`'s two evidence records
+/// share one `origin`/`extractor_version`/`semantic_authority` triple
+/// ([`sample_evidence`]), so all of `evidence`'s interned columns must
+/// collapse to one distinct value apiece.
+#[test]
+fn interning_assigns_one_id_per_distinct_value_within_one_ingest_call() {
+    let (store, _path) = open_store("intern-within-call");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    ingest(&store, snapshot, &full_fact_batch(build_context)).expect("ingest batch");
+
+    let guard = store.lock().expect("lock connection");
+    for column in ["origin_id", "extractor_version_id", "semantic_authority_id"] {
+        let distinct: i64 = guard
+            .query_row(
+                &format!("SELECT COUNT(DISTINCT {column}) FROM evidence"),
+                [],
+                |row| row.get(0),
+            )
+            .expect("count distinct interned evidence column");
+        assert_eq!(
+            distinct, 1,
+            "both evidence rows share one {column} value, so it must intern to one id"
+        );
+    }
+}
+
+/// `symbols`' bulk-read join (`SYMBOL_JOINS`/`SYMBOL_COLUMNS` in `facts.rs`)
+/// must resolve `stable_keys`/`strings` through point lookups on their own
+/// `INTEGER PRIMARY KEY`, driven by `symbols` itself as the outer loop --
+/// never a `TEMP B-TREE` sort of the whole result, which would defeat the
+/// entire reason `all_symbols`/`symbol_by_qualified_name`/
+/// `symbols_with_authority` scope every query to one shard at a time (see
+/// `SYMBOL_COLUMNS`'s doc comment). Pinned here with `EXPLAIN QUERY PLAN`
+/// directly against the real schema so a future SQLite upgrade that changed
+/// this optimizer behavior could not do so silently.
+#[test]
+fn symbol_reads_use_no_temp_btree_sort() {
+    let (store, _path) = open_store("explain-query-plan");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    ingest(&store, snapshot, &full_fact_batch(build_context)).expect("ingest batch");
+
+    let guard = store.lock().expect("lock connection");
+    let mut stmt = guard
+        .prepare(
+            "EXPLAIN QUERY PLAN \
+             SELECT s.id, sk.schema_version, sk.language, sk.package, sk.semantic_path, \
+                    sk.kind, sk.fingerprint, s.language, s.kind, dn.text, qn.text, \
+                    s.def_file_id, s.def_start_line, s.def_start_col, s.def_end_line, \
+                    s.def_end_col, s.visibility, s.evidence_id \
+             FROM symbols s \
+             CROSS JOIN stable_keys sk ON sk.id = s.stable_key_id \
+             CROSS JOIN strings dn ON dn.id = s.display_name_id \
+             CROSS JOIN strings qn ON qn.id = s.qualified_name_id \
+             WHERE s.shard_id = 1 ORDER BY s.id",
+        )
+        .expect("prepare explain query plan");
+    let plan_lines: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(3))
+        .expect("query explain plan")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect explain plan rows");
+    let plan = plan_lines.join("\n");
+    assert!(
+        !plan.to_uppercase().contains("TEMP B-TREE"),
+        "symbol bulk read must not force a temp b-tree sort, got plan:\n{plan}"
+    );
+    assert!(
+        plan.contains("SEARCH s USING PRIMARY KEY"),
+        "symbols must be the driving/outer table, got plan:\n{plan}"
+    );
+}
+
+/// A schema-9 database (pre-dating migration 10's destructive symbols/
+/// evidence interning rewrite) must migrate cleanly to the current schema,
+/// following migration 7's own precedent
+/// ([`database_created_at_version_1_upgrades_cleanly_to_current`]): every
+/// existing snapshot is discarded (exactly like migration 7's own
+/// `DELETE FROM snapshots`), and the database ends on the new schema with
+/// the new interning tables present.
+#[test]
+fn database_created_at_version_9_upgrades_to_10_and_discards_snapshots() {
+    let path = temp_db_path("upgrade-9-to-10");
+    {
+        let raw = rusqlite::Connection::open(&path).expect("open raw connection");
+        for sql in crate::migrations::MIGRATIONS_THROUGH_9 {
+            raw.execute_batch(sql).expect("apply migration through 9");
+        }
+        raw.execute(
+            "INSERT INTO snapshots (id, state, schema_version, tool_version, created_at) \
+             VALUES (1, 'ready', 1, 't', '2024-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert legacy snapshot row");
+        raw.pragma_update(None, "user_version", 9_i64)
+            .expect("set user_version to 9");
+    }
+
+    let store = Store::open(&path).expect("open must upgrade from version 9 cleanly");
+    assert_eq!(
+        store.list_snapshots().expect("list snapshots"),
+        Vec::new(),
+        "migration 10 must discard every existing snapshot, exactly like migration 7"
+    );
+
+    // The new schema is fully usable: a fresh ingest round-trips normally.
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    ingest(&store, snapshot, &full_fact_batch(build_context)).expect("ingest batch");
+    assert_eq!(store.all_symbols(snapshot).expect("all symbols").len(), 2);
+    drop(store);
+
+    let raw = rusqlite::Connection::open(&path).expect("reopen raw connection");
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+
+    for table in ["stable_keys", "strings"] {
+        let exists: bool = raw
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                rusqlite::params![table],
+                |row| row.get(0),
+            )
+            .expect("check table exists");
+        assert!(exists, "{table} must exist after migration 10");
+    }
+}
+
+/// [`Store::collect_garbage`]'s best-effort `PRAGMA incremental_vacuum` step
+/// (plan/codekb.md item 7) must leave the database readable and queryable,
+/// with identical results for a snapshot that survives garbage collection.
+#[test]
+fn garbage_collection_incremental_vacuum_leaves_a_queryable_database() {
+    let (store, path) = open_store("gc-incremental-vacuum");
+
+    let snapshot_1 = store.create_snapshot(1, "t").expect("create snapshot 1");
+    let build_context_1 = store
+        .intern_build_context(snapshot_1, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context 1");
+    ingest(&store, snapshot_1, &full_fact_batch(build_context_1)).expect("ingest batch 1");
+    for state in [
+        SnapshotState::Extracting,
+        SnapshotState::Normalizing,
+        SnapshotState::Validating,
+        SnapshotState::Ready,
+    ] {
+        store
+            .advance_snapshot(snapshot_1, state)
+            .expect("advance snapshot 1");
+    }
+    store
+        .activate_snapshot(snapshot_1)
+        .expect("activate snapshot 1");
+
+    // Activating a second snapshot demotes the first to `GarbageCollectable`,
+    // giving `collect_garbage` something real to remove.
+    let snapshot_2 = store.create_snapshot(1, "t").expect("create snapshot 2");
+    let build_context_2 = store
+        .intern_build_context(snapshot_2, Language::Cxx, "hash-b", "{}")
+        .expect("intern build context 2");
+    let batch_2 = full_fact_batch(build_context_2);
+    ingest(&store, snapshot_2, &batch_2).expect("ingest batch 2");
+    for state in [
+        SnapshotState::Extracting,
+        SnapshotState::Normalizing,
+        SnapshotState::Validating,
+        SnapshotState::Ready,
+    ] {
+        store
+            .advance_snapshot(snapshot_2, state)
+            .expect("advance snapshot 2");
+    }
+    store
+        .activate_snapshot(snapshot_2)
+        .expect("activate snapshot 2");
+
+    let removed = store.collect_garbage().expect("collect garbage");
+    assert_eq!(removed, vec![snapshot_1]);
+
+    // The surviving snapshot's facts must be byte-identical after GC + the
+    // incremental vacuum that follows it.
+    assert_eq!(
+        store.all_symbols(snapshot_2).expect("all symbols after gc"),
+        batch_2.symbols
+    );
+
+    drop(store);
+    let reopened = Store::open(&path).expect("reopen after gc + incremental vacuum");
+    let integrity: String = reopened
+        .lock()
+        .expect("lock connection")
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .expect("integrity check");
+    assert_eq!(integrity, "ok");
+    assert_eq!(
+        reopened.active_snapshot().expect("active snapshot"),
+        Some(snapshot_2)
+    );
+    assert_eq!(
+        reopened
+            .all_symbols(snapshot_2)
+            .expect("all symbols after reopen"),
+        batch_2.symbols
+    );
 }

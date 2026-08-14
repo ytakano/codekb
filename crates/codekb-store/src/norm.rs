@@ -65,8 +65,14 @@ pub struct NormSymbol {
     /// Qualified name of the canonical representative.
     pub qualified_name: String,
     /// [`SymbolKind`] of the canonical representative (mirrors
-    /// [`codekb_schema::SymbolFact::kind`]; may differ in principle from
-    /// `stable_key.kind`, though extractors set both identically today).
+    /// [`codekb_schema::SymbolFact::kind`]). This is measured to diverge from
+    /// `stable_key.kind` for real extractor output, not just "in principle":
+    /// plan item 7's interning work found 100 of 109,746 stable keys (the
+    /// Autoware `src/core` snapshot) whose session symbols carry more than
+    /// one distinct `qualified_name`, `display_name`, `kind`, or `language`.
+    /// That divergence is exactly why those four columns stay per-symbol
+    /// (interned individually in `codekb-store`'s `symbols` table) rather
+    /// than folded into the shared `stable_keys` row.
     pub kind: SymbolKind,
     /// The session symbol chosen to represent this group.
     pub canonical_symbol_id: SymbolId,

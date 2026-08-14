@@ -738,11 +738,20 @@ mod corrupted_database {
         // fixture database has plenty of never-allocated pages a genuinely
         // random offset could land in, which would make this test flaky
         // (sometimes silently exercising nothing) rather than proving
-        // anything. 4096 -- the start of the second default-size page --
-        // was confirmed empirically (against this exact fixture, before
-        // writing this test) to reliably fall inside an always-populated
-        // schema/table page for `status`, `query`, and `update` alike.
-        let offset = 4096_usize;
+        // anything. 8192 -- the start of the third default-size page --
+        // was confirmed empirically (against this exact fixture, probing
+        // every page boundary in a 229KB fixture database) to reliably fall
+        // inside an always-populated schema/table page for `status`,
+        // `query`, and `update` alike. Re-tuned from 4096 by plan item 7's
+        // interning migration (migration 10 in `codekb-store`): that
+        // migration changed what physically lives on early pages (new
+        // `stable_keys`/`strings` tables, `WITHOUT ROWID` fact tables), so
+        // the previously-confirmed offset 4096 stopped landing on a page any
+        // of these three commands touch -- proof that this offset is a
+        // property of the current on-disk schema, not a portable constant,
+        // and needs re-confirming whenever `codekb-store`'s schema changes
+        // its physical layout.
+        let offset = 8192_usize;
         let mut corrupted = fs::read(&db_path).unwrap();
         let garbage = filler_bytes(0xC0FF_EE01, 1024);
         corrupted[offset..offset + garbage.len()].copy_from_slice(&garbage);

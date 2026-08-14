@@ -8,6 +8,7 @@ use codekb_schema::{BuildContextId, FileId, SnapshotId, SnapshotState};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::StoreError;
+use crate::facts::InternCache;
 use crate::migrations::run_migrations;
 
 /// Lifecycle states in which a snapshot's build contexts, files, and
@@ -49,9 +50,18 @@ const LEGAL_TRANSITIONS: [(SnapshotState, SnapshotState); 10] = [
 /// [`Mutex`]. `Store` never exposes `rusqlite` types except through
 /// [`StoreError::Sqlite`], so callers do not need the `rusqlite` crate
 /// directly.
+///
+/// `intern` (plan/codekb.md item 7, Stage 1+2) is a second, independent
+/// [`Mutex`], deliberately never nested inside `conn`'s: it caches
+/// `stable_keys`/`strings` interning decisions across every
+/// [`Store::ingest_batch`]/[`Store::ingest_session`] call this `Store` ever
+/// makes, for as long as the process lives (see `facts.rs`'s `InternCache`
+/// doc comment for the soundness argument). Every access takes `conn`'s
+/// guard first and `intern`'s second, never the reverse.
 #[derive(Debug)]
 pub struct Store {
     conn: Mutex<Connection>,
+    pub(crate) intern: Mutex<InternCache>,
 }
 
 /// Stored metadata about one snapshot: its state, schema and tool versions,
@@ -113,6 +123,7 @@ impl Store {
         run_migrations(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            intern: Mutex::new(InternCache::default()),
         })
     }
 
@@ -290,6 +301,23 @@ impl Store {
     /// only once every snapshot that ever registered it is itself gone).
     /// Returns the deleted snapshot IDs.
     ///
+    /// After the deleting transaction commits, this also runs `PRAGMA
+    /// incremental_vacuum` (plan/codekb.md item 7) to actually return the
+    /// pages `DELETE`/`ON DELETE CASCADE` just freed to SQLite's free list
+    /// back to the OS -- unlike a plain `VACUUM` (used at migration time,
+    /// `migrations.rs`), incremental vacuuming moves only already-free pages
+    /// and needs no transient ~2x-database-size copy, so it is cheap enough
+    /// to run after every garbage collection rather than being reserved for
+    /// a schema migration. It only does useful work on a database that has
+    /// gone through migration 10 (the migration that first switches
+    /// `auto_vacuum` to `INCREMENTAL`, since that setting only takes effect
+    /// after the `VACUUM` immediately following it) -- on an older database
+    /// this pragma is simply a harmless no-op. Exactly like migration 10's
+    /// own post-migration `VACUUM`, a failure here is deliberately
+    /// non-fatal: it is only ever reclaiming disk space, never touching
+    /// data this method's own contract (returning the deleted snapshot IDs)
+    /// depends on, so it is logged and tolerated rather than propagated.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on database failure.
@@ -313,6 +341,15 @@ impl Store {
             [],
         )?;
         tx.commit()?;
+
+        if let Err(source) = guard.execute_batch("PRAGMA incremental_vacuum;") {
+            eprintln!(
+                "codekb: warning: incremental vacuum after garbage collection failed \
+                 (tolerated, database remains usable but freed pages were not reclaimed): \
+                 {source}"
+            );
+        }
+
         ids.into_iter().map(sql_to_snapshot_id).collect()
     }
 }

@@ -87,6 +87,7 @@
 //! reasons, a JSON object for `Other`) in the `failure` column instead.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, Evidence, EvidenceId, FactBatch,
@@ -148,6 +149,360 @@ pub struct FactCounts {
     pub call_targets: usize,
     /// Number of evidence records stored.
     pub evidence: usize,
+}
+
+// ---------------------------------------------------------------------
+// Interning (plan/codekb.md item 7, Stage 1+2): `stable_keys`/`strings`
+// ---------------------------------------------------------------------
+
+/// One `stable_keys` row's content, as a plain hashable/orderable tuple --
+/// the already-`TEXT`/hex-encoded shape [`insert_symbol`] used to write
+/// directly into `symbols` before this migration, now the cache key and the
+/// bind parameters for [`insert_or_lookup_stable_key`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct StableKeyTuple {
+    schema_version: i64,
+    language: String,
+    package: String,
+    semantic_path: String,
+    kind: String,
+    fingerprint: String,
+}
+
+fn stable_key_tuple(key: &StableSymbolKey) -> Result<StableKeyTuple, StoreError> {
+    Ok(StableKeyTuple {
+        schema_version: i64::from(key.schema_version),
+        language: language_to_text(key.language).to_owned(),
+        package: key.package_or_crate.clone(),
+        semantic_path: key.semantic_path.clone(),
+        kind: enum_to_text(&key.kind)?,
+        fingerprint: format!("{:032x}", key.signature_fingerprint),
+    })
+}
+
+/// The persistent, cross-call intern cache one [`Store`] owns for the
+/// lifetime of the process: `(text -> strings.id)` and `(stable key tuple ->
+/// stable_keys.id)`.
+///
+/// Sound to reuse across every future [`Store::ingest_batch`]/
+/// [`Store::ingest_session`] call precisely because `strings` and
+/// `stable_keys` rows are append-only and immutable -- nothing in this crate
+/// ever updates or deletes one -- so a `(value -> id)` mapping this cache
+/// learned from one successful, committed write remains valid for the rest
+/// of the process's lifetime. A cache over an append-only, immutable table
+/// can only ever be *incomplete* (a value this process has not yet
+/// interned), never *wrong* (a stale mapping to a row that has since
+/// changed or vanished); the only way it could go wrong is caching an id
+/// from a transaction that later rolled back, which is exactly why callers
+/// must merge into this cache only after the writing transaction commits
+/// (see [`InternDelta`] and [`Store::ingest`]).
+///
+/// A second, independent field on [`Store`] (never nested inside
+/// `Store::conn`'s own `Mutex`): every lookup happens while `conn`'s guard
+/// is already held (`Store::ingest` takes it first), so the lock order is
+/// always conn-then-intern, never the reverse -- reversing it anywhere would
+/// risk a deadlock against a caller that (legitimately) takes them in the
+/// documented order.
+#[derive(Debug, Default)]
+pub(crate) struct InternCache {
+    stable_keys: HashMap<StableKeyTuple, i64>,
+    strings: HashMap<String, i64>,
+}
+
+/// One [`Store::ingest`] call's own newly-interned `(value -> id)` pairs,
+/// consulted alongside (and, once its transaction commits, merged into) the
+/// shared, persistent [`InternCache`].
+///
+/// Kept separate from [`InternCache`] for exactly the soundness reason that
+/// struct's doc comment gives: a value first seen (and `INSERT`ed) partway
+/// through an [`Store::ingest`] call must not become visible to any *other*
+/// call until this call's transaction actually commits -- if it aborted
+/// instead, the row this delta points at would never have existed. Within
+/// this one call, though, the delta is consulted just like the shared cache
+/// (a later shard in the same batch reusing an id a prior shard in the same
+/// batch just interned), so every intern lookup checks the delta first, then
+/// the shared cache, and only then falls back to the database.
+#[derive(Debug, Default)]
+struct InternDelta {
+    stable_keys: HashMap<StableKeyTuple, i64>,
+    strings: HashMap<String, i64>,
+}
+
+/// Locks `cache`, recovering the guard even if the mutex is poisoned.
+///
+/// Poisoning means some other thread panicked while holding this lock; the
+/// standard library's response is to make every future `lock()` fail, since
+/// in general there is no way to know whether the protected data was left
+/// mid-mutation and therefore inconsistent. `InternCache` is a narrow
+/// exception where that caution can safely be skipped: every mutation of it
+/// is a sequence of independent `HashMap` inserts (see [`Store::ingest`]'s
+/// `cache.stable_keys.extend(...)`/`cache.strings.extend(...)`), and each
+/// individual insert either completes as one atomic, correct `(value -> id)`
+/// pair or it does not happen at all -- there is no intermediate state in
+/// which a key could map to the wrong id. A panic mid-`extend` therefore
+/// leaves the cache with a subset of its intended entries, never a corrupt
+/// one, which is exactly the "incomplete, never wrong" invariant
+/// [`InternCache`]'s own doc comment already relies on. Treating the cache
+/// as merely unavailable (falling through to the database, which remains
+/// authoritative either way) is therefore sound, and preferable to failing
+/// an otherwise-successful fact ingest over a poisoned *optional*
+/// accelerator.
+fn lock_intern_cache(cache: &Mutex<InternCache>) -> std::sync::MutexGuard<'_, InternCache> {
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Interns `key` into `stable_keys`, once [`intern_stable_keys_batch`] has
+/// already checked `pending`/`cache` and found it missing from both: the
+/// database round trip is a single `INSERT ... ON CONFLICT DO NOTHING
+/// RETURNING id`, falling back to a plain `SELECT` only on the rarer path
+/// where a conflict means some other writer (a concurrent process, or an
+/// earlier `Store::open` in this one whose interning this process's
+/// in-memory cache does not yet know about) already interned this exact key
+/// -- `RETURNING` has nothing to return for a `DO NOTHING` conflict, so
+/// that case needs the extra read. `DO UPDATE SET ... RETURNING id` was
+/// considered and rejected: it would return a row unconditionally, but it
+/// also unconditionally *writes* (dirtying a page) even when the value
+/// already exists, which defeats the point of caching in the overwhelmingly
+/// common repeat case. Both statements are `prepare_cached`, reused across
+/// every call this process ever makes rather than re-parsed -- see
+/// [`intern_strings_batch`]'s doc comment for why that matters more than it
+/// might look.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on database failure.
+fn insert_or_lookup_stable_key(
+    tx: &Connection,
+    pending: &mut InternDelta,
+    key: StableKeyTuple,
+) -> Result<i64, StoreError> {
+    let mut insert_stmt = tx.prepare_cached(
+        "INSERT INTO stable_keys (schema_version, language, package, semantic_path, kind, fingerprint) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT (schema_version, language, package, semantic_path, kind, fingerprint) DO NOTHING \
+         RETURNING id",
+    )?;
+    let inserted: Option<i64> = insert_stmt
+        .query_row(
+            params![
+                key.schema_version,
+                key.language,
+                key.package,
+                key.semantic_path,
+                key.kind,
+                key.fingerprint,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let id = if let Some(id) = inserted {
+        id
+    } else {
+        let mut select_stmt = tx.prepare_cached(
+            "SELECT id FROM stable_keys WHERE schema_version = ?1 AND language = ?2 \
+             AND package = ?3 AND semantic_path = ?4 AND kind = ?5 AND fingerprint = ?6",
+        )?;
+        select_stmt.query_row(
+            params![
+                key.schema_version,
+                key.language,
+                key.package,
+                key.semantic_path,
+                key.kind,
+                key.fingerprint,
+            ],
+            |row| row.get(0),
+        )?
+    };
+    pending.stable_keys.insert(key, id);
+    Ok(id)
+}
+
+/// Interns `text` into `strings`, exactly like [`insert_or_lookup_stable_key`]
+/// but for the generic string intern table, once
+/// [`intern_strings_batch`] has already checked `pending`/`cache`.
+///
+/// # Errors
+///
+/// Same as [`insert_or_lookup_stable_key`].
+fn insert_or_lookup_string(
+    tx: &Connection,
+    pending: &mut InternDelta,
+    text: &str,
+) -> Result<i64, StoreError> {
+    let mut insert_stmt = tx.prepare_cached(
+        "INSERT INTO strings (text) VALUES (?1) ON CONFLICT (text) DO NOTHING RETURNING id",
+    )?;
+    let inserted: Option<i64> = insert_stmt
+        .query_row(params![text], |row| row.get(0))
+        .optional()?;
+    let id = if let Some(id) = inserted {
+        id
+    } else {
+        let mut select_stmt = tx.prepare_cached("SELECT id FROM strings WHERE text = ?1")?;
+        select_stmt.query_row(params![text], |row| row.get(0))?
+    };
+    pending.strings.insert(text.to_owned(), id);
+    Ok(id)
+}
+
+/// Interns every value in `values` into `strings`, taking one
+/// [`InternCache`] lock for the whole set instead of one lock per value: a
+/// single pass resolves every value
+/// already known (from `pending`, this call's own prior shards, or `cache`,
+/// every earlier successful [`Store::ingest`] call in this process) while
+/// holding the lock exactly once, and only a genuine miss falls through to
+/// [`insert_or_lookup_string`]'s per-value, but statement-cached, database
+/// round trip.
+///
+/// A first cut of this pre-pass batched the *database* side too (chunked,
+/// dynamically-built multi-row `SELECT ... IN (...)`/`INSERT ... VALUES
+/// (...), (...), ...` statements) on the theory that fewer, larger
+/// statements beat many small ones. Measured on `codekb-bench`'s
+/// `store_ingest` metric -- 20,000 synthetic symbols, deliberately each
+/// globally unique (the worst case for interning: zero cross-shard
+/// duplication, so every value is a cache miss) -- that made things
+/// *worse* (48% regressed, versus 41% for the naive per-value version this
+/// function replaces): `codekb-store` is an embedded, in-process database,
+/// not a client-server one, so there is no per-statement network round trip
+/// to amortize away by batching rows into one statement. What batching
+/// bought in fewer `Connection::prepare` calls, it spent right back (with
+/// interest) on parsing and query-planning a freshly `format!`-built,
+/// multi-hundred-parameter SQL string on every chunk, since a *dynamic*
+/// statement text can never hit `prepare_cached`'s cache the way this
+/// module's other single-row statements do. The one part of the original
+/// per-value design that genuinely was wasteful -- taking `cache`'s
+/// [`Mutex`] once per value even on the memory-only path -- is what this
+/// version fixes, without touching the database side's shape at all.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on database failure.
+fn intern_strings_batch(
+    tx: &Connection,
+    cache: &Mutex<InternCache>,
+    pending: &mut InternDelta,
+    values: &BTreeSet<String>,
+) -> Result<(), StoreError> {
+    let mut unresolved: Vec<&String> = Vec::new();
+    {
+        let guard = lock_intern_cache(cache);
+        for value in values {
+            if pending.strings.contains_key(value.as_str()) {
+                continue;
+            }
+            if let Some(id) = guard.strings.get(value.as_str()) {
+                pending.strings.insert(value.clone(), *id);
+            } else {
+                unresolved.push(value);
+            }
+        }
+    }
+    for value in unresolved {
+        insert_or_lookup_string(tx, pending, value)?;
+    }
+    Ok(())
+}
+
+/// Like [`intern_strings_batch`], for `stable_keys` -- see that function's
+/// doc comment for why this stays a single-lock memory pass followed by
+/// [`insert_or_lookup_stable_key`]'s per-value, statement-cached database
+/// path, rather than a batched multi-row SQL statement.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on database failure.
+fn intern_stable_keys_batch(
+    tx: &Connection,
+    cache: &Mutex<InternCache>,
+    pending: &mut InternDelta,
+    keys: &BTreeSet<StableKeyTuple>,
+) -> Result<(), StoreError> {
+    let mut unresolved: Vec<&StableKeyTuple> = Vec::new();
+    {
+        let guard = lock_intern_cache(cache);
+        for key in keys {
+            if pending.stable_keys.contains_key(key) {
+                continue;
+            }
+            if let Some(id) = guard.stable_keys.get(key) {
+                pending.stable_keys.insert(key.clone(), *id);
+            } else {
+                unresolved.push(key);
+            }
+        }
+    }
+    for key in unresolved {
+        insert_or_lookup_stable_key(tx, pending, key.clone())?;
+    }
+    Ok(())
+}
+
+/// Interns every distinct stable key and string one [`PreparedShard`]
+/// references, in sorted order (a [`BTreeSet`], for determinism -- the same
+/// stable input must always intern its values in the same order), before any
+/// of that shard's `symbols`/`evidence` rows are written, via
+/// [`intern_stable_keys_batch`]/[`intern_strings_batch`] (bulk, chunked
+/// lookups/inserts, not one database round trip per distinct value -- see
+/// their own doc comments and [`INTERN_BATCH_SIZE`]'s for why that matters).
+/// Doing this as one pre-pass, rather than interning lazily inside the
+/// row-insert loop, means [`insert_symbol`]/[`insert_evidence`] never need a
+/// fallible database round trip at all: by the time they run, `pending`
+/// already holds every id they will look up, so their own lookups are pure,
+/// infallible-looking hash-map reads (a [`StoreError::Corruption`] only if
+/// this pre-pass somehow missed a value the row loop then asks for, which
+/// would be an internal invariant violation, not something caused by the
+/// shard's data).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on database failure.
+fn intern_shard_values(
+    tx: &Connection,
+    cache: &Mutex<InternCache>,
+    pending: &mut InternDelta,
+    shard: &PreparedShard<'_>,
+) -> Result<(), StoreError> {
+    let mut stable_keys: BTreeSet<StableKeyTuple> = BTreeSet::new();
+    let mut strings: BTreeSet<String> = BTreeSet::new();
+    for symbol in &shard.symbols {
+        stable_keys.insert(stable_key_tuple(&symbol.stable_key)?);
+        strings.insert(symbol.display_name.clone());
+        strings.insert(symbol.qualified_name.clone());
+    }
+    for evidence in &shard.evidence {
+        strings.insert(enum_to_text(&evidence.origin)?);
+        strings.insert(evidence.extractor_version.clone());
+        strings.insert(enum_to_text(&evidence.semantic_authority)?);
+    }
+    intern_stable_keys_batch(tx, cache, pending, &stable_keys)?;
+    intern_strings_batch(tx, cache, pending, &strings)?;
+    Ok(())
+}
+
+/// Looks up a value [`intern_shard_values`] must already have interned into
+/// `pending`. A miss means that pre-pass did not cover every value the row
+/// loop needs -- an internal invariant violation, reported as
+/// [`StoreError::Corruption`] rather than panicking, since the rust-hardening
+/// gates this crate follows ban `unwrap`/`expect`/indexing even for a
+/// locally-proven invariant.
+fn interned_string(pending: &InternDelta, text: &str) -> Result<i64, StoreError> {
+    pending.strings.get(text).copied().ok_or_else(|| {
+        StoreError::Corruption(format!(
+            "string {text:?} was not interned before row insert"
+        ))
+    })
+}
+
+/// Like [`interned_string`], for a stable key.
+fn interned_stable_key(pending: &InternDelta, key: &StableKeyTuple) -> Result<i64, StoreError> {
+    pending.stable_keys.get(key).copied().ok_or_else(|| {
+        StoreError::Corruption(format!(
+            "stable key {key:?} was not interned before row insert"
+        ))
+    })
 }
 
 impl Store {
@@ -280,13 +635,32 @@ impl Store {
         ensure_mutable(&tx, snapshot)?;
 
         let shards = prepare_shards(snapshot, batch)?;
+        // This call's own newly-interned values: consulted alongside
+        // `self.intern` during writing, merged into it only once `tx.commit()`
+        // below actually succeeds (see `InternDelta`'s doc comment for why
+        // that ordering is load-bearing, not incidental).
+        let mut pending = InternDelta::default();
         for shard in &shards {
             if validate {
                 validate_shard(snapshot, shard)?;
             }
-            write_shard(&tx, snapshot, shard, extractor_version, protocol_version)?;
+            write_shard(
+                &tx,
+                snapshot,
+                shard,
+                extractor_version,
+                protocol_version,
+                &self.intern,
+                &mut pending,
+            )?;
         }
         tx.commit()?;
+
+        {
+            let mut cache = lock_intern_cache(&self.intern);
+            cache.stable_keys.extend(pending.stable_keys);
+            cache.strings.extend(pending.strings);
+        }
 
         Ok(IngestStats {
             files: batch.files.len(),
@@ -443,17 +817,26 @@ impl Store {
         name: &str,
     ) -> Result<Vec<SymbolFact>, StoreError> {
         let guard = self.lock()?;
+        // Resolve `name` to its `strings.id` first, through `strings`' own
+        // unique index, rather than joining on text equality: this is
+        // exactly what `idx_symbols_qualified_name` (now on `symbols`'s
+        // `qualified_name_id` column, migration 10) is for. A name that was
+        // never interned cannot belong to any symbol, so this can return
+        // early without touching `symbols` at all.
+        let Some(qualified_name_id) = lookup_string_id(&guard, name)? else {
+            return Ok(Vec::new());
+        };
         let shards = snapshot_shard_entries(&guard, snapshot)?;
         let mut stmt = guard.prepare_cached(&format!(
-            "SELECT {SYMBOL_COLUMNS} FROM symbols s \
-             WHERE s.shard_id = :shard AND s.qualified_name = :name ORDER BY s.id"
+            "SELECT {SYMBOL_COLUMNS} FROM {SYMBOL_JOINS} \
+             WHERE s.shard_id = :shard AND s.qualified_name_id = :qnid ORDER BY s.id"
         ))?;
         let mut out = Vec::new();
         for shard in &shards {
             let rows = stmt.query_map(
                 named_params! {
                     ":shard": shard.shard_id,
-                    ":name": name,
+                    ":qnid": qualified_name_id,
                     ":soff": shard.symbol_offset,
                     ":foff": shard.fact_file_offset,
                     ":eoff": shard.evidence_offset,
@@ -699,7 +1082,7 @@ impl Store {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
         let mut stmt = guard.prepare_cached(&format!(
-            "SELECT {SYMBOL_COLUMNS} FROM symbols s WHERE s.shard_id = :shard ORDER BY s.id"
+            "SELECT {SYMBOL_COLUMNS} FROM {SYMBOL_JOINS} WHERE s.shard_id = :shard ORDER BY s.id"
         ))?;
         let mut out = Vec::new();
         for shard in &shards {
@@ -854,7 +1237,7 @@ impl Store {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
         let mut stmt = guard.prepare_cached(&format!(
-            "SELECT {EVIDENCE_COLUMNS} FROM evidence e WHERE e.shard_id = :shard ORDER BY e.id"
+            "SELECT {EVIDENCE_COLUMNS} FROM {EVIDENCE_JOINS} WHERE e.shard_id = :shard ORDER BY e.id"
         ))?;
         let mut out = Vec::new();
         for shard in &shards {
@@ -900,9 +1283,10 @@ impl Store {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
         let mut stmt = guard.prepare_cached(&format!(
-            "SELECT {SYMBOL_COLUMNS}, e.semantic_authority
-             FROM symbols s
-             JOIN evidence e ON e.shard_id = s.shard_id AND e.id = s.evidence_id
+            "SELECT {SYMBOL_COLUMNS}, sa.text
+             FROM {SYMBOL_JOINS}
+             CROSS JOIN evidence e ON e.shard_id = s.shard_id AND e.id = s.evidence_id
+             CROSS JOIN strings sa ON sa.id = e.semantic_authority_id
              WHERE s.shard_id = :shard
              ORDER BY s.id"
         ))?;
@@ -927,11 +1311,38 @@ impl Store {
     }
 }
 
-/// The `symbols` bulk-reader column list, shared by every reader that
-/// selects a full [`SymbolFact`] row (translating every family a symbol row
-/// references to its virtual id): [`Store::all_symbols`],
-/// [`Store::symbol_by_qualified_name`], and [`Store::symbols_with_authority`]
-/// (which appends its own `e.semantic_authority` column after this list).
+/// The `symbols` bulk-reader `FROM`/`JOIN` clause, shared by every reader
+/// that selects a full [`SymbolFact`] row: [`Store::all_symbols`],
+/// [`Store::symbol_by_qualified_name`], [`Store::symbols_with_authority`],
+/// and `reuse.rs`'s [`crate::Store::shard_batch`] (this module's shared read
+/// oracle for all of them).
+///
+/// `symbols` (aliased `s`) resolves its interned columns through three more
+/// tables: `stable_keys` (aliased `sk`, migration 10 -- plan/codekb.md item
+/// 7) for the six `stable_*` fields, and `strings` twice over (aliased `dn`/
+/// `qn`) for `display_name`/`qualified_name`. Every one of those three joins
+/// is a single `INTEGER PRIMARY KEY` point lookup into a small table (~110k
+/// and ~200k rows respectively, versus `symbols`' own multi-million-row
+/// scale), so it adds no sort or scan of its own -- but it is written as
+/// `CROSS JOIN`, not `JOIN`/a comma-separated `FROM` list, specifically to
+/// stop SQLite's optimizer from being *allowed* to reorder them: a plain
+/// join lets the planner pick any of the four tables as the outer loop it
+/// likes, and picking one of the small lookup tables instead of `symbols`
+/// would defeat the whole point of a `shard_id`-scoped, `ORDER BY s.id`
+/// query (see [`SYMBOL_COLUMNS`]'s own doc comment for why that ordering
+/// matters). `CROSS JOIN` pins the `FROM`-clause order as written, so
+/// `symbols` stays the driving table and `ORDER BY s.id` stays free (no
+/// `TEMP B-TREE`) -- confirmed with `EXPLAIN QUERY PLAN` and pinned by
+/// `symbol_reads_use_no_temp_btree_sort` in `tests.rs`, so a future SQLite
+/// upgrade that changed this could not do so silently.
+pub(crate) const SYMBOL_JOINS: &str = "symbols s \
+     CROSS JOIN stable_keys sk ON sk.id = s.stable_key_id \
+     CROSS JOIN strings dn ON dn.id = s.display_name_id \
+     CROSS JOIN strings qn ON qn.id = s.qualified_name_id";
+
+/// The `symbols` bulk-reader column list, used with [`SYMBOL_JOINS`]'s
+/// `FROM` clause by every reader named there (translating every family a
+/// symbol row references to its virtual id).
 ///
 /// Every offset is bound as a *named parameter* (`:soff`/`:foff`/`:eoff`/
 /// `:bc`), not joined in from `snapshot_shards`: each of these readers loops
@@ -946,9 +1357,15 @@ impl Store {
 /// it re-sorts everything. Binding a shard's offsets as plain query
 /// parameters keeps the arithmetic (needed only in the `SELECT` list, never
 /// in `ORDER BY`) without ever joining, so no such proof is needed.
+///
+/// Exactly 19 columns, in the order [`SymbolRow`]/[`read_symbol_row`]/
+/// [`symbol_from_row`] expect -- [`Store::symbols_with_authority`] appends
+/// one more (`sa.text`) after this list and reads it back positionally at
+/// index 19, so this list's column count and order are load-bearing beyond
+/// just this constant's own callers.
 const SYMBOL_COLUMNS: &str = "s.id + :soff, \
-     s.stable_schema_version, s.stable_language, s.stable_package, s.stable_semantic_path, \
-     s.stable_kind, s.stable_fingerprint, s.language, s.kind, s.display_name, s.qualified_name, \
+     sk.schema_version, sk.language, sk.package, sk.semantic_path, sk.kind, sk.fingerprint, \
+     s.language, s.kind, dn.text, qn.text, \
      s.def_file_id + :foff, s.def_start_line, s.def_start_col, s.def_end_line, \
      s.def_end_col, :bc, s.visibility, s.evidence_id + :eoff";
 
@@ -961,15 +1378,47 @@ const CALL_SITE_COLUMNS: &str = "cs.id + :csoff, cs.caller_id + :soff, \
      cs.receiver_type_id + :toff, cs.resolution_state, cs.completeness, \
      cs.failure, :bc, cs.evidence_id + :eoff";
 
-/// The `evidence` bulk-reader column list, used by [`Store::all_evidence`]
-/// (see [`SYMBOL_COLUMNS`]'s doc comment for why every offset is a named
-/// parameter rather than a `snapshot_shards` join column).
+/// The `evidence` bulk-reader `FROM`/`JOIN` clause, shared by
+/// [`Store::all_evidence`] and `reuse.rs`'s `shard_batch` oracle -- see
+/// [`SYMBOL_JOINS`]'s doc comment for why `origin`/`extractor_version`/
+/// `semantic_authority` each resolve through a `CROSS JOIN` into `strings`
+/// rather than a plain join.
+pub(crate) const EVIDENCE_JOINS: &str = "evidence e \
+     CROSS JOIN strings og ON og.id = e.origin_id \
+     CROSS JOIN strings ev ON ev.id = e.extractor_version_id \
+     CROSS JOIN strings sa ON sa.id = e.semantic_authority_id";
+
+/// The `evidence` bulk-reader column list, used with [`EVIDENCE_JOINS`]'s
+/// `FROM` clause by [`Store::all_evidence`] (see [`SYMBOL_COLUMNS`]'s doc
+/// comment for why every offset is a named parameter rather than a
+/// `snapshot_shards` join column). Exactly 15 columns, in the order
+/// [`EvidenceRow`]/[`read_evidence_row`]/[`evidence_from_row`] expect.
 const EVIDENCE_COLUMNS: &str = "e.id + :eoff, \
      e.source_file_id + :foff, e.source_start_line, e.source_start_col, \
      e.source_end_line, e.source_end_col, \
      e.expansion_file_id + :foff, e.expansion_start_line, e.expansion_start_col, \
      e.expansion_end_line, e.expansion_end_col, \
-     e.origin, e.extractor_version, :bc, e.semantic_authority";
+     og.text, ev.text, :bc, sa.text";
+
+/// Looks up `text`'s `strings.id`, or `None` if it was never interned.
+///
+/// A plain point lookup through `strings`' own `UNIQUE` index -- used by
+/// [`Store::symbol_by_qualified_name`] to resolve its `name` argument before
+/// filtering `symbols` by the interned `qualified_name_id` column, rather
+/// than joining on text equality.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on database failure.
+fn lookup_string_id(conn: &Connection, text: &str) -> Result<Option<i64>, StoreError> {
+    conn.query_row(
+        "SELECT id FROM strings WHERE text = ?1",
+        params![text],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
 
 /// One `snapshot_shards` row, as needed by every bulk reader that walks
 /// `snapshot`'s whole shard list (see [`snapshot_shard_entries`]).
@@ -1724,6 +2173,8 @@ fn write_shard(
     shard: &PreparedShard<'_>,
     extractor_version: &str,
     protocol_version: Option<u32>,
+    intern: &Mutex<InternCache>,
+    pending: &mut InternDelta,
 ) -> Result<(), StoreError> {
     let (language, identity_hash) = build_context_identity(tx, snapshot, shard.build_context)?;
     let symbol_count = i64_from_len(shard.symbols.len())?;
@@ -1753,11 +2204,18 @@ fn write_shard(
     for (local_id, ty) in &shard.types {
         insert_fact_type(tx, shard_id, snapshot, *local_id, ty)?;
     }
+
+    // Batch-intern every distinct stable key/string this shard references
+    // before writing a single `evidence`/`symbols` row, so the row loops
+    // below are pure hash-map reads with no database round trip of their own
+    // (see `intern_shard_values`'s doc comment).
+    intern_shard_values(tx, intern, pending, shard)?;
+
     for evidence in &shard.evidence {
-        insert_evidence(tx, shard_id, snapshot, evidence, &shard.file_map)?;
+        insert_evidence(tx, shard_id, snapshot, evidence, &shard.file_map, pending)?;
     }
     for symbol in &shard.symbols {
-        insert_symbol(tx, shard_id, snapshot, symbol, &shard.file_map)?;
+        insert_symbol(tx, shard_id, snapshot, symbol, &shard.file_map, pending)?;
     }
     for relation in &shard.relations {
         insert_relation(tx, shard_id, snapshot, relation)?;
@@ -1853,19 +2311,22 @@ fn insert_evidence(
     snapshot: SnapshotId,
     evidence: &Evidence,
     file_map: &HashMap<u32, u32>,
+    pending: &InternDelta,
 ) -> Result<(), StoreError> {
     let id = evidence_id_to_sql(evidence.id)?;
     let source = span_to_sql_opt(evidence.source_span.as_ref(), file_map);
     let expansion = span_to_sql_opt(evidence.expansion_span.as_ref(), file_map);
-    let origin = enum_to_text(&evidence.origin)?;
-    let semantic_authority = enum_to_text(&evidence.semantic_authority)?;
+    let origin_id = interned_string(pending, &enum_to_text(&evidence.origin)?)?;
+    let extractor_version_id = interned_string(pending, &evidence.extractor_version)?;
+    let semantic_authority_id =
+        interned_string(pending, &enum_to_text(&evidence.semantic_authority)?)?;
 
     let mut stmt = tx.prepare_cached(
         "INSERT INTO evidence (
             shard_id, id,
             source_file_id, source_start_line, source_start_col, source_end_line, source_end_col,
             expansion_file_id, expansion_start_line, expansion_start_col, expansion_end_line, expansion_end_col,
-            origin, extractor_version, semantic_authority
+            origin_id, extractor_version_id, semantic_authority_id
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?;
     map_duplicate(
@@ -1882,9 +2343,9 @@ fn insert_evidence(
             expansion.2,
             expansion.3,
             expansion.4,
-            origin,
-            evidence.extractor_version,
-            semantic_authority,
+            origin_id,
+            extractor_version_id,
+            semantic_authority_id,
         ]),
         "evidence",
         snapshot,
@@ -1897,43 +2358,35 @@ fn insert_symbol(
     snapshot: SnapshotId,
     symbol: &SymbolFact,
     file_map: &HashMap<u32, u32>,
+    pending: &InternDelta,
 ) -> Result<(), StoreError> {
     let id = i64::from(symbol.id.0);
-    let stable = &symbol.stable_key;
-    let stable_schema_version = i64::from(stable.schema_version);
-    let stable_language = language_to_text(stable.language);
-    let stable_kind = enum_to_text(&stable.kind)?;
-    let stable_fingerprint = format!("{:032x}", stable.signature_fingerprint);
+    let stable_key_id = interned_stable_key(pending, &stable_key_tuple(&symbol.stable_key)?)?;
     let language = language_to_text(symbol.language);
     let kind = enum_to_text(&symbol.kind)?;
+    let display_name_id = interned_string(pending, &symbol.display_name)?;
+    let qualified_name_id = interned_string(pending, &symbol.qualified_name)?;
     let definition = span_to_sql_opt(symbol.definition.as_ref(), file_map);
     let visibility = enum_to_text(&symbol.visibility)?;
     let evidence_sql = evidence_id_to_sql(symbol.evidence)?;
 
     let mut stmt = tx.prepare_cached(
         "INSERT INTO symbols (
-            shard_id, id,
-            stable_schema_version, stable_language, stable_package, stable_semantic_path,
-            stable_kind, stable_fingerprint,
-            language, kind, display_name, qualified_name,
+            shard_id, id, stable_key_id,
+            language, kind, display_name_id, qualified_name_id,
             def_file_id, def_start_line, def_start_col, def_end_line, def_end_col,
             visibility, evidence_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )?;
     map_duplicate(
         stmt.execute(params![
             shard_id,
             id,
-            stable_schema_version,
-            stable_language,
-            stable.package_or_crate,
-            stable.semantic_path,
-            stable_kind,
-            stable_fingerprint,
+            stable_key_id,
             language,
             kind,
-            symbol.display_name,
-            symbol.qualified_name,
+            display_name_id,
+            qualified_name_id,
             definition.0,
             definition.1,
             definition.2,

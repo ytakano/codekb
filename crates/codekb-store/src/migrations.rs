@@ -534,6 +534,251 @@ CREATE TABLE excluded_target_kinds (
 );
 ";
 
+/// Migration 10 (`plan/codekb.md` item 7, Stage 1+2: interning the
+/// duplicated PAYLOAD in `symbols`/`evidence`): a stable key is shared by an
+/// average of ~42 session symbols on a real repository (Autoware
+/// `src/core`: 4,561,573 `symbols` rows, 109,746 distinct stable-key
+/// 6-tuples), yet every row stored its own copy of that key's six fields,
+/// plus its own copy of `display_name`/`qualified_name` text, plus
+/// `evidence`'s `origin`/`extractor_version`/`semantic_authority` (each with
+/// exactly one distinct value across the whole database). Two new global,
+/// snapshot-independent tables intern that payload: `stable_keys` (one row
+/// per distinct `StableSymbolKey` 6-tuple) and `strings` (a generic intern
+/// table for every other repeated TEXT value named above). "Global" here
+/// means the same thing it does for `shards` (migration 7): a shard, and the
+/// `stable_keys`/`strings` rows it references, must outlive any single
+/// snapshot, since a later snapshot can still reference the same shard.
+///
+/// Note: this is `PRAGMA user_version`/`MIGRATIONS`'s index, a
+/// `codekb-store`-internal schema-shape counter -- a completely different
+/// number from `codekb_schema::SCHEMA_VERSION` (the fact *wire-format*
+/// version baked into every [`codekb_schema::StableSymbolKey`] as
+/// `schema_version`) and from `snapshots.schema_version` (the wire version a
+/// particular snapshot's facts were extracted under). This migration adds a
+/// new *storage* shape for the exact same wire-format facts; it must not,
+/// and does not, touch `codekb_schema::SCHEMA_VERSION`, which would
+/// invalidate every stable key ever computed.
+///
+/// `symbols` becomes `(shard_id, id, stable_key_id, language, kind,
+/// display_name_id, qualified_name_id, def_file_id, def_start_line,
+/// def_start_col, def_end_line, def_end_col, visibility, evidence_id)`:
+/// `language`/`kind`/`visibility` stay `TEXT` (short enum strings, ~45MB
+/// apiece at 4.56M rows -- not worth a further join), but the six
+/// `stable_*` columns collapse to one `stable_key_id`, and
+/// `display_name`/`qualified_name` become `strings` references.
+/// `language`/`kind`/`display_name`/`qualified_name` do NOT move onto
+/// `stable_keys` alongside the key's own six fields, even though three of
+/// them look key-shaped: measurement found 100 of 109,746 stable keys (the
+/// same Autoware snapshot) whose session symbols carry more than one
+/// distinct `qualified_name`, `display_name`, `kind`, or `language` (see
+/// `norm.rs`'s `NormSymbol::kind` doc comment) -- folding them into the key
+/// row would silently collapse those 100 groups' genuinely different
+/// symbols into one. `evidence`'s `origin`/`extractor_version`/
+/// `semantic_authority` become `strings` references the same way.
+///
+/// `relations.kind` is deliberately left as `TEXT`, NOT interned: it is part
+/// of `relations`' own primary key and of every reader's `ORDER BY ...,
+/// kind, ...` (`all_relations`, `relations_of`), and the determinism/golden
+/// suites (`crates/codekb-cli/tests/determinism.rs`,
+/// `assert_fact_tables_identical` in `update.rs`'s tests) compare that
+/// output *unsorted* by the caller -- interning would silently change the
+/// sort from alphabetical text to history-dependent intern-id order.
+///
+/// `symbols`, `evidence`, `relations`, and `fact_files` gain `WITHOUT
+/// ROWID`: each already declares a non-`INTEGER` composite primary key, so
+/// each was carrying a `sqlite_autoindex_*` that duplicated the primary key
+/// verbatim as a second B-tree (115MB/91MB apiece for `evidence`/`relations`
+/// alone, measured) for no benefit `WITHOUT ROWID` doesn't already provide.
+/// `norm_symbol_map` (migration 5) gets the same treatment for the same
+/// reason (its own `sqlite_autoindex_*` measured ~64MB) even though it is
+/// untouched otherwise -- SQLite has no `ALTER TABLE ... WITHOUT ROWID`, so
+/// this migration drops and recreates it too, safe here because `DELETE FROM
+/// snapshots` below already cascades away every row it held.
+/// `idx_norm_symbols_path`/`idx_norm_symbols_qualified` (migration 5, on the
+/// separate `norm_symbols` table, which is NOT restructured here) are
+/// dropped outright rather than kept: `Store::norm_symbols` only ever reads
+/// `WHERE snapshot_id = ?1 ORDER BY id` (norm.rs), so neither index has ever
+/// had a reader. `idx_symbols_stable_semantic_path` (249MB, migration 2) is
+/// not recreated at all: `stable_semantic_path` no longer lives on `symbols`
+/// (it moved into `stable_keys`, ~110k rows, cheap even unindexed at this
+/// crate's current read patterns), and nothing queries by it directly.
+/// `idx_symbols_qualified_name` IS kept, re-pointed at `qualified_name_id`:
+/// [`crate::Store::symbol_by_qualified_name`] still filters by qualified
+/// name (resolving the name to a `strings.id` first, then this index).
+///
+/// Exactly like migration 7 (whose own doc comment explains the reasoning in
+/// full), this migration is deliberately destructive and requires no
+/// data-rewriting migration of the 4.56M existing `symbols` rows: `DELETE
+/// FROM snapshots` discards every snapshot (cascading away every
+/// snapshot-scoped row), and every shard-scoped fact table -- not just
+/// `symbols`/`evidence`, but `relations`/`call_sites`/`call_targets`/
+/// `fact_files`/`fact_types`, plus `shards` itself -- is dropped and
+/// recreated empty. `shards` must be dropped too, not just its children:
+/// once `snapshot_shards` is gone (cascaded from `snapshots`), every
+/// existing `shards` row is immediately unreferenced by any snapshot, and
+/// leaving its row (and its now ID-shifted children in the untouched
+/// tables) behind would let a future `INSERT` collide with, or silently
+/// misattribute facts to, a shard nothing can ever legitimately reuse again.
+/// The next `codekb update` after this migration runs re-extracts
+/// everything from source, exactly the accepted one-time cost migration 7
+/// already established.
+///
+/// This migration also switches the database to incremental auto-vacuum
+/// mode ([`AUTO_VACUUM_INCREMENTAL_AT_MIGRATION`]): [`run_migrations`]'s
+/// post-migration `VACUUM` (needed anyway, to actually reclaim the space
+/// this migration frees) is the one moment every database -- new or
+/// upgraded -- is guaranteed to pass through exactly once, and `PRAGMA
+/// auto_vacuum` only takes effect on the very next `VACUUM`, so this is the
+/// correct, and only necessary, place to set it.
+const MIGRATION_10: &str = r"
+DELETE FROM snapshots;
+
+DROP TABLE evidence;
+DROP TABLE symbols;
+DROP TABLE relations;
+DROP TABLE call_sites;
+DROP TABLE call_targets;
+DROP TABLE fact_files;
+DROP TABLE fact_types;
+DROP TABLE shards;
+
+DROP INDEX idx_norm_symbols_path;
+DROP INDEX idx_norm_symbols_qualified;
+DROP TABLE norm_symbol_map;
+
+CREATE TABLE shards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    language TEXT NOT NULL,
+    identity_hash TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    protocol_version INTEGER,
+    symbol_count INTEGER NOT NULL,
+    evidence_count INTEGER NOT NULL,
+    call_site_count INTEGER NOT NULL,
+    fact_file_count INTEGER NOT NULL,
+    fact_type_count INTEGER NOT NULL
+);
+
+CREATE TABLE stable_keys (
+    id INTEGER PRIMARY KEY,
+    schema_version INTEGER NOT NULL,
+    language TEXT NOT NULL,
+    package TEXT NOT NULL,
+    semantic_path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    UNIQUE (schema_version, language, package, semantic_path, kind, fingerprint)
+);
+
+CREATE TABLE strings (
+    id INTEGER PRIMARY KEY,
+    text TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE evidence (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    source_file_id INTEGER,
+    source_start_line INTEGER,
+    source_start_col INTEGER,
+    source_end_line INTEGER,
+    source_end_col INTEGER,
+    expansion_file_id INTEGER,
+    expansion_start_line INTEGER,
+    expansion_start_col INTEGER,
+    expansion_end_line INTEGER,
+    expansion_end_col INTEGER,
+    origin_id INTEGER NOT NULL REFERENCES strings(id),
+    extractor_version_id INTEGER NOT NULL REFERENCES strings(id),
+    semantic_authority_id INTEGER NOT NULL REFERENCES strings(id),
+    PRIMARY KEY (shard_id, id)
+) WITHOUT ROWID;
+
+CREATE TABLE symbols (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    stable_key_id INTEGER NOT NULL REFERENCES stable_keys(id),
+    language TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    display_name_id INTEGER NOT NULL REFERENCES strings(id),
+    qualified_name_id INTEGER NOT NULL REFERENCES strings(id),
+    def_file_id INTEGER,
+    def_start_line INTEGER,
+    def_start_col INTEGER,
+    def_end_line INTEGER,
+    def_end_col INTEGER,
+    visibility TEXT NOT NULL,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (shard_id, id)
+) WITHOUT ROWID;
+
+CREATE TABLE relations (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    subject_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    object_id INTEGER NOT NULL,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (shard_id, subject_id, kind, object_id)
+) WITHOUT ROWID;
+
+CREATE TABLE call_sites (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    caller_id INTEGER NOT NULL,
+    span_file_id INTEGER NOT NULL,
+    span_start_line INTEGER NOT NULL,
+    span_start_col INTEGER NOT NULL,
+    span_end_line INTEGER NOT NULL,
+    span_end_col INTEGER NOT NULL,
+    dispatch TEXT NOT NULL,
+    declared_target_id INTEGER,
+    receiver_type_id INTEGER,
+    resolution_state TEXT NOT NULL CHECK (resolution_state IN ('exact', 'candidate_set', 'unresolved')),
+    completeness TEXT,
+    failure TEXT,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (shard_id, id)
+);
+
+CREATE TABLE call_targets (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    call_site_id INTEGER NOT NULL,
+    target_id INTEGER NOT NULL,
+    modality TEXT NOT NULL,
+    evidence_id INTEGER NOT NULL,
+    PRIMARY KEY (shard_id, call_site_id, target_id)
+);
+
+CREATE TABLE fact_files (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    relative_path TEXT NOT NULL,
+    PRIMARY KEY (shard_id, id)
+) WITHOUT ROWID;
+
+CREATE TABLE fact_types (
+    shard_id INTEGER NOT NULL REFERENCES shards(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    symbol_id INTEGER,
+    PRIMARY KEY (shard_id, id)
+);
+
+CREATE INDEX idx_symbols_qualified_name ON symbols(shard_id, qualified_name_id);
+CREATE INDEX idx_relations_object_kind ON relations(shard_id, object_id, kind);
+CREATE INDEX idx_relations_subject_kind ON relations(shard_id, subject_id, kind);
+CREATE INDEX idx_call_sites_caller ON call_sites(shard_id, caller_id);
+CREATE INDEX idx_call_targets_target ON call_targets(shard_id, target_id);
+
+CREATE TABLE norm_symbol_map (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    symbol_id INTEGER NOT NULL,
+    norm_id INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, symbol_id)
+) WITHOUT ROWID;
+CREATE INDEX idx_norm_symbol_map_norm ON norm_symbol_map(snapshot_id, norm_id);
+";
+
 /// SQL executed by each migration step, in order.
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -545,16 +790,45 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_7,
     MIGRATION_8,
     MIGRATION_9,
+    MIGRATION_10,
 ];
 
-/// 1-based migration index (matching [`MIGRATIONS`]'s numbering) after which
-/// [`run_migrations`] must run a standalone `VACUUM`: migration 7 drops and
-/// recreates every fact table, so the database file is left with a large
-/// amount of free space `VACUUM` reclaims. `VACUUM` cannot run inside
-/// [`apply_migration`]'s own transaction (SQLite rejects it there), so it
-/// runs once, in autocommit mode, immediately after that migration's
-/// transaction commits.
-const VACUUM_AFTER_MIGRATION: u32 = 7;
+/// Every migration's SQL for schema versions 1 through 9, in order --
+/// test-only, so `tests.rs` can build a schema-9 database (pre-dating
+/// migration 10's destructive symbols/evidence interning rewrite) and
+/// exercise that specific upgrade step in isolation, mirroring
+/// [`MIGRATION_1`]'s existing precedent of exposing migration SQL directly
+/// for a test to replay against a raw connection.
+#[cfg(test)]
+pub(crate) const MIGRATIONS_THROUGH_9: [&str; 9] = [
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+    MIGRATION_6,
+    MIGRATION_7,
+    MIGRATION_8,
+    MIGRATION_9,
+];
+
+/// 1-based migration indices (matching [`MIGRATIONS`]'s numbering) after
+/// which [`run_migrations`] must run a standalone `VACUUM`: migration 7 and
+/// migration 10 each drop and recreate every fact table, so the database
+/// file is left with a large amount of free space `VACUUM` reclaims.
+/// `VACUUM` cannot run inside [`apply_migration`]'s own transaction (SQLite
+/// rejects it there), so it runs once, in autocommit mode, immediately after
+/// that migration's own transaction commits.
+const VACUUM_AFTER_MIGRATIONS: [u32; 2] = [7, 10];
+
+/// The one migration after which [`run_migrations`] additionally switches
+/// the database to incremental auto-vacuum mode before the mandatory
+/// post-migration `VACUUM` above -- see [`MIGRATION_10`]'s doc comment for
+/// why this is the correct, and only necessary, place to do it. `PRAGMA
+/// auto_vacuum` is a no-op until the next `VACUUM` actually applies it, so
+/// setting it anywhere that isn't immediately followed by one would silently
+/// do nothing.
+const AUTO_VACUUM_INCREMENTAL_AT_MIGRATION: u32 = 10;
 
 /// Run every migration needed to bring `conn` up to the current schema
 /// version.
@@ -589,16 +863,44 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
             .ok_or(StoreError::IdOverflow)?;
         let from = to.checked_sub(1).ok_or(StoreError::IdOverflow)?;
         apply_migration(conn, sql, from, to)?;
-        if to == VACUUM_AFTER_MIGRATION {
-            conn.execute_batch("VACUUM;")
-                .map_err(|source| StoreError::Migration {
-                    from: to,
-                    to,
-                    source,
-                })?;
+        if VACUUM_AFTER_MIGRATIONS.contains(&to) {
+            vacuum_best_effort(conn, to);
         }
     }
     Ok(())
+}
+
+/// Reclaims space after a destructive migration (see [`MIGRATION_10`]'s doc
+/// comment), on a strictly best-effort basis: unlike every other step in
+/// [`run_migrations`], a failure here must never fail [`Store::open`].
+/// `VACUUM` needs roughly as much free disk space as the database's current
+/// size (SQLite rewrites the whole file into a fresh copy before replacing
+/// the original), so it can legitimately fail with `SQLITE_FULL` on a
+/// multi-gigabyte database in an environment with little free `/tmp` space
+/// -- even though the migration's own schema change already committed
+/// successfully. Propagating that as [`StoreError::Migration`] would leave
+/// codekb unable to open an otherwise-healthy, already-migrated database, so
+/// this only logs and moves on; the freed-but-unreclaimed pages stay on
+/// SQLite's free list; a future incremental vacuum
+/// ([`crate::Store::collect_garbage`]) or a manually run `VACUUM` can
+/// reclaim them later once there is enough headroom.
+///
+/// [`Store::open`]: crate::Store::open
+fn vacuum_best_effort(conn: &Connection, to: u32) {
+    if to == AUTO_VACUUM_INCREMENTAL_AT_MIGRATION
+        && let Err(source) = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+    {
+        eprintln!(
+            "codekb: warning: failed to enable incremental auto-vacuum after migration \
+             {to} (tolerated, database remains usable): {source}"
+        );
+    }
+    if let Err(source) = conn.execute_batch("VACUUM;") {
+        eprintln!(
+            "codekb: warning: VACUUM after migration {to} failed (tolerated, database \
+             remains usable but disk space from the migration was not reclaimed): {source}"
+        );
+    }
 }
 
 fn current_user_version(conn: &Connection) -> Result<u32, StoreError> {
