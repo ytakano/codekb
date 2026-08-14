@@ -17,8 +17,8 @@ use std::sync::Arc;
 use codekb_graph::{CallEdge, CallGraph, load_call_graph_cached};
 use codekb_logic::{LogicInputs, load_inputs};
 use codekb_schema::{
-    CallSiteFact, CallSiteId, CandidateCompleteness, FileId, RelationKind, Resolution, SnapshotId,
-    SourceSpan, SymbolFact, SymbolId,
+    BuildContextId, CallSiteFact, CallSiteId, CandidateCompleteness, FileId, RelationKind,
+    Resolution, SnapshotId, SourceSpan, SymbolId, Visibility,
 };
 use codekb_store::{ExtractorRunStatus, NormSymbol, Store};
 use once_cell::sync::OnceCell;
@@ -44,9 +44,28 @@ pub struct QueryService {
     pub(crate) coverage: Coverage,
     pub(crate) norm_symbols: Vec<NormSymbol>,
     norm_by_id: HashMap<u32, usize>,
-    pub(crate) symbol_to_norm: HashMap<SymbolId, u32>,
+    /// Every session symbol's norm id, indexed by its virtual [`SymbolId`]
+    /// (dense, `0..session_placements.len()` -- see
+    /// [`QueryService::session_placement`]'s doc comment for the verified
+    /// precondition this relies on). A plain `Vec<u32>` rather than a
+    /// `HashMap<SymbolId, u32>` cuts this from ~24 bytes/entry to 4.
+    pub(crate) symbol_to_norm: Vec<u32>,
     pub(crate) norm_to_sessions: HashMap<u32, Vec<SymbolId>>,
-    pub(crate) symbols_by_id: HashMap<SymbolId, SymbolFact>,
+    /// Every session symbol's placement, indexed by its virtual
+    /// [`SymbolId`] the same way [`QueryService::symbol_to_norm`] is (see
+    /// [`QueryService::session_placement`]). Replaces a
+    /// `HashMap<SymbolId, SymbolFact>` that held one full [`SymbolFact`]
+    /// (name strings, stable key, ...) per session symbol: an exhaustive
+    /// audit of every reader of a session symbol in this workspace (this
+    /// module's own [`QueryService::symbol_ref`],
+    /// [`crate::get_symbol`], and [`crate::explain`]'s
+    /// `use_edge_evidence`, plus `codekb-bench` and `codekb-context`) found
+    /// only `build_context`/`visibility`/`definition` ever read --
+    /// `display_name`/`qualified_name`/the stable key never are, since
+    /// every name-bearing query surface gets names from the much smaller
+    /// `norm_symbols` table instead. [`SessionPlacement`] projects exactly
+    /// those three (all `Copy`, ~32 bytes) instead of a full `SymbolFact`.
+    pub(crate) session_placements: Vec<SessionPlacement>,
     pub(crate) call_sites_by_id: HashMap<CallSiteId, CallSiteFact>,
     unresolved_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
     empty_candidates_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
@@ -80,16 +99,38 @@ pub struct QueryService {
     graph_cache_dir: Option<PathBuf>,
 }
 
+/// One session symbol's placement: the subset of a
+/// [`codekb_schema::SymbolFact`] actually read by any query surface in this
+/// crate (see `QueryService::session_placements`'s doc comment for the
+/// audit that justifies dropping the rest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionPlacement {
+    /// Build context this session symbol was extracted in.
+    pub(crate) build_context: BuildContextId,
+    /// Visibility recorded for this session symbol.
+    pub(crate) visibility: Visibility,
+    /// Definition site recorded for this session symbol, when it has one.
+    pub(crate) definition: Option<SourceSpan>,
+}
+
 impl QueryService {
     /// Opens a query service over `snapshot` in `store`.
     ///
     /// # Errors
     ///
-    /// Returns [`QueryError::Store`] on any store failure, and
+    /// Returns [`QueryError::Store`] on any store failure,
     /// [`QueryError::UnmappedSymbol`] if a relation or call site references
     /// a session symbol with no norm-id mapping -- `codekb-validate`
     /// guarantees a validated snapshot has none, so this indicates
-    /// normalization has not (yet, or successfully) run for `snapshot`.
+    /// normalization has not (yet, or successfully) run for `snapshot` --
+    /// and [`QueryError::Internal`] if `snapshot`'s session-symbol virtual
+    /// ids are not exactly dense (`0..count`, no gaps or duplicates): every
+    /// real snapshot satisfies this (`snapshot_shards` offsets are running
+    /// sums, and a zero-count shard never advances one), but this crate
+    /// indexes session symbols by virtual id as a plain `Vec` rather than a
+    /// `HashMap` (see `QueryService::session_placements`), so a corrupt or
+    /// unexpected snapshot must be rejected here rather than silently
+    /// misindexed.
     pub fn open(store: Arc<Store>, snapshot: SnapshotId) -> Result<Self, QueryError> {
         let norm_symbols = store.norm_symbols(snapshot)?;
         let mut norm_by_id = HashMap::with_capacity(norm_symbols.len());
@@ -97,27 +138,13 @@ impl QueryService {
             norm_by_id.insert(norm.id, index);
         }
 
-        let symbol_norm_pairs = store.all_norm_symbol_map(snapshot)?;
-        let mut symbol_to_norm = HashMap::with_capacity(symbol_norm_pairs.len());
-        let mut norm_to_sessions: HashMap<u32, Vec<SymbolId>> = HashMap::new();
-        for (symbol, norm_id) in symbol_norm_pairs {
-            symbol_to_norm.insert(symbol, norm_id);
-            // `all_norm_symbol_map` orders by `symbol_id`, so each group is
-            // already built in ascending order.
-            norm_to_sessions.entry(norm_id).or_default().push(symbol);
-        }
-        let norm_of = |symbol: SymbolId| -> Result<u32, QueryError> {
-            symbol_to_norm
-                .get(&symbol)
-                .copied()
-                .ok_or(QueryError::UnmappedSymbol { symbol })
-        };
+        let session_placements = dense_session_placements(&store, snapshot)?;
 
-        let symbols_by_id: HashMap<SymbolId, SymbolFact> = store
-            .all_symbols(snapshot)?
-            .into_iter()
-            .map(|symbol| (symbol.id, symbol))
-            .collect();
+        let symbol_norm_pairs = store.all_norm_symbol_map(snapshot)?;
+        let (symbol_to_norm, norm_to_sessions) =
+            dense_symbol_to_norm(symbol_norm_pairs, session_placements.len())?;
+        let norm_of =
+            |symbol: SymbolId| -> Result<u32, QueryError> { norm_of_in(&symbol_to_norm, symbol) };
 
         let widened_sites: HashSet<CallSiteId> = store
             .all_widened_call_targets(snapshot)?
@@ -186,7 +213,7 @@ impl QueryService {
             norm_by_id,
             symbol_to_norm,
             norm_to_sessions,
-            symbols_by_id,
+            session_placements,
             call_sites_by_id,
             unresolved_by_caller_norm,
             empty_candidates_by_caller_norm,
@@ -240,6 +267,33 @@ impl QueryService {
         self.norm(norm_id).map(|_| ())
     }
 
+    /// Looks up `symbol`'s [`SessionPlacement`] by its virtual id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::UnmappedSymbol`] if `symbol`'s virtual id is
+    /// out of range for this snapshot's dense session-symbol id space
+    /// established by [`QueryService::open`].
+    pub(crate) fn session_placement(
+        &self,
+        symbol: SymbolId,
+    ) -> Result<&SessionPlacement, QueryError> {
+        let index = usize::try_from(symbol.0).map_err(|_| QueryError::UnmappedSymbol { symbol })?;
+        self.session_placements
+            .get(index)
+            .ok_or(QueryError::UnmappedSymbol { symbol })
+    }
+
+    /// Looks up `symbol`'s norm id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::UnmappedSymbol`] if `symbol`'s virtual id is
+    /// out of range for this snapshot's dense session-symbol id space.
+    pub(crate) fn norm_of(&self, symbol: SymbolId) -> Result<u32, QueryError> {
+        norm_of_in(&self.symbol_to_norm, symbol)
+    }
+
     /// Renders `file` as its repository-relative path, or the
     /// `"file#N"` fallback (OBJECTIVE D) when `file` has no entry in this
     /// snapshot's fact file table.
@@ -267,12 +321,12 @@ impl QueryService {
     /// ingestion; never a normal runtime condition).
     pub(crate) fn symbol_ref(&self, norm_id: u32) -> Result<SymbolRef, QueryError> {
         let norm = self.norm(norm_id)?;
-        let canonical = self.symbols_by_id.get(&norm.canonical_symbol_id).ok_or(
-            QueryError::MissingCanonicalSymbol {
+        let canonical = self
+            .session_placement(norm.canonical_symbol_id)
+            .map_err(|_| QueryError::MissingCanonicalSymbol {
                 norm_id,
                 symbol: norm.canonical_symbol_id,
-            },
-        )?;
+            })?;
         Ok(SymbolRef {
             norm_id,
             qualified_name: norm.qualified_name.clone(),
@@ -437,11 +491,7 @@ impl QueryService {
                     )));
                 }
             };
-            let caller_norm = self.symbol_to_norm.get(&fact.caller).copied().ok_or(
-                QueryError::UnmappedSymbol {
-                    symbol: fact.caller,
-                },
-            )?;
+            let caller_norm = self.norm_of(fact.caller)?;
             let caller = self.symbol_ref(caller_norm)?.qualified_name;
             sites.push(FrontierSite {
                 file: self.file_path(fact.span.file),
@@ -525,11 +575,7 @@ impl QueryService {
                 .get(&id)
                 .copied()
                 .unwrap_or(base_completeness);
-            let caller_norm = self.symbol_to_norm.get(&fact.caller).copied().ok_or(
-                QueryError::UnmappedSymbol {
-                    symbol: fact.caller,
-                },
-            )?;
+            let caller_norm = self.norm_of(fact.caller)?;
             let caller = self.symbol_ref(caller_norm)?.qualified_name;
             sites.push(EmptyCandidateSite {
                 file: self.file_path(fact.span.file),
@@ -575,6 +621,134 @@ impl QueryService {
         let ids: BTreeSet<CallSiteId> = sites.iter().map(|site| site.call_site).collect();
         self.render_empty_candidates(ids.into_iter())
     }
+}
+
+/// Reads `snapshot`'s [`codekb_store::SessionPlacement`]s and verifies/
+/// projects them via [`verify_dense_session_placements`].
+///
+/// # Errors
+///
+/// Returns [`QueryError::Store`] on any store failure; see
+/// [`verify_dense_session_placements`] for the rest.
+fn dense_session_placements(
+    store: &Store,
+    snapshot: SnapshotId,
+) -> Result<Vec<SessionPlacement>, QueryError> {
+    verify_dense_session_placements(store.session_placements(snapshot)?)
+}
+
+/// Verifies that `raw` (ordered by virtual id, exactly as
+/// [`codekb_store::Store::session_placements`] returns it) satisfies the
+/// precondition that makes indexing session symbols by a plain `Vec` sound:
+/// virtual ids are dense (`0..raw.len()`, no gaps or duplicates) -- true for
+/// every real snapshot (`snapshot_shards` offsets are running sums that a
+/// zero-count shard never advances), but checked here rather than assumed,
+/// since a bare `Vec` would otherwise silently misindex a corrupt or
+/// unexpected snapshot instead of failing loudly. Split out from
+/// [`dense_session_placements`] (which only adds the store read) so this
+/// precondition check has a unit test that needs no real database.
+///
+/// # Errors
+///
+/// Returns [`QueryError::Internal`] if a placement's id is out of order with
+/// respect to its position (which catches an out-of-range, duplicated, or
+/// missing id in one check: any of the three breaks the expected
+/// `0, 1, 2, ...` sequence).
+pub(crate) fn verify_dense_session_placements(
+    raw: Vec<codekb_store::SessionPlacement>,
+) -> Result<Vec<SessionPlacement>, QueryError> {
+    let mut placements = Vec::with_capacity(raw.len());
+    for placement in raw {
+        let expected = u32::try_from(placements.len()).map_err(|_| {
+            QueryError::Internal(
+                "snapshot has more session symbols than fit a u32 virtual id space".to_owned(),
+            )
+        })?;
+        if placement.id.0 != expected {
+            return Err(QueryError::Internal(format!(
+                "session symbol virtual ids are not dense: expected id {expected} at position \
+                 {}, found {:?}",
+                placements.len(),
+                placement.id
+            )));
+        }
+        placements.push(SessionPlacement {
+            build_context: placement.build_context,
+            visibility: placement.visibility,
+            definition: placement.definition,
+        });
+    }
+    Ok(placements)
+}
+
+/// [`dense_symbol_to_norm`]'s return value: the dense `symbol_to_norm` table
+/// plus the norm-id-to-session-symbols map every relation/call-site lookup
+/// needs.
+type DenseSymbolToNorm = (Vec<u32>, HashMap<u32, Vec<SymbolId>>);
+
+/// Projects `symbol_norm_pairs` (raw `(SymbolId, norm_id)` pairs from
+/// [`codekb_store::Store::all_norm_symbol_map`]) into a `Vec<u32>` indexed by
+/// virtual [`SymbolId`] (`session_symbol_count` long -- the same dense id
+/// space [`dense_session_placements`] verified), plus the norm-id-to-session-
+/// symbols map every relation/call-site lookup needs.
+///
+/// # Errors
+///
+/// Returns [`QueryError::UnmappedSymbol`] if a pair's symbol id is out of
+/// `session_symbol_count`'s range, and [`QueryError::Internal`] if two pairs
+/// name the same symbol, or if some symbol in range never receives a
+/// mapping -- `codekb-validate`'s `norm_map_complete` rule guarantees a
+/// validated snapshot has neither, so either indicates `snapshot` was
+/// queried before normalization ran to completion.
+pub(crate) fn dense_symbol_to_norm(
+    symbol_norm_pairs: Vec<(SymbolId, u32)>,
+    session_symbol_count: usize,
+) -> Result<DenseSymbolToNorm, QueryError> {
+    let mut slots: Vec<Option<u32>> = vec![None; session_symbol_count];
+    let mut norm_to_sessions: HashMap<u32, Vec<SymbolId>> = HashMap::new();
+    for (symbol, norm_id) in symbol_norm_pairs {
+        let index = usize::try_from(symbol.0).map_err(|_| QueryError::UnmappedSymbol { symbol })?;
+        let slot = slots
+            .get_mut(index)
+            .ok_or(QueryError::UnmappedSymbol { symbol })?;
+        if slot.replace(norm_id).is_some() {
+            return Err(QueryError::Internal(format!(
+                "duplicate norm-id mapping for symbol {symbol:?}"
+            )));
+        }
+        // `all_norm_symbol_map` orders by `symbol_id`, so each group is
+        // already built in ascending order.
+        norm_to_sessions.entry(norm_id).or_default().push(symbol);
+    }
+    let symbol_to_norm = slots
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| {
+            slot.ok_or_else(|| {
+                QueryError::Internal(format!(
+                    "session symbol at virtual id {index} has no norm-id mapping"
+                ))
+            })
+        })
+        .collect::<Result<Vec<u32>, QueryError>>()?;
+    Ok((symbol_to_norm, norm_to_sessions))
+}
+
+/// Looks up `symbol`'s norm id in a dense `symbol_to_norm` table (see
+/// [`dense_symbol_to_norm`]): shared by [`QueryService::open`]'s own
+/// `norm_of` closure (built before `Self` exists) and
+/// [`QueryService::norm_of`].
+///
+/// # Errors
+///
+/// Returns [`QueryError::UnmappedSymbol`] if `symbol`'s virtual id is out of
+/// `symbol_to_norm`'s range.
+fn norm_of_in(symbol_to_norm: &[u32], symbol: SymbolId) -> Result<u32, QueryError> {
+    let index = usize::try_from(symbol.0).map_err(|_| QueryError::UnmappedSymbol { symbol })?;
+    symbol_to_norm
+        .get(index)
+        .copied()
+        .ok_or(QueryError::UnmappedSymbol { symbol })
 }
 
 /// The three call-site-keyed structures [`QueryService::open`] builds in one

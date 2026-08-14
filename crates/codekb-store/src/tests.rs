@@ -1372,6 +1372,103 @@ fn ingesting_two_shards_into_one_snapshot_never_collides() {
     );
 }
 
+/// [`Store::session_placements`]'s no-join projection must report exactly
+/// the same `(build_context, visibility, definition)` triple
+/// [`Store::all_symbols`]'s full read does, for every symbol, in the same
+/// virtual-id order -- proving the projection's independent `SELECT` (no
+/// `stable_keys`/`strings` joins, see `facts.rs`'s `SessionPlacement` doc
+/// comment) is not silently dropping or misaligning a column. Ingests two
+/// shards (two build contexts) so the comparison exercises a nonzero
+/// second-shard offset, not just the trivial zero-offset case, and mixes
+/// visibility and a symbol with no recorded definition so a hardcoded or
+/// swapped field would be caught rather than passing vacuously.
+#[test]
+fn session_placements_matches_all_symbols_projection_across_shards() {
+    let (store, _path) = open_store("session-placements-projection");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context_a = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context a");
+    let build_context_b = store
+        .intern_build_context(snapshot, Language::Rust, "hash-b", "{}")
+        .expect("intern build context b");
+
+    let file0 = FileId(0);
+    let mut public_defined = sample_symbol(0, "app::pub_fn", 0x10, build_context_a, 0);
+    public_defined.visibility = Visibility::Public;
+    let mut private_undefined = sample_symbol(1, "app::priv_fn", 0x11, build_context_a, 1);
+    private_undefined.visibility = Visibility::Private;
+    private_undefined.definition = None;
+    let batch_a = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: file0,
+            relative_path: "src/a.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![public_defined, private_undefined],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![
+            sample_evidence(0, build_context_a),
+            sample_evidence(1, build_context_a),
+        ],
+    };
+    ingest(&store, snapshot, &batch_a).expect("ingest shard a");
+
+    let mut crate_visible = sample_symbol(0, "app::crate_fn", 0x20, build_context_b, 0);
+    crate_visible.visibility = Visibility::Crate;
+    let batch_b = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: file0,
+            relative_path: "src/b.rs".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![crate_visible],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![sample_evidence(0, build_context_b)],
+    };
+    ingest(&store, snapshot, &batch_b).expect("ingest shard b");
+
+    let all_symbols = store.all_symbols(snapshot).expect("all symbols");
+    let placements = store
+        .session_placements(snapshot)
+        .expect("session placements");
+
+    assert_eq!(all_symbols.len(), 3);
+    assert_eq!(placements.len(), all_symbols.len());
+    for (symbol, placement) in all_symbols.iter().zip(placements.iter()) {
+        assert_eq!(
+            placement.id, symbol.id,
+            "both readers must agree on virtual-id order"
+        );
+        assert_eq!(placement.build_context, symbol.build_context);
+        assert_eq!(placement.visibility, symbol.visibility);
+        assert_eq!(placement.definition, symbol.definition);
+    }
+
+    // Sanity: the mix above must actually exercise more than one visibility
+    // and both `Some`/`None` definitions, or the equality checks above would
+    // pass vacuously.
+    let visibilities: std::collections::HashSet<_> = placements
+        .iter()
+        .map(|placement| placement.visibility)
+        .collect();
+    assert!(visibilities.len() > 1, "fixture must mix visibilities");
+    assert!(
+        placements
+            .iter()
+            .any(|placement| placement.definition.is_none())
+    );
+    assert!(
+        placements
+            .iter()
+            .any(|placement| placement.definition.is_some())
+    );
+}
+
 /// A single [`FactBatch`]/[`Store::ingest_batch`] call spanning *two* build
 /// contexts at once (as opposed to two separate `ingest_batch` calls, which
 /// every other multi-shard test in this module uses): `group_by_build_context`

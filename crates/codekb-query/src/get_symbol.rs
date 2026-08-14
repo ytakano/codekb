@@ -23,15 +23,15 @@ impl QueryService {
 
         let mut sessions = Vec::new();
         for &session_id in self.norm_to_sessions.get(&norm_id).into_iter().flatten() {
-            let fact = self.symbols_by_id.get(&session_id).ok_or_else(|| {
+            let placement = self.session_placement(session_id).map_err(|_| {
                 QueryError::Internal(format!(
                     "session symbol {session_id:?} of norm id {norm_id} is missing from the symbol table"
                 ))
             })?;
             sessions.push(SessionSymbol {
-                build_context: fact.build_context.0,
-                visibility: fact.visibility,
-                definition: fact.definition.map(|span| self.source_location(span)),
+                build_context: placement.build_context.0,
+                visibility: placement.visibility,
+                definition: placement.definition.map(|span| self.source_location(span)),
             });
         }
         sessions.sort_by_key(|session| session.build_context);

@@ -6,15 +6,16 @@
 //! to identify *where* a symbol is defined, but not enough to know how many
 //! lines its definition spans, which [`crate::snippet::extract`] needs to
 //! read more than one line. `codekb-query` does not expose that (its
-//! internal `symbols_by_id`/`norm`-to-canonical-symbol maps are
+//! internal `session_placements`/`norm`-to-canonical-symbol maps are
 //! crate-private, see `codekb-query`'s `service.rs`), so this module reads
 //! the same two tables ([`codekb_store::Store::norm_symbols`] and
-//! [`codekb_store::Store::all_symbols`]) directly, the same way
+//! [`codekb_store::Store::session_placements`] -- the latter's no-join
+//! projection, since only `definition` is read here) directly, the same way
 //! `codekb-query`'s own [`codekb_query::QueryService::open`] does.
 
 use std::collections::HashMap;
 
-use codekb_schema::{SnapshotId, SymbolFact, SymbolId};
+use codekb_schema::{SnapshotId, SourceSpan, SymbolId};
 use codekb_store::Store;
 
 use crate::error::ContextError;
@@ -22,12 +23,12 @@ use crate::error::ContextError;
 /// Maps a norm id to its canonical symbol's recorded definition end line.
 pub(crate) struct DefinitionIndex {
     canonical_symbol: HashMap<u32, SymbolId>,
-    symbols: HashMap<SymbolId, SymbolFact>,
+    definitions: HashMap<SymbolId, SourceSpan>,
 }
 
 impl DefinitionIndex {
-    /// Loads the norm-id-to-canonical-symbol map and every symbol fact for
-    /// `snapshot`.
+    /// Loads the norm-id-to-canonical-symbol map and every session symbol's
+    /// recorded definition for `snapshot`.
     ///
     /// # Errors
     ///
@@ -38,14 +39,14 @@ impl DefinitionIndex {
             .into_iter()
             .map(|norm| (norm.id, norm.canonical_symbol_id))
             .collect();
-        let symbols = store
-            .all_symbols(snapshot)?
+        let definitions = store
+            .session_placements(snapshot)?
             .into_iter()
-            .map(|symbol| (symbol.id, symbol))
+            .filter_map(|placement| placement.definition.map(|span| (placement.id, span)))
             .collect();
         Ok(Self {
             canonical_symbol,
-            symbols,
+            definitions,
         })
     }
 
@@ -60,7 +61,7 @@ impl DefinitionIndex {
     /// snippet.
     pub(crate) fn end_line(&self, norm_id: u32) -> Option<u32> {
         let symbol_id = self.canonical_symbol.get(&norm_id)?;
-        let fact = self.symbols.get(symbol_id)?;
-        fact.definition.map(|span| span.end_line)
+        let span = self.definitions.get(symbol_id)?;
+        Some(span.end_line)
     }
 }

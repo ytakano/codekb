@@ -14,6 +14,7 @@
     reason = "test code"
 )]
 
+mod dense_ids;
 mod effects;
 mod fixture;
 mod impact;

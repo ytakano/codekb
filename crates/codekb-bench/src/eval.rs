@@ -102,7 +102,7 @@ use std::sync::Arc;
 
 use codekb_core::{Config, RepoRoot};
 use codekb_query::{CallRef, QueryLimits, QueryService, ResolveError, Response};
-use codekb_schema::{EdgeModality, FileId, Language, SnapshotId, SymbolId, SymbolKind};
+use codekb_schema::{EdgeModality, FileId, Language, SnapshotId, SourceSpan, SymbolId, SymbolKind};
 use codekb_store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -456,10 +456,13 @@ fn collect_candidates(
     snapshot: SnapshotId,
 ) -> Result<Vec<SampleTarget>, BenchError> {
     let norm_symbols = store.norm_symbols(snapshot)?;
-    let symbols_by_id: BTreeMap<SymbolId, codekb_schema::SymbolFact> = store
-        .all_symbols(snapshot)?
+    // Only `definition` is ever read below, so this reads
+    // `Store::session_placements`'s no-join projection instead of
+    // `Store::all_symbols`'s full (name/stable-key-carrying) rows.
+    let definitions_by_id: BTreeMap<SymbolId, SourceSpan> = store
+        .session_placements(snapshot)?
         .into_iter()
-        .map(|symbol| (symbol.id, symbol))
+        .filter_map(|placement| placement.definition.map(|span| (placement.id, span)))
         .collect();
     let fact_files: BTreeMap<FileId, String> = store
         .fact_files(snapshot)?
@@ -492,10 +495,7 @@ fn collect_candidates(
             // target one the oracle can unambiguously answer.
             continue;
         }
-        let Some(canonical) = symbols_by_id.get(&norm.canonical_symbol_id) else {
-            continue;
-        };
-        let Some(span) = canonical.definition else {
+        let Some(&span) = definitions_by_id.get(&norm.canonical_symbol_id) else {
             continue;
         };
         let Some(file) = fact_files.get(&span.file) else {

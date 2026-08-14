@@ -375,19 +375,19 @@ impl QueryService {
 
         let mut target_by_context: HashMap<BuildContextId, SymbolId> = HashMap::new();
         for &target_symbol in target_symbols {
-            if let Some(fact) = self.symbols_by_id.get(&target_symbol) {
+            if let Ok(placement) = self.session_placement(target_symbol) {
                 target_by_context
-                    .entry(fact.build_context)
+                    .entry(placement.build_context)
                     .or_insert(target_symbol);
             }
         }
 
         let mut best: Option<(String, BuildContextId, SourceSpan)> = None;
         for &user_symbol in user_symbols {
-            let Some(user_fact) = self.symbols_by_id.get(&user_symbol) else {
+            let Ok(user_placement) = self.session_placement(user_symbol) else {
                 continue;
             };
-            let Some(&target_symbol) = target_by_context.get(&user_fact.build_context) else {
+            let Some(&target_symbol) = target_by_context.get(&user_placement.build_context) else {
                 continue;
             };
             for (kind, build_context, span) in

@@ -92,7 +92,7 @@ use std::sync::Mutex;
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, Evidence, EvidenceId, FactBatch,
     FileFact, RelationFact, RelationKind, Resolution, ResolutionFailure, SemanticAuthority,
-    SnapshotId, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, TypeFact, TypeId,
+    SnapshotId, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, TypeFact, TypeId, Visibility,
 };
 use rusqlite::{Connection, OptionalExtension, named_params, params};
 use serde::Serialize;
@@ -149,6 +149,35 @@ pub struct FactCounts {
     pub call_targets: usize,
     /// Number of evidence records stored.
     pub evidence: usize,
+}
+
+/// One session symbol's per-build-context placement: the subset of a
+/// [`SymbolFact`] actually read outside `codekb-validate`/`codekb-viz`/
+/// `codekb-logic`/`codekb-normalize` in production (those four crates
+/// legitimately need the full fact and keep reading [`Store::all_symbols`]).
+/// An exhaustive audit of every reader of a session `SymbolFact` (see
+/// `codekb-query`'s `service.rs` module docs) found exactly `build_context`,
+/// `visibility`, and `definition` ever read; `display_name`, `qualified_name`,
+/// and the stable key are never read from a session symbol, since every
+/// name-bearing query surface gets names from the much smaller `norm_symbols`
+/// table instead.
+///
+/// [`Store::session_placements`] reads this with **no joins at all**:
+/// `visibility` and the `def_*` columns are plain columns on `symbols`, and
+/// `build_context` comes from `snapshot_shards` the same way
+/// [`Store::all_symbols`]'s `:bc` parameter does -- unlike `SYMBOL_COLUMNS`,
+/// which additionally joins `stable_keys` and `strings` twice to populate the
+/// name/kind/stable-key fields this projection omits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPlacement {
+    /// This session symbol's virtual id within the queried snapshot.
+    pub id: SymbolId,
+    /// Build context this session symbol was extracted in.
+    pub build_context: BuildContextId,
+    /// Visibility recorded for this session symbol.
+    pub visibility: Visibility,
+    /// Definition site recorded for this session symbol, when it has one.
+    pub definition: Option<SourceSpan>,
 }
 
 // ---------------------------------------------------------------------
@@ -1098,6 +1127,49 @@ impl Store {
             )?;
             for row in rows {
                 out.push(symbol_from_row(row?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every session symbol's [`SessionPlacement`] in `snapshot`, ordered by
+    /// virtual id -- the projected counterpart of [`Store::all_symbols`] for
+    /// callers that only need `build_context`/`visibility`/`definition`
+    /// (`codekb-query`'s `QueryService::open`, chiefly). Reads with no join
+    /// at all (see [`SessionPlacement`]'s doc comment), so this cuts both the
+    /// memory and the I/O/CPU `all_symbols` spends materializing the names
+    /// and stable key nobody here reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`]/[`StoreError::IdOverflow`] if a row cannot
+    /// be decoded.
+    pub fn session_placements(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<SessionPlacement>, StoreError> {
+        let guard = self.lock()?;
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(
+            "SELECT s.id + :soff, :bc, s.visibility, \
+                    s.def_file_id + :foff, s.def_start_line, s.def_start_col, \
+                    s.def_end_line, s.def_end_col \
+             FROM symbols s WHERE s.shard_id = :shard ORDER BY s.id",
+        )?;
+        let mut out = Vec::new();
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":shard": shard.shard_id,
+                    ":soff": shard.symbol_offset,
+                    ":foff": shard.fact_file_offset,
+                    ":bc": shard.build_context_id,
+                },
+                read_session_placement_row,
+            )?;
+            for row in rows {
+                out.push(session_placement_from_row(&row?)?);
             }
         }
         Ok(out)
@@ -2658,6 +2730,49 @@ pub(crate) fn symbol_from_row(row: SymbolRow) -> Result<SymbolFact, StoreError> 
         build_context: sql_to_build_context_id(row.build_context_id)?,
         visibility: enum_from_text(&row.visibility)?,
         evidence: sql_to_evidence_id(row.evidence_id)?,
+    })
+}
+
+/// Raw columns of one [`SessionPlacement`] row (already translated to a
+/// virtual id), read before the fallible conversion in
+/// [`session_placement_from_row`].
+struct SessionPlacementRow {
+    id: i64,
+    build_context_id: i64,
+    visibility: String,
+    def_file_id: Option<i64>,
+    def_start_line: Option<i64>,
+    def_start_col: Option<i64>,
+    def_end_line: Option<i64>,
+    def_end_col: Option<i64>,
+}
+
+fn read_session_placement_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionPlacementRow> {
+    Ok(SessionPlacementRow {
+        id: row.get(0)?,
+        build_context_id: row.get(1)?,
+        visibility: row.get(2)?,
+        def_file_id: row.get(3)?,
+        def_start_line: row.get(4)?,
+        def_start_col: row.get(5)?,
+        def_end_line: row.get(6)?,
+        def_end_col: row.get(7)?,
+    })
+}
+
+fn session_placement_from_row(row: &SessionPlacementRow) -> Result<SessionPlacement, StoreError> {
+    let definition = sql_to_span_opt(
+        row.def_file_id,
+        row.def_start_line,
+        row.def_start_col,
+        row.def_end_line,
+        row.def_end_col,
+    )?;
+    Ok(SessionPlacement {
+        id: sql_to_symbol_id(row.id)?,
+        build_context: sql_to_build_context_id(row.build_context_id)?,
+        visibility: enum_from_text(&row.visibility)?,
+        definition,
     })
 }
 
