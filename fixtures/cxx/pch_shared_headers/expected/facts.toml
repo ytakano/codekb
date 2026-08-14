@@ -1,7 +1,7 @@
 schema = 1
 language = "cxx"
 feature = "pch_shared_headers"
-note = "Exercises the PCH acceleration Stage 1 scenario the fixture was built for (crates/codekb-extract-cxx/tests/pch.rs): three translation units (src/tu1.cpp, src/tu2.cpp, src/tu3.cpp) all -isystem-include the same pair of headers (external/shared/geometry.hpp, external/shared/util.hpp), so every one of them declares geom::Point/geom::add/geom::scale identically (cross-TU shared declarations, and -- being -isystem headers -- declaration-only stubs regardless of --repo-root). tu1/tu2 call into the external inline function (geom::scale) and instantiate the external function template (geom::add<int>); tu3 defines a local class (app::ScaledPoint) that derives from the external class and overrides its virtual method, calling the external inline function from inside the override. This fixture must pass unmodified (byte-identical facts) whether or not a PCH built from a prefix header covering both external headers is used for extraction -- see pch.rs's byte-equality test."
+note = "Exercises the PCH acceleration Stage 1 scenario the fixture was built for (crates/codekb-extract-cxx/tests/pch.rs): three translation units (src/tu1.cpp, src/tu2.cpp, src/tu3.cpp) all -isystem-include the same pair of headers (external/shared/geometry.hpp, external/shared/util.hpp) from this fixture's own external/ subdirectory, so every one of them declares geom::Point/geom::add/geom::scale identically (cross-TU shared declarations). tu1/tu2 call into the shared inline function (geom::scale) and instantiate the shared function template (geom::add<int>); tu3 defines a local class (app::ScaledPoint) that derives from the shared class and overrides its virtual method, calling the shared inline function from inside the override. Despite the -isystem flag (this fixture models a real third-party-looking dependency header, per geometry.hpp's own doc comment), external/ is a subdirectory of the fixture's own --repo-root (the golden harness's default repo_root_for), so geom::Point/geom::scale/geom::add<int> are genuinely in-repo and get FULL facts (has_definition = true) -- plan/codekb.md item 34: repository containment outranks the isInSystemHeader heuristic once --repo-root is given. This fixture must pass unmodified (byte-identical facts) whether or not a PCH built from a prefix header covering both shared headers is used for extraction -- see pch.rs's byte-equality test."
 
 [[symbol]]
 path = "app::describe_point"
@@ -36,17 +36,17 @@ has_definition = true
 [[symbol]]
 path = "geom::Point"
 kind = "class"
-has_definition = false
+has_definition = true
 
 [[symbol]]
 path = "geom::scale"
 kind = "function"
-has_definition = false
+has_definition = true
 
 [[symbol]]
 path = "geom::add<int>"
 kind = "function"
-has_definition = false
+has_definition = true
 
 [[relation]]
 kind = "inherits"

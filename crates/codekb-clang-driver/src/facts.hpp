@@ -332,9 +332,14 @@ public:
 
   // Interns `fid` (a `SourceManager`-local file) into the batch's file
   // table on first use, returning its wire `FileId`. `relative_path` is the
-  // file's path made relative to the compile command's working directory
-  // this builder was constructed with, when the file lies under it, or the
-  // absolute path otherwise (e.g. a system header).
+  // file's path made relative to the repository root (when this builder was
+  // constructed with one) or the compile command's working directory
+  // otherwise, when the file lies under that base, or the absolute path
+  // otherwise (e.g. a system header). When a repository root is set, the
+  // file's path is symlink-resolved first (`resolve_real_path`), so a
+  // colcon `--symlink-install` header reached via `install/` records the
+  // same repo-relative path as the same physical file reached directly
+  // from `src/`.
   uint32_t intern_file(clang::SourceManager &source_manager, clang::FileID fid);
 
   // Returns the `relative_path` recorded for `file_id` by `intern_file`, or
@@ -348,6 +353,20 @@ public:
   // it (the C++ "external-header volume bound", docs/semantic-model.md
   // section 9.1 and plan/codekb.md item 24: full facts only for entities
   // under `--repo-root`, mirroring codekb-ra-worker's sysroot bound).
+  //
+  // When `repo_root_` is set, repository containment is authoritative and
+  // `isInSystemHeader` is not consulted at all: `--repo-root` is an
+  // explicit statement from the caller about what the repository is, and
+  // a build system can flip `isInSystemHeader` with a single `-isystem`
+  // flag on a path that is still under that declared root (colcon/ROS
+  // does exactly this for every downstream package's dependency include
+  // dirs -- plan item 34). Without `repo_root_`, `isInSystemHeader` is the
+  // sole test, unchanged from this driver's original, pre-`--repo-root`
+  // behavior. Both the file whose containment is being judged and
+  // `repo_root_` itself are symlink-resolved (`resolve_real_path`/
+  // `resolved_repo_root`) before the comparison, so a colcon
+  // `--symlink-install` tree's `install/` header and its `src/` original
+  // are recognized as the same, in-repo file.
   //
   // `extractor.cpp` calls this at exactly two kinds of site, and the
   // distinction between them is load-bearing (a real-scale Autoware
@@ -526,7 +545,35 @@ private:
                  clang::SourceLocation (clang::SourceManager::*resolve_loc)(clang::SourceLocation)
                      const);
 
+  // Resolves `lexical_absolute` (the dot-normalized absolute path backing
+  // `file_id`) to its real, symlink-free form via `llvm::sys::fs::real_path`,
+  // memoized per `FileID` in `real_path_cache_` -- shared by `is_external`'s
+  // containment test and `intern_file`'s repo-relative-path computation, both
+  // on the same hot path `is_external` itself is. A resolution failure
+  // (broken symlink, permission error, or a path with no real filesystem
+  // entry) falls back to `lexical_absolute` unresolved; this must never fail
+  // extraction. `const` (the cache is `mutable`) so both the `const`
+  // `is_external` and the non-`const` `intern_file` can share it.
+  std::string resolve_real_path(clang::FileID file_id, const std::string &lexical_absolute) const;
+
+  // The symlink-resolved form of `repo_root_`, computed once and cached in
+  // `resolved_repo_root_`. Resolving the root the same way as every file
+  // path (`resolve_real_path`) keeps containment comparisons
+  // symlink-consistent: an unresolved root compared against a resolved file
+  // path would spuriously fail containment whenever the repository root
+  // itself is reached through a symlink. Precondition: `repo_root_.has_value()`
+  // (both call sites check this first).
+  const std::string &resolved_repo_root() const;
+
   FactBatch batch_;
+
+  // Per-`FileID` memoized result of `resolve_real_path`. `mutable` because
+  // `is_external` -- a logically read-only query -- populates it too.
+  mutable llvm::DenseMap<clang::FileID, std::string> real_path_cache_;
+
+  // Memoized result of `resolved_repo_root`. `mutable` for the same reason
+  // as `real_path_cache_`.
+  mutable std::optional<std::string> resolved_repo_root_;
 };
 
 } // namespace codekb

@@ -7,9 +7,11 @@
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MD5.h>
 #include <llvm/Support/Path.h>
 
+#include <system_error>
 #include <utility>
 
 namespace codekb {
@@ -181,6 +183,24 @@ std::string to_absolute(llvm::StringRef compile_directory, llvm::StringRef path)
   return std::string(result.str());
 }
 
+// Makes absolute path `absolute` relative to `relativize_base` when it lies
+// under it, else returns `absolute` unchanged. Split out of
+// `relative_or_absolute` so `FactBuilder::intern_file` can insert a
+// symlink-resolution step (`FactBuilder::resolve_real_path`) between
+// absolutizing and relativizing when `--repo-root` is set, without
+// duplicating the base-trimming/prefix-match logic.
+std::string make_relative(llvm::StringRef relativize_base, llvm::StringRef absolute) {
+  llvm::StringRef base = relativize_base;
+  while (!base.empty() && llvm::sys::path::is_separator(base.back())) {
+    base = base.drop_back();
+  }
+  if (!base.empty() && absolute.starts_with(base) && absolute.size() > base.size() &&
+      llvm::sys::path::is_separator(absolute[base.size()])) {
+    return std::string(absolute.substr(base.size() + 1));
+  }
+  return std::string(absolute);
+}
+
 // Implements the file-table `relative_path` rule: `entry_name` is first
 // absolutized against `absolutize_base` (the COMPILE directory -- a
 // relative entry name always means "relative to where the compiler ran"),
@@ -189,21 +209,15 @@ std::string to_absolute(llvm::StringRef compile_directory, llvm::StringRef path)
 // and the compilation database compiles from a subdirectory (colcon runs
 // from build/<pkg>/): the FileFact contract wants REPOSITORY-relative
 // paths, but relative entry names are still compile-directory-relative.
+// Used only for the NO-`--repo-root` case (`intern_file` handles the
+// `--repo-root` case itself, via `resolve_real_path` +
+// `FactBuilder::resolved_repo_root` + `make_relative`, so a symlinked path
+// gets canonicalized before it is relativized).
 std::string relative_or_absolute(const std::string &absolutize_base,
                                  const std::string &relativize_base,
                                  llvm::StringRef entry_name) {
   const std::string absolute = to_absolute(absolutize_base, entry_name);
-
-  llvm::StringRef base(relativize_base);
-  while (!base.empty() && llvm::sys::path::is_separator(base.back())) {
-    base = base.drop_back();
-  }
-  const llvm::StringRef abs_ref(absolute);
-  if (!base.empty() && abs_ref.starts_with(base) && abs_ref.size() > base.size() &&
-      llvm::sys::path::is_separator(abs_ref[base.size()])) {
-    return std::string(abs_ref.substr(base.size() + 1));
-  }
-  return absolute;
+  return make_relative(relativize_base, absolute);
 }
 
 // Whether absolute path `path` lies at, or in a subdirectory of, absolute
@@ -268,9 +282,20 @@ uint32_t FactBuilder::intern_file(clang::SourceManager &source_manager, clang::F
     // (plan item 24's incremental-update triage, 2,297 of 2,592 Autoware
     // shards). Without --repo-root, the old compile-directory behavior is
     // kept: the golden fixtures' compile directory IS their root.
-    relative_path = relative_or_absolute(
-        compile_directory_, repo_root_.has_value() ? *repo_root_ : compile_directory_,
-        entry->getName());
+    if (repo_root_.has_value()) {
+      // Resolve symlinks the same way `is_external` does (see its doc
+      // comment for the colcon `--symlink-install` motivation): the SAME
+      // physical header reached via an `install/` symlink from one
+      // package and directly from `src/` in another must record ONE
+      // repo-relative path, not two, or the store would see two files
+      // where there is only one.
+      const std::string lexical_absolute = to_absolute(compile_directory_, entry->getName());
+      const std::string absolute = resolve_real_path(fid, lexical_absolute);
+      relative_path = make_relative(resolved_repo_root(), absolute);
+    } else {
+      relative_path =
+          relative_or_absolute(compile_directory_, compile_directory_, entry->getName());
+    }
   } else {
     // No backing file entry (a scratch/builtin buffer, e.g. `<built-in>` or
     // a `-D` command-line macro buffer): fall back to whatever name the
@@ -288,6 +313,46 @@ uint32_t FactBuilder::intern_file(clang::SourceManager &source_manager, clang::F
   return id;
 }
 
+std::string FactBuilder::resolve_real_path(clang::FileID file_id,
+                                           const std::string &lexical_absolute) const {
+  if (const auto it = real_path_cache_.find(file_id); it != real_path_cache_.end()) {
+    return it->second;
+  }
+  // `real_path` hits the filesystem, so this is memoized per `FileID` --
+  // this runs on the same hot path as `is_external` (every declaration
+  // visited or referenced) and `intern_file` (once per distinct file, but
+  // still filesystem I/O either way). A failure (broken symlink,
+  // permission error, or `lexical_absolute` naming a path with no real
+  // filesystem entry) falls back to the lexical path unresolved -- a
+  // filesystem hiccup must never abort extraction. `intern_file` already
+  // keeps pseudo/scratch-buffer names (an empty name, `<built-in>`, ...)
+  // out of this path entirely by only calling it when a `FileEntryRef`
+  // exists (see its own `else` branch and `is_external`'s `!entry` check).
+  llvm::SmallString<256> resolved;
+  const std::error_code error = llvm::sys::fs::real_path(lexical_absolute, resolved);
+  const std::string result = error ? lexical_absolute : std::string(resolved.str());
+  real_path_cache_.try_emplace(file_id, result);
+  return result;
+}
+
+const std::string &FactBuilder::resolved_repo_root() const {
+  if (!resolved_repo_root_.has_value()) {
+    // Resolved once, the same way as every file path (`resolve_real_path`
+    // above), so containment comparisons stay symlink-consistent on both
+    // sides: comparing a resolved file path against an UNRESOLVED root
+    // would spuriously report "not under root" whenever the repository
+    // root itself is reached through a symlink (e.g. a scratch checkout
+    // under a symlinked `/tmp` on some platforms). Precondition: only
+    // called when `repo_root_.has_value()` -- both call sites below
+    // (`is_external`, `intern_file`) check that first.
+    llvm::SmallString<256> resolved;
+    const std::string &root = *repo_root_;
+    const std::error_code error = llvm::sys::fs::real_path(root, resolved);
+    resolved_repo_root_ = error ? root : std::string(resolved.str());
+  }
+  return *resolved_repo_root_;
+}
+
 std::optional<std::string> FactBuilder::file_relative_path(uint32_t file_id) const {
   // Ids are assigned densely from 0 in `intern_file`, and `batch_.files` is
   // appended to in that same order, so `batch_.files[file_id]` is always
@@ -299,16 +364,32 @@ std::optional<std::string> FactBuilder::file_relative_path(uint32_t file_id) con
   return batch_.files.at(index).relative_path;
 }
 
+// `--repo-root` is an explicit statement, from the CALLER, about what the
+// repository is, and it must outrank a heuristic that a build system can
+// flip with a single compile flag: colcon/ROS compiles each downstream
+// package with its dependencies' install trees passed as `-isystem` (e.g.
+// `-isystem
+// /autoware_workspace/install/autoware_vehicle_info_utils/include/autoware_vehicle_info_utils`,
+// captured verbatim from an Autoware compile command), and those install
+// trees are UNDER the declared repository root. Before this ordering,
+// `isInSystemHeader` -- driven purely by that `-isystem` flag -- decided
+// first and won unconditionally, so every repository header seen through a
+// dependency's include path was misclassified as external: no definition
+// span, no `contains` edge, no type-position reference, for any
+// declaration in it, from every downstream package's translation unit
+// (plan item 34; measured on `autoware::vehicle_info_utils::VehicleInfo`,
+// 7 of its 11 sessions were declaration-only stubs for exactly this
+// reason). Once `--repo-root` is given, repository containment is what
+// decides, full stop -- `isInSystemHeader` is consulted only when the
+// caller supplied no root at all, which is exactly this driver's original,
+// pre-`--repo-root` behavior.
 bool FactBuilder::is_external(clang::SourceManager &source_manager,
                               clang::SourceLocation loc) const {
   if (loc.isInvalid()) {
     return false;
   }
-  if (source_manager.isInSystemHeader(loc)) {
-    return true;
-  }
   if (!repo_root_.has_value()) {
-    return false;
+    return source_manager.isInSystemHeader(loc);
   }
   const clang::FileID file_id = source_manager.getFileID(loc);
   if (file_id.isInvalid()) {
@@ -318,8 +399,19 @@ bool FactBuilder::is_external(clang::SourceManager &source_manager,
   if (!entry) {
     return false; // a scratch/built-in buffer: not a real file to judge.
   }
-  const std::string absolute = to_absolute(compile_directory_, entry->getName());
-  return !is_under_root(absolute, *repo_root_);
+  // Resolve symlinks before comparing: a colcon `--symlink-install` tree
+  // makes an installed header a SYMLINK to its `src/` original, and
+  // `entry->getName()` reports whichever path Clang opened (the
+  // `install/` one, seen from a downstream package's TU). A symlink
+  // pointing INSIDE the repository root resolves to an in-repo path here,
+  // so it is correctly never external; a symlink pointing OUTSIDE the
+  // root -- e.g. into a system-wide install -- correctly still resolves to
+  // an external path. `resolved_repo_root()` resolves the other side of
+  // the comparison the same way, so a repo root itself reached through a
+  // symlink does not spuriously break containment.
+  const std::string lexical_absolute = to_absolute(compile_directory_, entry->getName());
+  const std::string absolute = resolve_real_path(file_id, lexical_absolute);
+  return !is_under_root(absolute, resolved_repo_root());
 }
 
 uint32_t FactBuilder::intern_type(const clang::Decl *canonical_decl, std::string name,
