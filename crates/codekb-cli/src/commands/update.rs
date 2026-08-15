@@ -1218,11 +1218,11 @@ fn no_stat_cache_env_lock() -> &'static ReentrantEnvLock {
 /// 3. **Materialize** ([`materialize_cxx`]/[`materialize_rust`]): only
 ///    reached when the short-circuit did not trigger. Each decision is
 ///    acted on -- a previous shard's facts are copied
-///    ([`incremental::reuse_shard`]) or the context is queued for/run
+///    ([`incremental::reuse_shards_batch`]) or the context is queued for/run
 ///    through fresh extraction -- in the *same* per-context order the
 ///    decide pass used. This ordering is required, not incidental: Rust's
 ///    reuse copies land in `snapshot` (via
-///    [`codekb_store::Store::reuse_session`]) inline while extract-bound
+///    [`codekb_store::Store::reuse_sessions_batch`]) inline while extract-bound
 ///    contexts are queued for batch extraction afterward, so preserving
 ///    the order preserves the exact id assignment the golden fixtures pin
 ///    (see [`materialize_rust`]'s doc comment) -- `ingest_session`/
@@ -1989,11 +1989,11 @@ fn expand_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Result<Vec<P
 }
 
 /// Acts on every decision [`decide_cxx`] made, in the same per-context
-/// order: copies a reused shard's facts across
-/// ([`incremental::reuse_shard`]), or records the context's main file
-/// content hash and -- when `cxx_driver` is `Some` -- ingests the fact
-/// batches [`run_cxx_driver_phase`] already collected for it
-/// ([`ingest_cxx_extraction`]).
+/// order: copies every maximal contiguous run of reused shards' facts across
+/// in one batch ([`incremental::reuse_shards_batch`]), or records the
+/// context's main file content hash and -- when `cxx_driver` is `Some` --
+/// ingests the fact batches [`run_cxx_driver_phase`] already collected for
+/// it ([`ingest_cxx_extraction`]).
 ///
 /// # Parallel extraction, sequential ingestion (plan/codekb.md item 5)
 ///
@@ -2049,7 +2049,7 @@ fn expand_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Result<Vec<P
 ///
 /// # Errors
 ///
-/// Propagates [`CliError`] from [`incremental::reuse_shard`],
+/// Propagates [`CliError`] from [`incremental::reuse_shards_batch`],
 /// [`record_main_file`], a driver-level failure surfaced by
 /// [`run_cxx_driver_phase`], or [`ingest_cxx_extraction`].
 #[expect(
@@ -2101,59 +2101,88 @@ fn materialize_cxx(
     // bookkeeping's own cost instead of it being invisibly lumped into the
     // overall "cxx extraction" bucket -- plan/codekb.md item 25, whose
     // dogfooding found this bookkeeping was in fact the dominant cost of
-    // that bucket on Autoware before `incremental::reuse_shard`'s
-    // `Store::fact_files` rescan was replaced with a targeted
-    // `Store::shard_file_paths` lookup; see that function's doc comment.
+    // that bucket on Autoware before `incremental::reuse_shards_batch`'s
+    // batched registration replaced a per-shard `Store::reuse_session`
+    // transaction plus per-file `Store::file_hash` point queries; see that
+    // function's doc comment.
     let mut reuse_total = std::time::Duration::ZERO;
 
-    for (index, (context, entry)) in contexts.iter().zip(entries).enumerate() {
-        match entry.decision {
-            incremental::ShardDecision::Reuse {
+    // Every reused context's previous file hash, preloaded once (plan/
+    // codekb.md's incremental-update performance work, Part A): `None` when
+    // nothing here is `Reuse`-decided (a first-ever update, or `--full`),
+    // matching the laziness a per-shard `Store::file_hash` point query used
+    // to have -- this whole-table read only happens when it will actually be
+    // consulted. Every `Reuse` decision in one update shares the same
+    // `prev_snapshot` (`decide_cxx`/`decide_rust` thread one shared
+    // `PrevSnapshotIndex` through the whole decide pass), so the first one
+    // found names the snapshot to preload.
+    let reuse_prev_snapshot = entries.iter().find_map(|entry| match &entry.decision {
+        incremental::ShardDecision::Reuse { prev_snapshot, .. } => Some(*prev_snapshot),
+        incremental::ShardDecision::Extract { .. } => None,
+    });
+    let file_hashes = match reuse_prev_snapshot {
+        Some(prev_snapshot) => store.file_hashes(prev_snapshot)?,
+        None => HashMap::new(),
+    };
+
+    // A maximal contiguous run of `Reuse`-decided entries is batched in one
+    // `incremental::reuse_shards_batch` call ([`materialize_cxx_reuse_run`]);
+    // an `Extract`-decided entry is still ingested inline, exactly as
+    // before. This preserves [`decide_cxx`]'s decision order byte-for-byte:
+    // `register_shard`'s offset assignment depends on call order (see its
+    // own doc comment), and `ingest_cxx_extraction`'s `ingest_session` call
+    // below still registers an `Extract`-decided shard the moment this loop
+    // reaches it -- batching every `Reuse` decision as one snapshot-wide
+    // pre-pass instead would reorder its registrations ahead of/behind an
+    // interleaved `Extract`'s, changing virtual-id assignment (see
+    // [`codekb_store::Store::reuse_sessions_batch`]'s doc comment).
+    let total_entries = entries.len();
+    let mut index = 0usize;
+    while index < total_entries {
+        let is_reuse = matches!(
+            entries.get(index).map(|entry| &entry.decision),
+            Some(incremental::ShardDecision::Reuse { .. })
+        );
+        if is_reuse {
+            let prev_snapshot = reuse_prev_snapshot.ok_or_else(|| {
+                CliError::Internal("reuse run with no previous snapshot".to_owned())
+            })?;
+            let (run_end, elapsed) = materialize_cxx_reuse_run(
+                &entries,
+                index,
                 prev_snapshot,
-                prev_context,
-                extractor_version,
-                protocol_version,
-            } => {
-                let reuse_started = std::time::Instant::now();
-                let facts = incremental::reuse_shard(
-                    prev_snapshot,
-                    prev_context,
+                &file_hashes,
+                store,
+                snapshot,
+                summary,
+            )?;
+            reuse_total = reuse_total.saturating_add(elapsed);
+            index = run_end;
+        } else {
+            let context = contexts
+                .get(index)
+                .ok_or_else(|| CliError::Internal("cxx context index out of range".to_owned()))?;
+            let entry = entries
+                .get(index)
+                .ok_or_else(|| CliError::Internal("cxx decision index out of range".to_owned()))?;
+            record_main_file(repo, &context.main_file, store, snapshot, summary)?;
+
+            if let Some(extraction_result) = driver_results.get_mut(index).and_then(Option::take) {
+                let extraction = extraction_result?;
+                ingest_cxx_extraction(
+                    repo,
+                    &extraction,
                     entry.build_context,
-                    &extractor_version,
-                    protocol_version,
+                    &context.identity_hash(),
                     &mut IngestSink {
                         store,
                         snapshot,
                         summary,
                     },
                 )?;
-                reuse_total = reuse_total.saturating_add(reuse_started.elapsed());
-                summary.cxx_facts = summary
-                    .cxx_facts
-                    .checked_add(facts)
-                    .ok_or(CliError::CountOverflow)?;
+                pch_scheduler.note_ingested(index);
             }
-            incremental::ShardDecision::Extract { .. } => {
-                record_main_file(repo, &context.main_file, store, snapshot, summary)?;
-
-                if let Some(extraction_result) =
-                    driver_results.get_mut(index).and_then(Option::take)
-                {
-                    let extraction = extraction_result?;
-                    ingest_cxx_extraction(
-                        repo,
-                        &extraction,
-                        entry.build_context,
-                        &context.identity_hash(),
-                        &mut IngestSink {
-                            store,
-                            snapshot,
-                            summary,
-                        },
-                    )?;
-                    pch_scheduler.note_ingested(index);
-                }
-            }
+            index = index.checked_add(1).ok_or(CliError::CountOverflow)?;
         }
     }
 
@@ -2162,6 +2191,86 @@ fn materialize_cxx(
         .push(("cxx shard reuse (registration)".into(), reuse_total));
 
     Ok(())
+}
+
+/// Processes one maximal contiguous run of `Reuse`-decided entries in
+/// `entries`, starting at `run_start` ([`materialize_cxx`]'s doc comment):
+/// finds the run's end, batches the whole run into one
+/// [`incremental::reuse_shards_batch`] call, folds its fact counts into
+/// `summary`, and returns the index just past the run (where
+/// [`materialize_cxx`]'s own loop should resume) plus how long the batch
+/// call took.
+///
+/// # Errors
+///
+/// Propagates [`CliError`] from [`incremental::reuse_shards_batch`], or
+/// [`CliError::Internal`] if `entries[run_start]` is not actually
+/// `Reuse`-decided (a caller bug: [`materialize_cxx`] only calls this after
+/// checking that itself).
+fn materialize_cxx_reuse_run(
+    entries: &[CxxDecisionEntry],
+    run_start: usize,
+    prev_snapshot: SnapshotId,
+    file_hashes: &HashMap<String, String>,
+    store: &Store,
+    snapshot: SnapshotId,
+    summary: &mut UpdateSummary,
+) -> Result<(usize, std::time::Duration), CliError> {
+    let total_entries = entries.len();
+    let mut run_end = run_start;
+    while run_end < total_entries
+        && matches!(
+            entries.get(run_end).map(|entry| &entry.decision),
+            Some(incremental::ShardDecision::Reuse { .. })
+        )
+    {
+        run_end = run_end.checked_add(1).ok_or(CliError::CountOverflow)?;
+    }
+    let run = entries
+        .get(run_start..run_end)
+        .ok_or_else(|| CliError::Internal("cxx reuse run out of range".to_owned()))?;
+
+    let mut batch_entries = Vec::with_capacity(run.len());
+    for entry in run {
+        let incremental::ShardDecision::Reuse {
+            prev_context,
+            extractor_version,
+            protocol_version,
+            ..
+        } = &entry.decision
+        else {
+            return Err(CliError::Internal(
+                "expected a Reuse decision inside a reuse run".to_owned(),
+            ));
+        };
+        batch_entries.push(incremental::ReuseBatchEntry {
+            prev_context: *prev_context,
+            new_context: entry.build_context,
+            extractor_version: extractor_version.clone(),
+            protocol_version: *protocol_version,
+        });
+    }
+
+    let reuse_started = std::time::Instant::now();
+    let facts_list = incremental::reuse_shards_batch(
+        prev_snapshot,
+        &batch_entries,
+        &mut IngestSink {
+            store,
+            snapshot,
+            summary,
+        },
+        file_hashes,
+    )?;
+    let elapsed = reuse_started.elapsed();
+    for facts in facts_list {
+        summary.cxx_facts = summary
+            .cxx_facts
+            .checked_add(facts)
+            .ok_or(CliError::CountOverflow)?;
+    }
+
+    Ok((run_end, elapsed))
 }
 
 /// Runs `codekb-clang-driver` once for every `Extract`-decided entry of
@@ -2776,48 +2885,6 @@ struct PendingRustExtraction<'a> {
     build_context: BuildContextId,
     context: &'a RustBuildContext,
 }
-/// The `Reuse` arm of [`materialize_rust`]'s shard-materialization loop:
-/// copies the previous snapshot's shard into this one
-/// ([`incremental::reuse_shard`]) and adds its fact count to the summary.
-/// Factored out to keep [`materialize_rust`] under the workspace's
-/// function-length lint.
-///
-/// # Errors
-///
-/// Propagates [`incremental::reuse_shard`]'s failures, and
-/// [`CliError::CountOverflow`] if the fact tally would overflow.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a private helper mirroring reuse_shard's own arity"
-)]
-fn reuse_rust_shard(
-    store: &Store,
-    snapshot: SnapshotId,
-    summary: &mut UpdateSummary,
-    prev_snapshot: SnapshotId,
-    prev_context: codekb_schema::BuildContextId,
-    build_context: codekb_schema::BuildContextId,
-    extractor_version: &str,
-    protocol_version: Option<u32>,
-) -> Result<(), CliError> {
-    let facts = incremental::reuse_shard(
-        prev_snapshot,
-        prev_context,
-        build_context,
-        extractor_version,
-        protocol_version,
-        &mut IngestSink {
-            store,
-            snapshot,
-            summary,
-        },
-    )?;
-    summary.rust_facts = summary
-        .rust_facts
-        .checked_add(facts)
-        .ok_or(CliError::CountOverflow)?;
-    Ok(())
-}
 
 /// Maps the configuration's `[[rust.contexts]]` entries into
 /// `codekb-build-rust`'s spec type. Factored out of [`decide_rust`] purely
@@ -3009,24 +3076,28 @@ fn decide_rust(
 }
 
 /// Acts on every decision [`decide_rust`] made, in the same per-context
-/// order: copies a reused shard's facts across
-/// ([`reuse_rust_shard`]/[`incremental::reuse_shard`]), or records the
-/// context's crate-root content hash and queues it for fresh extraction,
-/// grouping every context that needs it by [`RustBatchGroupKey`] and
-/// running one [`codekb_extract_rust::run_worker_batch`] call per group
-/// (plan/codekb.md Remaining-work #12) once every context has been visited,
-/// ingesting the resulting facts.
+/// order: copies every reused shard's facts across in one batch
+/// ([`incremental::reuse_shards_batch`]), or records the context's
+/// crate-root content hash and queues it for fresh extraction, grouping
+/// every context that needs it by [`RustBatchGroupKey`] and running one
+/// [`codekb_extract_rust::run_worker_batch`] call per group (plan/codekb.md
+/// Remaining-work #12) once every context has been visited, ingesting the
+/// resulting facts.
 ///
-/// Preserving [`decide_rust`]'s per-context order here (rather than, say,
-/// materializing all `Reuse` entries first) matters for id assignment: a
-/// reused shard's ids are assigned inline as this loop visits it (each
-/// [`reuse_rust_shard`] call's [`codekb_store::Store::reuse_session`] derives
-/// its offset from whatever `snapshot` already holds at that moment), while
-/// an extract-bound shard's ids are assigned later, when its group's batch
-/// is ingested -- so the *interleaving* of reuse copies and extract-queue
-/// insertions must match [`decide_rust`]'s original interleaving exactly for
-/// a golden fixture's ids to come out the same as before this
-/// decide/materialize split existed.
+/// Preserving [`decide_rust`]'s per-context order when collecting which
+/// entries are `Reuse`-decided (rather than, say, sorting them) matters for
+/// id assignment: an extract-bound shard's ids are assigned later, when its
+/// group's batch is ingested by [`run_rust_batch_groups`] -- strictly AFTER
+/// this whole per-context loop finishes, for every group -- while every
+/// `Reuse`-decided entry's ids are assigned by the ONE
+/// [`incremental::reuse_shards_batch`] call below, in the relative order its
+/// entries were visited. Since no extract-bound registration ever happens
+/// during this loop, batching every `Reuse` decision into one call
+/// (regardless of how many `Extract` decisions are interleaved between them
+/// in `entries`) reproduces exactly the same registration order the old
+/// per-context `reuse_rust_shard` loop produced -- unlike `materialize_cxx`,
+/// which must batch only maximal contiguous runs because its `Extract`
+/// branch registers inline.
 ///
 /// A worker-level error ([`codekb_extract_rust::ExtractRustError`]: the
 /// worker could not be spawned, its output violated the wire protocol, or
@@ -3047,8 +3118,8 @@ fn decide_rust(
 ///
 /// # Errors
 ///
-/// Propagates [`CliError`] from [`reuse_rust_shard`], [`record_main_file`],
-/// or [`run_rust_batch_groups`].
+/// Propagates [`CliError`] from [`incremental::reuse_shards_batch`],
+/// [`record_main_file`], or [`run_rust_batch_groups`].
 fn materialize_rust(
     repo: &RepoRoot,
     ra_worker: Option<&RaWorkerConfig>,
@@ -3072,28 +3143,24 @@ fn materialize_rust(
     // depends on, since every context's `build_context` was already
     // assigned during the decide pass, before grouping.
     let mut groups: BTreeMap<RustBatchGroupKey, Vec<PendingRustExtraction<'_>>> = BTreeMap::new();
-    let mut reuse_total = std::time::Duration::ZERO;
+    let mut reuse_batch_entries: Vec<incremental::ReuseBatchEntry> = Vec::new();
+    let mut reuse_prev_snapshot: Option<SnapshotId> = None;
 
-    for (context, entry) in contexts.iter().zip(entries) {
-        match entry.decision {
+    for (context, entry) in contexts.iter().zip(&entries) {
+        match &entry.decision {
             incremental::ShardDecision::Reuse {
                 prev_snapshot,
                 prev_context,
                 extractor_version,
                 protocol_version,
             } => {
-                let reuse_started = std::time::Instant::now();
-                reuse_rust_shard(
-                    store,
-                    snapshot,
-                    summary,
-                    prev_snapshot,
-                    prev_context,
-                    entry.build_context,
-                    &extractor_version,
-                    protocol_version,
-                )?;
-                reuse_total = reuse_total.saturating_add(reuse_started.elapsed());
+                reuse_prev_snapshot = Some(*prev_snapshot);
+                reuse_batch_entries.push(incremental::ReuseBatchEntry {
+                    prev_context: *prev_context,
+                    new_context: entry.build_context,
+                    extractor_version: extractor_version.clone(),
+                    protocol_version: *protocol_version,
+                });
             }
             incremental::ShardDecision::Extract { .. } => {
                 record_main_file(repo, &context.crate_root, store, snapshot, summary)?;
@@ -3109,6 +3176,33 @@ fn materialize_rust(
                 }
             }
         }
+    }
+
+    // Every `Reuse`-decided context, batched in ONE call -- see this
+    // function's doc comment for why that is safe here (unlike
+    // `materialize_cxx`): no `Extract`-decided context registers a shard
+    // until `run_rust_batch_groups` below, strictly after this loop.
+    let reuse_started = std::time::Instant::now();
+    let mut reuse_total = std::time::Duration::ZERO;
+    if let Some(prev_snapshot) = reuse_prev_snapshot {
+        let file_hashes = store.file_hashes(prev_snapshot)?;
+        let facts_list = incremental::reuse_shards_batch(
+            prev_snapshot,
+            &reuse_batch_entries,
+            &mut IngestSink {
+                store,
+                snapshot,
+                summary,
+            },
+            &file_hashes,
+        )?;
+        for facts in facts_list {
+            summary.rust_facts = summary
+                .rust_facts
+                .checked_add(facts)
+                .ok_or(CliError::CountOverflow)?;
+        }
+        reuse_total = reuse_started.elapsed();
     }
 
     summary
@@ -3765,7 +3859,7 @@ pub(super) fn is_pseudo_file_path(path: &str) -> bool {
 /// [`codekb_store::Store::record_file`] call per file (plan/codekb.md item
 /// 25): this function is called once per freshly-extracted shard, so
 /// batching collapses the per-shard-file transaction/lock overhead the
-/// same way [`incremental::reuse_shard`] batches its own per-file
+/// same way [`incremental::reuse_shards_batch`] batches its own per-file
 /// recording -- see that function's doc comment for the measurement this
 /// mirrors.
 fn record_shard_files(

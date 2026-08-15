@@ -39,4 +39,28 @@ pub enum ValidateError {
         /// The unexpected [`SymbolId`] found at that position.
         found: SymbolId,
     },
+
+    /// A fact family's loaded collection length does not match
+    /// [`codekb_store::Store::fact_counts`]'s authoritative total for the
+    /// same snapshot -- the guard every dense-id range check (rules 1-3, 7)
+    /// relies on before trusting that family's virtual ids are exactly
+    /// `0..total` (see `crate::validate`'s module docs). Signals a
+    /// truncated or otherwise inconsistent read, not a normal validation
+    /// violation: a real corruption is still reported as a
+    /// [`crate::Violation`] by the rule itself, once this guard has proved
+    /// the range it checks against is trustworthy.
+    #[error(
+        "fact family {family} has {loaded} loaded row(s) but the snapshot's authoritative count \
+         is {authoritative}"
+    )]
+    FactFamilyCountMismatch {
+        /// The fact family's name (`"symbols"`, `"evidence"`,
+        /// `"call_sites"`, `"fact_files"`, or `"fact_types"`).
+        family: &'static str,
+        /// How many rows this validation run actually read back.
+        loaded: usize,
+        /// [`codekb_store::Store::fact_counts`]'s total for the same
+        /// family.
+        authoritative: usize,
+    },
 }

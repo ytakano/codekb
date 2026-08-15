@@ -22,6 +22,7 @@
     reason = "test code"
 )]
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use codekb_schema::{
@@ -33,7 +34,10 @@ use codekb_schema::{
 };
 use codekb_store::{NormSymbol, Store, ValidationSymbol};
 
-use crate::validate::{dense_symbol_to_norm_map, lookup_norm_id, verify_dense_symbol_ids};
+use crate::validate::{
+    Violation, check_fact_context_exists, dense_symbol_to_norm_map, id_in_range, lookup_norm_id,
+    verify_dense_symbol_ids, verify_family_total,
+};
 use crate::validate_snapshot;
 
 fn temp_store(tag: &str) -> (Store, PathBuf) {
@@ -1221,4 +1225,74 @@ fn lookup_norm_id_rejects_an_out_of_range_symbol() {
         None,
         "an out-of-range lookup must resolve to None, not panic"
     );
+}
+
+/// Plan/codekb.md's incremental-update performance work, Part B: `id_in_range`
+/// is the range-check replacement for a `HashSet<Id>::contains` membership
+/// test -- `id < total` and nothing else.
+#[test]
+fn id_in_range_accepts_every_id_below_total_and_rejects_the_rest() {
+    assert!(id_in_range(0, 3));
+    assert!(id_in_range(2, 3));
+    assert!(!id_in_range(3, 3), "id == total is out of range");
+    assert!(!id_in_range(4, 3), "id > total is out of range");
+    assert!(!id_in_range(0, 0), "an empty family has no valid id at all");
+}
+
+/// `verify_family_total` is the guard that makes a range check sound: it
+/// must accept when the loaded collection's length matches the
+/// authoritative total, and reject -- naming both numbers -- when a
+/// truncated (or otherwise inconsistent) read would make a range check
+/// silently trust a smaller-than-real total.
+#[test]
+fn verify_family_total_accepts_a_matching_count() {
+    verify_family_total("symbols", 5, 5).expect("matching counts must be accepted");
+}
+
+#[test]
+fn verify_family_total_rejects_a_truncated_read() {
+    let err = verify_family_total("evidence", 3, 10)
+        .expect_err("a loaded count below the authoritative total must be rejected");
+    match err {
+        crate::ValidateError::FactFamilyCountMismatch {
+            family,
+            loaded,
+            authoritative,
+        } => {
+            assert_eq!(family, "evidence");
+            assert_eq!(loaded, 3);
+            assert_eq!(authoritative, 10);
+        }
+        other => panic!("expected FactFamilyCountMismatch, got {other:?}"),
+    }
+}
+
+/// Rule 8 (`fact_context_exists`), collapsed to a per-shard check (plan/
+/// codekb.md's incremental-update performance work, Part B): a registered
+/// shard whose build context was never interned must still be flagged --
+/// exactly the corruption the old per-fact loop caught, just checked once
+/// per shard instead of once per fact. No fixture can build this scenario
+/// through any ingestion path any more (see this module's own doc comment
+/// and `ingesting_facts_for_an_uninterned_build_context_is_rejected_at_ingest_time`),
+/// so this exercises the pure function directly, the same way
+/// `verify_dense_symbol_ids`'s own tests do.
+#[test]
+fn check_fact_context_exists_flags_a_registered_shard_with_an_undeclared_context() {
+    let declared: HashSet<BuildContextId> = [BuildContextId(0)].into_iter().collect();
+    let registered_shards = vec![BuildContextId(0), BuildContextId(1)];
+    let mut violations = Vec::new();
+    check_fact_context_exists(&registered_shards, &declared, &mut violations);
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].rule, "fact_context_exists");
+    assert!(violations[0].detail.contains('1'));
+}
+
+#[test]
+fn check_fact_context_exists_accepts_every_registered_shard_when_all_contexts_are_declared() {
+    let declared: HashSet<BuildContextId> =
+        [BuildContextId(0), BuildContextId(1)].into_iter().collect();
+    let registered_shards = vec![BuildContextId(0), BuildContextId(1)];
+    let mut violations: Vec<Violation> = Vec::new();
+    check_fact_context_exists(&registered_shards, &declared, &mut violations);
+    assert!(violations.is_empty());
 }

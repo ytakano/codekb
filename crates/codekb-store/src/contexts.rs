@@ -5,6 +5,8 @@
 //! part of the lifecycle (`Creating`, `Extracting`, `Normalizing`,
 //! `Validating`); see [`ensure_mutable`].
 
+use std::collections::HashMap;
+
 use codekb_schema::{BuildContextId, FileId, Language, SnapshotId};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -98,6 +100,27 @@ pub struct ExtractorRun {
     pub status: ExtractorRunStatus,
     /// Free-form diagnostics text, if any.
     pub diagnostics: Option<String>,
+}
+
+/// One extractor-run row to record, as passed to
+/// [`Store::record_extractor_runs_batch`] -- the same fields
+/// [`Store::record_extractor_run`] takes per call, bundled into a struct so
+/// a batch of them can be passed as one slice instead of growing that
+/// method's already-`#[expect(clippy::too_many_arguments)]` arity further.
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractorRunRecord<'a> {
+    /// Build context this run targeted, if any.
+    pub build_context: Option<BuildContextId>,
+    /// Name of the extractor that ran (for example `"shard-reuse"`).
+    pub extractor_name: &'a str,
+    /// Version string of the extractor that ran.
+    pub extractor_version: &'a str,
+    /// Extractor protocol version used, if any.
+    pub protocol_version: Option<u32>,
+    /// Outcome of the run.
+    pub status: ExtractorRunStatus,
+    /// Free-form diagnostics text, if any.
+    pub diagnostics: Option<&'a str>,
 }
 
 impl Store {
@@ -374,6 +397,39 @@ impl Store {
         Ok(hash)
     }
 
+    /// Bulk sibling of [`Store::file_hash`]: every `(path, content_hash)`
+    /// pair recorded in `snapshot`'s discovery-time `files` table, in one
+    /// query.
+    ///
+    /// Plan/codekb.md's incremental-update performance work, Part A:
+    /// `codekb-cli`'s shard-reuse path used to call [`Store::file_hash`]
+    /// once per tracked file across every reused shard -- roughly 78,000
+    /// point queries on a single-file Autoware incremental update (2,591
+    /// reused shards, ~30 files apiece). Every one of those calls reads the
+    /// same `snapshot`, so preloading the whole table once and looking paths
+    /// up in the returned map replaces all of them with one query.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn file_hashes(&self, snapshot: SnapshotId) -> Result<HashMap<String, String>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt =
+            guard.prepare("SELECT path, content_hash FROM files WHERE snapshot_id = ?1")?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            let path: String = row.get(0)?;
+            let content_hash: String = row.get(1)?;
+            Ok((path, content_hash))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (path, content_hash) = row?;
+            out.insert(path, content_hash);
+        }
+        Ok(out)
+    }
+
     /// Record the outcome of one extractor invocation within `snapshot`.
     ///
     /// # Errors
@@ -427,6 +483,74 @@ impl Store {
         Ok(())
     }
 
+    /// Batched form of [`Store::record_extractor_run`]: records every entry
+    /// in `runs` within `snapshot`, in one transaction, in `runs`' iteration
+    /// order (dense run IDs are assigned in that same order, exactly as
+    /// calling [`Store::record_extractor_run`] once per entry, in order,
+    /// would have assigned them).
+    ///
+    /// Plan/codekb.md's incremental-update performance work, Part A:
+    /// `codekb-cli`'s shard-reuse path used to call
+    /// [`Store::record_extractor_run`] once per reused shard (one
+    /// transaction plus two round trips apiece); this collapses every
+    /// reused shard's run into one transaction.
+    ///
+    /// An empty `runs` is a no-op that still validates `snapshot`'s
+    /// mutability, returning immediately without inserting anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, or [`StoreError::IdOverflow`] if a dense run ID would
+    /// not fit a `u32`.
+    pub fn record_extractor_runs_batch(
+        &self,
+        snapshot: SnapshotId,
+        runs: &[ExtractorRunRecord<'_>],
+    ) -> Result<(), StoreError> {
+        if runs.is_empty() {
+            return Ok(());
+        }
+
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+
+        let mut next_id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), -1) + 1 FROM extractor_runs WHERE snapshot_id = ?1",
+            params![snapshot_sql],
+            |row| row.get(0),
+        )?;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO extractor_runs \
+                 (snapshot_id, id, build_context_id, extractor_name, extractor_version, \
+                  protocol_version, status, diagnostics) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for run in runs {
+                let build_context_sql = run.build_context.map(build_context_id_to_sql);
+                let protocol_version_sql = run.protocol_version.map(i64::from);
+                stmt.execute(params![
+                    snapshot_sql,
+                    next_id,
+                    build_context_sql,
+                    run.extractor_name,
+                    run.extractor_version,
+                    protocol_version_sql,
+                    extractor_run_status_to_text(run.status),
+                    run.diagnostics,
+                ])?;
+                next_id = next_id.checked_add(1).ok_or(StoreError::IdOverflow)?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
     /// List every build context interned in `snapshot`, as
     /// `(id, language, identity_hash)` triples ordered by ID.
     ///
@@ -459,6 +583,43 @@ impl Store {
                 language_from_text(&language)?,
                 identity_hash,
             ));
+        }
+        Ok(out)
+    }
+
+    /// Every build context that has a registered shard in `snapshot` --
+    /// i.e. every `snapshot_shards.build_context_id`, one per row (that
+    /// column is already `UNIQUE (snapshot_id, build_context_id)`, so no
+    /// context can appear twice) -- as opposed to [`Store::build_contexts`],
+    /// which lists every INTERNED context regardless of whether extraction
+    /// produced a shard for it.
+    ///
+    /// `codekb-validate`'s `fact_context_exists` rule (rule 8) uses this
+    /// instead of scanning every `symbol`/`relation`/`call_site`/`evidence`
+    /// row:
+    /// since migration 7, a shard's facts are read back with their build
+    /// context injected as one constant per shard (not stored per fact row
+    /// at all -- see `facts.rs`'s translation readers), so checking every
+    /// registered shard's own build context once is equivalent to checking
+    /// every fact's, at a cost proportional to the number of SHARDS rather
+    /// than the number of FACTS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`]/[`StoreError::IdOverflow`] on database
+    /// failure.
+    pub fn registered_shard_build_contexts(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<BuildContextId>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt =
+            guard.prepare("SELECT build_context_id FROM snapshot_shards WHERE snapshot_id = ?1")?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| row.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(sql_to_build_context_id(row?)?);
         }
         Ok(out)
     }

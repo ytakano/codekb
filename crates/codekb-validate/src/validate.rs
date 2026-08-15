@@ -71,8 +71,7 @@ use std::collections::{HashMap, HashSet};
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, EdgeModality,
-    EdgeProvenance, EvidenceId, FileId, Language, RelationFact, Resolution, SnapshotId, SymbolId,
-    TypeId,
+    EdgeProvenance, Language, RelationFact, Resolution, SnapshotId, SymbolId,
 };
 use codekb_store::{
     ExtractorRun, ExtractorRunStatus, NormSymbol, Store, ValidationEvidence, ValidationSymbol,
@@ -230,9 +229,30 @@ pub fn validate_snapshot(
     let widened_call_targets = store.all_widened_call_targets(snapshot)?;
     let effective_completeness = store.all_effective_completeness(snapshot)?;
 
-    let symbol_ids: HashSet<SymbolId> = symbols.iter().map(|symbol| symbol.id).collect();
-    let evidence_ids: HashSet<EvidenceId> = evidence.iter().map(|record| record.id).collect();
-    let call_site_ids: HashSet<CallSiteId> = call_sites.iter().map(|site| site.id).collect();
+    // Every dense id family's total, from the AUTHORITATIVE source
+    // (`Store::fact_counts`, an aggregate over `snapshot_shards`/`shards` --
+    // never a scan of the fact rows this function itself loaded above) --
+    // see this module's doc comment and `verify_family_total`'s for why a
+    // range check against this total is sound. `fact_counts` also names
+    // `symbols`/`evidence`/`call_sites`/`files`(`fact_files`)/`types`
+    // (`fact_types`) as one query, replacing what used to be five
+    // materialized `HashSet<Id>`s (up to 6.78M entries for `evidence` alone
+    // on the Autoware index) built and probed by every rule below.
+    let fact_counts = store.fact_counts(snapshot)?;
+    verify_family_total("symbols", symbols.len(), fact_counts.symbols)?;
+    verify_family_total("evidence", evidence.len(), fact_counts.evidence)?;
+    verify_family_total("call_sites", call_sites.len(), fact_counts.call_sites)?;
+    verify_family_total("fact_files", fact_files.len(), fact_counts.files)?;
+    verify_family_total("fact_types", fact_types.len(), fact_counts.types)?;
+
+    // Every rule below trusts these as `u64` (widening `usize` once, here,
+    // rather than at every `id < total` comparison a rule makes).
+    let symbol_total =
+        u64::try_from(fact_counts.symbols).map_err(|_| ValidateError::CountOverflow)?;
+    let evidence_total =
+        u64::try_from(fact_counts.evidence).map_err(|_| ValidateError::CountOverflow)?;
+    let call_site_total =
+        u64::try_from(fact_counts.call_sites).map_err(|_| ValidateError::CountOverflow)?;
     // A span's file id is declared in the extractor-local session file
     // table (`fact_files`, populated by the Clang driver/ra-worker wire
     // protocol and, since plan/codekb.md item 22, `codekb_scip::import`'s
@@ -240,8 +260,13 @@ pub fn validate_snapshot(
     // file table (`files`, populated by `Store::record_file`), which exists
     // to reconcile extractor-local ids against a stable path, not to be
     // referenced by a span directly.
-    let known_file_ids: HashSet<FileId> = fact_files.iter().map(|file| file.id).collect();
-    let fact_type_ids: HashSet<TypeId> = fact_types.iter().map(|ty| ty.id).collect();
+    let known_file_total =
+        u64::try_from(fact_counts.files).map_err(|_| ValidateError::CountOverflow)?;
+    let fact_type_total =
+        u64::try_from(fact_counts.types).map_err(|_| ValidateError::CountOverflow)?;
+    // `build_contexts` is bounded by the number of build contexts (typically
+    // thousands, not millions), so a materialized `HashSet` here is cheap;
+    // range-checking it would not meaningfully change performance.
     let build_context_ids: HashSet<BuildContextId> =
         build_contexts.iter().map(|(id, _, _)| *id).collect();
 
@@ -251,25 +276,31 @@ pub fn validate_snapshot(
         &relations,
         &call_sites,
         &call_targets,
-        &evidence_ids,
+        evidence_total,
         &mut violations,
     );
-    check_relation_endpoints_exist(&relations, &symbol_ids, &mut violations);
-    check_call_site_caller_exists(&call_sites, &symbol_ids, &fact_type_ids, &mut violations);
-    check_call_target_refs_exist(&call_targets, &call_site_ids, &symbol_ids, &mut violations);
+    check_relation_endpoints_exist(&relations, symbol_total, &mut violations);
+    check_call_site_caller_exists(&call_sites, symbol_total, fact_type_total, &mut violations);
+    check_call_target_refs_exist(
+        &call_targets,
+        call_site_total,
+        symbol_total,
+        &mut violations,
+    );
     check_resolution_target_shapes(&call_sites, &call_targets, &mut violations);
     check_span_files_declared(
         &symbols,
         &call_sites,
         &evidence,
-        &known_file_ids,
+        known_file_total,
         &mut violations,
     );
+    // Rule 8 (`fact_context_exists`): collapsed to a per-shard check -- see
+    // `check_fact_context_exists`'s own doc comment for why a per-fact loop
+    // can never find anything this cannot.
+    let registered_shard_contexts = store.registered_shard_build_contexts(snapshot)?;
     check_fact_context_exists(
-        &symbols,
-        &relations,
-        &call_sites,
-        &evidence,
+        &registered_shard_contexts,
         &build_context_ids,
         &mut violations,
     );
@@ -281,7 +312,7 @@ pub fn validate_snapshot(
     );
     let norm_ids: HashSet<u32> = norm_symbols.iter().map(|row| row.id).collect();
     check_widened_targets_reference_valid_norm_symbols(
-        &call_site_ids,
+        call_site_total,
         &norm_ids,
         &widened_call_targets,
         &mut violations,
@@ -303,18 +334,68 @@ pub fn validate_snapshot(
     })
 }
 
+/// Verifies that `loaded` (the length of a fact family's already-read
+/// collection) equals `authoritative` (that same family's total from
+/// [`codekb_store::Store::fact_counts`], aggregated over
+/// `snapshot_shards`/`shards` independently of how many rows this
+/// validation run actually read back) -- the cheap cross-check that lets
+/// every dense-id rule below replace a materialized `HashSet<Id>`
+/// membership test with a plain `id < total` range check
+/// ([`id_in_range`]).
+///
+/// `Store::ingest_batch`'s `validate_shard` enforces every fact family's
+/// virtual ids as dense (`0..count`) at write time, so a range check and a
+/// membership check against a *complete* read agree by construction. This
+/// guard is what makes "complete" provable rather than assumed: without
+/// it, a truncated read (a bug that silently dropped rows) would validate
+/// a range against its own -- equally truncated -- length and never notice,
+/// exactly the failure mode this crate exists to catch. `total` is derived
+/// from the store's aggregate (`fact_counts`), not from `loaded` itself,
+/// so the two can only agree when the read really is complete.
+///
+/// # Errors
+///
+/// Returns [`ValidateError::FactFamilyCountMismatch`] if `loaded !=
+/// authoritative`.
+pub(crate) fn verify_family_total(
+    family: &'static str,
+    loaded: usize,
+    authoritative: usize,
+) -> Result<(), ValidateError> {
+    if loaded == authoritative {
+        Ok(())
+    } else {
+        Err(ValidateError::FactFamilyCountMismatch {
+            family,
+            loaded,
+            authoritative,
+        })
+    }
+}
+
+/// Whether `id` falls within the dense `0..total` range a fact family
+/// occupies in one snapshot by construction (see [`verify_family_total`]'s
+/// doc comment) -- the range-check replacement for a `HashSet<Id>::contains`
+/// membership test. Compares as `u64` so every `u32`-backed id family and
+/// [`codekb_schema::EvidenceId`]'s `u64` share one implementation; callers
+/// widen a `u32` id with `u64::from` and pass a `u64`-backed id (`EvidenceId`)
+/// straight through.
+pub(crate) fn id_in_range(id: u64, total: u64) -> bool {
+    id < total
+}
+
 /// Rule 1: `evidence_exists`.
 fn check_evidence_exists(
     symbols: &[ValidationSymbol],
     relations: &[RelationFact],
     call_sites: &[CallSiteFact],
     call_targets: &[CallTargetFact],
-    evidence_ids: &HashSet<EvidenceId>,
+    evidence_total: u64,
     violations: &mut Vec<Violation>,
 ) {
     const RULE: &str = "evidence_exists";
     for symbol in symbols {
-        if !evidence_ids.contains(&symbol.evidence) {
+        if !id_in_range(symbol.evidence.0, evidence_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
@@ -325,7 +406,7 @@ fn check_evidence_exists(
         }
     }
     for relation in relations {
-        if !evidence_ids.contains(&relation.evidence) {
+        if !id_in_range(relation.evidence.0, evidence_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
@@ -336,7 +417,7 @@ fn check_evidence_exists(
         }
     }
     for call_site in call_sites {
-        if !evidence_ids.contains(&call_site.evidence) {
+        if !id_in_range(call_site.evidence.0, evidence_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
@@ -347,7 +428,7 @@ fn check_evidence_exists(
         }
     }
     for call_target in call_targets {
-        if !evidence_ids.contains(&call_target.evidence) {
+        if !id_in_range(call_target.evidence.0, evidence_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
@@ -362,12 +443,12 @@ fn check_evidence_exists(
 /// Rule 2: `relation_endpoints_exist`.
 fn check_relation_endpoints_exist(
     relations: &[RelationFact],
-    symbol_ids: &HashSet<SymbolId>,
+    symbol_total: u64,
     violations: &mut Vec<Violation>,
 ) {
     const RULE: &str = "relation_endpoints_exist";
     for relation in relations {
-        if !symbol_ids.contains(&relation.subject) {
+        if !id_in_range(u64::from(relation.subject.0), symbol_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
@@ -376,7 +457,7 @@ fn check_relation_endpoints_exist(
                 ),
             ));
         }
-        if !symbol_ids.contains(&relation.object) {
+        if !id_in_range(u64::from(relation.object.0), symbol_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
@@ -391,13 +472,13 @@ fn check_relation_endpoints_exist(
 /// Rule 3 (call-site half): `call_site_caller_exists`.
 fn check_call_site_caller_exists(
     call_sites: &[CallSiteFact],
-    symbol_ids: &HashSet<SymbolId>,
-    fact_type_ids: &HashSet<TypeId>,
+    symbol_total: u64,
+    fact_type_total: u64,
     violations: &mut Vec<Violation>,
 ) {
     const RULE: &str = "call_site_caller_exists";
     for call_site in call_sites {
-        if !symbol_ids.contains(&call_site.caller) {
+        if !id_in_range(u64::from(call_site.caller.0), symbol_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
@@ -407,7 +488,7 @@ fn check_call_site_caller_exists(
             ));
         }
         if let Some(declared_target) = call_site.declared_target
-            && !symbol_ids.contains(&declared_target)
+            && !id_in_range(u64::from(declared_target.0), symbol_total)
         {
             violations.push(Violation::new(
                 RULE,
@@ -418,7 +499,7 @@ fn check_call_site_caller_exists(
             ));
         }
         if let Some(receiver_type) = call_site.receiver_type
-            && !fact_type_ids.contains(&receiver_type)
+            && !id_in_range(u64::from(receiver_type.0), fact_type_total)
         {
             violations.push(Violation::new(
                 RULE,
@@ -434,13 +515,13 @@ fn check_call_site_caller_exists(
 /// Rule 3 (call-target half): `call_target_refs_exist`.
 fn check_call_target_refs_exist(
     call_targets: &[CallTargetFact],
-    call_site_ids: &HashSet<CallSiteId>,
-    symbol_ids: &HashSet<SymbolId>,
+    call_site_total: u64,
+    symbol_total: u64,
     violations: &mut Vec<Violation>,
 ) {
     const RULE: &str = "call_target_refs_exist";
     for call_target in call_targets {
-        if !call_site_ids.contains(&call_target.call_site) {
+        if !id_in_range(u64::from(call_target.call_site.0), call_site_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
@@ -449,7 +530,7 @@ fn check_call_target_refs_exist(
                 ),
             ));
         }
-        if !symbol_ids.contains(&call_target.target) {
+        if !id_in_range(u64::from(call_target.target.0), symbol_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
@@ -578,13 +659,13 @@ fn check_span_files_declared(
     symbols: &[ValidationSymbol],
     call_sites: &[CallSiteFact],
     evidence: &[ValidationEvidence],
-    known_file_ids: &HashSet<FileId>,
+    known_file_total: u64,
     violations: &mut Vec<Violation>,
 ) {
     const RULE: &str = "span_files_declared";
     for symbol in symbols {
         if let Some(span) = &symbol.definition
-            && !known_file_ids.contains(&span.file)
+            && !id_in_range(u64::from(span.file.0), known_file_total)
         {
             violations.push(Violation::new(
                 RULE,
@@ -596,7 +677,7 @@ fn check_span_files_declared(
         }
     }
     for call_site in call_sites {
-        if !known_file_ids.contains(&call_site.span.file) {
+        if !id_in_range(u64::from(call_site.span.file.0), known_file_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
@@ -608,7 +689,7 @@ fn check_span_files_declared(
     }
     for record in evidence {
         if let Some(span) = &record.source_span
-            && !known_file_ids.contains(&span.file)
+            && !id_in_range(u64::from(span.file.0), known_file_total)
         {
             violations.push(Violation::new(
                 RULE,
@@ -619,7 +700,7 @@ fn check_span_files_declared(
             ));
         }
         if let Some(span) = &record.expansion_span
-            && !known_file_ids.contains(&span.file)
+            && !id_in_range(u64::from(span.file.0), known_file_total)
         {
             violations.push(Violation::new(
                 RULE,
@@ -632,56 +713,43 @@ fn check_span_files_declared(
     }
 }
 
-/// Rule 8: `fact_context_exists`.
-fn check_fact_context_exists(
-    symbols: &[ValidationSymbol],
-    relations: &[RelationFact],
-    call_sites: &[CallSiteFact],
-    evidence: &[ValidationEvidence],
+/// Rule 8: `fact_context_exists`, collapsed to a per-SHARD check (plan/
+/// codekb.md's incremental-update performance work, Part B).
+///
+/// # Why a per-fact loop can never find anything this cannot
+///
+/// Before migration 7, a fact's `build_context` was an independent stored
+/// column per row, so a per-fact loop was the only way to catch a fact
+/// whose own column pointed at an uninterned context. Since migration 7,
+/// every fact in a shard belongs to that shard's single registered build
+/// context, and every reader in `facts.rs` (`all_symbols`, `all_relations`,
+/// `all_call_sites`, `validation_evidence`, ...) INJECTS that one value as a
+/// constant bound parameter when it reconstructs a shard's rows -- it is
+/// never read back from a per-row column (see e.g. `Store::shard_batch`'s
+/// symbol query, which selects `?2` -- the caller-supplied build context --
+/// in the exact column position a stored value would occupy). So every
+/// `symbol`/`relation`/`call_site`/`evidence` row a shard contributes
+/// reports EXACTLY the same `build_context` value: whatever
+/// `snapshot_shards.build_context_id` says for that shard. A per-fact loop
+/// therefore can only ever repeat the same verdict once per fact instead of
+/// once per shard -- it can never observe a build context a per-shard check
+/// would have missed. Checking every REGISTERED SHARD's own build context
+/// once (`Store::registered_shard_build_contexts`) is a cost proportional to
+/// the number of shards (thousands on Autoware) instead of the number of
+/// facts (millions), with no loss of what corruption this rule can catch.
+pub(crate) fn check_fact_context_exists(
+    registered_shard_contexts: &[BuildContextId],
     build_context_ids: &HashSet<BuildContextId>,
     violations: &mut Vec<Violation>,
 ) {
     const RULE: &str = "fact_context_exists";
-    for symbol in symbols {
-        if !build_context_ids.contains(&symbol.build_context) {
+    for context in registered_shard_contexts {
+        if !build_context_ids.contains(context) {
             violations.push(Violation::new(
                 RULE,
                 format!(
-                    "symbol {} references undeclared build context {}",
-                    symbol.id.0, symbol.build_context.0
-                ),
-            ));
-        }
-    }
-    for relation in relations {
-        if !build_context_ids.contains(&relation.build_context) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "relation {:?}({} -> {}) references undeclared build context {}",
-                    relation.kind, relation.subject.0, relation.object.0, relation.build_context.0
-                ),
-            ));
-        }
-    }
-    for call_site in call_sites {
-        if !build_context_ids.contains(&call_site.build_context) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call site {} references undeclared build context {}",
-                    call_site.id.0, call_site.build_context.0
-                ),
-            ));
-        }
-    }
-    for record in evidence {
-        if !build_context_ids.contains(&record.build_context) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "evidence {} references undeclared build context {}",
-                    record.id.0, record.build_context.0
+                    "a registered shard references undeclared build context {}",
+                    context.0
                 ),
             ));
         }
@@ -907,14 +975,14 @@ fn check_effective_completeness_never_stronger(
 
 /// Rule 11: `widened_targets_reference_valid_norm_symbols`.
 fn check_widened_targets_reference_valid_norm_symbols(
-    call_site_ids: &HashSet<CallSiteId>,
+    call_site_total: u64,
     norm_ids: &HashSet<u32>,
     widened_call_targets: &[(CallSiteId, u32, EdgeProvenance)],
     violations: &mut Vec<Violation>,
 ) {
     const RULE: &str = "widened_targets_reference_valid_norm_symbols";
     for (call_site_id, target_norm_id, _provenance) in widened_call_targets {
-        if !call_site_ids.contains(call_site_id) {
+        if !id_in_range(u64::from(call_site_id.0), call_site_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(

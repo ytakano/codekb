@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use codekb_core::RepoRoot;
 use codekb_schema::{BuildContextId, Language, SnapshotId};
-use codekb_store::{ExtractorRunStatus, StatCacheEntry, Store};
+use codekb_store::{ExtractorRunRecord, ExtractorRunStatus, StatCacheEntry, Store};
 
 use super::{IngestSink, hash_input_file, increment, is_pseudo_file_path};
 use crate::error::CliError;
@@ -31,8 +31,8 @@ pub(super) enum ShardDecision {
     /// Reuse the facts already ingested for `prev_context` in
     /// `prev_snapshot`. `extractor_version`/`protocol_version` are copied
     /// from the `Succeeded` run that made this shard eligible for reuse, so
-    /// [`reuse_shard`] can record a matching extractor run without a second,
-    /// separately-racing lookup.
+    /// [`reuse_shards_batch`] can record a matching extractor run without a
+    /// second, separately-racing lookup.
     Reuse {
         prev_snapshot: SnapshotId,
         prev_context: BuildContextId,
@@ -52,9 +52,9 @@ pub(super) enum ShardDecision {
 /// Without this cache, such a file is re-read and re-hashed from disk once
 /// per context that references it within the *same* `codekb update` run,
 /// even though its content cannot change between those reads: this is the
-/// same single-read TOCTOU stance [`reuse_shard`]'s doc comment already
-/// gives for not re-hashing a reused shard's files a second time, applied
-/// one level up (across shards, not just within one).
+/// same single-read TOCTOU stance the old per-shard `reuse_shard` helper's
+/// doc comment gave for not re-hashing a reused shard's files a second time,
+/// applied one level up (across shards, not just within one).
 ///
 /// One instance is created per [`super::extract_into_snapshot`] call and
 /// threaded `&mut` through every [`decide_shard`] call for both languages
@@ -569,121 +569,139 @@ pub(super) fn decide_shard(
     })
 }
 
-/// Copies `prev_context`'s shard from `prev_snapshot` into `sink.snapshot`
-/// under `new_context`, returning the number of symbols/relations/call
-/// sites it carried (for [`super::UpdateSummary::cxx_facts`]/
-/// [`super::UpdateSummary::rust_facts`]).
+/// One reused shard's registration input for [`reuse_shards_batch`]: the
+/// previous snapshot's context whose shard is being reused, the new
+/// snapshot's context it is registered under, and the extractor identity
+/// [`ShardDecision::Reuse`] carried for it (copied from the `Succeeded` run
+/// that made the shard eligible in the first place -- see that variant's
+/// doc comment).
+pub(super) struct ReuseBatchEntry {
+    pub(super) prev_context: BuildContextId,
+    pub(super) new_context: BuildContextId,
+    pub(super) extractor_version: String,
+    pub(super) protocol_version: Option<u32>,
+}
+
+/// Batched form of what used to be a per-shard `reuse_shard` helper: copies
+/// every entry in `entries` -- all reused from the SAME `prev_snapshot` --
+/// into `sink.snapshot` in one [`codekb_store::Store::reuse_sessions_batch`]
+/// transaction, records every referenced file's hash from the preloaded
+/// `file_hashes` map, and records one batched `"shard-reuse"` extractor run
+/// per entry. Returns each entry's fact count (symbols + relations + call
+/// sites), in the same order as `entries` (for
+/// [`super::UpdateSummary::cxx_facts`]/[`super::UpdateSummary::rust_facts`]).
 ///
-/// Steps: copy the shard entirely inside SQLite
-/// ([`codekb_store::Store::reuse_session`], which derives the id offset it
-/// needs itself instead of this caller threading one -- plan/codekb.md's
-/// O-3 shard-sharing redesign, commit 1), record every file it referenced,
-/// and record a `"shard-reuse"` extractor run. This used to reconstruct the
-/// shard as a [`codekb_schema::FactBatch`] ([`Store::shard_batch`]), retag
-/// its build context, shift it, and re-`ingest_batch` it -- a full
-/// decode/re-encode of every fact row through Rust, and `shard_batch` alone
-/// rescans the whole snapshot every time it is called (dogfooding on this
-/// repository found this was the dominant cost of a no-op `codekb update`:
-/// dozens of shards, each rescanning every fact already in the previous
-/// snapshot). `reuse_session` does the same copy as one `INSERT ... SELECT`
-/// per fact family, so no fact from this shard ever crosses into Rust here.
+/// # Why batched (plan/codekb.md's incremental-update performance work, Part A)
 ///
-/// [`Store::shard_file_paths`] (not [`Store::fact_files`]) supplies the
-/// file list to record: this call's own `new_context` was just registered
-/// into `sink.snapshot` by `reuse_session` above, so
-/// `shard_file_paths(sink.snapshot, new_context)` resolves it with one
-/// indexed `snapshot_shards` lookup plus one `shard_id`-indexed
-/// `fact_files` query -- work proportional to *this shard's own* file
-/// count, not to how many shards `sink.snapshot` already holds.
+/// This is the third instance of the defect class plan items 25 and 36
+/// already fixed once each: a per-reused-shard round trip to the store, run
+/// once per shard in a loop. Measured on Autoware, a single-file incremental
+/// `codekb update` reuses roughly 2,591 shards; the OLD per-shard path paid,
+/// for each one, its own [`codekb_store::Store::reuse_session`] transaction
+/// (itself five round trips), a [`codekb_store::Store::shard_file_paths`]
+/// query, and a [`codekb_store::Store::file_hash`] point query per tracked
+/// file (~78,000 total) -- roughly 5.22s of the update's "cxx extraction"
+/// bucket. This function pays, for the WHOLE batch:
 ///
-/// This function used to call `Store::fact_files(sink.snapshot)` instead
-/// and filter its result to this shard's `[file_id_start, file_id_end)`
-/// range client-side. `fact_files` re-lists *every* shard `sink.snapshot`
-/// has registered so far; cheap for the first shard reused into a
-/// snapshot, but its cost grows with every later shard reused into the
-/// *same* snapshot, since each of those calls re-scans every
-/// previously-registered shard's own `fact_files` rows all over again --
-/// an update reusing N shards paid for that rescan roughly N^2 times over.
-/// Plan/codekb.md item 25 (this repo's own dogfooding of the reuse path,
-/// prompted by an Autoware-scale single-file incremental update spending
-/// 95.9s in the "cxx extraction" phase for a mere 2 re-extracted TUs) found
-/// this rescan -- not `Store::record_file`'s per-call transaction overhead,
-/// the originally-suspected cause -- was the dominant cost: a synthetic
-/// probe at Autoware's shard count (2,590 shards, 5 files each) spent
-/// ~77% of the reuse path's wall time inside `fact_files`'s rescans versus
-/// ~5% inside `record_file`'s per-call transactions. Switching to
-/// `shard_file_paths` cut the probe's total reuse-path time by roughly 5x;
-/// see item 25's dogfooding note for the exact numbers.
+/// - one [`codekb_store::Store::reuse_sessions_batch`] transaction (in place
+///   of `entries.len()` `reuse_session` transactions -- see that method's
+///   own doc comment for what it does in one transaction),
+/// - one [`codekb_store::Store::all_shard_file_paths`] query for every
+///   reused context's tracked files (in place of `entries.len()`
+///   `shard_file_paths` calls),
+/// - zero `file_hash` point queries: every hash comes from the `file_hashes`
+///   map the caller preloaded once via
+///   [`codekb_store::Store::file_hashes`]`(prev_snapshot)`,
+/// - one [`codekb_store::Store::record_extractor_runs_batch`] transaction
+///   (in place of `entries.len()` `record_extractor_run` transactions).
 ///
-/// Each file's hash is recorded using the value [`decide_shard`] already
-/// read from `prev_snapshot` -- *not* re-read and re-hashed from disk here.
-/// That is deliberate, not a shortcut: [`decide_shard`] already proved this
-/// exact path currently hashes the same as `prev_snapshot`'s record;
-/// re-reading it a second time within the same single-threaded,
-/// single-process update would not catch anything that check did not
-/// already catch (any change between the two reads is the same TOCTOU
-/// window that exists between any other two lines of this pipeline), so it
-/// would only cost an extra read per file for no additional safety.
+/// # Caller obligation: contiguous runs only
 ///
-/// Every file this shard references is recorded through one
-/// [`codekb_store::Store::record_files`] call (plan item 25) rather than
-/// one [`codekb_store::Store::record_file`] call per file: same per-file
-/// semantics (a file whose hash cannot be found in `prev_snapshot` --
-/// impossible in practice, since `decide_shard` already read it, but
-/// modeled defensively -- is simply omitted from the batch, exactly as it
-/// used to be skipped from the per-file loop), just inside one transaction
-/// under one lock acquisition instead of one per file.
-///
-/// `codekb status --semantic`'s coverage logic already counts any
-/// `Succeeded` run as indexed regardless of `extractor_name`, so recording
-/// this reused shard's run as `"shard-reuse"` / `Succeeded` (rather than
-/// inventing a status [`codekb_store::ExtractorRunStatus`] has no variant
-/// for) makes a fully-reused update report the same coverage as a freshly
-/// extracted one.
+/// `entries` must be exactly one maximal contiguous run of `Reuse` decisions
+/// from the materialize loop's own decision order -- see
+/// [`codekb_store::Store::reuse_sessions_batch`]'s doc comment on why
+/// interleaving with other registrations (a `codekb_store::Store::
+/// ingest_batch`/`ingest_session` call for an `Extract`-decided entry)
+/// requires a separate call per run, to keep virtual-id/offset assignment
+/// byte-for-byte identical to the old fully-sequential path.
 ///
 /// # Errors
 ///
 /// Propagates any [`CliError`] the underlying store reads/writes can
 /// produce.
-pub(super) fn reuse_shard(
+pub(super) fn reuse_shards_batch(
     prev_snapshot: SnapshotId,
-    prev_context: BuildContextId,
-    new_context: BuildContextId,
-    extractor_version: &str,
-    protocol_version: Option<u32>,
+    entries: &[ReuseBatchEntry],
     sink: &mut IngestSink<'_>,
-) -> Result<usize, CliError> {
-    let reuse =
-        sink.store
-            .reuse_session(prev_snapshot, prev_context, sink.snapshot, new_context)?;
-    let facts = reuse
-        .copy
-        .symbols
-        .checked_add(reuse.copy.relations)
-        .and_then(|total| total.checked_add(reuse.copy.call_sites))
-        .ok_or(CliError::CountOverflow)?;
+    file_hashes: &HashMap<String, String>,
+) -> Result<Vec<usize>, CliError> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    let mut entries = Vec::new();
-    for relative_path in sink.store.shard_file_paths(sink.snapshot, new_context)? {
-        if let Some(hash) = sink.store.file_hash(prev_snapshot, &relative_path)? {
-            entries.push((relative_path, hash));
+    let pairs: Vec<(BuildContextId, BuildContextId)> = entries
+        .iter()
+        .map(|entry| (entry.prev_context, entry.new_context))
+        .collect();
+    let stats = sink
+        .store
+        .reuse_sessions_batch(prev_snapshot, sink.snapshot, &pairs)?;
+
+    let mut facts = Vec::with_capacity(entries.len());
+    for stat in &stats {
+        let total = stat
+            .copy
+            .symbols
+            .checked_add(stat.copy.relations)
+            .and_then(|total| total.checked_add(stat.copy.call_sites))
+            .ok_or(CliError::CountOverflow)?;
+        facts.push(total);
+    }
+
+    // Every reused context's tracked file list, in one whole-snapshot query
+    // -- `shard_file_paths` per shard would be `entries.len()` point
+    // queries (see this function's doc comment).
+    let all_paths = sink.store.all_shard_file_paths(sink.snapshot)?;
+    let mut file_entries: Vec<(String, String)> = Vec::new();
+    for entry in entries {
+        let Some(paths) = all_paths.get(&entry.new_context) else {
+            continue;
+        };
+        for path in paths {
+            if let Some(hash) = file_hashes.get(path) {
+                file_entries.push((path.clone(), hash.clone()));
+            }
         }
     }
-    let recorded = entries.len();
-    sink.store.record_files(sink.snapshot, &entries)?;
+    let recorded = file_entries.len();
+    sink.store.record_files(sink.snapshot, &file_entries)?;
     for _ in 0..recorded {
         increment(&mut sink.summary.files_recorded)?;
     }
 
-    sink.store.record_extractor_run(
-        sink.snapshot,
-        Some(new_context),
-        "shard-reuse",
-        extractor_version,
-        protocol_version,
-        ExtractorRunStatus::Succeeded,
-        Some(&format!("reused from snapshot {}", prev_snapshot.0)),
-    )?;
+    // `codekb status --semantic`'s coverage logic already counts any
+    // `Succeeded` run as indexed regardless of `extractor_name`, so
+    // recording every reused shard's run as `"shard-reuse"` / `Succeeded`
+    // makes a fully-reused update report the same coverage as a freshly
+    // extracted one -- unchanged from the old per-shard `reuse_shard`.
+    let diagnostics: Vec<String> = entries
+        .iter()
+        .map(|_| format!("reused from snapshot {}", prev_snapshot.0))
+        .collect();
+    let runs: Vec<ExtractorRunRecord<'_>> = entries
+        .iter()
+        .zip(&diagnostics)
+        .map(|(entry, diagnostic)| ExtractorRunRecord {
+            build_context: Some(entry.new_context),
+            extractor_name: "shard-reuse",
+            extractor_version: &entry.extractor_version,
+            protocol_version: entry.protocol_version,
+            status: ExtractorRunStatus::Succeeded,
+            diagnostics: Some(diagnostic.as_str()),
+        })
+        .collect();
+    sink.store
+        .record_extractor_runs_batch(sink.snapshot, &runs)?;
 
     Ok(facts)
 }
