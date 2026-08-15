@@ -91,8 +91,9 @@ use std::sync::Mutex;
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, Evidence, EvidenceId, FactBatch,
-    FileFact, RelationFact, RelationKind, Resolution, ResolutionFailure, SemanticAuthority,
-    SnapshotId, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, TypeFact, TypeId, Visibility,
+    FileFact, Language, RelationFact, RelationKind, Resolution, ResolutionFailure,
+    SemanticAuthority, SnapshotId, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, TypeFact,
+    TypeId, Visibility,
 };
 use rusqlite::{Connection, OptionalExtension, named_params, params};
 use serde::Serialize;
@@ -178,6 +179,68 @@ pub struct SessionPlacement {
     pub visibility: Visibility,
     /// Definition site recorded for this session symbol, when it has one.
     pub definition: Option<SourceSpan>,
+}
+
+/// One session symbol's validation-relevant projection: the subset of a
+/// [`SymbolFact`] `codekb-validate`'s invariant rules and metrics actually
+/// read -- `id`, `build_context`, `definition`, `evidence`, and `language`
+/// (`language` backs `codekb-validate`'s per-language symbol-count metric;
+/// every rule reads only the first four). An exhaustive audit of every
+/// `codekb-validate` rule found `stable_key`, `kind`, `display_name`,
+/// `qualified_name`, and `visibility` read by none of them -- exactly the
+/// fields [`Store::all_symbols`] pays two extra `stable_keys`/`strings`
+/// joins to materialize, 4.5 million times on the Autoware index.
+///
+/// Deliberately a separate type from [`SessionPlacement`], not a union of
+/// both projections' fields: [`SessionPlacement`] is paid on every single
+/// query -- including in the resident daemon's warm model -- and adding
+/// `evidence` there would cost that always-resident structure roughly 36MB
+/// it would never read. `codekb-validate` runs once per `codekb update`, not
+/// per query, so its own projection can afford the one field
+/// [`SessionPlacement`] cannot; conversely `codekb-validate` never reads
+/// `visibility`, so a union type would carry it there too, unread, for
+/// every one of the same 4.5 million rows this projection exists to shrink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationSymbol {
+    /// This session symbol's virtual id within the queried snapshot.
+    pub id: SymbolId,
+    /// Build context this session symbol was extracted in.
+    pub build_context: BuildContextId,
+    /// Definition site recorded for this session symbol, when it has one.
+    pub definition: Option<SourceSpan>,
+    /// This session symbol's evidence reference.
+    pub evidence: EvidenceId,
+    /// Language recorded for this session symbol.
+    pub language: Language,
+}
+
+/// One evidence record's validation-relevant projection: the subset of an
+/// [`Evidence`] record `codekb-validate`'s rules actually read -- `id`,
+/// `source_span`, `expansion_span`, and `build_context`. An exhaustive audit
+/// of every `codekb-validate` rule found `origin`, `extractor_version`, and
+/// `semantic_authority` read by none of them -- and, since plan/codekb.md
+/// item 7's interning, those three are the only reason [`Store::all_evidence`]
+/// needs `EVIDENCE_JOINS`'s three `CROSS JOIN`s into `strings` at all. This
+/// projection skips those joins entirely, which matters at the scale a
+/// validation pass reads evidence at (6.78 million rows on the Autoware
+/// index): each join exists only to materialize a `TEXT` value validation
+/// never looks at.
+///
+/// Kept as a separate type/reader from [`Store::all_evidence`], never a
+/// replacement for it: every other caller of [`Store::all_evidence`]
+/// (`codekb doctor`, golden-fixture read-back tests, ...) genuinely needs
+/// `origin`/`extractor_version`/`semantic_authority`, so that method keeps
+/// materializing them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationEvidence {
+    /// This evidence record's virtual id within the queried snapshot.
+    pub id: EvidenceId,
+    /// The evidence's own source span, when it has one.
+    pub source_span: Option<SourceSpan>,
+    /// The evidence's macro-expansion span, when it has one.
+    pub expansion_span: Option<SourceSpan>,
+    /// Build context this evidence was extracted in.
+    pub build_context: BuildContextId,
 }
 
 // ---------------------------------------------------------------------
@@ -1170,6 +1233,90 @@ impl Store {
             )?;
             for row in rows {
                 out.push(session_placement_from_row(&row?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every session symbol's [`ValidationSymbol`] in `snapshot`, ordered by
+    /// virtual id -- `codekb-validate`'s own projected counterpart of
+    /// [`Store::all_symbols`], parallel to [`Store::session_placements`] on
+    /// the query side (see [`ValidationSymbol`]'s doc comment for why the
+    /// two projections are separate types rather than one union). Reads with
+    /// no join at all, exactly like [`Store::session_placements`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`]/[`StoreError::IdOverflow`] if a row cannot
+    /// be decoded.
+    pub fn validation_symbols(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<ValidationSymbol>, StoreError> {
+        let guard = self.lock()?;
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(
+            "SELECT s.id + :soff, :bc, \
+                    s.def_file_id + :foff, s.def_start_line, s.def_start_col, \
+                    s.def_end_line, s.def_end_col, s.evidence_id + :eoff, s.language \
+             FROM symbols s WHERE s.shard_id = :shard ORDER BY s.id",
+        )?;
+        let mut out = Vec::new();
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":shard": shard.shard_id,
+                    ":soff": shard.symbol_offset,
+                    ":foff": shard.fact_file_offset,
+                    ":eoff": shard.evidence_offset,
+                    ":bc": shard.build_context_id,
+                },
+                read_validation_symbol_row,
+            )?;
+            for row in rows {
+                out.push(validation_symbol_from_row(&row?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every evidence record's [`ValidationEvidence`] in `snapshot`, ordered
+    /// by virtual id -- see [`ValidationEvidence`]'s doc comment for why this
+    /// reads with no join into `strings` at all, unlike [`Store::all_evidence`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`]/[`StoreError::IdOverflow`] if a row cannot
+    /// be decoded.
+    pub fn validation_evidence(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<ValidationEvidence>, StoreError> {
+        let guard = self.lock()?;
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+        let mut stmt = guard.prepare_cached(
+            "SELECT e.id + :eoff, \
+                    e.source_file_id + :foff, e.source_start_line, e.source_start_col, \
+                    e.source_end_line, e.source_end_col, \
+                    e.expansion_file_id + :foff, e.expansion_start_line, e.expansion_start_col, \
+                    e.expansion_end_line, e.expansion_end_col, :bc \
+             FROM evidence e WHERE e.shard_id = :shard ORDER BY e.id",
+        )?;
+        let mut out = Vec::new();
+        for shard in &shards {
+            let rows = stmt.query_map(
+                named_params! {
+                    ":shard": shard.shard_id,
+                    ":eoff": shard.evidence_offset,
+                    ":foff": shard.fact_file_offset,
+                    ":bc": shard.build_context_id,
+                },
+                read_validation_evidence_row,
+            )?;
+            for row in rows {
+                out.push(validation_evidence_from_row(&row?)?);
             }
         }
         Ok(out)
@@ -2776,6 +2923,52 @@ fn session_placement_from_row(row: &SessionPlacementRow) -> Result<SessionPlacem
     })
 }
 
+/// Raw columns of one [`ValidationSymbol`] row (already translated to a
+/// virtual id), read before the fallible conversion in
+/// [`validation_symbol_from_row`].
+struct ValidationSymbolRow {
+    id: i64,
+    build_context_id: i64,
+    def_file_id: Option<i64>,
+    def_start_line: Option<i64>,
+    def_start_col: Option<i64>,
+    def_end_line: Option<i64>,
+    def_end_col: Option<i64>,
+    evidence_id: i64,
+    language: String,
+}
+
+fn read_validation_symbol_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ValidationSymbolRow> {
+    Ok(ValidationSymbolRow {
+        id: row.get(0)?,
+        build_context_id: row.get(1)?,
+        def_file_id: row.get(2)?,
+        def_start_line: row.get(3)?,
+        def_start_col: row.get(4)?,
+        def_end_line: row.get(5)?,
+        def_end_col: row.get(6)?,
+        evidence_id: row.get(7)?,
+        language: row.get(8)?,
+    })
+}
+
+fn validation_symbol_from_row(row: &ValidationSymbolRow) -> Result<ValidationSymbol, StoreError> {
+    let definition = sql_to_span_opt(
+        row.def_file_id,
+        row.def_start_line,
+        row.def_start_col,
+        row.def_end_line,
+        row.def_end_col,
+    )?;
+    Ok(ValidationSymbol {
+        id: sql_to_symbol_id(row.id)?,
+        build_context: sql_to_build_context_id(row.build_context_id)?,
+        definition,
+        evidence: sql_to_evidence_id(row.evidence_id)?,
+        language: language_from_text(&row.language)?,
+    })
+}
+
 /// Raw columns of one `call_sites` row (already translated to virtual ids),
 /// read before the fallible conversion into a [`CallSiteFact`] in
 /// [`call_site_from_row`].
@@ -2931,6 +3124,71 @@ pub(crate) fn evidence_from_row(row: EvidenceRow) -> Result<Evidence, StoreError
         extractor_version: row.extractor_version,
         build_context: sql_to_build_context_id(row.build_context_id)?,
         semantic_authority: enum_from_text(&row.semantic_authority)?,
+    })
+}
+
+/// Raw columns of one [`ValidationEvidence`] row (already translated to a
+/// virtual id), read before the fallible conversion in
+/// [`validation_evidence_from_row`]. Unlike [`EvidenceRow`], carries no
+/// `origin`/`extractor_version`/`semantic_authority` columns at all -- see
+/// [`ValidationEvidence`]'s doc comment for why [`Store::validation_evidence`]
+/// never joins into `strings` to fetch them.
+struct ValidationEvidenceRow {
+    id: i64,
+    source_file_id: Option<i64>,
+    source_start_line: Option<i64>,
+    source_start_col: Option<i64>,
+    source_end_line: Option<i64>,
+    source_end_col: Option<i64>,
+    expansion_file_id: Option<i64>,
+    expansion_start_line: Option<i64>,
+    expansion_start_col: Option<i64>,
+    expansion_end_line: Option<i64>,
+    expansion_end_col: Option<i64>,
+    build_context_id: i64,
+}
+
+fn read_validation_evidence_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ValidationEvidenceRow> {
+    Ok(ValidationEvidenceRow {
+        id: row.get(0)?,
+        source_file_id: row.get(1)?,
+        source_start_line: row.get(2)?,
+        source_start_col: row.get(3)?,
+        source_end_line: row.get(4)?,
+        source_end_col: row.get(5)?,
+        expansion_file_id: row.get(6)?,
+        expansion_start_line: row.get(7)?,
+        expansion_start_col: row.get(8)?,
+        expansion_end_line: row.get(9)?,
+        expansion_end_col: row.get(10)?,
+        build_context_id: row.get(11)?,
+    })
+}
+
+fn validation_evidence_from_row(
+    row: &ValidationEvidenceRow,
+) -> Result<ValidationEvidence, StoreError> {
+    let source_span = sql_to_span_opt(
+        row.source_file_id,
+        row.source_start_line,
+        row.source_start_col,
+        row.source_end_line,
+        row.source_end_col,
+    )?;
+    let expansion_span = sql_to_span_opt(
+        row.expansion_file_id,
+        row.expansion_start_line,
+        row.expansion_start_col,
+        row.expansion_end_line,
+        row.expansion_end_col,
+    )?;
+    Ok(ValidationEvidence {
+        id: sql_to_evidence_id(row.id)?,
+        source_span,
+        expansion_span,
+        build_context: sql_to_build_context_id(row.build_context_id)?,
     })
 }
 

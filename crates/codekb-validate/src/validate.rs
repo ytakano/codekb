@@ -71,10 +71,12 @@ use std::collections::{HashMap, HashSet};
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, EdgeModality,
-    EdgeProvenance, Evidence, EvidenceId, FileId, Language, RelationFact, Resolution, SnapshotId,
-    SymbolFact, SymbolId, TypeId,
+    EdgeProvenance, EvidenceId, FileId, Language, RelationFact, Resolution, SnapshotId, SymbolId,
+    TypeId,
 };
-use codekb_store::{ExtractorRun, ExtractorRunStatus, NormSymbol, Store};
+use codekb_store::{
+    ExtractorRun, ExtractorRunStatus, NormSymbol, Store, ValidationEvidence, ValidationSymbol,
+};
 
 use crate::error::ValidateError;
 
@@ -205,16 +207,26 @@ pub fn validate_snapshot(
     store: &Store,
     snapshot: SnapshotId,
 ) -> Result<ValidationReport, ValidateError> {
-    let symbols = store.all_symbols(snapshot)?;
+    // `validation_symbols`/`validation_evidence` are `codekb-validate`'s own
+    // projections of `SymbolFact`/`Evidence` (see their doc comments in
+    // `codekb-store`): every rule and metric below reads only the fields
+    // they carry, so this is a straight memory/join win over
+    // `all_symbols`/`all_evidence` with no behavior change.
+    let symbols = store.validation_symbols(snapshot)?;
     let relations = store.all_relations(snapshot)?;
     let call_sites = store.all_call_sites(snapshot)?;
     let call_targets = store.all_call_targets(snapshot)?;
-    let evidence = store.all_evidence(snapshot)?;
+    let evidence = store.validation_evidence(snapshot)?;
     let fact_files = store.fact_files(snapshot)?;
     let fact_types = store.fact_types(snapshot)?;
     let build_contexts = store.build_contexts(snapshot)?;
     let extractor_runs = store.extractor_runs(snapshot)?;
     let norm_symbols = store.norm_symbols(snapshot)?;
+    // Loaded once, whole-map, for `check_norm_map_complete` to resolve
+    // in-memory instead of one `Store::norm_id_of` round trip per session
+    // symbol plus one per norm symbol's canonical representative (rule 9's
+    // doc comment has the detail).
+    let norm_symbol_map = store.all_norm_symbol_map(snapshot)?;
     let widened_call_targets = store.all_widened_call_targets(snapshot)?;
     let effective_completeness = store.all_effective_completeness(snapshot)?;
 
@@ -261,7 +273,7 @@ pub fn validate_snapshot(
         &build_context_ids,
         &mut violations,
     );
-    check_norm_map_complete(store, snapshot, &symbols, &norm_symbols, &mut violations)?;
+    check_norm_map_complete(&symbols, &norm_symbols, &norm_symbol_map, &mut violations)?;
     check_effective_completeness_never_stronger(
         &call_sites,
         &effective_completeness,
@@ -293,7 +305,7 @@ pub fn validate_snapshot(
 
 /// Rule 1: `evidence_exists`.
 fn check_evidence_exists(
-    symbols: &[SymbolFact],
+    symbols: &[ValidationSymbol],
     relations: &[RelationFact],
     call_sites: &[CallSiteFact],
     call_targets: &[CallTargetFact],
@@ -563,9 +575,9 @@ fn check_unresolved_target_shape(
 
 /// Rule 7: `span_files_declared`.
 fn check_span_files_declared(
-    symbols: &[SymbolFact],
+    symbols: &[ValidationSymbol],
     call_sites: &[CallSiteFact],
-    evidence: &[Evidence],
+    evidence: &[ValidationEvidence],
     known_file_ids: &HashSet<FileId>,
     violations: &mut Vec<Violation>,
 ) {
@@ -622,10 +634,10 @@ fn check_span_files_declared(
 
 /// Rule 8: `fact_context_exists`.
 fn check_fact_context_exists(
-    symbols: &[SymbolFact],
+    symbols: &[ValidationSymbol],
     relations: &[RelationFact],
     call_sites: &[CallSiteFact],
-    evidence: &[Evidence],
+    evidence: &[ValidationEvidence],
     build_context_ids: &HashSet<BuildContextId>,
     violations: &mut Vec<Violation>,
 ) {
@@ -676,28 +688,105 @@ fn check_fact_context_exists(
     }
 }
 
+/// Verifies `symbols`' own virtual ids are exactly `0, 1, 2, ...,
+/// symbols.len() - 1`, in order -- the precondition
+/// [`dense_symbol_to_norm_map`] relies on to index a plain `Vec` by symbol id
+/// instead of a `HashMap`. `codekb-store`'s shard offsets are running sums
+/// that are expected to always keep a snapshot's virtual symbol id space
+/// dense (see `codekb-query::service::verify_dense_session_placements` for
+/// the same precondition proved the same way on the analogous
+/// session-placement table), but this proves it rather than assuming it: a
+/// gap, duplicate, or out-of-range id would otherwise misindex silently
+/// instead of failing loudly.
+///
+/// # Errors
+///
+/// Returns [`ValidateError::NonDenseSymbolIds`] if `symbols` are not dense,
+/// or [`ValidateError::CountOverflow`] if `symbols.len()` does not fit a
+/// `u32`.
+pub(crate) fn verify_dense_symbol_ids(symbols: &[ValidationSymbol]) -> Result<(), ValidateError> {
+    for (index, symbol) in symbols.iter().enumerate() {
+        let expected = u32::try_from(index).map_err(|_| ValidateError::CountOverflow)?;
+        if symbol.id.0 != expected {
+            return Err(ValidateError::NonDenseSymbolIds {
+                index,
+                found: symbol.id,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Builds a dense `Vec<Option<u32>>`, indexed by session-symbol virtual id,
+/// from `norm_symbol_map` pairs (`Store::all_norm_symbol_map`'s whole-map
+/// read) -- the in-memory replacement for the one-`Store::norm_id_of`-round-
+/// trip-per-symbol loop `check_norm_map_complete` used to run (one call per
+/// session symbol, plus one per norm symbol's canonical representative: 4.56
+/// million round trips on the Autoware index). `symbol_count` must be
+/// `symbols.len()` after [`verify_dense_symbol_ids`] has proved that list's
+/// ids are dense, so it is sound to index by [`SymbolId`] directly.
+///
+/// A pair whose symbol id falls outside `0..symbol_count` is silently
+/// dropped, not rejected: [`check_norm_map_complete`]'s two passes only ever
+/// look up ids that are themselves elements of the (already verified dense)
+/// `symbols` list or of `norm_symbols`' canonical-symbol column (checked
+/// against `symbols` first), so such a pair could never be observed by
+/// either pass -- exactly as with the old per-symbol `Store::norm_id_of`
+/// calls, which never queried it either.
+pub(crate) fn dense_symbol_to_norm_map(
+    symbol_count: usize,
+    pairs: &[(SymbolId, u32)],
+) -> Vec<Option<u32>> {
+    let mut slots: Vec<Option<u32>> = vec![None; symbol_count];
+    for (symbol, norm_id) in pairs {
+        if let Ok(index) = usize::try_from(symbol.0)
+            && let Some(slot) = slots.get_mut(index)
+        {
+            *slot = Some(*norm_id);
+        }
+    }
+    slots
+}
+
+/// Looks up `symbol`'s norm id in a dense `symbol_to_norm` table built by
+/// [`dense_symbol_to_norm_map`]. Returns `None` both when `symbol`'s id is
+/// out of range and when its slot was never filled -- both mean the same
+/// thing to [`check_norm_map_complete`]'s callers: "not mapped to any norm
+/// id".
+pub(crate) fn lookup_norm_id(symbol_to_norm: &[Option<u32>], symbol: SymbolId) -> Option<u32> {
+    let index = usize::try_from(symbol.0).ok()?;
+    symbol_to_norm.get(index).copied().flatten()
+}
+
 /// Rule 9: `norm_map_complete`. Skipped entirely (reports nothing) when
 /// `norm_symbols` is empty: normalization has not populated the norm tables
 /// yet (either this snapshot has not reached the `Normalizing` stage, or a
 /// test is deliberately exercising a different rule against a snapshot that
 /// never ran normalization), so treating every symbol as "unmapped" here
 /// would be a false positive rather than a real invariant violation.
+///
+/// Resolves every symbol-to-norm-id lookup against `norm_symbol_map` (loaded
+/// once, whole-map, via `Store::all_norm_symbol_map`) instead of issuing one
+/// `Store::norm_id_of` round trip per symbol -- see
+/// [`dense_symbol_to_norm_map`]'s doc comment for the round-trip count this
+/// replaces.
 fn check_norm_map_complete(
-    store: &Store,
-    snapshot: SnapshotId,
-    symbols: &[SymbolFact],
+    symbols: &[ValidationSymbol],
     norm_symbols: &[NormSymbol],
+    norm_symbol_map: &[(SymbolId, u32)],
     violations: &mut Vec<Violation>,
 ) -> Result<(), ValidateError> {
     const RULE: &str = "norm_map_complete";
     if norm_symbols.is_empty() {
         return Ok(());
     }
+    verify_dense_symbol_ids(symbols)?;
     let norm_ids: HashSet<u32> = norm_symbols.iter().map(|row| row.id).collect();
     let symbol_ids: HashSet<SymbolId> = symbols.iter().map(|symbol| symbol.id).collect();
+    let symbol_to_norm = dense_symbol_to_norm_map(symbols.len(), norm_symbol_map);
 
     for symbol in symbols {
-        match store.norm_id_of(snapshot, symbol.id)? {
+        match lookup_norm_id(&symbol_to_norm, symbol.id) {
             None => violations.push(Violation::new(
                 RULE,
                 format!("symbol {} is not mapped to any norm id", symbol.id.0),
@@ -724,7 +813,7 @@ fn check_norm_map_complete(
             ));
             continue;
         }
-        match store.norm_id_of(snapshot, row.canonical_symbol_id)? {
+        match lookup_norm_id(&symbol_to_norm, row.canonical_symbol_id) {
             Some(mapped) if mapped == row.id => {}
             Some(mapped) => violations.push(Violation::new(
                 RULE,
@@ -858,10 +947,10 @@ fn ratio(numerator: usize, denominator: usize, when_zero: f64) -> Result<f64, Va
 
 /// Computes [`Metrics`] over an already-read snapshot.
 fn compute_metrics(
-    symbols: &[SymbolFact],
+    symbols: &[ValidationSymbol],
     relations: &[RelationFact],
     call_sites: &[CallSiteFact],
-    evidence: &[Evidence],
+    evidence: &[ValidationEvidence],
     build_contexts: &[(BuildContextId, Language, String)],
     extractor_runs: &[ExtractorRun],
     norm_symbols: &[NormSymbol],

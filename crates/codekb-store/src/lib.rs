@@ -72,7 +72,7 @@ mod tests;
 
 pub use contexts::{ExtractorRun, ExtractorRunStatus};
 pub use error::StoreError;
-pub use facts::{FactCounts, IngestStats, SessionPlacement};
+pub use facts::{FactCounts, IngestStats, SessionPlacement, ValidationEvidence, ValidationSymbol};
 pub use norm::NormSymbol;
 pub use reuse::{CopyStats, ReuseStats};
 pub use stat_cache::StatCacheEntry;

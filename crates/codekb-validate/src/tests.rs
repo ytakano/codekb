@@ -31,8 +31,9 @@ use codekb_schema::{
     SnapshotId, SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind,
     TypeFact, TypeId, Visibility,
 };
-use codekb_store::{NormSymbol, Store};
+use codekb_store::{NormSymbol, Store, ValidationSymbol};
 
+use crate::validate::{dense_symbol_to_norm_map, lookup_norm_id, verify_dense_symbol_ids};
 use crate::validate_snapshot;
 
 fn temp_store(tag: &str) -> (Store, PathBuf) {
@@ -1039,5 +1040,185 @@ fn widened_targets_referencing_a_real_call_site_and_norm_symbol_is_not_a_violati
             .iter()
             .all(|v| v.rule != "widened_targets_reference_valid_norm_symbols"),
         "{report:#?}"
+    );
+}
+
+// --- Rule 9's in-memory replacement for the per-symbol `Store::norm_id_of`
+// round trip: pinned two ways -- through `validate_snapshot` end to end
+// (matching this file's existing store-backed style) and directly against
+// the pure functions the store round trip was replaced with (matching
+// `codekb-query/src/tests/dense_ids.rs`'s style, which needs no database at
+// all to exercise a precondition about the shape of already-read data).
+
+#[test]
+fn rule_norm_map_complete_flags_a_canonical_symbol_that_does_not_map_back() {
+    let (store, _path) = temp_store("norm-map-complete-wrong-back-mapping");
+    let key0 = key("app::a", SymbolKind::Function, 0x1);
+    let key1 = key("app::b", SymbolKind::Function, 0x2);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.cpp".to_owned(),
+        }],
+        symbols: vec![
+            symbol(0, &key0, BuildContextId(0), 0, None),
+            symbol(1, &key1, BuildContextId(0), 1, None),
+        ],
+        evidence: vec![
+            evidence(0, BuildContextId(0), FileId(0)),
+            evidence(1, BuildContextId(0), FileId(0)),
+        ],
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(&store, &batch);
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    let norm_rows = vec![
+        NormSymbol {
+            id: 0,
+            stable_key: key0.clone(),
+            display_name: "app::a".to_owned(),
+            qualified_name: "app::a".to_owned(),
+            kind: SymbolKind::Function,
+            canonical_symbol_id: SymbolId(0),
+            authority: SemanticAuthority::CompilerResolved,
+            representative_count: 1,
+            corroborated_by_lower_authority: false,
+        },
+        NormSymbol {
+            id: 1,
+            stable_key: key1.clone(),
+            display_name: "app::b".to_owned(),
+            qualified_name: "app::b".to_owned(),
+            kind: SymbolKind::Function,
+            canonical_symbol_id: SymbolId(1),
+            authority: SemanticAuthority::CompilerResolved,
+            representative_count: 1,
+            corroborated_by_lower_authority: false,
+        },
+    ];
+    // Both session symbols are mapped (so rule 9's "unmapped symbol" pass
+    // finds nothing), but symbol 1 is deliberately mapped to norm id 0
+    // (symbol 0's group) instead of norm id 1 -- norm symbol 1's canonical
+    // symbol therefore does not map back to its own norm id.
+    store
+        .write_normalization(
+            snapshot,
+            &norm_rows,
+            &[(SymbolId(0), 0), (SymbolId(1), 0)],
+            &[],
+        )
+        .expect("write normalization");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(only_rule(&report, "norm_map_complete"), "{report:#?}");
+    assert_eq!(report.violations.len(), 1, "{report:#?}");
+    assert!(
+        report.violations[0]
+            .detail
+            .contains("maps back to norm id 0 instead"),
+        "{report:#?}"
+    );
+}
+
+fn validation_symbol(id: u32) -> ValidationSymbol {
+    ValidationSymbol {
+        id: SymbolId(id),
+        build_context: BuildContextId(0),
+        definition: None,
+        evidence: EvidenceId(0),
+        language: Language::Cxx,
+    }
+}
+
+#[test]
+fn verify_dense_symbol_ids_accepts_a_dense_sequence() {
+    let symbols = vec![
+        validation_symbol(0),
+        validation_symbol(1),
+        validation_symbol(2),
+    ];
+    verify_dense_symbol_ids(&symbols).expect("dense sequence must be valid");
+}
+
+#[test]
+fn verify_dense_symbol_ids_accepts_an_empty_snapshot() {
+    verify_dense_symbol_ids(&[]).expect("empty snapshot is dense");
+}
+
+#[test]
+fn verify_dense_symbol_ids_rejects_a_gap() {
+    // id 1 is missing: 0, 2 instead of 0, 1.
+    let symbols = vec![validation_symbol(0), validation_symbol(2)];
+    let result = verify_dense_symbol_ids(&symbols);
+    assert!(
+        result.is_err(),
+        "a gap in the virtual id sequence must be rejected, not silently misindexed"
+    );
+}
+
+#[test]
+fn verify_dense_symbol_ids_rejects_a_duplicate_id() {
+    let symbols = vec![validation_symbol(0), validation_symbol(0)];
+    let result = verify_dense_symbol_ids(&symbols);
+    assert!(result.is_err(), "a duplicated virtual id must be rejected");
+}
+
+#[test]
+fn verify_dense_symbol_ids_rejects_an_out_of_range_first_id() {
+    let symbols = vec![validation_symbol(5)];
+    let result = verify_dense_symbol_ids(&symbols);
+    assert!(
+        result.is_err(),
+        "an out-of-range starting id must be rejected"
+    );
+}
+
+#[test]
+fn dense_symbol_to_norm_map_and_lookup_resolve_a_complete_mapping() {
+    let pairs = vec![(SymbolId(0), 10), (SymbolId(1), 10), (SymbolId(2), 11)];
+    let table = dense_symbol_to_norm_map(3, &pairs);
+    assert_eq!(lookup_norm_id(&table, SymbolId(0)), Some(10));
+    assert_eq!(lookup_norm_id(&table, SymbolId(1)), Some(10));
+    assert_eq!(lookup_norm_id(&table, SymbolId(2)), Some(11));
+}
+
+#[test]
+fn dense_symbol_to_norm_map_leaves_an_unmapped_symbol_as_none() {
+    // Only symbols 0 and 2 are mapped; symbol 1 never receives a norm id --
+    // this is exactly the "unmapped session symbol" violation direction
+    // `rule_norm_map_complete_flags_a_symbol_left_out_of_the_norm_map` pins
+    // end to end.
+    let pairs = vec![(SymbolId(0), 10), (SymbolId(2), 11)];
+    let table = dense_symbol_to_norm_map(3, &pairs);
+    assert_eq!(lookup_norm_id(&table, SymbolId(0)), Some(10));
+    assert_eq!(
+        lookup_norm_id(&table, SymbolId(1)),
+        None,
+        "an unmapped symbol must resolve to None, not a default norm id"
+    );
+    assert_eq!(lookup_norm_id(&table, SymbolId(2)), Some(11));
+}
+
+#[test]
+fn dense_symbol_to_norm_map_ignores_a_pair_outside_the_declared_symbol_count() {
+    // A mapping entry naming a symbol id outside `0..symbol_count` must not
+    // panic or corrupt neighboring slots -- it is simply never observed by
+    // any lookup a real caller would perform (see
+    // `dense_symbol_to_norm_map`'s doc comment).
+    let pairs = vec![(SymbolId(0), 10), (SymbolId(99), 11)];
+    let table = dense_symbol_to_norm_map(1, &pairs);
+    assert_eq!(lookup_norm_id(&table, SymbolId(0)), Some(10));
+}
+
+#[test]
+fn lookup_norm_id_rejects_an_out_of_range_symbol() {
+    let table = dense_symbol_to_norm_map(1, &[(SymbolId(0), 10)]);
+    assert_eq!(
+        lookup_norm_id(&table, SymbolId(5)),
+        None,
+        "an out-of-range lookup must resolve to None, not panic"
     );
 }

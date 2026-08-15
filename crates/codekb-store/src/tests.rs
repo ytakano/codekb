@@ -1469,6 +1469,198 @@ fn session_placements_matches_all_symbols_projection_across_shards() {
     );
 }
 
+/// [`Store::validation_symbols`]'s no-join projection must report exactly
+/// the same `(build_context, definition, evidence, language)` quadruple
+/// [`Store::all_symbols`]'s full read does, for every symbol, in the same
+/// virtual-id order -- the same proof [`session_placements_matches_all_symbols_projection_across_shards`]
+/// runs for [`Store::session_placements`], applied to `codekb-validate`'s own
+/// projection instead (see `facts.rs`'s `ValidationSymbol` doc comment).
+/// Ingests two shards (two build contexts, two languages) so the comparison
+/// exercises a nonzero second-shard offset and mixes a symbol with no
+/// recorded definition, so a hardcoded or swapped field would be caught
+/// rather than passing vacuously.
+#[test]
+fn validation_symbols_matches_all_symbols_projection_across_shards() {
+    let (store, _path) = open_store("validation-symbols-projection");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context_a = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context a");
+    let build_context_b = store
+        .intern_build_context(snapshot, Language::Rust, "hash-b", "{}")
+        .expect("intern build context b");
+
+    let file0 = FileId(0);
+    let defined = sample_symbol(0, "app::pub_fn", 0x10, build_context_a, 0);
+    let mut undefined = sample_symbol(1, "app::priv_fn", 0x11, build_context_a, 1);
+    undefined.definition = None;
+    let batch_a = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: file0,
+            relative_path: "src/a.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![defined, undefined],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![
+            sample_evidence(0, build_context_a),
+            sample_evidence(1, build_context_a),
+        ],
+    };
+    ingest(&store, snapshot, &batch_a).expect("ingest shard a");
+
+    let mut rust_symbol = sample_symbol(0, "app::rust_fn", 0x20, build_context_b, 0);
+    rust_symbol.language = Language::Rust;
+    let batch_b = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: file0,
+            relative_path: "src/b.rs".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![rust_symbol],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![sample_evidence(0, build_context_b)],
+    };
+    ingest(&store, snapshot, &batch_b).expect("ingest shard b");
+
+    let all_symbols = store.all_symbols(snapshot).expect("all symbols");
+    let validation_symbols = store
+        .validation_symbols(snapshot)
+        .expect("validation symbols");
+
+    assert_eq!(all_symbols.len(), 3);
+    assert_eq!(validation_symbols.len(), all_symbols.len());
+    for (symbol, projected) in all_symbols.iter().zip(validation_symbols.iter()) {
+        assert_eq!(
+            projected.id, symbol.id,
+            "both readers must agree on virtual-id order"
+        );
+        assert_eq!(projected.build_context, symbol.build_context);
+        assert_eq!(projected.definition, symbol.definition);
+        assert_eq!(projected.evidence, symbol.evidence);
+        assert_eq!(projected.language, symbol.language);
+    }
+
+    // Sanity: the mix above must actually exercise both languages and both
+    // `Some`/`None` definitions, or the equality checks above would pass
+    // vacuously.
+    let languages: std::collections::HashSet<_> = validation_symbols
+        .iter()
+        .map(|symbol| symbol.language)
+        .collect();
+    assert!(languages.len() > 1, "fixture must mix languages");
+    assert!(
+        validation_symbols
+            .iter()
+            .any(|symbol| symbol.definition.is_none())
+    );
+    assert!(
+        validation_symbols
+            .iter()
+            .any(|symbol| symbol.definition.is_some())
+    );
+}
+
+/// [`Store::validation_evidence`]'s no-join projection must report exactly
+/// the same `(source_span, expansion_span, build_context)` triple
+/// [`Store::all_evidence`]'s full read does, for every evidence record, in
+/// the same virtual-id order (see `facts.rs`'s `ValidationEvidence` doc
+/// comment). Ingests two shards and mixes a record with an expansion span
+/// against one without, so a hardcoded or swapped column would be caught
+/// rather than passing vacuously.
+#[test]
+fn validation_evidence_matches_all_evidence_projection_across_shards() {
+    let (store, _path) = open_store("validation-evidence-projection");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context_a = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context a");
+    let build_context_b = store
+        .intern_build_context(snapshot, Language::Rust, "hash-b", "{}")
+        .expect("intern build context b");
+
+    let file0 = FileId(0);
+    let mut expanded = sample_evidence(0, build_context_a);
+    expanded.expansion_span = Some(sample_span(0, 20));
+    let mut no_source_span = sample_evidence(1, build_context_a);
+    no_source_span.source_span = None;
+    let batch_a = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: file0,
+            relative_path: "src/a.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            sample_symbol(0, "app::a", 0x10, build_context_a, 0),
+            sample_symbol(1, "app::b", 0x11, build_context_a, 1),
+        ],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![expanded, no_source_span],
+    };
+    ingest(&store, snapshot, &batch_a).expect("ingest shard a");
+
+    let batch_b = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: file0,
+            relative_path: "src/b.rs".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![sample_symbol(0, "app::c", 0x20, build_context_b, 0)],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![sample_evidence(0, build_context_b)],
+    };
+    ingest(&store, snapshot, &batch_b).expect("ingest shard b");
+
+    let all_evidence = store.all_evidence(snapshot).expect("all evidence");
+    let validation_evidence = store
+        .validation_evidence(snapshot)
+        .expect("validation evidence");
+
+    assert_eq!(all_evidence.len(), 3);
+    assert_eq!(validation_evidence.len(), all_evidence.len());
+    for (record, projected) in all_evidence.iter().zip(validation_evidence.iter()) {
+        assert_eq!(
+            projected.id, record.id,
+            "both readers must agree on virtual-id order"
+        );
+        assert_eq!(projected.source_span, record.source_span);
+        assert_eq!(projected.expansion_span, record.expansion_span);
+        assert_eq!(projected.build_context, record.build_context);
+    }
+
+    // Sanity: the mix above must actually exercise both `Some`/`None`
+    // expansion spans and both `Some`/`None` source spans, or the equality
+    // checks above would pass vacuously.
+    assert!(
+        validation_evidence
+            .iter()
+            .any(|record| record.expansion_span.is_some())
+    );
+    assert!(
+        validation_evidence
+            .iter()
+            .any(|record| record.expansion_span.is_none())
+    );
+    assert!(
+        validation_evidence
+            .iter()
+            .any(|record| record.source_span.is_none())
+    );
+    assert!(
+        validation_evidence
+            .iter()
+            .any(|record| record.source_span.is_some())
+    );
+}
+
 /// A single [`FactBatch`]/[`Store::ingest_batch`] call spanning *two* build
 /// contexts at once (as opposed to two separate `ingest_batch` calls, which
 /// every other multi-shard test in this module uses): `group_by_build_context`
