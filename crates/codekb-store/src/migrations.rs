@@ -839,8 +839,21 @@ CREATE INDEX idx_norm_symbol_map_norm ON norm_symbol_map(snapshot_id, norm_id);
 /// accepted one-time cost migrations 7 and 10 already established -- and
 /// frees `norm_symbol_map`'s on-disk footprint (127.2MB, measured on the
 /// Autoware index) for good, since nothing recreates it.
+///
+/// `DELETE FROM shards` matters for WHEN that space comes back, not
+/// whether: with no snapshot left, every shard is unreferenced garbage
+/// that the next update's `collect_garbage` would delete anyway -- but
+/// that deletion happens AFTER the re-index has already grown the file,
+/// so the freed pages land on the freelist instead of being returned by
+/// this migration's own post-commit `VACUUM`. Measured on the Autoware
+/// index: without this statement the post-migration re-index ended at
+/// 1,959MB on disk with 874MB of freelist; deleting the orphaned shards
+/// here lets the `VACUUM` run against an empty fact set, and the same
+/// re-index lands at the live-page size (~1.1GB) directly.
 const MIGRATION_11: &str = r"
 DELETE FROM snapshots;
+
+DELETE FROM shards;
 
 DROP TABLE norm_symbol_map;
 
