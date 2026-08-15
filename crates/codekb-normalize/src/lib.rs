@@ -20,10 +20,12 @@
 //! build contexts merge only through *explicit* cross-context queries;
 //! normalization must not collapse per-context facts to make that merging
 //! implicit. Accordingly, [`normalize_snapshot`] never deletes or rewrites a
-//! `symbols`/`relations`/`call_sites` row: the `norm_symbols`/
-//! `norm_symbol_map`/`norm_files` tables it writes sit alongside those
-//! per-context facts and let a query join across build contexts by stable
-//! identity when it explicitly asks to. "Authority-based fact precedence"
+//! `symbols`/`relations`/`call_sites` row: the `norm_symbols`/`norm_files`
+//! tables it writes sit alongside those per-context facts and let a query
+//! join across build contexts by stable identity when it explicitly asks
+//! to (a session symbol's norm id is derived from `norm_symbols` rather
+//! than read from a separate materialized map -- `codekb-store`'s `norm.rs`
+//! module docs). "Authority-based fact precedence"
 //! (plan Phase 5's implement list) is applied only to choose one session
 //! symbol as a stable-key group's canonical representative and to record
 //! that lower-authority duplicates existed

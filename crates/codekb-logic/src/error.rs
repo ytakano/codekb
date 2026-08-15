@@ -22,7 +22,9 @@ pub enum LogicError {
     Graph(#[from] codekb_graph::GraphError),
 
     /// A relation or symbol endpoint referenced a session [`SymbolId`] that
-    /// has no entry in the snapshot's `norm_symbol_map`.
+    /// has no norm-id mapping in the snapshot (`codekb-store`'s derived
+    /// `Store::all_norm_symbol_map`, joined from `symbols.stable_key_id`
+    /// against `norm_symbols` -- not a separate materialized table).
     ///
     /// `codekb-validate` enforces a complete norm map before a snapshot can
     /// activate, so this indicates the snapshot was queried before

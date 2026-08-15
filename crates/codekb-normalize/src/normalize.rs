@@ -158,29 +158,98 @@ fn group_sort_key(key: &StableSymbolKey) -> (u8, &str, &str, u8, u128, u32) {
     )
 }
 
-/// Picks the canonical representative of one stable-key group
-/// deterministically: highest authority first ([`authority_rank`]), then a
-/// symbol with a definition span over one without, then the lowest session
-/// symbol id (docs/semantic-model.md section 8).
+/// Inverse of [`authority_rank`]: recovers the [`SemanticAuthority`] a rank
+/// came from. Every rank [`authority_rank`] can produce is one of these five
+/// match arms, so a rank outside `0..=4` reaching here means
+/// [`codekb_store::Store::normalization_symbols`]'s own vocabulary (or this
+/// module's aggregation over it) violated that invariant -- reported as a
+/// typed [`NormalizeError::Inconsistent`] rather than a panic, per this
+/// crate's no-panic rule for non-test code.
+fn rank_to_authority(rank: u8) -> Result<SemanticAuthority, NormalizeError> {
+    match rank {
+        0 => Ok(SemanticAuthority::CompilerResolved),
+        1 => Ok(SemanticAuthority::SemanticIndexer),
+        2 => Ok(SemanticAuthority::Derived),
+        3 => Ok(SemanticAuthority::Observed),
+        4 => Ok(SemanticAuthority::SyntaxFallback),
+        other => Err(NormalizeError::Inconsistent(format!(
+            "authority rank {other} does not correspond to any SemanticAuthority variant"
+        ))),
+    }
+}
+
+/// One stable-key group's running aggregate over
+/// [`codekb_store::Store::normalization_symbols`]'s compact per-symbol scan
+/// (step 1 of [`normalize_snapshot`]): the canonical-selection tiebreak
+/// `(rank, no_def, virtual_id)` (docs/semantic-model.md section 8 --
+/// highest authority first, then a definition over none, then the lowest
+/// session symbol id), plus the group's authority-rank range and member
+/// count needed to derive `corroborated_by_lower_authority` and
+/// `representative_count` without ever buffering the group's members
+/// themselves.
 ///
-/// `members` is never empty in practice: [`normalize_snapshot`] only ever
-/// builds a group by pushing at least one member into it. Still returns a
-/// [`Result`] instead of indexing or unwrapping, per the project's no-panic
-/// rule for non-test code: an empty group is modeled as an internal
-/// invariant violation, not a crash.
-fn pick_canonical(
-    members: &[(SymbolFact, SemanticAuthority)],
-) -> Result<&(SymbolFact, SemanticAuthority), NormalizeError> {
-    members
-        .iter()
-        .min_by_key(|(symbol, authority)| {
-            (
-                authority_rank(*authority),
-                symbol.definition.is_none(),
-                symbol.id.0,
-            )
-        })
-        .ok_or(NormalizeError::EmptyGroup)
+/// `corroborated_by_lower_authority == (max_rank > min_rank)` exactly, and
+/// the canonical tiebreak's own rank always equals `min_rank` (a member
+/// with a strictly lower rank would always win the tiebreak's first
+/// coordinate) -- both proven equivalences this struct relies on to avoid
+/// tracking the canonical's authority as a separate field ([`rank_to_authority`]
+/// recovers it from `canonical_rank` when a [`NormSymbol`] row is built).
+#[derive(Debug, Clone, Copy)]
+struct GroupAggregate {
+    min_rank: u8,
+    max_rank: u8,
+    canonical_rank: u8,
+    canonical_no_def: bool,
+    canonical_virtual_id: u32,
+    count: u32,
+}
+
+impl GroupAggregate {
+    fn starting_at(rank: u8, no_def: bool, virtual_id: u32) -> Self {
+        Self {
+            min_rank: rank,
+            max_rank: rank,
+            canonical_rank: rank,
+            canonical_no_def: no_def,
+            canonical_virtual_id: virtual_id,
+            count: 0,
+        }
+    }
+
+    /// Folds one more group member's `(rank, no_def, virtual_id)` into this
+    /// aggregate: widens the `[min_rank, max_rank]` range, replaces the
+    /// canonical tiebreak if this member ranks ahead of it, and increments
+    /// the member count.
+    fn observe(&mut self, rank: u8, no_def: bool, virtual_id: u32) -> Result<(), NormalizeError> {
+        self.min_rank = self.min_rank.min(rank);
+        self.max_rank = self.max_rank.max(rank);
+        let candidate = (rank, no_def, virtual_id);
+        let current = (
+            self.canonical_rank,
+            self.canonical_no_def,
+            self.canonical_virtual_id,
+        );
+        if candidate < current {
+            self.canonical_rank = rank;
+            self.canonical_no_def = no_def;
+            self.canonical_virtual_id = virtual_id;
+        }
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or(NormalizeError::CountOverflow)?;
+        Ok(())
+    }
+}
+
+/// Looks up `symbol`'s slot in the dense `symbol_to_norm` placeholder built
+/// by [`normalize_snapshot`] (indexed by virtual symbol id), returning
+/// `None` if `symbol`'s id does not fit a `usize` or falls outside the
+/// dense array -- both mean "not a session symbol this run scanned",
+/// exactly like the `HashMap` lookup this replaces treated a missing key.
+fn dense_norm_of(symbol_to_norm: &[u32], symbol: SymbolId) -> Option<u32> {
+    let index = usize::try_from(symbol.0).ok()?;
+    symbol_to_norm.get(index).copied()
 }
 
 /// The result of matching `snapshot`'s extractor-local `fact_files` table
@@ -234,91 +303,86 @@ fn reconcile_files(
 }
 
 /// Runs Phase 5 normalization over every session symbol currently stored in
-/// `snapshot`: groups them by [`StableSymbolKey`], picks each group's
-/// canonical representative by authority precedence, assigns dense norm
-/// ids in a deterministic order, reconciles the extractor-local file table
-/// against the snapshot's discovery-time file table, and writes the result
-/// through [`Store::write_normalization`].
+/// `snapshot`: groups them by stable key (via
+/// [`codekb_store::Store::normalization_symbols`]'s compact per-symbol
+/// scan, not a full [`SymbolFact`] read), picks each group's canonical
+/// representative by authority precedence, assigns dense norm ids in a
+/// deterministic order, reconciles the extractor-local file table against
+/// the snapshot's discovery-time file table, and writes the result through
+/// [`Store::write_normalization`].
+///
+/// Unlike before migration 11, there is no `symbol_map` to write alongside
+/// the [`NormSymbol`] rows: every session symbol's norm id is derived, at
+/// read time, from its own `stable_key_id` (`codekb-store`'s `norm.rs`
+/// module docs). This function still builds a dense `symbol_to_norm: Vec<u32>`
+/// in memory (indexed by virtual symbol id), but only as the private
+/// `widen_candidate_sets`'s own working input -- it is never written back
+/// to the store.
 ///
 /// # Errors
 ///
 /// Returns [`NormalizeError::Store`] if reading session facts or writing
 /// normalization output fails -- including
 /// [`codekb_store::StoreError::NotNormalizing`] if `snapshot` is not
-/// currently in the `Normalizing` lifecycle state -- and
+/// currently in the `Normalizing` lifecycle state --
 /// [`NormalizeError::CountOverflow`] if a counter would not fit its storage
-/// width.
+/// width, and [`NormalizeError::Inconsistent`] if the compact scan named a
+/// `stable_key_id`/canonical symbol id that a follow-up batch read could not
+/// resolve, or an authority rank outside the private `rank_to_authority`'s
+/// domain -- internal invariant violations, not something caused by the
+/// snapshot's own fact content.
 pub fn normalize_snapshot(
     store: &Store,
     snapshot: SnapshotId,
 ) -> Result<NormalizeStats, NormalizeError> {
-    let symbols = store.symbols_with_authority(snapshot)?;
-    let session_symbols = symbols.len();
+    // Step 1: stream the compact scan, aggregating per `stable_key_id`
+    // (`argmin (rank, no_def, virtual_id)`, `min_rank`, `max_rank`, `count`)
+    // with no per-group member buffering, while simultaneously filling a
+    // dense `Vec<u32>` symbol -> norm placeholder (holding each slot's
+    // `stable_key_id` until `resolve_norm_rows` below rewrites it to the
+    // assigned norm id) -- O(session symbols) time, O(groups) + O(one dense
+    // vec) memory.
+    let compact = store.normalization_symbols(snapshot)?;
+    let session_symbols = compact.len();
 
-    let mut groups: HashMap<StableSymbolKey, Vec<(SymbolFact, SemanticAuthority)>> = HashMap::new();
-    for (symbol, authority) in symbols {
-        let key = symbol.stable_key.clone();
-        groups.entry(key).or_default().push((symbol, authority));
+    let mut aggregates: HashMap<u32, GroupAggregate> = HashMap::new();
+    let mut symbol_to_norm: Vec<u32> = Vec::with_capacity(session_symbols);
+    for symbol in &compact {
+        let rank = authority_rank(symbol.authority);
+        let no_def = !symbol.has_definition;
+        aggregates
+            .entry(symbol.stable_key_id)
+            .or_insert_with(|| GroupAggregate::starting_at(rank, no_def, symbol.id.0))
+            .observe(rank, no_def, symbol.id.0)?;
+        symbol_to_norm.push(symbol.stable_key_id);
     }
 
-    let mut keys: Vec<StableSymbolKey> = groups.keys().cloned().collect();
-    keys.sort_by(|a, b| group_sort_key(a).cmp(&group_sort_key(b)));
+    // Steps 2-3: resolve the used stable keys, sort into group order, assign
+    // dense norm ids, batch-fetch each group's canonical symbol, and build
+    // every `NormSymbol` row -- see `resolve_norm_rows`'s own doc comment.
+    let resolved = resolve_norm_rows(store, snapshot, aggregates)?;
 
-    let mut norm_rows = Vec::with_capacity(keys.len());
-    let mut symbol_map = Vec::with_capacity(session_symbols);
-    let mut cross_context_groups = 0usize;
-    let mut corroborated = 0usize;
-
-    for key in keys {
-        let members = groups.remove(&key).ok_or(NormalizeError::EmptyGroup)?;
-        let norm_id = u32::try_from(norm_rows.len()).map_err(|_| NormalizeError::CountOverflow)?;
-        let representative_count =
-            u32::try_from(members.len()).map_err(|_| NormalizeError::CountOverflow)?;
-        if members.len() > 1 {
-            cross_context_groups = cross_context_groups
-                .checked_add(1)
-                .ok_or(NormalizeError::CountOverflow)?;
-        }
-
-        let (canonical_symbol, canonical_authority) = pick_canonical(&members)?;
-        let canonical_rank = authority_rank(*canonical_authority);
-        let corroborated_flag = members
-            .iter()
-            .any(|(_, authority)| authority_rank(*authority) > canonical_rank);
-        if corroborated_flag {
-            corroborated = corroborated
-                .checked_add(1)
-                .ok_or(NormalizeError::CountOverflow)?;
-        }
-
-        norm_rows.push(NormSymbol {
-            id: norm_id,
-            stable_key: key,
-            display_name: canonical_symbol.display_name.clone(),
-            qualified_name: canonical_symbol.qualified_name.clone(),
-            kind: canonical_symbol.kind,
-            canonical_symbol_id: canonical_symbol.id,
-            authority: *canonical_authority,
-            representative_count,
-            corroborated_by_lower_authority: corroborated_flag,
-        });
-
-        for (symbol, _authority) in &members {
-            symbol_map.push((symbol.id, norm_id));
-        }
+    // Rewrite the dense placeholder in place, replacing each slot's
+    // temporary `stable_key_id` with its assigned norm id.
+    for slot in &mut symbol_to_norm {
+        let norm_id = resolved.id_to_norm.get(slot).copied().ok_or_else(|| {
+            NormalizeError::Inconsistent(format!(
+                "stable_key_id {slot} in the dense symbol->norm placeholder has no assigned \
+                 norm id"
+            ))
+        })?;
+        *slot = norm_id;
     }
 
     let reconciliation = reconcile_files(store, snapshot)?;
-    let norm_symbols = norm_rows.len();
+    let norm_symbols = resolved.norm_rows.len();
 
-    store.write_normalization(snapshot, &norm_rows, &symbol_map, &reconciliation.file_map)?;
+    store.write_normalization(snapshot, &resolved.norm_rows, &reconciliation.file_map)?;
 
     // Part 3 of the merge-time candidate widening effort: the merge-time
     // candidate-set widening overlay, computed over the norm-id space this
-    // run just wrote (`symbol_to_norm`, built from `symbol_map` above rather
-    // than re-reading `store.all_norm_symbol_map`, since it is exactly the
-    // same map and already in memory).
-    let symbol_to_norm: HashMap<SymbolId, u32> = symbol_map.iter().copied().collect();
+    // run just wrote, using the dense `symbol_to_norm` this function already
+    // built above rather than re-reading `store.all_norm_symbol_map`.
     let widening = widen_candidate_sets(store, snapshot, &symbol_to_norm)?;
     store.write_widened_call_targets(snapshot, &widening.widened_rows)?;
     store.write_effective_completeness(snapshot, &widening.effective_rows)?;
@@ -326,14 +390,134 @@ pub fn normalize_snapshot(
     Ok(NormalizeStats {
         session_symbols,
         norm_symbols,
-        cross_context_groups,
-        corroborated,
+        cross_context_groups: resolved.cross_context_groups,
+        corroborated: resolved.corroborated,
         files_matched: reconciliation.files_matched,
         files_unmatched: reconciliation.files_unmatched,
         widened_call_sites: widening.widened_call_sites,
         widened_targets: widening.widened_targets,
         degraded_call_sites: widening.degraded_call_sites,
         widening_corrupt_declared_targets: widening.corrupt_declared_targets,
+    })
+}
+
+/// Output of [`resolve_norm_rows`]: every [`NormSymbol`] row it built (in
+/// assigned-norm-id order), the `stable_key_id -> norm_id` map
+/// [`normalize_snapshot`] uses to finish rewriting its dense placeholder,
+/// and the two group-shape counters [`NormalizeStats`] reports.
+struct ResolvedNormRows {
+    norm_rows: Vec<NormSymbol>,
+    id_to_norm: HashMap<u32, u32>,
+    cross_context_groups: usize,
+    corroborated: usize,
+}
+
+/// Steps 2-3 of [`normalize_snapshot`]: resolves `aggregates` (one entry per
+/// stable key actually used in `snapshot`, keyed by `stable_key_id`) into
+/// [`NormSymbol`] rows.
+///
+/// Step 2 reads back only the *used* stable keys (the `stable_keys` table is
+/// global and append-only, so a long-lived database holds stale keys from
+/// other, possibly garbage-collected, snapshots too), computes each one's
+/// `group_sort_key`, and sorts -- identical order to before this rewrite,
+/// hence byte-identical `norm_symbols` output. Step 3 batch-fetches the
+/// resulting canonical symbols' full rows for `NormSymbol`'s
+/// `display_name`/`qualified_name`/`kind`, then builds every row in that
+/// same group-sort order.
+///
+/// # Errors
+///
+/// Returns [`NormalizeError::Store`] on a store read failure,
+/// [`NormalizeError::CountOverflow`] if a counter overflows, and
+/// [`NormalizeError::Inconsistent`] if a used `stable_key_id` or canonical
+/// symbol id has no matching row in the follow-up batch reads, or an
+/// authority rank falls outside [`rank_to_authority`]'s domain.
+fn resolve_norm_rows(
+    store: &Store,
+    snapshot: SnapshotId,
+    aggregates: HashMap<u32, GroupAggregate>,
+) -> Result<ResolvedNormRows, NormalizeError> {
+    let used_ids: BTreeSet<u32> = aggregates.keys().copied().collect();
+    let keys_by_id = store.stable_keys_by_id(&used_ids)?;
+
+    let mut sortable: Vec<(u32, StableSymbolKey, GroupAggregate)> =
+        Vec::with_capacity(aggregates.len());
+    for (stable_key_id, aggregate) in aggregates {
+        let key = keys_by_id.get(&stable_key_id).cloned().ok_or_else(|| {
+            NormalizeError::Inconsistent(format!(
+                "stable_key_id {stable_key_id} observed in normalization_symbols has no \
+                 matching stable_keys row"
+            ))
+        })?;
+        sortable.push((stable_key_id, key, aggregate));
+    }
+    sortable.sort_by(|a, b| group_sort_key(&a.1).cmp(&group_sort_key(&b.1)));
+
+    let mut id_to_norm: HashMap<u32, u32> = HashMap::with_capacity(sortable.len());
+    let mut canonical_ids: Vec<SymbolId> = Vec::with_capacity(sortable.len());
+    for (index, (stable_key_id, _key, aggregate)) in sortable.iter().enumerate() {
+        let norm_id = u32::try_from(index).map_err(|_| NormalizeError::CountOverflow)?;
+        id_to_norm.insert(*stable_key_id, norm_id);
+        canonical_ids.push(SymbolId(aggregate.canonical_virtual_id));
+    }
+
+    let canonical_symbols = store.symbols_by_id(snapshot, &canonical_ids)?;
+    let canonical_by_id: HashMap<SymbolId, SymbolFact> = canonical_symbols
+        .into_iter()
+        .map(|symbol| (symbol.id, symbol))
+        .collect();
+
+    let mut norm_rows = Vec::with_capacity(sortable.len());
+    let mut cross_context_groups = 0usize;
+    let mut corroborated = 0usize;
+    for (index, (_stable_key_id, key, aggregate)) in sortable.into_iter().enumerate() {
+        let norm_id = u32::try_from(index).map_err(|_| NormalizeError::CountOverflow)?;
+        if aggregate.count > 1 {
+            cross_context_groups = cross_context_groups
+                .checked_add(1)
+                .ok_or(NormalizeError::CountOverflow)?;
+        }
+        // `corroborated_by_lower_authority == (max_rank > min_rank)` exactly
+        // (proven equivalence -- see `GroupAggregate`'s doc comment).
+        let corroborated_flag = aggregate.max_rank > aggregate.min_rank;
+        if corroborated_flag {
+            corroborated = corroborated
+                .checked_add(1)
+                .ok_or(NormalizeError::CountOverflow)?;
+        }
+
+        let canonical_symbol_id = SymbolId(aggregate.canonical_virtual_id);
+        let canonical = canonical_by_id.get(&canonical_symbol_id).ok_or_else(|| {
+            NormalizeError::Inconsistent(format!(
+                "canonical symbol {} has no matching row from symbols_by_id",
+                canonical_symbol_id.0
+            ))
+        })?;
+        // The canonical member's own rank always equals the group's
+        // `min_rank` (proven equivalence -- a strictly-lower-ranked member
+        // would always win the tiebreak's first coordinate), so
+        // `rank_to_authority` recovers exactly the authority `pick_canonical`
+        // used to report before this rewrite.
+        let authority = rank_to_authority(aggregate.canonical_rank)?;
+
+        norm_rows.push(NormSymbol {
+            id: norm_id,
+            stable_key: key,
+            display_name: canonical.display_name.clone(),
+            qualified_name: canonical.qualified_name.clone(),
+            kind: canonical.kind,
+            canonical_symbol_id,
+            authority,
+            representative_count: aggregate.count,
+            corroborated_by_lower_authority: corroborated_flag,
+        });
+    }
+
+    Ok(ResolvedNormRows {
+        norm_rows,
+        id_to_norm,
+        cross_context_groups,
+        corroborated,
     })
 }
 
@@ -378,7 +562,7 @@ struct WideningOutcome {
 fn widen_candidate_sets(
     store: &Store,
     snapshot: SnapshotId,
-    symbol_to_norm: &HashMap<SymbolId, u32>,
+    symbol_to_norm: &[u32],
 ) -> Result<WideningOutcome, NormalizeError> {
     // The norm-space `overrides` graph, reversed (base -> its known
     // overriders): built directly from `all_relations`, independent of
@@ -390,47 +574,8 @@ fn widen_candidate_sets(
     // with `cfg(test)` enabled, e.g. a `PanicRunner`-style test double) --
     // consulted below so widening never offers such a symbol as a
     // cross-context candidate to a call site outside test code.
-    let mut reverse_overrides: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut test_gated_symbols: HashSet<SymbolId> = HashSet::new();
-    for relation in store.all_relations(snapshot)? {
-        match relation.kind {
-            RelationKind::Overrides => {
-                let overriding_norm = symbol_to_norm.get(&relation.subject).copied();
-                let base_norm = symbol_to_norm.get(&relation.object).copied();
-                if let (Some(overriding_norm), Some(base_norm)) = (overriding_norm, base_norm) {
-                    reverse_overrides
-                        .entry(base_norm)
-                        .or_default()
-                        .push(overriding_norm);
-                }
-            }
-            RelationKind::TestGated => {
-                test_gated_symbols.insert(relation.object);
-            }
-            _ => {}
-        }
-    }
-
-    // The reverse of `symbol_to_norm`: every session symbol normalizing to
-    // a given norm id, needed by `is_fully_test_gated` below to decide
-    // whether *every* originating session marks a candidate test-gated (a
-    // norm id unifying a real production impl in one crate with a
-    // test-double impl in another must still survive widening).
-    let mut norm_to_sessions: HashMap<u32, Vec<SymbolId>> = HashMap::new();
-    for (&symbol, &norm) in symbol_to_norm {
-        norm_to_sessions.entry(norm).or_default().push(symbol);
-    }
-
-    let call_targets = store.all_call_targets(snapshot)?;
-    let mut base_targets_by_site: HashMap<CallSiteId, BTreeSet<u32>> = HashMap::new();
-    for target in &call_targets {
-        if let Some(norm) = symbol_to_norm.get(&target.target) {
-            base_targets_by_site
-                .entry(target.call_site)
-                .or_default()
-                .insert(*norm);
-        }
-    }
+    let overrides = build_overrides_and_sessions(store, snapshot, symbol_to_norm)?;
+    let base_targets_by_site = build_base_targets_by_site(store, snapshot, symbol_to_norm)?;
 
     let has_failed_run = store.extractor_runs(snapshot)?.iter().any(|run| {
         matches!(
@@ -476,7 +621,7 @@ fn widen_candidate_sets(
         let Some(declared_target) = call_site.declared_target else {
             continue;
         };
-        let Some(declared_norm) = symbol_to_norm.get(&declared_target).copied() else {
+        let Some(declared_norm) = dense_norm_of(symbol_to_norm, declared_target) else {
             outcome.corrupt_declared_targets = outcome
                 .corrupt_declared_targets
                 .checked_add(1)
@@ -487,9 +632,14 @@ fn widen_candidate_sets(
         let base_targets = base_targets_by_site
             .get(&call_site.id)
             .unwrap_or(&empty_targets);
-        let mut candidates = transitive_overriders(&reverse_overrides, declared_norm);
-        candidates
-            .retain(|&norm| !is_fully_test_gated(norm, &norm_to_sessions, &test_gated_symbols));
+        let mut candidates = transitive_overriders(&overrides.reverse_overrides, declared_norm);
+        candidates.retain(|&norm| {
+            !is_fully_test_gated(
+                norm,
+                &overrides.norm_to_sessions,
+                &overrides.test_gated_symbols,
+            )
+        });
         if !base_targets.contains(&declared_norm) {
             candidates.remove(&declared_norm);
         }
@@ -514,6 +664,106 @@ fn widen_candidate_sets(
     }
 
     Ok(outcome)
+}
+
+/// The norm-space `overrides` graph and test-gating data
+/// [`widen_candidate_sets`] needs, computed together since both come from
+/// the same `symbol_to_norm` pass or the same `all_relations` scan.
+struct OverridesAndSessions {
+    /// The norm-space `overrides` graph, reversed (base -> its known
+    /// overriders): built directly from `all_relations`, independent of
+    /// `codekb-graph`/`codekb-logic` (which build their own copies from the
+    /// same `RelationKind::Overrides` facts for their own purposes) -- Phase
+    /// 5 normalization must not depend on later-phase crates.
+    reverse_overrides: HashMap<u32, Vec<u32>>,
+    /// Every session symbol `RelationKind::TestGated` marks (plan/codekb.md
+    /// item 28: a Rust `impl` that only exists in a build with
+    /// `cfg(test)` enabled, e.g. a `PanicRunner`-style test double) --
+    /// consulted so widening never offers such a symbol as a cross-context
+    /// candidate to a call site outside test code.
+    test_gated_symbols: HashSet<SymbolId>,
+    /// The reverse of `symbol_to_norm`: every session symbol normalizing to
+    /// a given norm id, needed by `is_fully_test_gated` to decide whether
+    /// *every* originating session marks a candidate test-gated (a norm id
+    /// unifying a real production impl in one crate with a test-double impl
+    /// in another must still survive widening).
+    norm_to_sessions: HashMap<u32, Vec<SymbolId>>,
+}
+
+/// Builds [`OverridesAndSessions`] -- see [`widen_candidate_sets`]'s doc
+/// comment for the overall widening algorithm this feeds.
+///
+/// # Errors
+///
+/// Returns [`NormalizeError::Store`] on a store read failure, and
+/// [`NormalizeError::CountOverflow`] if a virtual symbol id does not fit a
+/// `u32` (unreachable in practice: `symbol_to_norm`'s own length is bounded
+/// by the same session-symbol count every virtual id is drawn from).
+fn build_overrides_and_sessions(
+    store: &Store,
+    snapshot: SnapshotId,
+    symbol_to_norm: &[u32],
+) -> Result<OverridesAndSessions, NormalizeError> {
+    let mut reverse_overrides: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut test_gated_symbols: HashSet<SymbolId> = HashSet::new();
+    for relation in store.all_relations(snapshot)? {
+        match relation.kind {
+            RelationKind::Overrides => {
+                let overriding_norm = dense_norm_of(symbol_to_norm, relation.subject);
+                let base_norm = dense_norm_of(symbol_to_norm, relation.object);
+                if let (Some(overriding_norm), Some(base_norm)) = (overriding_norm, base_norm) {
+                    reverse_overrides
+                        .entry(base_norm)
+                        .or_default()
+                        .push(overriding_norm);
+                }
+            }
+            RelationKind::TestGated => {
+                test_gated_symbols.insert(relation.object);
+            }
+            _ => {}
+        }
+    }
+
+    let mut norm_to_sessions: HashMap<u32, Vec<SymbolId>> = HashMap::new();
+    for (index, &norm) in symbol_to_norm.iter().enumerate() {
+        let symbol_id = u32::try_from(index).map_err(|_| NormalizeError::CountOverflow)?;
+        norm_to_sessions
+            .entry(norm)
+            .or_default()
+            .push(SymbolId(symbol_id));
+    }
+
+    Ok(OverridesAndSessions {
+        reverse_overrides,
+        test_gated_symbols,
+        norm_to_sessions,
+    })
+}
+
+/// Every `candidate_set` call site's own base targets, translated to norm
+/// ids -- see [`widen_candidate_sets`]'s doc comment for how this feeds the
+/// widening delta (`candidates.difference(base_targets)`).
+///
+/// # Errors
+///
+/// Returns [`NormalizeError::Store`] on a store read failure.
+fn build_base_targets_by_site(
+    store: &Store,
+    snapshot: SnapshotId,
+    symbol_to_norm: &[u32],
+) -> Result<HashMap<CallSiteId, BTreeSet<u32>>, NormalizeError> {
+    let call_targets = store.all_call_targets(snapshot)?;
+    let mut base_targets_by_site: HashMap<CallSiteId, BTreeSet<u32>> = HashMap::new();
+    for target in &call_targets {
+        if let Some(norm) = dense_norm_of(symbol_to_norm, target.target) {
+            base_targets_by_site
+                .entry(target.call_site)
+                .or_default()
+                .insert(norm);
+        }
+    }
+    Ok(base_targets_by_site)
 }
 
 /// Every norm id reachable from `start` by following `reverse` edges

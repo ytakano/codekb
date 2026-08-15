@@ -33,4 +33,24 @@ pub enum NormalizeError {
         "internal invariant violated: a stable-key group was empty when picking its canonical representative"
     )]
     EmptyGroup,
+
+    /// An internal invariant was violated while resolving the compact
+    /// per-symbol scan ([`codekb_store::Store::normalization_symbols`])
+    /// against `stable_keys`/canonical symbol rows fetched afterward.
+    ///
+    /// Covers: a `stable_key_id` the scan observed has no matching row in
+    /// [`codekb_store::Store::stable_keys_by_id`]'s result, a group's
+    /// canonical virtual id has no matching row in
+    /// [`codekb_store::Store::symbols_by_id`]'s result, or an authority rank
+    /// recovered from the scan does not correspond to any
+    /// [`codekb_schema::SemanticAuthority`] variant. Every one of these can
+    /// only happen if `codekb-store`'s own read-side invariants (every
+    /// `stable_key_id` a session symbol carries names an interned
+    /// `stable_keys` row; every rank `authority_rank` (private to
+    /// `normalize.rs`) can produce names a real variant) were violated, so
+    /// this is reported as a typed
+    /// error rather than a panic, per the project's no-panic rule for
+    /// non-test code.
+    #[error("internal invariant violated while resolving normalization scan results: {0}")]
+    Inconsistent(String),
 }

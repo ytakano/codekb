@@ -1,8 +1,9 @@
 //! [`CallGraph`]: the bounded semantic call graph loaded from a snapshot's
 //! normalized call sites and call targets (plan/codekb.md Phase 7).
 //!
-//! Nodes are dense norm ids (`u32`, from `codekb-store`'s `norm_symbol_map` --
-//! see `crates/codekb-store/src/norm.rs`), not session
+//! Nodes are dense norm ids (`u32`, from `codekb-store`'s derived
+//! symbol-to-norm-id map -- `Store::all_norm_symbol_map`, see
+//! `crates/codekb-store/src/norm.rs`), not session
 //! [`codekb_schema::SymbolId`]s: the same source symbol observed from several
 //! build contexts is one node here. Edges are `calls`-only ([`CallEdge`],
 //! built from `call_site`/`call_target` facts); `contains` and every other
@@ -130,8 +131,8 @@ impl CallGraph {
 ///
 /// Every `call_target` fact becomes a [`CallEdge`] (`provenance:
 /// `[`EdgeProvenance::Base`]) once its call site's caller and its own target
-/// [`SymbolId`] are translated to norm ids through `snapshot`'s
-/// `norm_symbol_map`. Every `widened_call_targets` row for a `candidate_set`
+/// [`SymbolId`] are translated to norm ids through `snapshot`'s derived
+/// symbol-to-norm-id map. Every `widened_call_targets` row for a `candidate_set`
 /// call site becomes an additional `May` [`CallEdge`] (`provenance:
 /// `[`EdgeProvenance::CrossContext`], evidence copied from the *owning call
 /// site* rather than a per-target fact -- see [`CallEdge::evidence`]'s doc

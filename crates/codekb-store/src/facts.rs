@@ -251,8 +251,14 @@ pub struct ValidationEvidence {
 /// the already-`TEXT`/hex-encoded shape [`insert_symbol`] used to write
 /// directly into `symbols` before this migration, now the cache key and the
 /// bind parameters for [`insert_or_lookup_stable_key`].
+///
+/// `pub(crate)` (rather than private) solely so `norm.rs`'s
+/// [`crate::Store::write_normalization`] can build the same tuple shape from
+/// a [`crate::NormSymbol::stable_key`] and resolve it to a `stable_keys.id`
+/// via [`lookup_stable_key_id`] -- see that function's doc comment for why
+/// normalization time only ever looks up a key, never interns a new one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct StableKeyTuple {
+pub(crate) struct StableKeyTuple {
     schema_version: i64,
     language: String,
     package: String,
@@ -261,7 +267,7 @@ struct StableKeyTuple {
     fingerprint: String,
 }
 
-fn stable_key_tuple(key: &StableSymbolKey) -> Result<StableKeyTuple, StoreError> {
+pub(crate) fn stable_key_tuple(key: &StableSymbolKey) -> Result<StableKeyTuple, StoreError> {
     Ok(StableKeyTuple {
         schema_version: i64::from(key.schema_version),
         language: language_to_text(key.language).to_owned(),
@@ -410,6 +416,44 @@ fn insert_or_lookup_stable_key(
     };
     pending.stable_keys.insert(key, id);
     Ok(id)
+}
+
+/// The read-only sibling of [`insert_or_lookup_stable_key`]: looks up
+/// `key`'s `stable_keys.id` through the same six-column `UNIQUE` index,
+/// never inserting a new row.
+///
+/// Used by `norm.rs`'s `insert_norm_symbol` (plan/codekb.md item 7 follow-on:
+/// deriving symbol -> norm mappings from `symbols.stable_key_id`): a
+/// [`crate::NormSymbol::stable_key`] passed to
+/// [`crate::Store::write_normalization`] names a stable key that
+/// `codekb-normalize` read back from a session symbol `codekb-store` ingest
+/// already interned, so a miss here means that key was never interned at
+/// all -- an internal invariant violation ([`StoreError::Corruption`]), not
+/// something normalization-time interning should silently paper over by
+/// creating a fresh row.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on database failure.
+pub(crate) fn lookup_stable_key_id(
+    conn: &Connection,
+    key: &StableKeyTuple,
+) -> Result<Option<i64>, StoreError> {
+    conn.query_row(
+        "SELECT id FROM stable_keys WHERE schema_version = ?1 AND language = ?2 \
+         AND package = ?3 AND semantic_path = ?4 AND kind = ?5 AND fingerprint = ?6",
+        params![
+            key.schema_version,
+            key.language,
+            key.package,
+            key.semantic_path,
+            key.kind,
+            key.fingerprint,
+        ],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(StoreError::from)
 }
 
 /// Interns `text` into `strings`, exactly like [`insert_or_lookup_stable_key`]
@@ -1476,63 +1520,340 @@ impl Store {
         Ok(out)
     }
 
-    /// Every symbol stored in `snapshot`, paired with the
-    /// [`SemanticAuthority`] recorded on its evidence, ordered by virtual
-    /// symbol id.
+    /// The compact per-symbol projection Phase 5 normalization streams to
+    /// group session symbols by stable key (plan/codekb.md item 7
+    /// follow-on: deriving symbol -> norm mappings from
+    /// `symbols.stable_key_id` instead of materializing them), ordered by
+    /// virtual symbol id.
     ///
-    /// A [`SymbolFact`] carries only an [`EvidenceId`]; Phase 5
-    /// normalization (`codekb-normalize`) needs each symbol's authority to
-    /// pick a stable-key group's canonical representative
-    /// (docs/semantic-model.md section 8), so this joins through to
-    /// `evidence.semantic_authority` here instead of making every caller of
-    /// [`Store::all_symbols`] do it. The join to `evidence` is by shard and
-    /// shard-local id (`e.shard_id = s.shard_id AND e.id = s.evidence_id`)
-    /// rather than by virtual id, since both tables live in the very same
-    /// shard already -- there is no need to synthesize and re-compare
-    /// virtual ids just to join two rows that are already co-located.
+    /// Reads only what `codekb-normalize`'s `normalize_snapshot` grouping
+    /// pass needs to rank a stable-key group's members and pick a canonical
+    /// representative (docs/semantic-model.md section 8): the raw
+    /// `stable_key_id` (not the full [`codekb_schema::StableSymbolKey`] --
+    /// normalization groups by this integer directly and only resolves the
+    /// handful of *used* keys back to their full tuple afterward, via
+    /// [`Store::stable_keys_by_id`]), the symbol's evidence authority, and
+    /// whether it has a definition. This is deliberately narrower than the
+    /// `symbols_with_authority` reader it replaced (which materialized a
+    /// full [`SymbolFact`] per row): measured at 2.65s over 4.56 million
+    /// rows on the Autoware index, against `SYMBOL_JOINS`'s two extra
+    /// `strings` joins for `display_name`/`qualified_name` nothing here
+    /// reads.
+    ///
+    /// `semantic_authority_id` is translated through the private
+    /// `authority_lookup_map` (a tiny map loaded once per call, not a
+    /// `CROSS JOIN` into `strings`
+    /// repeated 4.56 million times -- the authority vocabulary is at most
+    /// five distinct values). `def_file_id IS NOT NULL` stands in for "has a
+    /// definition": unlike [`Store::all_symbols`]'s full span reconstruction
+    /// (which raises [`StoreError::Corruption`] on a partially-`NULL` span
+    /// group), this predicate does not itself detect that corruption -- an
+    /// acceptable divergence since a partially-NULL span group is possible
+    /// only via direct database corruption, never via this crate's own
+    /// write path.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on database failure, or
     /// [`StoreError::Corruption`] if a stored row cannot be reconstructed.
-    pub fn symbols_with_authority(
+    pub fn normalization_symbols(
         &self,
         snapshot: SnapshotId,
-    ) -> Result<Vec<(SymbolFact, SemanticAuthority)>, StoreError> {
+    ) -> Result<Vec<NormalizationSymbol>, StoreError> {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
-        let mut stmt = guard.prepare_cached(&format!(
-            "SELECT {SYMBOL_COLUMNS}, sa.text
-             FROM {SYMBOL_JOINS}
-             CROSS JOIN evidence e ON e.shard_id = s.shard_id AND e.id = s.evidence_id
-             CROSS JOIN strings sa ON sa.id = e.semantic_authority_id
-             WHERE s.shard_id = :shard
-             ORDER BY s.id"
-        ))?;
+        let authorities = authority_lookup_map(&guard)?;
+        let mut stmt = guard.prepare_cached(
+            "SELECT s.id + :soff, s.stable_key_id, e.semantic_authority_id, \
+                    s.def_file_id IS NOT NULL \
+             FROM symbols s \
+             CROSS JOIN evidence e ON e.shard_id = s.shard_id AND e.id = s.evidence_id \
+             WHERE s.shard_id = :shard ORDER BY s.id",
+        )?;
         let mut out = Vec::new();
         for shard in &shards {
             let rows = stmt.query_map(
-                named_params! {
-                    ":shard": shard.shard_id,
-                    ":soff": shard.symbol_offset,
-                    ":foff": shard.fact_file_offset,
-                    ":eoff": shard.evidence_offset,
-                    ":bc": shard.build_context_id,
+                named_params! { ":shard": shard.shard_id, ":soff": shard.symbol_offset },
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
                 },
-                |row| Ok((read_symbol_row(row)?, row.get::<_, String>(19)?)),
             )?;
             for row in rows {
-                let (symbol_row, authority) = row?;
-                out.push((symbol_from_row(symbol_row)?, enum_from_text(&authority)?));
+                let (id, stable_key_id, authority_id, has_definition) = row?;
+                let authority = authorities.get(&authority_id).copied().ok_or_else(|| {
+                    StoreError::Corruption(format!(
+                        "evidence semantic_authority_id {authority_id} has no interned text"
+                    ))
+                })?;
+                out.push(NormalizationSymbol {
+                    id: sql_to_symbol_id(id)?,
+                    stable_key_id: i64_to_u32(stable_key_id)?,
+                    authority,
+                    has_definition,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves every distinct `stable_key_id` in `ids` to its full
+    /// [`StableSymbolKey`], for the (small, ~110k on the Autoware index)
+    /// set of keys actually *used* in one snapshot.
+    ///
+    /// Deliberately scoped to `ids` rather than reading the whole
+    /// `stable_keys` table: that table is global and append-only (like
+    /// `shards`, migration 7's doc comment), so a long-lived database
+    /// accumulates keys from snapshots that have long since been garbage
+    /// collected -- reading only the keys [`Store::normalization_symbols`]
+    /// actually observed keeps this proportional to one snapshot's own
+    /// symbol population, not the database's entire history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed.
+    pub fn stable_keys_by_id(
+        &self,
+        ids: &BTreeSet<u32>,
+    ) -> Result<HashMap<u32, StableSymbolKey>, StoreError> {
+        let guard = self.lock()?;
+        let mut out = HashMap::with_capacity(ids.len());
+        let id_values: Vec<i64> = ids.iter().map(|id| i64::from(*id)).collect();
+        for chunk in id_values.chunks(ID_LOOKUP_CHUNK_SIZE) {
+            let placeholder_names: Vec<String> = (0..chunk.len())
+                .map(|index| format!(":id{index}"))
+                .collect();
+            let placeholders = placeholder_names.join(",");
+            let sql = format!(
+                "SELECT id, schema_version, language, package, semantic_path, kind, fingerprint \
+                 FROM stable_keys WHERE id IN ({placeholders})"
+            );
+            // `prepare_cached`, not `prepare`: every chunk but a shorter
+            // final one shares `ID_LOOKUP_CHUNK_SIZE` elements and therefore
+            // identical SQL text, so the statement cache turns every chunk
+            // after the first into a cache hit instead of a fresh parse --
+            // load-bearing for `stable_keys_by_id`'s own performance when
+            // `ids` is large relative to `ID_LOOKUP_CHUNK_SIZE` (a
+            // synthetic worst case with zero cross-shard key reuse, where
+            // nearly every session symbol is its own distinct group,
+            // regressed 37.6% on `codekb-bench`'s `normalize` metric before
+            // this fix).
+            let mut stmt = guard.prepare_cached(&sql)?;
+            let bound: Vec<(&str, &dyn rusqlite::ToSql)> = placeholder_names
+                .iter()
+                .map(String::as_str)
+                .zip(chunk.iter().map(id_as_to_sql))
+                .collect();
+            let rows = stmt.query_map(bound.as_slice(), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, schema_version, language, package, semantic_path, kind, fingerprint) =
+                    row?;
+                let key = StableSymbolKey {
+                    schema_version: i64_to_u32(schema_version)?,
+                    language: language_from_text(&language)?,
+                    package_or_crate: package,
+                    semantic_path,
+                    kind: enum_from_text(&kind)?,
+                    signature_fingerprint: u128::from_str_radix(&fingerprint, 16).map_err(
+                        |_| {
+                            StoreError::Corruption(format!(
+                                "invalid stable fingerprint hex: {fingerprint:?}"
+                            ))
+                        },
+                    )?,
+                };
+                out.insert(i64_to_u32(id)?, key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch-fetches the full [`SymbolFact`] row for each of `ids`, grouping
+    /// requested virtual ids by the shard that contains them so each shard
+    /// is queried once (in chunks of the private `ID_LOOKUP_CHUNK_SIZE`)
+    /// rather than once per id.
+    ///
+    /// Used by `codekb-normalize` to fetch the ~110k stable-key groups'
+    /// canonical representatives' `display_name`/`qualified_name`/`kind`
+    /// after picking each group's canonical symbol from the compact
+    /// [`Store::normalization_symbols`] scan (measured at 0.13s on the
+    /// Autoware index).
+    ///
+    /// Routes each id to a shard via `partition_point` over the private
+    /// `snapshot_shard_entries`'s ascending-by-offset list (the last shard
+    /// whose offset does not exceed the id), without also bounding by that
+    /// shard's own row count: a normal, density-checked shard's real ids
+    /// are always exactly `0..count`, so this never misroutes one, but a
+    /// shard built through [`Store::ingest_batch_unchecked`] (test fixtures
+    /// only) can legitimately hold a non-dense id sparser than its own
+    /// count, which a count-based bound would incorrectly reject before the
+    /// query even ran. Whether the guessed local id actually exists is left
+    /// entirely to the query itself: an id outside every real row (whether
+    /// because it names no shard at all, or a shard that does not actually
+    /// hold it) is simply absent from the result, exactly like
+    /// [`Store::norm_id_of`]'s "not found" handling for an unknown id --
+    /// callers that require every requested id to resolve must check the
+    /// returned `Vec`'s length themselves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`]/[`StoreError::IdOverflow`] if a row cannot
+    /// be decoded.
+    pub fn symbols_by_id(
+        &self,
+        snapshot: SnapshotId,
+        ids: &[SymbolId],
+    ) -> Result<Vec<SymbolFact>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.lock()?;
+        let shards = snapshot_shard_entries(&guard, snapshot)?;
+
+        let mut by_shard: Vec<Vec<i64>> = shards.iter().map(|_| Vec::new()).collect();
+        for id in ids {
+            let virtual_id = i64::from(id.0);
+            // `shards` is ascending by `symbol_offset`
+            // (`snapshot_shard_entries`'s own doc comment), so the shard
+            // that could contain `virtual_id` is the last one whose offset
+            // does not exceed it.
+            let candidate = shards.partition_point(|entry| entry.symbol_offset <= virtual_id);
+            let Some(index) = candidate.checked_sub(1) else {
+                continue;
+            };
+            let Some(entry) = shards.get(index) else {
+                continue;
+            };
+            let Some(local) = virtual_id.checked_sub(entry.symbol_offset) else {
+                continue;
+            };
+            if let Some(bucket) = by_shard.get_mut(index) {
+                bucket.push(local);
+            }
+        }
+
+        let mut out = Vec::with_capacity(ids.len());
+        for (index, local_ids) in by_shard.into_iter().enumerate() {
+            if local_ids.is_empty() {
+                continue;
+            }
+            let Some(entry) = shards.get(index).copied() else {
+                continue;
+            };
+            for chunk in local_ids.chunks(ID_LOOKUP_CHUNK_SIZE) {
+                let placeholder_names: Vec<String> =
+                    (0..chunk.len()).map(|i| format!(":id{i}")).collect();
+                let placeholders = placeholder_names.join(",");
+                let sql = format!(
+                    "SELECT {SYMBOL_COLUMNS} FROM {SYMBOL_JOINS} \
+                     WHERE s.shard_id = :shard AND s.id IN ({placeholders}) ORDER BY s.id"
+                );
+                // `prepare_cached`: see `stable_keys_by_id`'s identical
+                // reasoning -- same-size chunks against the same shard
+                // share identical SQL text.
+                let mut stmt = guard.prepare_cached(&sql)?;
+                let mut bound: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+                    (":shard", id_as_to_sql(&entry.shard_id)),
+                    (":soff", id_as_to_sql(&entry.symbol_offset)),
+                    (":foff", id_as_to_sql(&entry.fact_file_offset)),
+                    (":eoff", id_as_to_sql(&entry.evidence_offset)),
+                    (":bc", id_as_to_sql(&entry.build_context_id)),
+                ];
+                for (name, value) in placeholder_names.iter().zip(chunk.iter()) {
+                    bound.push((name.as_str(), id_as_to_sql(value)));
+                }
+                let rows = stmt.query_map(bound.as_slice(), read_symbol_row)?;
+                for row in rows {
+                    out.push(symbol_from_row(row?)?);
+                }
             }
         }
         Ok(out)
     }
 }
 
+/// One row of [`Store::normalization_symbols`]'s compact per-symbol
+/// projection -- see that method's doc comment for why it carries only
+/// these four fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NormalizationSymbol {
+    /// This session symbol's virtual id within the queried snapshot.
+    pub id: SymbolId,
+    /// The `stable_keys.id` this symbol interned its stable key under.
+    pub stable_key_id: u32,
+    /// [`SemanticAuthority`] recorded on this symbol's evidence.
+    pub authority: SemanticAuthority,
+    /// Whether this symbol has a definition span.
+    pub has_definition: bool,
+}
+
+/// Chunk size for a dynamically-built `WHERE id IN (...)` batch lookup
+/// ([`Store::stable_keys_by_id`], [`Store::symbols_by_id`]): large enough to
+/// amortize statement preparation over many rows, comfortably under
+/// SQLite's compiled-in bind-parameter limit (a `bundled` build's default is
+/// tens of thousands, but a chunk this size keeps the generated `IN (...)`
+/// clause short regardless of how SQLite was configured).
+const ID_LOOKUP_CHUNK_SIZE: usize = 500;
+
+/// Coerces an `&i64` bind value to `&dyn ToSql` via a function-return-type
+/// coercion site, so [`Store::stable_keys_by_id`]/[`Store::symbols_by_id`]'s
+/// dynamically-built bind-parameter lists never need a bare `as` cast (this
+/// crate's `as_conversions` lint denies `as` even for a lossless
+/// unsized-pointer coercion like this one, which carries none of the
+/// truncation/sign-loss risk that lint exists to catch).
+fn id_as_to_sql(value: &i64) -> &dyn rusqlite::ToSql {
+    value
+}
+
+/// Builds the small `(evidence.semantic_authority_id -> SemanticAuthority)`
+/// map [`Store::normalization_symbols`] translates every row through,
+/// instead of joining `strings` once per symbol row: the vocabulary is at
+/// most [`SemanticAuthority`]'s five variants, so this is five point lookups
+/// through [`lookup_string_id`], not a join repeated 4.56 million times.
+/// An authority whose encoded text was never interned in this database
+/// (nothing has ever recorded evidence with that authority) is simply
+/// absent from the returned map, not an error.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on database failure.
+fn authority_lookup_map(conn: &Connection) -> Result<HashMap<i64, SemanticAuthority>, StoreError> {
+    const AUTHORITIES: [SemanticAuthority; 5] = [
+        SemanticAuthority::CompilerResolved,
+        SemanticAuthority::SemanticIndexer,
+        SemanticAuthority::Derived,
+        SemanticAuthority::Observed,
+        SemanticAuthority::SyntaxFallback,
+    ];
+    let mut map = HashMap::with_capacity(AUTHORITIES.len());
+    for authority in AUTHORITIES {
+        let text = enum_to_text(&authority)?;
+        if let Some(id) = lookup_string_id(conn, &text)? {
+            map.insert(id, authority);
+        }
+    }
+    Ok(map)
+}
+
 /// The `symbols` bulk-reader `FROM`/`JOIN` clause, shared by every reader
 /// that selects a full [`SymbolFact`] row: [`Store::all_symbols`],
-/// [`Store::symbol_by_qualified_name`], [`Store::symbols_with_authority`],
+/// [`Store::symbol_by_qualified_name`], [`Store::symbols_by_id`],
 /// and `reuse.rs`'s [`crate::Store::shard_batch`] (this module's shared read
 /// oracle for all of them).
 ///
@@ -1578,10 +1899,9 @@ pub(crate) const SYMBOL_JOINS: &str = "symbols s \
 /// in `ORDER BY`) without ever joining, so no such proof is needed.
 ///
 /// Exactly 19 columns, in the order [`SymbolRow`]/[`read_symbol_row`]/
-/// [`symbol_from_row`] expect -- [`Store::symbols_with_authority`] appends
-/// one more (`sa.text`) after this list and reads it back positionally at
-/// index 19, so this list's column count and order are load-bearing beyond
-/// just this constant's own callers.
+/// [`symbol_from_row`] expect -- [`Store::symbols_by_id`] appends its own
+/// dynamically-sized `WHERE s.id IN (...)` clause after `FROM`/`WHERE`
+/// rather than after this column list, so it does not disturb the count.
 const SYMBOL_COLUMNS: &str = "s.id + :soff, \
      sk.schema_version, sk.language, sk.package, sk.semantic_path, sk.kind, sk.fingerprint, \
      s.language, s.kind, dn.text, qn.text, \
@@ -1641,10 +1961,15 @@ fn lookup_string_id(conn: &Connection, text: &str) -> Result<Option<i64>, StoreE
 
 /// One `snapshot_shards` row, as needed by every bulk reader that walks
 /// `snapshot`'s whole shard list (see [`snapshot_shard_entries`]).
-struct ShardEntry {
-    shard_id: i64,
+///
+/// `Clone`/`Copy`: every field is a plain `i64`, and [`Store::symbols_by_id`]
+/// needs to hold one of these alongside a per-shard id-count pair while it
+/// groups a batch of requested ids by shard.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShardEntry {
+    pub(crate) shard_id: i64,
     build_context_id: i64,
-    symbol_offset: i64,
+    pub(crate) symbol_offset: i64,
     evidence_offset: i64,
     call_site_offset: i64,
     fact_file_offset: i64,
@@ -1671,7 +1996,7 @@ struct ShardEntry {
 ///
 /// Returns [`StoreError::Sqlite`]/[`StoreError::IdOverflow`] on database or
 /// decode failure.
-fn snapshot_shard_entries(
+pub(crate) fn snapshot_shard_entries(
     conn: &Connection,
     snapshot: SnapshotId,
 ) -> Result<Vec<ShardEntry>, StoreError> {
@@ -1701,7 +2026,7 @@ fn snapshot_shard_entries(
 /// out-of-range id): every narrow reader that calls this treats that the
 /// same way it would treat "no rows found" for a plain filter, rather than
 /// as an error.
-fn locate_symbol(
+pub(crate) fn locate_symbol(
     conn: &Connection,
     snapshot: SnapshotId,
     symbol: SymbolId,

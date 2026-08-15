@@ -13,7 +13,9 @@ pub enum GraphError {
     Store(#[from] StoreError),
 
     /// A call site or call target referenced a session [`SymbolId`] that has
-    /// no entry in `snapshot`'s `norm_symbol_map`.
+    /// no norm-id mapping in `snapshot` (`codekb-store`'s derived
+    /// `Store::all_norm_symbol_map`, joined from `symbols.stable_key_id`
+    /// against `norm_symbols` -- not a separate materialized table).
     ///
     /// Phase 5 normalization is expected to map every symbol reachable from
     /// a call site or call target before the snapshot is queryable

@@ -719,7 +719,9 @@ pub(crate) fn verify_dense_symbol_ids(symbols: &[ValidationSymbol]) -> Result<()
 
 /// Builds a dense `Vec<Option<u32>>`, indexed by session-symbol virtual id,
 /// from `norm_symbol_map` pairs (`Store::all_norm_symbol_map`'s whole-map
-/// read) -- the in-memory replacement for the one-`Store::norm_id_of`-round-
+/// read -- derived from `symbols.stable_key_id` joined against
+/// `norm_symbols`, not a separate materialized table since `codekb-store`'s
+/// migration 11) -- the in-memory replacement for the one-`Store::norm_id_of`-round-
 /// trip-per-symbol loop `check_norm_map_complete` used to run (one call per
 /// session symbol, plus one per norm symbol's canonical representative: 4.56
 /// million round trips on the Autoware index). `symbol_count` must be

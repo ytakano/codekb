@@ -33,7 +33,10 @@
 //!   [`Store::norm_id_of`], [`Store::session_symbols_of`],
 //!   [`Store::all_norm_symbol_map`], [`Store::norm_files`]; see the `norm`
 //!   module docs) -- the SQL side of `codekb-normalize`'s
-//!   `normalize_snapshot`;
+//!   `normalize_snapshot`. As of migration 11, every symbol-to-norm-id
+//!   answer above is derived at read time from `symbols.stable_key_id`
+//!   joined against `norm_symbols.stable_key_id`, not read back from a
+//!   materialized per-symbol map;
 //! * the merge-time candidate-set widening overlay
 //!   ([`Store::write_widened_call_targets`], [`Store::all_widened_call_targets`],
 //!   [`Store::write_effective_completeness`], [`Store::all_effective_completeness`];

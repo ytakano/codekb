@@ -24,7 +24,7 @@ use crate::{ExtractorRunStatus, FactCounts, IngestStats, NormSymbol, Store, Stor
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 10;
+const CURRENT_SCHEMA_VERSION: u32 = 11;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -2547,7 +2547,7 @@ fn write_normalization_requires_normalizing_state() {
         .expect("creating -> extracting");
 
     let err = store
-        .write_normalization(snapshot, &[], &[], &[])
+        .write_normalization(snapshot, &[], &[])
         .expect_err("write_normalization must reject a non-Normalizing snapshot");
     match err {
         StoreError::NotNormalizing {
@@ -2571,7 +2571,30 @@ fn norm_tables_round_trip_through_store_read_back_apis() {
     let build_context = store
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
         .expect("intern build context");
-    let batch = full_fact_batch(build_context);
+    // Two session symbols deliberately sharing one stable key (the same
+    // header-declared function observed twice) -- as of migration 11, a
+    // norm row's mapping to its member session symbols is derived from
+    // `symbols.stable_key_id`, so the fixture itself must make that key
+    // genuinely shared instead of relying on an arbitrary, hand-written
+    // symbol_map the way this test did before `write_normalization` dropped
+    // that parameter.
+    let canonical = sample_symbol(0, "app::shared", 0x9999, build_context, 0);
+    let other = sample_symbol(1, "app::shared", 0x9999, build_context, 1);
+    let batch = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: "src/app.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![canonical.clone(), other.clone()],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![
+            sample_evidence(0, build_context),
+            sample_evidence(1, build_context),
+        ],
+    };
     ingest(&store, snapshot, &batch).expect("ingest batch");
     let matched_file = store
         .record_file(snapshot, "src/app.cpp", "hash1")
@@ -2580,8 +2603,6 @@ fn norm_tables_round_trip_through_store_read_back_apis() {
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");
 
-    let canonical = batch.symbols.first().expect("full_fact_batch has symbols");
-    let other = batch.symbols.get(1).expect("full_fact_batch has 2 symbols");
     let norm_row = NormSymbol {
         id: 0,
         stable_key: canonical.stable_key.clone(),
@@ -2597,7 +2618,6 @@ fn norm_tables_round_trip_through_store_read_back_apis() {
         .write_normalization(
             snapshot,
             std::slice::from_ref(&norm_row),
-            &[(canonical.id, 0), (other.id, 0)],
             &[(FileId(0), Some(matched_file)), (FileId(1), None)],
         )
         .expect("write normalization");
@@ -2609,8 +2629,15 @@ fn norm_tables_round_trip_through_store_read_back_apis() {
     assert_eq!(
         store
             .norm_id_of(snapshot, canonical.id)
-            .expect("norm_id_of"),
+            .expect("norm_id_of canonical"),
         Some(0)
+    );
+    assert_eq!(
+        store
+            .norm_id_of(snapshot, other.id)
+            .expect("norm_id_of other"),
+        Some(0),
+        "a session symbol sharing the canonical's stable key must derive to the same norm id"
     );
     assert_eq!(
         store
@@ -2633,7 +2660,7 @@ fn norm_tables_round_trip_through_store_read_back_apis() {
     // existing primary key: `write_normalization` never silently overwrites
     // a prior run's output.
     let err = store
-        .write_normalization(snapshot, std::slice::from_ref(&norm_row), &[], &[])
+        .write_normalization(snapshot, std::slice::from_ref(&norm_row), &[])
         .expect_err("a repeat write_normalization call must be rejected");
     assert!(matches!(err, StoreError::DuplicateFact { .. }));
 }
@@ -2648,7 +2675,29 @@ fn all_norm_symbol_map_reads_the_whole_map_in_one_call() {
     let build_context = store
         .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
         .expect("intern build context");
-    let batch = full_fact_batch(build_context);
+    // Two session symbols deliberately sharing one stable key -- see
+    // `norm_tables_round_trip_through_store_read_back_apis`'s comment for
+    // why: the derived map (migration 11) has no separate symbol_map to
+    // hand-construct out of order any more, so this test instead relies on
+    // `all_norm_symbol_map`'s own `ORDER BY` over the two virtual ids the
+    // ingested symbols were actually given.
+    let canonical = sample_symbol(0, "app::shared", 0x9999, build_context, 0);
+    let other = sample_symbol(1, "app::shared", 0x9999, build_context, 1);
+    let batch = FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: "src/app.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![canonical.clone(), other.clone()],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![
+            sample_evidence(0, build_context),
+            sample_evidence(1, build_context),
+        ],
+    };
     ingest(&store, snapshot, &batch).expect("ingest batch");
     store
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
@@ -2662,8 +2711,6 @@ fn all_norm_symbol_map_reads_the_whole_map_in_one_call() {
         Vec::new()
     );
 
-    let canonical = batch.symbols.first().expect("full_fact_batch has symbols");
-    let other = batch.symbols.get(1).expect("full_fact_batch has 2 symbols");
     let norm_row = NormSymbol {
         id: 0,
         stable_key: canonical.stable_key.clone(),
@@ -2675,34 +2722,21 @@ fn all_norm_symbol_map_reads_the_whole_map_in_one_call() {
         representative_count: 2,
         corroborated_by_lower_authority: false,
     };
-    // Map the pair out of (symbol_id, norm_id) order so the reader's own
-    // `ORDER BY symbol_id` is what makes the assertion below deterministic,
-    // not incidental insertion order.
-    let (first_pair, second_pair) = if other.id < canonical.id {
-        ((other.id, 0), (canonical.id, 0))
-    } else {
-        ((canonical.id, 0), (other.id, 0))
-    };
     store
-        .write_normalization(
-            snapshot,
-            std::slice::from_ref(&norm_row),
-            &[(canonical.id, 0), (other.id, 0)],
-            &[],
-        )
+        .write_normalization(snapshot, std::slice::from_ref(&norm_row), &[])
         .expect("write normalization");
 
     assert_eq!(
         store
             .all_norm_symbol_map(snapshot)
             .expect("all_norm_symbol_map"),
-        vec![first_pair, second_pair]
+        vec![(canonical.id, 0), (other.id, 0)]
     );
 }
 
 #[test]
-fn symbols_with_authority_joins_evidence_semantic_authority() {
-    let (store, _path) = open_store("norm-symbols-with-authority");
+fn normalization_symbols_reads_stable_key_authority_and_definition() {
+    let (store, _path) = open_store("norm-normalization-symbols");
     let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
     store
         .advance_snapshot(snapshot, SnapshotState::Extracting)
@@ -2714,17 +2748,34 @@ fn symbols_with_authority_joins_evidence_semantic_authority() {
     ingest(&store, snapshot, &batch).expect("ingest batch");
 
     let symbols = store
-        .symbols_with_authority(snapshot)
-        .expect("symbols_with_authority");
+        .normalization_symbols(snapshot)
+        .expect("normalization_symbols");
     assert_eq!(symbols.len(), batch.symbols.len());
-    for (symbol, authority) in &symbols {
-        assert_eq!(*authority, SemanticAuthority::CompilerResolved);
-        assert!(
-            batch
-                .symbols
-                .iter()
-                .any(|expected| expected.id == symbol.id)
-        );
+    for row in &symbols {
+        assert_eq!(row.authority, SemanticAuthority::CompilerResolved);
+        let expected = batch
+            .symbols
+            .iter()
+            .find(|expected| expected.id == row.id)
+            .expect("every returned row must correspond to an ingested symbol");
+        assert_eq!(row.has_definition, expected.definition.is_some());
+    }
+
+    // Every returned row's `stable_key_id` must resolve back to the exact
+    // stable key the corresponding symbol was ingested with.
+    let ids: std::collections::BTreeSet<u32> =
+        symbols.iter().map(|row| row.stable_key_id).collect();
+    let keys = store.stable_keys_by_id(&ids).expect("stable_keys_by_id");
+    for row in &symbols {
+        let expected = batch
+            .symbols
+            .iter()
+            .find(|expected| expected.id == row.id)
+            .expect("matching ingested symbol");
+        let resolved = keys
+            .get(&row.stable_key_id)
+            .expect("stable_keys_by_id must resolve every id normalization_symbols returned");
+        assert_eq!(*resolved, expected.stable_key);
     }
 }
 
@@ -3098,6 +3149,108 @@ fn symbol_reads_use_no_temp_btree_sort() {
     );
 }
 
+fn explain_query_plan(guard: &rusqlite::Connection, sql: &str) -> String {
+    let mut stmt = guard
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("prepare explain query plan");
+    let plan_lines: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(3))
+        .expect("query explain plan")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect explain plan rows");
+    plan_lines.join("\n")
+}
+
+/// [`Store::normalization_symbols`]'s compact scan (the replacement for the
+/// old `symbols_with_authority` reader) must show the exact same shape as
+/// every other `symbols`-driven bulk reader: `symbols` as the driving/outer
+/// table via its own primary key, no `TEMP B-TREE` sort -- see
+/// [`symbol_reads_use_no_temp_btree_sort`]'s doc comment for why this
+/// matters and stays pinned with `EXPLAIN QUERY PLAN` directly.
+#[test]
+fn normalization_symbols_scan_uses_no_temp_btree_sort() {
+    let (store, _path) = open_store("explain-query-plan-normalization-symbols");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    ingest(&store, snapshot, &full_fact_batch(build_context)).expect("ingest batch");
+
+    let guard = store.lock().expect("lock connection");
+    let plan = explain_query_plan(
+        &guard,
+        "SELECT s.id, s.stable_key_id, e.semantic_authority_id, s.def_file_id IS NOT NULL \
+         FROM symbols s \
+         CROSS JOIN evidence e ON e.shard_id = s.shard_id AND e.id = s.evidence_id \
+         WHERE s.shard_id = 1 ORDER BY s.id",
+    );
+    assert!(
+        !plan.to_uppercase().contains("TEMP B-TREE"),
+        "the compact normalization scan must not force a temp b-tree sort, got plan:\n{plan}"
+    );
+    assert!(
+        plan.contains("SEARCH s USING PRIMARY KEY"),
+        "symbols must be the driving/outer table, got plan:\n{plan}"
+    );
+}
+
+/// [`Store::norm_id_of`]'s derived join -- `symbols.stable_key_id` into
+/// `norm_symbols` via its `UNIQUE (snapshot_id, stable_key_id)` index
+/// (migration 11) -- must be a pure index-probe chain, never a full scan of
+/// `norm_symbols`: that index is exactly what makes the derived design
+/// affordable at the per-symbol granularity `norm_id_of` is called at.
+#[test]
+fn norm_id_of_derived_join_uses_index_search() {
+    let (store, _path) = open_store("explain-query-plan-norm-id-of");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    let batch = full_fact_batch(build_context);
+    ingest(&store, snapshot, &batch).expect("ingest batch");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    let canonical = batch.symbols.first().expect("full_fact_batch has symbols");
+    let norm_row = NormSymbol {
+        id: 0,
+        stable_key: canonical.stable_key.clone(),
+        display_name: canonical.display_name.clone(),
+        qualified_name: canonical.qualified_name.clone(),
+        kind: canonical.kind,
+        canonical_symbol_id: canonical.id,
+        authority: SemanticAuthority::CompilerResolved,
+        representative_count: 1,
+        corroborated_by_lower_authority: false,
+    };
+    store
+        .write_normalization(snapshot, std::slice::from_ref(&norm_row), &[])
+        .expect("write normalization");
+
+    let guard = store.lock().expect("lock connection");
+    let plan = explain_query_plan(
+        &guard,
+        "SELECT ns.id FROM symbols s \
+         CROSS JOIN norm_symbols ns \
+             ON ns.stable_key_id = s.stable_key_id AND ns.snapshot_id = 1 \
+         WHERE s.shard_id = 1 AND s.id = 0",
+    );
+    assert!(
+        !plan.to_uppercase().contains("SCAN NS"),
+        "the norm_symbols side of the join must be an index search, not a table scan, got plan:\n{plan}"
+    );
+    assert!(
+        plan.to_uppercase().contains("SEARCH NS USING INDEX")
+            || plan
+                .to_uppercase()
+                .contains("SEARCH NS USING COVERING INDEX"),
+        "the norm_symbols side of the join must use its stable_key_id index, got plan:\n{plan}"
+    );
+}
+
 /// A schema-9 database (pre-dating migration 10's destructive symbols/
 /// evidence interning rewrite) must migrate cleanly to the current schema,
 /// following migration 7's own precedent
@@ -3155,6 +3308,84 @@ fn database_created_at_version_9_upgrades_to_10_and_discards_snapshots() {
             .expect("check table exists");
         assert!(exists, "{table} must exist after migration 10");
     }
+}
+
+/// A schema-10 database (pre-dating migration 11's destructive
+/// `norm_symbols`/`norm_symbol_map` rewrite) must migrate cleanly to the
+/// current schema, following migrations 7 and 10's own precedent: every
+/// existing snapshot is discarded, `norm_symbol_map` is dropped outright
+/// (never recreated), and `norm_symbols` ends up with a `stable_key_id`
+/// column instead of the six denormalized `stable_*` columns.
+#[test]
+fn database_created_at_version_10_upgrades_to_11_and_discards_snapshots() {
+    let path = temp_db_path("upgrade-10-to-11");
+    {
+        let raw = rusqlite::Connection::open(&path).expect("open raw connection");
+        for sql in crate::migrations::MIGRATIONS_THROUGH_10 {
+            raw.execute_batch(sql).expect("apply migration through 10");
+        }
+        raw.execute(
+            "INSERT INTO snapshots (id, state, schema_version, tool_version, created_at) \
+             VALUES (1, 'ready', 1, 't', '2024-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert legacy snapshot row");
+        raw.pragma_update(None, "user_version", 10_i64)
+            .expect("set user_version to 10");
+    }
+
+    let store = Store::open(&path).expect("open must upgrade from version 10 cleanly");
+    assert_eq!(
+        store.list_snapshots().expect("list snapshots"),
+        Vec::new(),
+        "migration 11 must discard every existing snapshot, exactly like migrations 7 and 10"
+    );
+
+    // The new schema is fully usable: a fresh ingest round-trips normally.
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    ingest(&store, snapshot, &full_fact_batch(build_context)).expect("ingest batch");
+    assert_eq!(store.all_symbols(snapshot).expect("all symbols").len(), 2);
+    drop(store);
+
+    let raw = rusqlite::Connection::open(&path).expect("reopen raw connection");
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+
+    let norm_symbol_map_exists: bool = raw
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'norm_symbol_map'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("check norm_symbol_map absence");
+    assert!(
+        !norm_symbol_map_exists,
+        "migration 11 must drop norm_symbol_map outright and never recreate it"
+    );
+
+    let norm_symbols_columns: Vec<String> = {
+        let mut stmt = raw
+            .prepare("SELECT name FROM pragma_table_info('norm_symbols')")
+            .expect("inspect norm_symbols schema");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("query norm_symbols columns")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect norm_symbols columns")
+    };
+    assert!(
+        norm_symbols_columns.contains(&"stable_key_id".to_owned()),
+        "norm_symbols must carry stable_key_id after migration 11, got {norm_symbols_columns:?}"
+    );
+    assert!(
+        !norm_symbols_columns.contains(&"stable_semantic_path".to_owned()),
+        "norm_symbols must no longer carry the denormalized stable_* columns, \
+         got {norm_symbols_columns:?}"
+    );
 }
 
 /// [`Store::collect_garbage`]'s best-effort `PRAGMA incremental_vacuum` step

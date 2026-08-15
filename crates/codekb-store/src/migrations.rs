@@ -779,6 +779,89 @@ CREATE TABLE norm_symbol_map (
 CREATE INDEX idx_norm_symbol_map_norm ON norm_symbol_map(snapshot_id, norm_id);
 ";
 
+/// Migration 11 (`plan/codekb.md` item 7 follow-on: deriving symbol -> norm
+/// mappings from `symbols.stable_key_id` instead of materializing them):
+/// eliminates `norm_symbol_map` entirely (4,561,573 rows rewritten on every
+/// `codekb update` on the Autoware index, for a table that duplicates
+/// exactly what `symbols.stable_key_id` joined to `norm_symbols` already
+/// says) and switches `norm_symbols` itself from six denormalized
+/// `stable_*` TEXT columns to one `stable_key_id` reference into
+/// `stable_keys` (migration 10), mirroring what migration 10 already did
+/// for `symbols`/`evidence`.
+///
+/// `Store::all_norm_symbol_map`/`Store::norm_id_of`/`Store::session_symbols_of`
+/// now derive their answer at read time from `symbols.stable_key_id` joined
+/// against `norm_symbols.stable_key_id`, rather than reading a materialized
+/// per-symbol row -- see `norm.rs`'s doc comments for the read-side design.
+/// This migration only changes the *storage* shape those readers rely on;
+/// it writes no new facts and does not touch `codekb_schema::SCHEMA_VERSION`
+/// (see migration 10's doc comment for the three-way distinction between
+/// that constant, `PRAGMA user_version`/this file's own `MIGRATIONS` index,
+/// and `snapshots.schema_version`, which is unaffected here exactly as it
+/// was there).
+///
+/// Two consequences of the new `UNIQUE (snapshot_id, stable_key_id)`
+/// constraint, replacing migration 5's five-column `UNIQUE (snapshot_id,
+/// stable_language, stable_package, stable_semantic_path, stable_kind,
+/// stable_fingerprint)` (`stable_schema_version` was deliberately excluded
+/// from that constraint, per migration 5's own doc comment):
+///
+/// * A `stable_key_id` is `stable_keys`' own `UNIQUE (schema_version,
+///   language, package, semantic_path, kind, fingerprint)` row (migration
+///   10) -- so two symbols agreeing on the old five-column tuple but
+///   differing in `schema_version` now intern to two *different*
+///   `stable_keys` rows, and therefore collide as two different
+///   `norm_symbols` rows too. The new constraint therefore effectively
+///   includes `schema_version`, where the old one deliberately did not.
+///   This is consistent with, not a regression from,
+///   `codekb-normalize`'s existing `group_sort_key` (`normalize.rs`), which
+///   already appends `schema_version` as a final sort tiebreak on the
+///   documented assumption that every symbol in one snapshot shares one
+///   `codekb_schema::SCHEMA_VERSION` -- a schema migration bump is not
+///   expected to coexist with an unmigrated key in the same snapshot, so
+///   this tightening has no observable effect in practice.
+/// * `norm_symbols` no longer needs its own `idx_norm_symbols_path`/
+///   `idx_norm_symbols_qualified` replacements (migration 10 already
+///   dropped those, finding no reader): the new `UNIQUE (snapshot_id,
+///   stable_key_id)` index is exactly the one every derived reader
+///   (`norm_id_of`, `session_symbols_of`, `all_norm_symbol_map`) needs to
+///   go from a symbol's `stable_key_id` to its norm row.
+///
+/// Deliberately destructive, following migration 7/10's precedent exactly:
+/// `DELETE FROM snapshots` discards every existing snapshot (cascading away
+/// every snapshot-scoped row, `norm_symbols`/`norm_symbol_map` included), so
+/// dropping and recreating `norm_symbols` with a different column set, and
+/// dropping `norm_symbol_map` outright, needs no data-preserving rewrite of
+/// any existing row. `norm_symbol_map`'s own index (`idx_norm_symbol_map_norm`)
+/// is not separately dropped: dropping the table it belongs to already
+/// removes it. The next `codekb update` after this migration runs
+/// re-extracts and re-normalizes everything from source, exactly the
+/// accepted one-time cost migrations 7 and 10 already established -- and
+/// frees `norm_symbol_map`'s on-disk footprint (127.2MB, measured on the
+/// Autoware index) for good, since nothing recreates it.
+const MIGRATION_11: &str = r"
+DELETE FROM snapshots;
+
+DROP TABLE norm_symbol_map;
+
+DROP TABLE norm_symbols;
+
+CREATE TABLE norm_symbols (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    stable_key_id INTEGER NOT NULL REFERENCES stable_keys(id),
+    display_name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    canonical_symbol_id INTEGER NOT NULL,
+    authority TEXT NOT NULL,
+    representative_count INTEGER NOT NULL,
+    corroborated_by_lower_authority INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, id),
+    UNIQUE (snapshot_id, stable_key_id)
+);
+";
+
 /// SQL executed by each migration step, in order.
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -791,6 +874,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_8,
     MIGRATION_9,
     MIGRATION_10,
+    MIGRATION_11,
 ];
 
 /// Every migration's SQL for schema versions 1 through 9, in order --
@@ -812,14 +896,34 @@ pub(crate) const MIGRATIONS_THROUGH_9: [&str; 9] = [
     MIGRATION_9,
 ];
 
+/// Every migration's SQL for schema versions 1 through 10, in order --
+/// test-only, mirroring [`MIGRATIONS_THROUGH_9`] one migration further so
+/// `tests.rs` can build a schema-10 database (pre-dating migration 11's
+/// destructive `norm_symbols`/`norm_symbol_map` rewrite) and exercise that
+/// specific upgrade step in isolation.
+#[cfg(test)]
+pub(crate) const MIGRATIONS_THROUGH_10: [&str; 10] = [
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+    MIGRATION_6,
+    MIGRATION_7,
+    MIGRATION_8,
+    MIGRATION_9,
+    MIGRATION_10,
+];
+
 /// 1-based migration indices (matching [`MIGRATIONS`]'s numbering) after
-/// which [`run_migrations`] must run a standalone `VACUUM`: migration 7 and
-/// migration 10 each drop and recreate every fact table, so the database
-/// file is left with a large amount of free space `VACUUM` reclaims.
-/// `VACUUM` cannot run inside [`apply_migration`]'s own transaction (SQLite
-/// rejects it there), so it runs once, in autocommit mode, immediately after
-/// that migration's own transaction commits.
-const VACUUM_AFTER_MIGRATIONS: [u32; 2] = [7, 10];
+/// which [`run_migrations`] must run a standalone `VACUUM`: migrations 7,
+/// 10, and 11 each drop and recreate a substantial fraction of the
+/// database's fact tables, so the database file is left with a large
+/// amount of free space `VACUUM` reclaims. `VACUUM` cannot run inside
+/// [`apply_migration`]'s own transaction (SQLite rejects it there), so it
+/// runs once, in autocommit mode, immediately after that migration's own
+/// transaction commits.
+const VACUUM_AFTER_MIGRATIONS: [u32; 3] = [7, 10, 11];
 
 /// The one migration after which [`run_migrations`] additionally switches
 /// the database to incremental auto-vacuum mode before the mandatory

@@ -414,6 +414,184 @@ fn scip_shaped_batch_with_declared_files_reconciles_by_exact_path() {
     assert_eq!(files, vec![(FileId(0), Some(matched_file))]);
 }
 
+/// Equivalence test for the migration-11 rewrite (deriving symbol -> norm
+/// mappings from `symbols.stable_key_id` instead of materializing them):
+/// builds a snapshot with multi-authority, multi-context, shared-key
+/// symbols exercising every rule the new aggregation-based
+/// `normalize_snapshot` relies on --
+///
+/// * the canonical tiebreak's full `(rank, no_def, virtual_id)` order, not
+///   just `(rank, virtual_id)`: `app::tie`'s two members share one
+///   authority, so the member *with* a definition must win even though it
+///   carries the higher virtual id;
+/// * `corroborated_by_lower_authority` both ways (`app::corrob` mixes
+///   authorities and must end up `true`; `app::multi` and `app::single`
+///   share one authority and must end up `false`);
+/// * `representative_count` (2 for every multi-member group, 1 for the
+///   lone `app::single` group);
+/// * `cross_context_groups` (exactly the three groups with more than one
+///   member, out of four groups total).
+///
+/// All four symbols live in one shard (a build-context-local duplicate
+/// stable key needs no special handling per the migration's own design
+/// note), so this also exercises the "intra-shard duplicate keys" case
+/// directly instead of only through cross-shard scenarios like
+/// [`build_scenario_snapshot`]'s.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "test code: one large fixture construction plus hand-computed expectations \
+              covering every aggregation rule (tiebreak, corroboration, counts, sort order)"
+)]
+fn equivalence_hand_computed_expectation_across_tiebreaks_and_corroboration() {
+    let (store, _path) = temp_store("equivalence-hand-computed");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc0 = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern bc0");
+    store
+        .record_file(snapshot, "src/app.h", "hash1")
+        .expect("record file");
+
+    let tie_key = sample_key("app::tie", SymbolKind::Function, 0x10);
+    let corrob_key = sample_key("app::corrob", SymbolKind::Function, 0x20);
+    let multi_key = sample_key("app::multi", SymbolKind::Function, 0x30);
+    let single_key = sample_key("app::single", SymbolKind::Function, 0x40);
+
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/app.h".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            // tie group: id 0 has no definition, id 1 does -- same
+            // authority, so the `(rank, no_def, id)` tiebreak's second
+            // coordinate must pick id 1 despite its higher virtual id.
+            sample_symbol(0, &tie_key, bc0, 0, false),
+            sample_symbol(1, &tie_key, bc0, 1, true),
+            // corroborated group: id 2 compiler_resolved, id 3
+            // syntax_fallback -- canonical is id 2, and the group must be
+            // marked corroborated by the lower-authority duplicate.
+            sample_symbol(2, &corrob_key, bc0, 2, true),
+            sample_symbol(3, &corrob_key, bc0, 3, true),
+            // multi group: id 4, id 5, both compiler_resolved and defined --
+            // no tiebreak beyond id; canonical is the lower id (4), and the
+            // group is not corroborated (one shared authority).
+            sample_symbol(4, &multi_key, bc0, 4, true),
+            sample_symbol(5, &multi_key, bc0, 5, true),
+            // single group: id 6 alone.
+            sample_symbol(6, &single_key, bc0, 6, true),
+        ],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![
+            sample_evidence(0, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(1, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(2, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(3, bc0, SemanticAuthority::SyntaxFallback),
+            sample_evidence(4, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(5, bc0, SemanticAuthority::CompilerResolved),
+            sample_evidence(6, bc0, SemanticAuthority::CompilerResolved),
+        ],
+    };
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.session_symbols, 7);
+    assert_eq!(stats.norm_symbols, 4);
+    assert_eq!(
+        stats.cross_context_groups, 3,
+        "tie/corrob/multi each have more than one member; single does not"
+    );
+    assert_eq!(
+        stats.corroborated, 1,
+        "only the corrob group mixes authorities"
+    );
+
+    let norm = store.norm_symbols(snapshot).expect("norm_symbols");
+    // `group_sort_key` orders alphabetically by `semantic_path` here (every
+    // key shares language/package/kind/schema_version): corrob, multi,
+    // single, tie -- identical order to before this rewrite, hence
+    // byte-identical `norm_symbols` output.
+    let expected_order = ["app::corrob", "app::multi", "app::single", "app::tie"];
+    let actual_order: Vec<&str> = norm
+        .iter()
+        .map(|row| row.stable_key.semantic_path.as_str())
+        .collect();
+    assert_eq!(
+        actual_order, expected_order,
+        "norm id assignment order must follow group_sort_key"
+    );
+
+    let by_path = |path: &str| {
+        norm.iter()
+            .find(|row| row.stable_key.semantic_path == path)
+            .unwrap_or_else(|| panic!("missing norm row for {path}"))
+    };
+
+    let tie = by_path("app::tie");
+    assert_eq!(
+        tie.canonical_symbol_id,
+        SymbolId(1),
+        "the no_def tiebreak must beat a lower id lacking a definition"
+    );
+    assert_eq!(tie.representative_count, 2);
+    assert!(!tie.corroborated_by_lower_authority);
+    assert_eq!(tie.authority, SemanticAuthority::CompilerResolved);
+
+    let corrob = by_path("app::corrob");
+    assert_eq!(corrob.canonical_symbol_id, SymbolId(2));
+    assert_eq!(corrob.representative_count, 2);
+    assert!(corrob.corroborated_by_lower_authority);
+    assert_eq!(corrob.authority, SemanticAuthority::CompilerResolved);
+
+    let multi = by_path("app::multi");
+    assert_eq!(multi.canonical_symbol_id, SymbolId(4));
+    assert_eq!(multi.representative_count, 2);
+    assert!(!multi.corroborated_by_lower_authority);
+
+    let single = by_path("app::single");
+    assert_eq!(single.canonical_symbol_id, SymbolId(6));
+    assert_eq!(single.representative_count, 1);
+    assert!(!single.corroborated_by_lower_authority);
+
+    // Derived map: every session symbol must round-trip to its own group's
+    // norm id via both `norm_id_of` and `all_norm_symbol_map`.
+    let expected_pairs = vec![
+        (SymbolId(0), tie.id),
+        (SymbolId(1), tie.id),
+        (SymbolId(2), corrob.id),
+        (SymbolId(3), corrob.id),
+        (SymbolId(4), multi.id),
+        (SymbolId(5), multi.id),
+        (SymbolId(6), single.id),
+    ];
+    let mut expected_sorted = expected_pairs.clone();
+    expected_sorted.sort_by_key(|(symbol, _)| symbol.0);
+    assert_eq!(
+        store
+            .all_norm_symbol_map(snapshot)
+            .expect("all_norm_symbol_map"),
+        expected_sorted
+    );
+    for (symbol, norm_id) in &expected_pairs {
+        assert_eq!(
+            store.norm_id_of(snapshot, *symbol).expect("norm_id_of"),
+            Some(*norm_id)
+        );
+    }
+}
+
 #[test]
 fn normalization_is_deterministic_across_identically_built_snapshots() {
     let (store, _path) = temp_store("determinism");

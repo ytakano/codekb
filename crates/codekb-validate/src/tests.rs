@@ -300,14 +300,8 @@ fn fully_valid_snapshot_has_zero_violations_and_expected_metrics() {
             corroborated_by_lower_authority: false,
         })
         .collect();
-    let symbol_map: Vec<(SymbolId, u32)> = batch
-        .symbols
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.id, u32::try_from(i).unwrap()))
-        .collect();
     store
-        .write_normalization(snapshot, &norm_rows, &symbol_map, &[(file0, None)])
+        .write_normalization(snapshot, &norm_rows, &[(file0, None)])
         .expect("write normalization");
     store
         .advance_snapshot(snapshot, SnapshotState::Validating)
@@ -848,9 +842,13 @@ fn rule_norm_map_complete_flags_a_symbol_left_out_of_the_norm_map() {
         representative_count: 1,
         corroborated_by_lower_authority: false,
     }];
-    // `SymbolId(1)` is deliberately left out of the map.
+    // `key1` (and therefore `SymbolId(1)`, the only session symbol carrying
+    // it) is deliberately given no `norm_symbols` row at all: the derived
+    // map (migration 11) has no separate symbol_map to leave an entry out
+    // of any more, so "unmapped" is now constructed by omitting the whole
+    // group's identity row instead.
     store
-        .write_normalization(snapshot, &norm_rows, &[(SymbolId(0), 0)], &[])
+        .write_normalization(snapshot, &norm_rows, &[])
         .expect("write normalization");
 
     let report = validate_snapshot(&store, snapshot).expect("validate");
@@ -942,7 +940,7 @@ fn snapshot_with_one_candidate_set_call_site(
         corroborated_by_lower_authority: false,
     }];
     store
-        .write_normalization(snapshot, &norm_rows, &[(SymbolId(0), 0)], &[])
+        .write_normalization(snapshot, &norm_rows, &[])
         .expect("write normalization");
     snapshot
 }
@@ -1093,23 +1091,25 @@ fn rule_norm_map_complete_flags_a_canonical_symbol_that_does_not_map_back() {
             display_name: "app::b".to_owned(),
             qualified_name: "app::b".to_owned(),
             kind: SymbolKind::Function,
-            canonical_symbol_id: SymbolId(1),
+            // Deliberately wrong: `SymbolId(0)`'s own genuine stable key is
+            // `key0` (norm id 0's group), not `key1` -- the derived map
+            // (migration 11) resolves any symbol's norm id purely from its
+            // own `stable_key_id`, so a hand-written "symbol 1 mapped to the
+            // wrong norm id" pairing is no longer constructable at all;
+            // this instead builds a canonical-round-trip violation: norm
+            // row 1 names a canonical symbol that actually belongs to a
+            // different group, so it derives back to norm id 0, not 1.
+            canonical_symbol_id: SymbolId(0),
             authority: SemanticAuthority::CompilerResolved,
             representative_count: 1,
             corroborated_by_lower_authority: false,
         },
     ];
     // Both session symbols are mapped (so rule 9's "unmapped symbol" pass
-    // finds nothing), but symbol 1 is deliberately mapped to norm id 0
-    // (symbol 0's group) instead of norm id 1 -- norm symbol 1's canonical
-    // symbol therefore does not map back to its own norm id.
+    // finds nothing): symbol 0 derives to norm id 0 via `key0`, symbol 1
+    // derives to norm id 1 via `key1`.
     store
-        .write_normalization(
-            snapshot,
-            &norm_rows,
-            &[(SymbolId(0), 0), (SymbolId(1), 0)],
-            &[],
-        )
+        .write_normalization(snapshot, &norm_rows, &[])
         .expect("write normalization");
 
     let report = validate_snapshot(&store, snapshot).expect("validate");
