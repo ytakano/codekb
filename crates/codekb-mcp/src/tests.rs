@@ -6,16 +6,25 @@
 //!   against a store built with the same ingest/normalize pattern
 //!   `codekb-query`'s own fixtures use (`codekb-normalize` is a dev-dep for
 //!   exactly this), asserting the full [`codekb_query::Response`] envelope's
-//!   JSON keys survive serialization.
+//!   JSON keys survive serialization;
+//! * a full daemon round-trip (`crate::daemon::serve_uds` plus
+//!   `crate::client::DaemonClient`) proving one tool call through the
+//!   daemon records exactly one live-monitoring event, that `monitor_poll`
+//!   sees it, and that `monitor_poll`/`monitor_status` never record
+//!   themselves (`codekb-viz`'s live-monitoring dashboard rewrite).
 
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::let_underscore_must_use,
     reason = "test code"
 )]
 
 use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use codekb_core::{Config, RepoRoot, init_repository};
 use codekb_normalize::normalize_snapshot;
@@ -24,10 +33,13 @@ use codekb_schema::{
     SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, Visibility,
 };
 use codekb_store::Store;
+use serde_json::{Map, Value, json};
 
 use crate::McpError;
+use crate::client::DaemonClient;
+use crate::daemon::{DaemonOptions, serve_uds};
 use crate::params::{GetContextBundleParams, SearchSymbolsParams};
-use crate::state::DaemonState;
+use crate::state::{DaemonState, UpdateRunner};
 
 fn temp_repo(tag: &str) -> RepoRoot {
     let root = std::env::temp_dir().join(format!("codekb-mcp-test-{tag}-{}", std::process::id()));
@@ -341,4 +353,136 @@ fn semantic_coverage_reports_excluded_target_kinds() {
     assert_eq!(excluded.len(), 1, "excluded_target_kinds: {excluded:#?}");
     assert_eq!(excluded[0]["kind"], "test");
     assert_eq!(excluded[0]["count"], 4);
+}
+
+/// A no-op [`UpdateRunner`]: this test never submits an update job, it only
+/// needs `serve_uds` to accept one at all.
+struct NoopUpdater;
+
+impl UpdateRunner for NoopUpdater {
+    fn run_update(&self, _full: bool) -> Result<String, String> {
+        Ok("noop".to_owned())
+    }
+}
+
+/// Waits for `path` to exist (the daemon's socket file, once bound), bounded
+/// so a genuine regression (the daemon never starting) fails the test
+/// instead of hanging it.
+async fn wait_for_path(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{path:?} never appeared");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn tool_args(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
+    pairs
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
+}
+
+/// Phase B'-2's live-monitoring dashboard rewrite (`codekb-viz`): a tool
+/// call made through the resident daemon must record exactly one
+/// [`crate::state::QueryEvent`] with the right tool name/outcome/result
+/// count, `monitor_poll` must be able to see it, and -- critically --
+/// neither `monitor_poll` nor `monitor_status` may record themselves (the
+/// dashboard must never observe its own polling).
+#[tokio::test]
+async fn tool_call_through_the_daemon_is_recorded_and_monitor_poll_does_not_record_itself() {
+    let repo = temp_repo("daemon-monitor");
+    let store = Store::open(&repo.db_path()).expect("open store");
+    build_active_snapshot_with_one_symbol(&store);
+    drop(store);
+
+    let socket_path = repo.path().join("monitor-test.sock");
+    let opts = DaemonOptions {
+        socket_override: Some(socket_path.clone()),
+        idle_timeout: Duration::from_secs(300),
+        ..Default::default()
+    };
+    let updater: Arc<dyn UpdateRunner> = Arc::new(NoopUpdater);
+    let daemon_repo = repo.clone();
+    let daemon_task = tokio::spawn(async move {
+        // Best effort: the test drives shutdown explicitly below; any
+        // failure here would already have failed the assertions that
+        // depend on a live daemon.
+        let _ = serve_uds(daemon_repo, updater, opts).await;
+    });
+    wait_for_path(&socket_path).await;
+
+    let client = DaemonClient::connect(&socket_path)
+        .await
+        .expect("connect to daemon");
+
+    // Baseline: no live-monitoring calls have been made yet in this test,
+    // but other calls (the snapshot build above went through `Store`
+    // directly, not the daemon) never touch the ring either, so `next_seq`
+    // is expected to be `0` here -- asserted explicitly rather than assumed.
+    let status_before = client
+        .call_tool("monitor_status", None)
+        .await
+        .expect("monitor_status");
+    let cursor = status_before["next_seq"].as_u64().expect("next_seq");
+    assert_eq!(cursor, 0, "no event should have been recorded yet");
+
+    // Exactly one query tool call.
+    let search_args = tool_args(vec![("pattern", json!("Foo"))]);
+    let search_result = client
+        .call_tool("search_symbols", Some(search_args))
+        .await
+        .expect("search_symbols");
+    assert_eq!(
+        search_result["results"]
+            .as_array()
+            .expect("results array")
+            .len(),
+        1
+    );
+
+    // `monitor_poll` must see exactly that one event.
+    let poll_args = tool_args(vec![
+        ("cursor", json!(cursor)),
+        ("timeout_ms", json!(2_000)),
+    ]);
+    let poll_result = client
+        .call_tool("monitor_poll", Some(poll_args))
+        .await
+        .expect("monitor_poll");
+    let events = poll_result["events"].as_array().expect("events array");
+    assert_eq!(
+        events.len(),
+        1,
+        "exactly one new event expected: {events:#?}"
+    );
+    assert_eq!(events[0]["tool"], "search_symbols");
+    assert_eq!(events[0]["outcome"], "ok");
+    assert_eq!(events[0]["result_count"], 1);
+    assert_eq!(events[0]["params"]["pattern"], "Foo");
+
+    // Polling again from the now-current cursor -- after two more tool
+    // calls that were themselves `monitor_status`/`monitor_poll` -- must
+    // report zero *new* events: those two calls must not have recorded
+    // themselves into the very ring they just read.
+    let next_cursor = poll_result["next_cursor"].as_u64().expect("next_cursor");
+    let poll_args_again = tool_args(vec![
+        ("cursor", json!(next_cursor)),
+        ("timeout_ms", json!(200)),
+    ]);
+    let poll_result_again = client
+        .call_tool("monitor_poll", Some(poll_args_again))
+        .await
+        .expect("second monitor_poll");
+    let events_again = poll_result_again["events"]
+        .as_array()
+        .expect("events array");
+    assert!(
+        events_again.is_empty(),
+        "monitor_poll/monitor_status must not record themselves: {events_again:#?}"
+    );
+
+    client.call_tool("shutdown", None).await.expect("shutdown");
+    client.close().await.expect("close client");
+    daemon_task.await.expect("daemon task must not panic");
 }

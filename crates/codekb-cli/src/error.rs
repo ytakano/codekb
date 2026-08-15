@@ -265,6 +265,18 @@ pub enum CliError {
     #[error(transparent)]
     Viz(#[from] codekb_viz::VizError),
 
+    /// `codekb serve --viz` could not ensure a resident daemon is running
+    /// (`commands::daemon::ensure_viz_daemon`): the live-monitoring
+    /// dashboard's whole data path goes through the daemon
+    /// (`codekb-viz`'s rewrite), so unlike `codekb query`'s direct-path
+    /// fallback, there is no way to serve the dashboard at all without one.
+    #[error("codekb serve --viz requires a resident daemon, and none could be started: {reason}")]
+    VizDaemonUnavailable {
+        /// The daemon-path failure reason (`commands::daemon::ensure_daemon_client`'s
+        /// collapsed `String` reason).
+        reason: String,
+    },
+
     /// [`codekb_context::plan_bundle`] failed (an unknown norm id, a store
     /// failure reading definition spans, or no active snapshot).
     ///

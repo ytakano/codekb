@@ -3,11 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>codekb visualization</title>
+<title>codekb live monitor</title>
 <style>
   :root {
     --bg: #0f172a;
     --panel: #1e293b;
+    --panel-alt: #172033;
     --border: #334155;
     --text: #e2e8f0;
     --muted: #94a3b8;
@@ -24,24 +25,31 @@
     color: var(--text);
   }
   header.banner {
+    display: flex;
+    align-items: center;
+    gap: 14px;
     padding: 10px 16px;
     background: var(--panel);
     border-bottom: 2px solid var(--border);
-    font-size: 14px;
+    font-size: 13px;
+    flex-wrap: wrap;
   }
-  header.banner.complete { border-bottom-color: var(--ok); }
-  header.banner.partial { border-bottom-color: var(--warn); }
-  header.banner .badge {
+  header.banner.connected { border-bottom-color: var(--ok); }
+  header.banner.disconnected { border-bottom-color: var(--danger); }
+  .dot {
     display: inline-block;
-    margin-left: 10px;
-    padding: 2px 8px;
-    border-radius: 4px;
-    background: var(--warn);
-    color: #1c1917;
-    font-weight: bold;
-    font-size: 12px;
-    letter-spacing: 0.03em;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--muted);
+    margin-right: 6px;
+    vertical-align: middle;
   }
+  .connected .dot { background: var(--ok); }
+  .disconnected .dot { background: var(--danger); }
+  header.banner .spacer { flex: 1; }
+  header.banner .stat { color: var(--muted); }
+  header.banner .stat b { color: var(--text); }
   nav.tabs {
     display: flex;
     gap: 4px;
@@ -65,126 +73,145 @@
   }
   main {
     padding: 16px;
+    display: grid;
+    grid-template-columns: 1fr 340px;
+    gap: 16px;
+    align-items: start;
   }
-  section.tab { display: none; }
+  section.tab { display: none; min-width: 0; }
   section.tab.active { display: block; }
-  .row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
-  input[type="text"], input:not([type]) {
+  .row { display: flex; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
+  button.action, label.toggle {
     background: var(--panel);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 4px;
-    padding: 6px 10px;
-    font-size: 13px;
-    min-width: 220px;
-  }
-  button.action {
-    background: var(--accent);
-    color: #08202b;
-    border: none;
-    border-radius: 4px;
-    padding: 7px 14px;
-    font-size: 13px;
+    padding: 6px 12px;
+    font-size: 12px;
     cursor: pointer;
-    font-weight: 600;
   }
-  label.toggle { font-size: 12px; color: var(--muted); }
-  ul#search-results {
-    list-style: none;
-    margin: 0 0 12px 0;
-    padding: 0;
-    max-height: 160px;
+  button.action.active { border-color: var(--accent); color: var(--accent); }
+  #feed-list, #chain-container {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel);
+    max-height: 72vh;
     overflow-y: auto;
-    border: 1px solid var(--border);
-    border-radius: 4px;
   }
-  ul#search-results li {
+  .event-row {
+    display: grid;
+    grid-template-columns: 90px 70px 1fr 90px 70px 70px;
+    gap: 8px;
     padding: 6px 10px;
-    cursor: pointer;
     border-bottom: 1px solid var(--border);
-    font-size: 13px;
+    font-size: 12px;
+    align-items: center;
+    cursor: pointer;
   }
-  ul#search-results li:hover { background: var(--panel); }
-  #graph-container {
+  .event-row:hover { background: var(--panel-alt); }
+  .event-row .time { color: var(--muted); }
+  .event-row .conn {
+    font-size: 11px;
+    color: var(--accent);
+    background: rgba(56, 189, 248, 0.12);
+    border-radius: 3px;
+    padding: 1px 6px;
+    justify-self: start;
+  }
+  .event-row .tool { font-weight: 600; }
+  .event-row .symbol { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .event-row .count { text-align: right; }
+  .event-row .duration { text-align: right; color: var(--muted); }
+  .badge { font-size: 10px; border-radius: 3px; padding: 1px 6px; text-align: center; }
+  .badge.ok { background: rgba(22, 163, 74, 0.18); color: #4ade80; }
+  .badge.error { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+  .badge.empty { background: rgba(148, 163, 184, 0.2); color: var(--muted); }
+  .badge.truncated { background: rgba(245, 158, 11, 0.2); color: var(--warn); }
+  .badge.restart { background: rgba(239, 68, 68, 0.28); color: #fecaca; }
+  .event-row.error { background: rgba(239, 68, 68, 0.06); }
+  .event-row.restart { background: rgba(239, 68, 68, 0.12); font-style: italic; }
+  aside#detail {
     border: 1px solid var(--border);
     border-radius: 6px;
     background: var(--panel);
-    margin-bottom: 12px;
-  }
-  svg#graph { display: block; width: 100%; }
-  .node circle { fill: var(--accent); stroke: #08202b; stroke-width: 1; cursor: pointer; }
-  .node.center circle { fill: #f472b6; r: 10; }
-  .node.caller circle { fill: #38bdf8; }
-  .node.callee circle { fill: #a3e635; }
-  .node.warning circle { stroke: var(--danger); stroke-width: 2; }
-  .node text.label { fill: var(--text); font-size: 11px; }
-  .node text.warning-marker { fill: var(--danger); font-size: 13px; }
-  line.edge { stroke: var(--muted); stroke-width: 1.5; cursor: pointer; }
-  line.edge.must { stroke: var(--accent); }
-  line.edge.may { stroke: var(--warn); stroke-dasharray: 6,4; }
-  line.edge:hover { stroke-width: 3; }
-  .panel {
-    border: 1px solid var(--border);
-    border-radius: 6px;
     padding: 10px 14px;
-    background: var(--panel);
-    font-size: 13px;
-    margin-bottom: 12px;
+    font-size: 12px;
+    max-height: 80vh;
+    overflow-y: auto;
+    position: sticky;
+    top: 16px;
   }
-  .panel.hidden { display: none; }
-  .panel h3, main h3 { margin: 0 0 8px 0; font-size: 13px; color: var(--accent); }
-  .unresolved-site { color: var(--warn); font-size: 12px; margin-bottom: 2px; }
-  .empty { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
-  main ul { margin: 0 0 14px 0; padding-left: 18px; font-size: 13px; }
-  .modality { padding: 1px 6px; border-radius: 3px; font-size: 11px; margin-left: 6px; }
-  .modality.must { background: var(--accent); color: #08202b; }
-  .modality.may { background: var(--warn); color: #1c1917; }
-  code { background: var(--panel); padding: 1px 5px; border-radius: 3px; }
+  aside#detail h3 { margin: 0 0 8px 0; font-size: 13px; color: var(--accent); }
+  aside#detail pre {
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: var(--panel-alt);
+    border-radius: 4px;
+    padding: 8px;
+    margin: 0;
+  }
+  .empty-note { color: var(--muted); font-size: 12px; padding: 16px; text-align: center; }
+  svg.chain-svg { display: block; width: 100%; }
+  .chain-label {
+    fill: var(--muted);
+    font-size: 11px;
+  }
+  .chain-node circle { fill: var(--accent); stroke: #08202b; stroke-width: 1; cursor: pointer; }
+  .chain-node.error circle { fill: var(--danger); }
+  .chain-node text { fill: var(--text); font-size: 10px; cursor: pointer; }
+  .chain-edge { stroke: var(--muted); stroke-width: 1.5; fill: none; opacity: 0.7; }
+  .chain-conn-label { fill: var(--accent); font-size: 12px; font-weight: 600; }
 </style>
 </head>
 <body>
-<header id="banner" class="banner">Loading status&hellip;</header>
+<header id="banner" class="banner disconnected">
+  <span><span class="dot"></span><span id="conn-text">connecting&hellip;</span></span>
+  <span class="stat">ring <b id="stat-ring">-</b></span>
+  <span class="stat">next seq <b id="stat-seq">-</b></span>
+  <span class="stat">connections seen <b id="stat-conns">-</b></span>
+  <span class="stat">snapshot <b id="stat-snapshot">-</b></span>
+  <span class="spacer"></span>
+  <button class="action" id="pause-btn">Pause</button>
+</header>
 <nav class="tabs">
-  <button data-tab="search" class="active">Search &amp; Neighborhood</button>
-  <button data-tab="impact">Impact</button>
-  <button data-tab="diff">Diff</button>
+  <button data-tab="feed" class="active">Live Feed</button>
+  <button data-tab="chains">Investigation Chains</button>
 </nav>
 <main>
-  <section id="tab-search" class="tab active">
-    <div class="row">
-      <input type="text" id="search-input" placeholder="Search symbols by qualified name or path&hellip;">
-      <button class="action" id="search-btn">Search</button>
-      <label class="toggle"><input type="checkbox" id="candidates-toggle"> include candidate (May) edges</label>
-    </div>
-    <ul id="search-results"></ul>
-    <div id="graph-container">
-      <svg id="graph" viewBox="0 0 800 460" height="460"></svg>
-    </div>
-    <div id="evidence-panel" class="panel hidden"></div>
-    <div id="unresolved-panel"></div>
+  <section id="tab-feed" class="tab active">
+    <div id="feed-list"></div>
   </section>
-
-  <section id="tab-impact" class="tab">
-    <div class="row">
-      <input type="text" id="impact-input" placeholder="Changed symbol norm id(s), comma-separated">
-      <button class="action" id="impact-btn">Compute impact</button>
-    </div>
-    <div id="impact-results"></div>
+  <section id="tab-chains" class="tab">
+    <div id="chain-container"></div>
   </section>
-
-  <section id="tab-diff" class="tab">
-    <div class="row">
-      <input type="text" id="diff-from" placeholder="from snapshot id">
-      <input type="text" id="diff-to" placeholder="to snapshot id">
-      <button class="action" id="diff-btn">Diff</button>
-    </div>
-    <div id="diff-results"></div>
-  </section>
+  <aside id="detail">
+    <h3>Event detail</h3>
+    <div class="empty-note">Click an event to see its full JSON.</div>
+  </aside>
 </main>
 <script>
 "use strict";
 const SVG_NS = "http://www.w3.org/2000/svg";
-const state = { candidates: false };
+const MAX_FEED_ROWS = 500;
+
+const state = {
+  paused: false,
+  events: [],           // newest-first, capped at MAX_FEED_ROWS
+  byConnection: new Map(), // connection_id -> ordered array of events (oldest-first)
+  nextCursor: 0,
+};
+
+function setBanner(connected, text) {
+  const banner = document.getElementById("banner");
+  banner.className = "banner " + (connected ? "connected" : "disconnected");
+  document.getElementById("conn-text").textContent = text;
+}
+
+function escapeHtml(text) {
+  const div = document.createElement("div");
+  div.textContent = String(text);
+  return div.innerHTML;
+}
 
 async function fetchJson(url) {
   const res = await fetch(url);
@@ -200,52 +227,21 @@ async function fetchJson(url) {
   return body;
 }
 
-function setBanner(text, cls) {
-  const banner = document.getElementById("banner");
-  banner.className = "banner" + (cls ? " " + cls : "");
-  banner.innerHTML = text;
-}
-
-function renderCoverageBanner(snapshotId, coverage, frontierCount, truncated) {
-  const partial = coverage.indexed_contexts < coverage.requested_contexts || frontierCount > 0 || truncated;
-  let text = "Snapshot " + snapshotId + " &mdash; requested " + coverage.requested_contexts +
-    ", indexed " + coverage.indexed_contexts + ", failed " + coverage.failed_contexts;
-  if (frontierCount > 0) {
-    text += " &mdash; " + frontierCount + " unresolved site(s) in this view";
-  }
-  if (partial) {
-    text += ' <span class="badge">PARTIAL COVERAGE</span>';
-  }
-  setBanner(text, partial ? "partial" : "complete");
-}
-
-function updateBannerFromResponse(resp) {
-  renderCoverageBanner(
-    resp.snapshot_id,
-    resp.semantic_coverage,
-    (resp.unresolved_frontier || []).length,
-    resp.truncated
-  );
-}
-
-async function loadStatus() {
+async function refreshStatus() {
   try {
     const status = await fetchJson("/api/status");
-    if (status.active_snapshot === null || status.active_snapshot === undefined) {
-      setBanner("No active snapshot. Run <code>codekb update</code> first.", "partial");
-      return;
-    }
-    renderCoverageBanner(status.active_snapshot, status.coverage, 0, false);
+    document.getElementById("stat-ring").textContent = status.monitor.ring_len;
+    document.getElementById("stat-seq").textContent = status.monitor.next_seq;
+    document.getElementById("stat-conns").textContent = status.monitor.connections_seen;
+    const snap = status.knowledge_base && status.knowledge_base.active_snapshot;
+    document.getElementById("stat-snapshot").textContent = snap ? snap.id : "none";
   } catch (err) {
-    setBanner("status error: " + escapeHtml(err.message), "partial");
+    // /api/status failing (no daemon reachable) is reported via the
+    // connection banner already; nothing further to show here.
   }
 }
-
-function escapeHtml(text) {
-  const div = document.createElement("div");
-  div.textContent = String(text);
-  return div.innerHTML;
-}
+refreshStatus();
+setInterval(refreshStatus, 15000);
 
 // ---- tabs ----
 document.querySelectorAll("nav.tabs button").forEach(function (btn) {
@@ -253,259 +249,224 @@ document.querySelectorAll("nav.tabs button").forEach(function (btn) {
     document.querySelectorAll("nav.tabs button").forEach(function (b) { b.classList.remove("active"); });
     btn.classList.add("active");
     document.querySelectorAll("section.tab").forEach(function (s) { s.classList.remove("active"); });
-    const target = document.getElementById("tab-" + btn.dataset.tab);
-    if (target) { target.classList.add("active"); }
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+    if (btn.dataset.tab === "chains") { renderChains(); }
   });
 });
 
-// ---- search ----
-document.getElementById("search-btn").addEventListener("click", doSearch);
-document.getElementById("search-input").addEventListener("keydown", function (event) {
-  if (event.key === "Enter") { doSearch(); }
-});
-document.getElementById("candidates-toggle").addEventListener("change", function (event) {
-  state.candidates = event.target.checked;
+document.getElementById("pause-btn").addEventListener("click", function () {
+  state.paused = !state.paused;
+  this.classList.toggle("active", state.paused);
+  this.textContent = state.paused ? "Resume" : "Pause";
 });
 
-async function doSearch() {
-  const q = document.getElementById("search-input").value.trim();
-  if (!q) { return; }
-  try {
-    const resp = await fetchJson("/api/search?q=" + encodeURIComponent(q));
-    updateBannerFromResponse(resp);
-    renderSearchResults(resp.results);
-  } catch (err) {
-    setBanner("search error: " + escapeHtml(err.message), "partial");
-  }
-}
+// ---- event ingestion ----
+function ingest(event) {
+  state.events.unshift(event);
+  if (state.events.length > MAX_FEED_ROWS) { state.events.pop(); }
 
-function renderSearchResults(results) {
-  const list = document.getElementById("search-results");
-  list.innerHTML = "";
-  results.forEach(function (sym) {
-    const li = document.createElement("li");
-    li.textContent = sym.qualified_name + "  [" + sym.kind + ", norm " + sym.norm_id + "]";
-    li.addEventListener("click", function () { loadNeighborhood(sym.norm_id); });
-    list.appendChild(li);
-  });
-  if (results.length === 0) {
-    const li = document.createElement("li");
-    li.textContent = "no matches";
-    list.appendChild(li);
-  }
-}
+  const connId = event.connection_id === undefined ? "restart" : event.connection_id;
+  if (!state.byConnection.has(connId)) { state.byConnection.set(connId, []); }
+  state.byConnection.get(connId).push(event);
 
-// ---- neighborhood graph ----
-async function loadNeighborhood(normId) {
-  try {
-    const resp = await fetchJson("/api/neighborhood/" + normId + "?candidates=" + state.candidates);
-    updateBannerFromResponse(resp);
-    renderGraph(resp.results);
-    document.getElementById("evidence-panel").classList.add("hidden");
-  } catch (err) {
-    setBanner("neighborhood error: " + escapeHtml(err.message), "partial");
-  }
-}
-
-function renderGraph(payload) {
-  const svg = document.getElementById("graph");
-  while (svg.firstChild) { svg.removeChild(svg.firstChild); }
-
-  const width = 800;
-  const height = 460;
-  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
-
-  const callers = payload.nodes.filter(function (n) { return n.role === "caller"; });
-  const callees = payload.nodes.filter(function (n) { return n.role === "callee"; });
-  const center = payload.nodes.filter(function (n) { return n.role === "center"; });
-
-  const positions = {};
-  function layoutRow(nodes, y) {
-    const count = nodes.length || 1;
-    nodes.forEach(function (node, index) {
-      positions[node.norm_id] = { x: (width * (index + 1)) / (count + 1), y: y };
-    });
-  }
-  layoutRow(callers, 60);
-  layoutRow(center, height / 2);
-  layoutRow(callees, height - 60);
-
-  // Edges first, so node circles draw on top of the lines meeting them.
-  payload.edges.forEach(function (edge) {
-    const from = positions[edge.from];
-    const to = positions[edge.to];
-    if (!from || !to) { return; }
-    const line = document.createElementNS(SVG_NS, "line");
-    line.setAttribute("x1", from.x);
-    line.setAttribute("y1", from.y);
-    line.setAttribute("x2", to.x);
-    line.setAttribute("y2", to.y);
-    line.setAttribute("class", "edge " + edge.modality);
-    line.addEventListener("click", function () { showEvidence(edge); });
-    svg.appendChild(line);
-  });
-
-  payload.nodes.forEach(function (node) {
-    const pos = positions[node.norm_id];
-    if (!pos) { return; }
-    const g = document.createElementNS(SVG_NS, "g");
-    g.setAttribute("class", "node " + node.role + (node.has_unresolved ? " warning" : ""));
-    g.setAttribute("transform", "translate(" + pos.x + "," + pos.y + ")");
-    g.style.cursor = "pointer";
-
-    const circle = document.createElementNS(SVG_NS, "circle");
-    circle.setAttribute("r", node.role === "center" ? 10 : 7);
-    g.appendChild(circle);
-
-    if (node.has_unresolved) {
-      const marker = document.createElementNS(SVG_NS, "text");
-      marker.setAttribute("class", "warning-marker");
-      marker.setAttribute("x", "10");
-      marker.setAttribute("y", "-8");
-      marker.textContent = "⚠";
-      g.appendChild(marker);
+  if (!state.paused) {
+    renderFeedRow(event, true);
+    if (document.getElementById("tab-chains").classList.contains("active")) {
+      renderChains();
     }
-
-    const label = document.createElementNS(SVG_NS, "text");
-    label.setAttribute("class", "label");
-    label.setAttribute("x", "12");
-    label.setAttribute("y", "4");
-    label.textContent = node.qualified_name;
-    g.appendChild(label);
-
-    g.addEventListener("click", function () { loadNeighborhood(node.norm_id); });
-    svg.appendChild(g);
-  });
-
-  renderUnresolvedPanel(payload.unresolved);
+  }
 }
 
-function showEvidence(edge) {
-  const panel = document.getElementById("evidence-panel");
-  panel.classList.remove("hidden");
-  panel.innerHTML =
-    "<h3>Edge evidence</h3>" +
-    "<div>Dispatch: <code>" + escapeHtml(edge.dispatch) + "</code></div>" +
-    "<div>Modality: <code>" + escapeHtml(edge.modality) + "</code></div>" +
-    "<div>Candidate completeness: <code>" + escapeHtml(edge.completeness || "n/a (must edge)") + "</code></div>" +
-    "<div>Call site: <code>" + escapeHtml(edge.file) + ":" + edge.line + "</code></div>" +
-    "<div>Build context id: <code>" + edge.build_context + "</code></div>" +
-    "<div>Evidence id: <code>" + (edge.evidence_id === null || edge.evidence_id === undefined ? "unknown" : edge.evidence_id) + "</code></div>";
+function badgesFor(event) {
+  const badges = [];
+  if (event.tool === "daemon-restarted") {
+    badges.push('<span class="badge restart">daemon restarted</span>');
+    return badges.join(" ");
+  }
+  badges.push(event.outcome === "ok"
+    ? '<span class="badge ok">ok</span>'
+    : '<span class="badge error">' + escapeHtml(event.outcome) + '</span>');
+  if (event.outcome === "ok" && event.result_count === 0) {
+    badges.push('<span class="badge empty">empty</span>');
+  }
+  if (event.truncated) {
+    badges.push('<span class="badge truncated">truncated</span>');
+  }
+  if ((event.unresolved_frontier_len || 0) > 0 || (event.empty_candidates_len || 0) > 0) {
+    badges.push('<span class="badge truncated">unresolved ' + (event.unresolved_frontier_len || 0) +
+      "/empty " + (event.empty_candidates_len || 0) + '</span>');
+  }
+  return badges.join(" ");
 }
 
-function renderUnresolvedPanel(sites) {
-  const panel = document.getElementById("unresolved-panel");
-  if (!sites || sites.length === 0) {
-    panel.innerHTML = "";
+function rowClass(event) {
+  if (event.tool === "daemon-restarted") { return "event-row restart"; }
+  return "event-row" + (event.outcome !== "ok" ? " error" : "");
+}
+
+function renderFeedRow(event, prepend) {
+  const list = document.getElementById("feed-list");
+  const row = document.createElement("div");
+  row.className = rowClass(event);
+  const time = event.timestamp_ms ? new Date(event.timestamp_ms).toLocaleTimeString() : "";
+  const symbolArg = event.symbol_arg || (event.params && (event.params.pattern || event.params.effect)) || "";
+  row.innerHTML =
+    '<span class="time">' + escapeHtml(time) + '</span>' +
+    '<span class="conn">#' + (event.connection_id === undefined ? "-" : event.connection_id) + '</span>' +
+    '<span class="tool">' + escapeHtml(event.tool || "") + '<br><span class="symbol">' + escapeHtml(symbolArg) + '</span></span>' +
+    '<span>' + badgesFor(event) + '</span>' +
+    '<span class="count">' + (event.result_count === undefined ? "" : event.result_count + " item(s)") + '</span>' +
+    '<span class="duration">' + (event.duration_ms === undefined ? "" : event.duration_ms + " ms") + '</span>';
+  row.addEventListener("click", function () { showDetail(event); });
+  if (prepend) {
+    list.insertBefore(row, list.firstChild);
+    while (list.children.length > MAX_FEED_ROWS) {
+      list.removeChild(list.lastChild);
+    }
+  } else {
+    list.appendChild(row);
+  }
+}
+
+function renderFeedAll() {
+  const list = document.getElementById("feed-list");
+  list.innerHTML = "";
+  if (state.events.length === 0) {
+    list.innerHTML = '<div class="empty-note">No queries recorded yet -- have an agent run a codekb query.</div>';
     return;
   }
-  panel.innerHTML = "<h3>Unresolved call sites in this view</h3>" + sites.map(function (site) {
-    return '<div class="unresolved-site">&#9888; ' + escapeHtml(site.caller) + " at " +
-      escapeHtml(site.file) + ":" + site.line + " (" + escapeHtml(site.reason) + ")</div>";
-  }).join("");
+  state.events.forEach(function (event) { renderFeedRow(event, false); });
 }
 
-// ---- impact tab ----
-document.getElementById("impact-btn").addEventListener("click", async function () {
-  const raw = document.getElementById("impact-input").value.trim();
-  if (!raw) { return; }
+function showDetail(event) {
+  const detail = document.getElementById("detail");
+  detail.innerHTML = "<h3>Event detail</h3><pre>" + escapeHtml(JSON.stringify(event, null, 2)) + "</pre>";
+}
+
+// ---- investigation chains ----
+function suffixMatch(argument, qualifiedName) {
+  if (!argument || !qualifiedName) { return false; }
+  if (argument === qualifiedName) { return true; }
+  return qualifiedName.endsWith("::" + argument) || argument.endsWith("::" + qualifiedName);
+}
+
+function renderChains() {
+  const container = document.getElementById("chain-container");
+  container.innerHTML = "";
+  const connIds = Array.from(state.byConnection.keys()).filter(function (id) { return id !== "restart"; });
+  if (connIds.length === 0) {
+    container.innerHTML = '<div class="empty-note">No queries recorded yet.</div>';
+    return;
+  }
+  connIds.sort(function (a, b) { return a - b; });
+
+  const rowHeight = 90;
+  const width = Math.max(container.clientWidth || 900, 600);
+  const height = rowHeight * connIds.length + 30;
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "chain-svg");
+  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+  svg.setAttribute("height", String(height));
+
+  connIds.forEach(function (connId, rowIndex) {
+    const events = state.byConnection.get(connId).filter(function (e) { return e.tool !== "daemon-restarted"; });
+    const y = rowHeight * rowIndex + 40;
+    const label = document.createElementNS(SVG_NS, "text");
+    label.setAttribute("class", "chain-conn-label");
+    label.setAttribute("x", "8");
+    label.setAttribute("y", String(y - 22));
+    label.textContent = "connection #" + connId;
+    svg.appendChild(label);
+
+    const count = events.length || 1;
+    const spacing = Math.max((width - 60) / count, 70);
+    const positions = events.map(function (_, index) { return 40 + index * spacing; });
+
+    // Edges: A -> B when B's symbol_arg matches a result_symbols entry from
+    // an earlier event A on the same connection.
+    for (let b = 0; b < events.length; b++) {
+      const eventB = events[b];
+      if (!eventB.symbol_arg) { continue; }
+      for (let a = 0; a < b; a++) {
+        const eventA = events[a];
+        const matched = (eventA.result_symbols || []).some(function (sym) {
+          return suffixMatch(eventB.symbol_arg, sym.qualified_name);
+        });
+        if (!matched) { continue; }
+        const x1 = positions[a];
+        const x2 = positions[b];
+        const path = document.createElementNS(SVG_NS, "path");
+        const midY = y - 30 - Math.min(20 * (b - a), 40);
+        path.setAttribute(
+          "d",
+          "M " + x1 + " " + y + " C " + x1 + " " + midY + ", " + x2 + " " + midY + ", " + x2 + " " + y
+        );
+        path.setAttribute("class", "chain-edge");
+        svg.appendChild(path);
+      }
+    }
+
+    events.forEach(function (event, index) {
+      const x = positions[index];
+      const g = document.createElementNS(SVG_NS, "g");
+      g.setAttribute("class", "chain-node" + (event.outcome !== "ok" ? " error" : ""));
+      g.setAttribute("transform", "translate(" + x + "," + y + ")");
+
+      const circle = document.createElementNS(SVG_NS, "circle");
+      circle.setAttribute("r", "8");
+      g.appendChild(circle);
+
+      const text = document.createElementNS(SVG_NS, "text");
+      text.setAttribute("x", "0");
+      text.setAttribute("y", "22");
+      text.setAttribute("text-anchor", "middle");
+      text.textContent = event.tool + (event.symbol_arg ? (": " + event.symbol_arg) : "");
+      g.appendChild(text);
+
+      g.addEventListener("click", function () { showDetail(event); });
+      svg.appendChild(g);
+    });
+  });
+
+  container.appendChild(svg);
+}
+
+// ---- SSE wiring ----
+function connectStream() {
+  const source = new EventSource("/api/stream?cursor=" + state.nextCursor);
+  source.onopen = function () { setBanner(true, "connected"); };
+  source.onerror = function () {
+    setBanner(false, "reconnecting…");
+    // EventSource auto-reconnects on its own; nothing further to do here.
+  };
+  source.onmessage = function (message) {
+    let event;
+    try {
+      event = JSON.parse(message.data);
+    } catch (err) {
+      return;
+    }
+    if (typeof event.seq === "number") {
+      state.nextCursor = event.seq + 1;
+    }
+    ingest(event);
+  };
+}
+
+async function loadBacklogThenStream() {
   try {
-    const resp = await fetchJson("/api/impact?changed=" + encodeURIComponent(raw));
-    updateBannerFromResponse(resp);
-    renderImpact(resp.results);
+    const backlog = await fetchJson("/api/backlog?cursor=0");
+    (backlog.events || []).forEach(function (event) { ingest(event); });
+    state.nextCursor = backlog.next_cursor || 0;
+    renderFeedAll();
   } catch (err) {
-    setBanner("impact error: " + escapeHtml(err.message), "partial");
+    setBanner(false, "backlog error: " + err.message);
   }
-});
-
-function renderImpact(results) {
-  const el = document.getElementById("impact-results");
-  el.innerHTML =
-    renderPairList("Definitely affected", results.definitely) +
-    renderPairList("Possibly affected", results.possibly) +
-    renderPairList("Affected public API", results.affected_public_api) +
-    renderPairList("Affected tests", results.affected_tests);
+  connectStream();
 }
 
-function renderPairList(title, pairs) {
-  if (!pairs || pairs.length === 0) {
-    return "<h3>" + title + "</h3><div class=\"empty\">none</div>";
-  }
-  const items = pairs.map(function (pair) {
-    return "<li>" + escapeHtml(pair.root.qualified_name) + " &rarr; " + escapeHtml(pair.affected.qualified_name) +
-      '<span class="modality ' + pair.modality + '">' + pair.modality + "</span></li>";
-  }).join("");
-  return "<h3>" + title + "</h3><ul>" + items + "</ul>";
-}
-
-// ---- diff tab ----
-document.getElementById("diff-btn").addEventListener("click", async function () {
-  const from = document.getElementById("diff-from").value.trim();
-  const to = document.getElementById("diff-to").value.trim();
-  if (!from || !to) { return; }
-  try {
-    const payload = await fetchJson("/api/diff?from=" + encodeURIComponent(from) + "&to=" + encodeURIComponent(to));
-    renderDiff(payload);
-  } catch (err) {
-    setBanner("diff error: " + escapeHtml(err.message), "partial");
-  }
-});
-
-function renderDiff(payload) {
-  const el = document.getElementById("diff-results");
-  el.innerHTML =
-    renderKeyList("Added symbols", payload.added_symbols) +
-    renderKeyList("Removed symbols", payload.removed_symbols) +
-    renderDefinitionList(payload.changed_definitions) +
-    renderCallTargetList(payload.changed_exact_call_targets) +
-    renderUnresolvedSiteList("New unresolved sites", payload.new_unresolved_sites) +
-    renderKeyList("Resolved former unknowns", payload.resolved_former_unknowns);
-}
-
-function renderKeyList(title, items) {
-  if (!items || items.length === 0) {
-    return "<h3>" + title + "</h3><div class=\"empty\">none</div>";
-  }
-  return "<h3>" + title + "</h3><ul>" + items.map(function (item) {
-    return "<li>" + escapeHtml(item.qualified_name) + "</li>";
-  }).join("") + "</ul>";
-}
-
-function fmtLocation(loc) {
-  return loc ? (escapeHtml(loc.file) + ":" + loc.line) : "(none)";
-}
-
-function renderDefinitionList(items) {
-  if (!items || items.length === 0) {
-    return "<h3>Changed definitions</h3><div class=\"empty\">none</div>";
-  }
-  return "<h3>Changed definitions</h3><ul>" + items.map(function (item) {
-    return "<li>" + escapeHtml(item.symbol.qualified_name) + ": " + fmtLocation(item.from_definition) +
-      " &rarr; " + fmtLocation(item.to_definition) + "</li>";
-  }).join("") + "</ul>";
-}
-
-function renderCallTargetList(items) {
-  if (!items || items.length === 0) {
-    return "<h3>Changed exact call targets</h3><div class=\"empty\">none</div>";
-  }
-  return "<h3>Changed exact call targets</h3><ul>" + items.map(function (item) {
-    const from = item.from_targets.map(function (t) { return t.qualified_name; }).join(", ") || "(none)";
-    const to = item.to_targets.map(function (t) { return t.qualified_name; }).join(", ") || "(none)";
-    return "<li>" + escapeHtml(item.caller.qualified_name) + ": [" + escapeHtml(from) + "] &rarr; [" + escapeHtml(to) + "]</li>";
-  }).join("") + "</ul>";
-}
-
-function renderUnresolvedSiteList(title, items) {
-  if (!items || items.length === 0) {
-    return "<h3>" + title + "</h3><div class=\"empty\">none</div>";
-  }
-  return "<h3>" + title + "</h3><ul>" + items.map(function (item) {
-    return "<li>" + escapeHtml(item.caller.qualified_name) + " at " + escapeHtml(item.file) + ":" + item.line + "</li>";
-  }).join("") + "</ul>";
-}
-
-loadStatus();
+renderFeedAll();
+loadBacklogThenStream();
 </script>
 </body>
 </html>

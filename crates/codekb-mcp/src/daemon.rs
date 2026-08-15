@@ -509,7 +509,8 @@ async fn accept_loop(
                 connections.fetch_add(1, Ordering::SeqCst);
                 touch_activity(&last_activity);
 
-                let server = CodekbServer::new(Arc::clone(&state));
+                let connection_id = state.next_connection_id();
+                let server = CodekbServer::new(Arc::clone(&state), connection_id);
                 let conn_connections = Arc::clone(&connections);
                 let conn_activity = Arc::clone(&last_activity);
                 tokio::spawn(async move {

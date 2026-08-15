@@ -1,62 +1,63 @@
-//! Phase 14 visualization: a small HTTP/JSON API plus one embedded static
-//! frontend page, both wired up as `codekb serve --viz`
-//! (`plan/codekb.md` Phase 14: "Expose the semantic model to humans through
-//! query-driven views").
+//! Live-monitoring dashboard for coding-agent queries against the resident
+//! daemon (user-directed pivot away from this crate's earlier query-UI
+//! incarnation): a real-time feed of every MCP tool call the daemon answers,
+//! plus an investigation-chain view linking queries whose inputs came from
+//! an earlier result. Wired up as `codekb serve --viz`.
+//!
+//! # Data path: the daemon only, never a `Store` directly
+//!
+//! Unlike this crate's previous incarnation (which opened a fresh
+//! `codekb_store::Store` handle per request), every route here answers
+//! through `crate::daemon_link::MonitorSource` -- the resident daemon's
+//! `monitor_poll`/`monitor_status`/`knowledge_base_status` MCP tools over
+//! Unix-domain-socket (`codekb_mcp::client::DaemonClient`). `codekb serve
+//! --viz` ensures a daemon is running before this crate's `serve` is ever
+//! called (`codekb-cli`'s `commands::daemon::ensure_viz_daemon`, the same
+//! auto-spawn/version-handshake machinery `codekb query` uses) -- see that
+//! function's doc comment for why the *initial* ensure-and-spawn step lives
+//! in `codekb-cli` rather than here (this crate cannot depend on
+//! `codekb-cli` without a cycle, since `codekb-cli` depends on this crate).
+//! If the daemon later disappears mid-session, this crate's own long-poll
+//! loop (`crate::stream::spawn_poll_loop`) only *reconnects* -- it does
+//! not spawn a new daemon process itself -- see that module's doc comment.
 //!
 //! # Security boundary
 //!
-//! [`serve`] binds `127.0.0.1` only. This is a localhost developer tool
-//! with no authentication, session, or transport security of its own;
-//! exposing its port beyond localhost (a reverse proxy, a container port
-//! mapping to `0.0.0.0`, an SSH tunnel opened to the wrong audience, ...) is
-//! the operator's responsibility and outside this crate's scope.
-//!
-//! # Snapshots are re-read on every request
-//!
-//! Exactly like `codekb-mcp` (see its module docs): every request opens a
-//! fresh [`codekb_store::Store`] handle and resolves whatever snapshot it
-//! needs (usually the active one; `/api/diff` takes two explicit snapshot
-//! ids) at request time. A concurrent `codekb update` that activates a new
-//! snapshot while this server is running is picked up by the very next
-//! request; nothing here caches a snapshot handle across requests.
+//! [`serve`] binds `127.0.0.1` only, same as this crate's previous
+//! incarnation: a localhost developer tool with no authentication, session,
+//! or transport security of its own.
 //!
 //! # Layout
 //!
-//! * `crate::routes` -- the `/api/*` JSON route handlers, dispatched by
-//!   `crate::routes::handle`, which never touches the network and is this
-//!   crate's main unit-test surface.
-//! * `crate::neighborhood` / `crate::diff` -- the two routes complex
-//!   enough to own a module (the combined callers+callees graph, and the
-//!   snapshot semantic diff).
-//! * `crate::evidence` -- the per-snapshot call-site index
-//!   `crate::neighborhood` uses to attach an evidence id and an
-//!   unresolved-call-site flag to rendered graph edges/nodes.
+//! * `crate::daemon_link` -- `MonitorSource`, this crate's one seam onto the
+//!   daemon (implemented by `DaemonLink` in production, faked in tests).
+//! * `crate::routes` -- `/api/status` and `/api/backlog`'s JSON handlers,
+//!   dispatched by `crate::routes::handle`, which never touches the network
+//!   and is this crate's main route-shape test surface.
+//! * `crate::stream` -- `/api/stream`'s Server-Sent Events fan-out: the
+//!   background poll-loop thread and the per-client `StreamRegistry`.
 //! * `crate::query_string` -- the hand-rolled URL path/query parsing this
-//!   crate needs (see its module docs for why no URL crate is a
-//!   dependency).
-//! * `crate::frontend` -- the embedded `GET /` page.
+//!   crate needs (unchanged from the previous incarnation).
+//! * `crate::frontend` -- the embedded `GET /` dashboard page.
 
-mod diff;
+mod daemon_link;
 mod error;
-mod evidence;
 mod frontend;
-mod neighborhood;
 mod query_string;
 mod routes;
+mod stream;
 mod support;
-
-#[cfg(test)]
-mod tests;
 
 pub use error::VizError;
 
 use std::sync::Arc;
 
 use codekb_core::RepoRoot;
-use codekb_store::Store;
 
-/// Default port `codekb serve --viz` binds when `--port` is not given
-/// (`plan/codekb.md` Phase 14).
+use daemon_link::{DaemonLink, MonitorSource};
+use stream::StreamRegistry;
+
+/// Default port `codekb serve --viz` binds when `--port` is not given.
 pub const DEFAULT_PORT: u16 = 7911;
 
 /// A codekb visualization server bound to one TCP port, not yet accepting
@@ -68,23 +69,34 @@ pub const DEFAULT_PORT: u16 = 7911;
 /// [`tiny_http::Server::incoming_requests`] otherwise blocks forever.
 pub struct BoundServer {
     server: tiny_http::Server,
-    repo: RepoRoot,
+    monitor_source: Arc<dyn MonitorSource>,
+    registry: Arc<StreamRegistry>,
 }
 
 impl BoundServer {
     /// Binds to `127.0.0.1:<port>` (see this crate's security-boundary
-    /// docs for why not wider).
+    /// docs for why not wider) and starts the background daemon long-poll
+    /// loop (`stream::spawn_poll_loop`) that feeds `/api/stream`.
     ///
     /// # Errors
     ///
-    /// Returns [`VizError::Bind`] if the port cannot be bound.
+    /// Returns [`VizError::Bind`] if the port cannot be bound, or
+    /// [`VizError::Runtime`] if the daemon-link's async runtime cannot be
+    /// built.
     pub fn bind(repo: RepoRoot, port: u16) -> Result<Self, VizError> {
         let addr = format!("127.0.0.1:{port}");
         let server = tiny_http::Server::http(&addr).map_err(|source| VizError::Bind {
             addr: addr.clone(),
             source,
         })?;
-        Ok(Self { server, repo })
+        let monitor_source: Arc<dyn MonitorSource> = Arc::new(DaemonLink::new(&repo)?);
+        let registry = Arc::new(StreamRegistry::new());
+        stream::spawn_poll_loop(repo, Arc::clone(&registry));
+        Ok(Self {
+            server,
+            monitor_source,
+            registry,
+        })
     }
 
     /// The server's actual bound TCP port (differs from the port requested
@@ -111,60 +123,66 @@ impl BoundServer {
     }
 
     /// Serves requests until [`BoundServer::shutdown`] is called (or the
-    /// process exits).
+    /// process exits). Each accepted connection is handled on its own OS
+    /// thread (`tiny_http` is synchronous): a `/api/stream` connection stays
+    /// open for as long as the browser tab does, and would otherwise stall
+    /// every other request behind it.
     ///
     /// # Errors
     ///
     /// Currently never returns `Err`; the `Result` return type is kept so
-    /// this signature can absorb a future fallible step (and to match
-    /// [`serve`]'s) without becoming a breaking change.
+    /// this signature can absorb a future fallible step without becoming a
+    /// breaking change.
     pub fn run(&self) -> Result<(), VizError> {
         for request in self.server.incoming_requests() {
-            handle_one(request, &self.repo);
+            let monitor_source = Arc::clone(&self.monitor_source);
+            let registry = Arc::clone(&self.registry);
+            std::thread::spawn(move || handle_one(request, &monitor_source, &registry));
         }
         Ok(())
     }
 }
 
 /// Runs `codekb serve --viz [--port <port>]`: binds `127.0.0.1:<port>` and
-/// serves the visualization API and frontend until the process is killed.
+/// serves the dashboard until the process is killed.
 ///
 /// # Errors
 ///
-/// Returns [`VizError::Bind`] if `port` cannot be bound.
+/// Returns [`VizError::Bind`]/[`VizError::Runtime`] as documented on
+/// [`BoundServer::bind`].
 pub fn serve(repo: RepoRoot, port: u16) -> Result<(), VizError> {
     BoundServer::bind(repo, port)?.run()
 }
 
-/// Answers one `tiny_http` request: the embedded frontend at `GET /`, or a
-/// fresh [`Store`] handle plus [`routes::handle`] for everything else.
-fn handle_one(request: tiny_http::Request, repo: &RepoRoot) {
+/// Answers one `tiny_http` request: the embedded dashboard at `GET /`, the
+/// SSE stream at `GET /api/stream`, or [`routes::handle`] for everything
+/// else.
+fn handle_one(
+    request: tiny_http::Request,
+    monitor_source: &Arc<dyn MonitorSource>,
+    registry: &Arc<StreamRegistry>,
+) {
     let raw_url = request.url().to_owned();
     let (path, query) = query_string::split_path_and_query(&raw_url);
 
-    let (status, body, content_type) = if path == "/" {
-        (
+    if path == "/" {
+        respond(
+            request,
             200,
             frontend::INDEX_HTML.to_owned(),
             "text/html; charset=utf-8",
-        )
-    } else {
-        match Store::open(&repo.db_path()) {
-            Ok(store) => {
-                let store = Arc::new(store);
-                let (status, body) = routes::handle(path, query, &store);
-                (status, body, "application/json")
-            }
-            Err(err) => {
-                let body = serde_json::json!({
-                    "error": format!("failed to open the snapshot database: {err}")
-                })
-                .to_string();
-                (500, body, "application/json")
-            }
-        }
-    };
-    respond(request, status, body, content_type);
+        );
+        return;
+    }
+    if path == "/api/stream" {
+        let pairs = query_string::parse_query(query);
+        stream::handle_sse(request, &pairs, registry);
+        return;
+    }
+
+    let pairs = query_string::parse_query(query);
+    let (status, body) = routes::handle(path, &pairs, monitor_source.as_ref());
+    respond(request, status, body, "application/json");
 }
 
 /// Sends `body` back to `request` with `status` and `content_type`.

@@ -28,11 +28,13 @@
 
 mod context;
 mod daemon;
+mod monitor;
 mod overview;
 mod query;
 
 pub(crate) use context::tool_get_context_bundle;
 pub(crate) use daemon::{tool_run_update, tool_shutdown, tool_update_job_status};
+pub(crate) use monitor::{tool_monitor_poll, tool_monitor_status};
 pub(crate) use overview::{
     tool_knowledge_base_status, tool_list_build_contexts, tool_repository_overview,
     tool_semantic_coverage,

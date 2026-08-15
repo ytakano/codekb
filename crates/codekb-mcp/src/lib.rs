@@ -149,7 +149,8 @@ use rmcp::ServiceExt;
 /// [`McpError::Join`] if the server's background task panics.
 pub async fn serve_stdio(repo: RepoRoot) -> Result<(), McpError> {
     let state = DaemonState::open(repo)?;
-    let server = CodekbServer::new(state);
+    let connection_id = state.next_connection_id();
+    let server = CodekbServer::new(state, connection_id);
     let running = server
         .serve(rmcp::transport::io::stdio())
         .await

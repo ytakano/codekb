@@ -168,6 +168,14 @@ const EXPECTED_TOOL_NAMES: &[&str] = &[
     "run_update",
     "update_job_status",
     "shutdown",
+    // `codekb-viz`'s live-monitoring dashboard rewrite: the daemon-side
+    // read API over the event ring (`codekb_mcp::state`'s docs). Listed in
+    // stdio mode too (one shared tool router), and functional there too --
+    // unlike `run_update`/`update_job_status`, `monitor_poll`/
+    // `monitor_status` need no daemon-only job queue, just the event ring
+    // every `DaemonState` (stdio or daemon) already holds.
+    "monitor_poll",
+    "monitor_status",
 ];
 
 #[test]

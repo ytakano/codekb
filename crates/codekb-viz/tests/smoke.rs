@@ -1,7 +1,15 @@
-//! End-to-end smoke test for `codekb-viz`'s HTTP server (`plan/codekb.md`
-//! Phase 14): binds a real `tiny_http` server on an OS-assigned port,
-//! fetches `/` and `/api/status` over a real TCP connection, then shuts the
-//! server down cleanly.
+//! End-to-end smoke test for `codekb-viz`'s HTTP server (the live-monitoring
+//! dashboard rewrite): binds a real `tiny_http` server on an OS-assigned
+//! port, fetches `/` and `/api/status` over a real TCP connection, then
+//! shuts the server down cleanly.
+//!
+//! No daemon is started for this test (that full round trip -- a real
+//! daemon behind `/api/status`/`/api/backlog` -- is covered by
+//! `crates/codekb-cli/tests/daemon.rs`'s CLI-level smoke test and this
+//! project's own end-to-end verification of `codekb serve --viz`): with no
+//! daemon reachable, `/api/status` is expected to answer `503` with an
+//! `{"error": ...}` body, which this test asserts explicitly rather than
+//! silently accepting whatever comes back.
 
 #![allow(
     clippy::unwrap_used,
@@ -30,8 +38,8 @@ fn temp_repo(tag: &str) -> RepoRoot {
 }
 
 /// Sends a minimal `GET <path> HTTP/1.1` request to `127.0.0.1:<port>` and
-/// returns the response body (everything after the first blank line).
-fn get(port: u16, path: &str) -> String {
+/// returns `(status_code, body)`.
+fn get(port: u16, path: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -42,10 +50,17 @@ fn get(port: u16, path: &str) -> String {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).expect("read response");
     let text = String::from_utf8_lossy(&raw).into_owned();
-    match text.split_once("\r\n\r\n") {
+    let status_line = text.lines().next().unwrap_or_default();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let body = match text.split_once("\r\n\r\n") {
         Some((_, body)) => body.to_owned(),
         None => text,
-    }
+    };
+    (status, body)
 }
 
 #[test]
@@ -74,13 +89,17 @@ fn server_answers_root_and_status_then_shuts_down() {
         "server never accepted a connection on port {port}"
     );
 
-    let root_body = get(port, "/");
+    let (root_status, root_body) = get(port, "/");
+    assert_eq!(root_status, 200);
     assert!(root_body.contains("<html"), "body was: {root_body}");
 
-    let status_body = get(port, "/api/status");
+    // No daemon is running behind this test, so `/api/status` must answer a
+    // clear "daemon unavailable" error rather than hanging or panicking.
+    let (status_code, status_body) = get(port, "/api/status");
+    assert_eq!(status_code, 503, "body was: {status_body}");
     let status_json: serde_json::Value =
         serde_json::from_str(&status_body).expect("status body is valid JSON");
-    assert!(status_json.get("active_snapshot").is_some());
+    assert!(status_json.get("error").is_some());
 
     server.shutdown();
     let result = run_handle.join().expect("server thread panicked");

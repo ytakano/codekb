@@ -175,6 +175,22 @@ pub struct UpdateJobStatusParams {
     pub job_id: u64,
 }
 
+/// Parameters for `monitor_poll` (the live-monitoring dashboard's daemon-side
+/// read API, `codekb-viz`'s rewrite): long-polls the event ring for anything
+/// recorded at or after `cursor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MonitorPollParams {
+    /// Resume from this sequence number (inclusive); `0` to start from the
+    /// beginning of whatever the ring still holds.
+    pub cursor: u64,
+    /// How long to wait for at least one new event before returning an empty
+    /// batch. `None` defaults to ~25 seconds; capped at 30 seconds even if a
+    /// larger value is given. `Some(0)` returns immediately with whatever is
+    /// already available (a non-blocking snapshot, e.g. for a backlog
+    /// fetch).
+    pub timeout_ms: Option<u64>,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 mod tests {
@@ -184,8 +200,8 @@ mod tests {
     use super::{
         ChangeImpactParams, ExplainEffectParams, ExplainRelationParams, FindCallsParams,
         FindEffectsParams, FindPathsParams, FindReferencesParams, FindRelationParams,
-        GetContextBundleParams, GetSymbolParams, RunUpdateParams, SearchSymbolsParams,
-        UpdateJobStatusParams,
+        GetContextBundleParams, GetSymbolParams, MonitorPollParams, RunUpdateParams,
+        SearchSymbolsParams, UpdateJobStatusParams,
     };
 
     fn round_trip<T>(value: &T)
@@ -343,5 +359,17 @@ mod tests {
     #[test]
     fn update_job_status_params_round_trips() {
         round_trip(&UpdateJobStatusParams { job_id: 7 });
+    }
+
+    #[test]
+    fn monitor_poll_params_round_trips() {
+        round_trip(&MonitorPollParams {
+            cursor: 42,
+            timeout_ms: Some(1_000),
+        });
+        round_trip(&MonitorPollParams {
+            cursor: 0,
+            timeout_ms: None,
+        });
     }
 }

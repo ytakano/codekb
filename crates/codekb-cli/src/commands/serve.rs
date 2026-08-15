@@ -32,10 +32,14 @@ use crate::error::CliError;
 /// mutex, so there is no concurrent I/O of its own to justify a
 /// multi-threaded runtime's thread pool.
 ///
-/// With `--viz`: discovers the repository the same way, then drives
-/// [`codekb_viz::serve`] to completion -- `codekb-viz` is built directly on
-/// `tiny_http`'s synchronous server, so this path needs no Tokio runtime at
-/// all.
+/// With `--viz`: discovers the repository the same way, ensures a resident
+/// daemon is reachable ([`super::daemon::ensure_viz_daemon`], "ensure the
+/// daemon like `codekb query` does" -- `codekb-viz`'s live-monitoring
+/// dashboard rewrite has no direct-`Store` fallback path at all, unlike
+/// `codekb query`), then drives [`codekb_viz::serve`] to completion.
+/// `codekb-viz` itself is built directly on `tiny_http`'s synchronous
+/// server (plus its own small Tokio runtimes for talking to the daemon), so
+/// this command needs no Tokio runtime of its own for the `--viz` path.
 ///
 /// # Errors
 ///
@@ -44,8 +48,10 @@ use crate::error::CliError;
 /// if the direct MCP path's Tokio runtime cannot be built,
 /// [`CliError::Mcp`]/[`CliError::StdioProxy`] if the MCP server itself fails
 /// (the `initialize` handshake, its background task, or -- proxy path only
-/// -- the byte pump once the daemon connection was established), and
-/// [`CliError::Viz`] if the visualization server cannot bind `port`.
+/// -- the byte pump once the daemon connection was established),
+/// [`CliError::VizDaemonUnavailable`] if `--viz` cannot reach/start a
+/// resident daemon, and [`CliError::Viz`] if the visualization server cannot
+/// bind `port`.
 pub fn run(dir: Option<&Path>, mcp: bool, viz: bool, port: u16) -> Result<(), CliError> {
     match (mcp, viz) {
         (false, false) => Err(CliError::ServeModeRequired),
@@ -94,6 +100,7 @@ fn run_direct_stdio(repo: RepoRoot) -> Result<(), CliError> {
 fn run_viz(dir: Option<&Path>, port: u16) -> Result<(), CliError> {
     let target = resolve_dir(dir)?;
     let repo = RepoRoot::discover(&target)?;
+    super::daemon::ensure_viz_daemon(&repo)?;
     codekb_viz::serve(repo, port)?;
     Ok(())
 }

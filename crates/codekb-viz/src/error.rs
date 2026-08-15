@@ -32,4 +32,10 @@ pub enum VizError {
     /// only ever asks `tiny_http` to bind an IP address.
     #[error("the server's bound address is not an IP socket")]
     LocalAddr,
+
+    /// The current-thread Tokio runtime this crate drives its daemon calls
+    /// on (`crate::daemon_link::DaemonLink`'s synchronous routes, and the
+    /// background SSE poll loop) could not be built.
+    #[error("failed to start the daemon-link async runtime: {0}")]
+    Runtime(std::io::Error),
 }

@@ -607,14 +607,12 @@ name = "codekb-viz"
 version = "0.1.0"
 dependencies = [
  "codekb-core",
- "codekb-normalize",
- "codekb-query",
- "codekb-schema",
- "codekb-store",
+ "codekb-mcp",
  "serde",
  "serde_json",
  "thiserror 2.0.19",
  "tiny_http",
+ "tokio",
 ]
 
 [[package]]

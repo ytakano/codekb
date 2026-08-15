@@ -169,4 +169,58 @@ pub enum McpError {
     /// the daemon without it.
     #[error("daemon could not start its file watcher: {0}")]
     DaemonWatch(#[from] notify::Error),
+
+    /// The system clock could not be read as a valid millisecond Unix
+    /// timestamp: either it is set before the Unix epoch, or the
+    /// millisecond count does not fit `u64` (practically unreachable --
+    /// roughly 584 million years past the epoch). Used by `crate::state`'s
+    /// event-recording ring buffer, both for
+    /// [`crate::state::DaemonState::open_with_updater`]'s own startup
+    /// timestamp (a genuine failure there) and for each recorded
+    /// `crate::state::QueryEvent`'s `timestamp_ms` (where this failure is
+    /// deliberately absorbed into a diagnostic counter instead -- see that
+    /// module's live-monitoring docs -- since a query must never fail
+    /// because of a monitoring side effect).
+    #[error("system clock could not be read as a millisecond Unix timestamp")]
+    ClockUnavailable,
+}
+
+impl McpError {
+    /// A short, stable, `snake_case` classification of this error's kind,
+    /// for the live-monitoring event ring's `outcome` field
+    /// (`crate::state::build_event`) -- not meant for display to a user (see
+    /// `Display`/[`std::fmt::Display`] for that), just cheap and stable
+    /// enough to group/filter on in a dashboard. Matched exhaustively (no
+    /// wildcard arm) so a variant added to this `#[non_exhaustive]` enum
+    /// forces this classification to be updated too, rather than silently
+    /// falling into a catch-all.
+    #[must_use]
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Store(_) => "store_error",
+            Self::Query(_) => "query_error",
+            Self::Resolve(_) => "resolve_error",
+            Self::NoActiveSnapshot => "no_active_snapshot",
+            Self::InvalidCandidateCompleteness(_) => "invalid_candidate_completeness",
+            Self::InvalidContextPurpose(_) => "invalid_context_purpose",
+            Self::Context(_) => "context_error",
+            Self::Core(_) => "core_error",
+            Self::CountOverflow => "count_overflow",
+            Self::Json(_) => "json_error",
+            Self::Initialize(_) => "initialize_error",
+            Self::Join(_) => "join_error",
+            Self::CachePoisoned => "cache_poisoned",
+            Self::JobsUnavailable => "jobs_unavailable",
+            Self::UnknownJob(_) => "unknown_job",
+            Self::JobLockPoisoned => "job_lock_poisoned",
+            Self::JobWorkerGone => "job_worker_gone",
+            Self::DaemonSocketIo { .. } => "daemon_socket_io",
+            Self::DaemonPidIo { .. } => "daemon_pid_io",
+            Self::DaemonAlreadyRunning { .. } => "daemon_already_running",
+            Self::DaemonAcceptLoop(_) => "daemon_accept_loop",
+            Self::DaemonSignalHandler(_) => "daemon_signal_handler",
+            Self::DaemonWatch(_) => "daemon_watch",
+            Self::ClockUnavailable => "clock_unavailable",
+        }
+    }
 }

@@ -1,243 +1,174 @@
-//! JSON route handlers for `/api/*` (`plan/codekb.md` Phase 14).
+//! JSON route handlers for `/api/status` and `/api/backlog`
+//! (`codekb-viz`'s live-monitoring dashboard rewrite). `/api/stream` (SSE)
+//! is handled separately by `crate::stream::handle_sse`, since its response
+//! shape (a long-lived streaming body) does not fit this module's
+//! `(status, body)` convention.
 //!
-//! [`handle`] is this crate's one testable entry point for everything under
-//! `/api/`: it never touches the network -- [`crate::BoundServer`] is the
-//! only place that does -- so every route below is exercised in this
-//! crate's tests directly against a [`Store`] built the same way
-//! `codekb-query`'s own tests build one, with no HTTP server involved.
+//! Both routes here answer through [`MonitorSource`], never a
+//! [`codekb_store::Store`] directly (`crate::daemon_link`'s doc comment) --
+//! this module never touches the network or the daemon's socket itself,
+//! which is what keeps it unit-testable against a canned fake.
 //!
 //! # Status-code convention
 //!
 //! * `200` -- success.
-//! * `400` -- the request itself is malformed: a missing/unparseable query
-//!   parameter, an unrecognized `candidates` value, or (for `/api/diff`) a
-//!   `from`/`to` snapshot id that does not exist.
-//! * `404` -- the route does not exist, or a route matched but named a
-//!   symbol/relationship this snapshot does not have
-//!   (`codekb_query::QueryError::UnknownNormId`, `NotDerivable`,
-//!   `EffectNotDerivable`).
-//! * `409` -- the repository has no active snapshot yet (`codekb update`
-//!   has never run); every route except `/api/diff` needs one.
-//! * `500` -- an internal failure unrelated to the request's own validity
-//!   (a store/graph/logic error, a JSON-render failure, or a
-//!   `codekb-query` internal-invariant violation).
+//! * `404` -- the route does not exist.
+//! * `502` -- the daemon was reached but a tool call itself failed.
+//! * `503` -- no daemon could be reached at all.
 //!
 //! Every error body is `{"error": "<message>"}`.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use crate::daemon_link::{MonitorSource, SourceError};
+use crate::query_string::query_param;
+use crate::support::{error_json, not_found, respond};
 
-use codekb_query::{Coverage, ExcludedTargetKind, QueryLimits};
-use codekb_schema::{SnapshotId, SnapshotState};
-use codekb_store::{ExtractorRunStatus, Store, StoreError};
-use serde::Serialize;
+/// `monitor_poll`'s `timeout_ms` for `/api/backlog`: `0` -- a non-blocking
+/// snapshot of whatever the ring already holds, since the frontend calls
+/// this once on initial page load, before attaching `/api/stream` (this
+/// crate's docs).
+const BACKLOG_TIMEOUT_MS: u64 = 0;
 
-use crate::diff;
-use crate::neighborhood;
-use crate::query_string::{parse_query, query_param};
-use crate::support::{
-    active_service, error_json, not_found, query_error_response, respond, store_error_response,
-};
-
-/// Dispatches one `/api/*` request. `query` is the request's raw (not yet
-/// decoded) query string, e.g. `"q=foo%20bar"`, or `""` when it had none.
-pub(crate) fn handle(path: &str, query: &str, store: &Arc<Store>) -> (u16, String) {
-    let pairs = parse_query(query);
+/// Dispatches one `/api/*` request (other than `/api/stream`, handled by
+/// `crate::stream::handle_sse`). `pairs` is the request's already-decoded
+/// query-string pairs.
+pub(crate) fn handle(
+    path: &str,
+    pairs: &[(String, String)],
+    source: &dyn MonitorSource,
+) -> (u16, String) {
     match path {
-        "/api/status" => status(store),
-        "/api/search" => search(store, &pairs),
-        "/api/impact" => impact(store, &pairs),
-        "/api/effects" => effects(store, &pairs),
-        "/api/explain" => explain(store, &pairs),
-        "/api/diff" => diff::handle(store, &pairs),
-        _ => {
-            if let Some(id_text) = path.strip_prefix("/api/symbol/") {
-                symbol(store, id_text)
-            } else if let Some(id_text) = path.strip_prefix("/api/neighborhood/") {
-                neighborhood::handle(store, id_text, &pairs)
-            } else {
-                not_found()
-            }
+        "/api/status" => status(source),
+        "/api/backlog" => backlog(source, pairs),
+        _ => not_found(),
+    }
+}
+
+fn source_error_response(err: &SourceError) -> (u16, String) {
+    error_json(err.status(), err.message())
+}
+
+/// `/api/status`: the daemon's own `monitor_status` plus a
+/// `knowledge_base_status` snapshot/coverage summary, merged into one body.
+fn status(source: &dyn MonitorSource) -> (u16, String) {
+    let monitor = match source.monitor_status() {
+        Ok(value) => value,
+        Err(err) => return source_error_response(&err),
+    };
+    let knowledge_base = match source.knowledge_base_status() {
+        Ok(value) => value,
+        Err(err) => return source_error_response(&err),
+    };
+    respond(&serde_json::json!({
+        "monitor": monitor,
+        "knowledge_base": knowledge_base,
+    }))
+}
+
+/// `/api/backlog?cursor=N`: whatever the daemon's event ring already holds
+/// at or after `cursor` (a non-blocking `monitor_poll` call -- see
+/// [`BACKLOG_TIMEOUT_MS`]). An absent or unparseable `cursor` defaults to
+/// `0` (the whole ring): unlike a required parameter, this is a convenience
+/// default for the dashboard's initial load, not an error condition.
+fn backlog(source: &dyn MonitorSource, pairs: &[(String, String)]) -> (u16, String) {
+    let cursor = query_param(pairs, "cursor")
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(0);
+    match source.monitor_poll(cursor, BACKLOG_TIMEOUT_MS) {
+        Ok(value) => respond(&value),
+        Err(err) => source_error_response(&err),
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test code"
+)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::handle;
+    use crate::daemon_link::{MonitorSource, SourceError};
+
+    /// A canned [`MonitorSource`] fake: every method answers whatever this
+    /// struct was built with, so route-shape tests never need a live
+    /// daemon (`crate::daemon_link`'s doc comment on why this seam exists).
+    struct FakeSource {
+        monitor_poll: Result<Value, SourceError>,
+        monitor_status: Result<Value, SourceError>,
+        knowledge_base_status: Result<Value, SourceError>,
+    }
+
+    impl MonitorSource for FakeSource {
+        fn monitor_poll(&self, _cursor: u64, _timeout_ms: u64) -> Result<Value, SourceError> {
+            self.monitor_poll.clone()
+        }
+        fn monitor_status(&self) -> Result<Value, SourceError> {
+            self.monitor_status.clone()
+        }
+        fn knowledge_base_status(&self) -> Result<Value, SourceError> {
+            self.knowledge_base_status.clone()
         }
     }
-}
 
-#[derive(Debug, Serialize)]
-struct SnapshotSummary {
-    id: u64,
-    state: SnapshotState,
-}
-
-#[derive(Debug, Serialize)]
-struct StatusPayload {
-    active_snapshot: Option<u64>,
-    snapshots: Vec<SnapshotSummary>,
-    /// `None` when there is no active snapshot at all. Reuses
-    /// [`codekb_query::Coverage`] (rather than a parallel local type) so
-    /// `/api/status`'s coverage shape is identical to every other route's
-    /// `semantic_coverage` envelope field.
-    coverage: Option<Coverage>,
-}
-
-/// Mirrors `codekb status --semantic`'s and `codekb_query::QueryService`'s
-/// (private) coverage computation: a build context counts as indexed when
-/// at least one extractor run against it succeeded, and as failed when it
-/// has runs and none succeeded. `excluded_target_kinds` is read back
-/// verbatim from [`Store::excluded_target_kinds`] (`plan/codekb.md` item
-/// 29), exactly as `codekb_query::QueryService`'s own `compute_coverage`
-/// does.
-fn compute_coverage(store: &Store, snapshot: SnapshotId) -> Result<Coverage, StoreError> {
-    let contexts = store.build_contexts(snapshot)?;
-    let mut indexed = BTreeSet::new();
-    let mut failed = BTreeSet::new();
-    for run in store.extractor_runs(snapshot)? {
-        if let Some(context) = run.build_context {
-            match run.status {
-                ExtractorRunStatus::Succeeded => {
-                    indexed.insert(context);
-                }
-                ExtractorRunStatus::Failed | ExtractorRunStatus::TimedOut => {
-                    failed.insert(context);
-                }
-            }
+    fn ok_source() -> FakeSource {
+        FakeSource {
+            monitor_poll: Ok(json!({ "events": [], "next_cursor": 3, "dropped": 0 })),
+            monitor_status: Ok(json!({
+                "ring_len": 3, "next_seq": 3, "connections_seen": 1, "daemon_started_ms": 1_000
+            })),
+            knowledge_base_status: Ok(json!({ "active_snapshot": { "id": 2 } })),
         }
     }
-    let failed_only = failed.difference(&indexed).count();
-    let excluded_target_kinds = store
-        .excluded_target_kinds(snapshot)?
-        .into_iter()
-        .map(|(kind, count)| ExcludedTargetKind { kind, count })
-        .collect();
-    Ok(Coverage {
-        requested_contexts: contexts.len(),
-        indexed_contexts: indexed.len(),
-        failed_contexts: failed_only,
-        excluded_target_kinds,
-    })
-}
 
-fn status(store: &Store) -> (u16, String) {
-    let active = match store.active_snapshot() {
-        Ok(value) => value,
-        Err(err) => return store_error_response(&err),
-    };
-    let snapshots = match store.list_snapshots() {
-        Ok(value) => value,
-        Err(err) => return store_error_response(&err),
-    };
-    let coverage = match active {
-        Some(id) => match compute_coverage(store, id) {
-            Ok(coverage) => Some(coverage),
-            Err(err) => return store_error_response(&err),
-        },
-        None => None,
-    };
-    let payload = StatusPayload {
-        active_snapshot: active.map(|id| id.0),
-        snapshots: snapshots
-            .into_iter()
-            .map(|(id, state)| SnapshotSummary { id: id.0, state })
-            .collect(),
-        coverage,
-    };
-    respond(&payload)
-}
-
-fn search(store: &Arc<Store>, pairs: &[(String, String)]) -> (u16, String) {
-    let Some(pattern) = query_param(pairs, "q").filter(|pattern| !pattern.is_empty()) else {
-        return error_json(400, "missing required query parameter 'q'");
-    };
-    let (_, service) = match active_service(store) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    match service.search_symbols(pattern, &QueryLimits::default()) {
-        Ok(response) => respond(&response),
-        Err(err) => query_error_response(&err),
+    #[test]
+    fn status_merges_monitor_and_knowledge_base() {
+        let (status_code, body) = handle("/api/status", &[], &ok_source());
+        assert_eq!(status_code, 200);
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["monitor"]["ring_len"], 3);
+        assert_eq!(value["knowledge_base"]["active_snapshot"]["id"], 2);
     }
-}
 
-fn symbol(store: &Arc<Store>, id_text: &str) -> (u16, String) {
-    let Ok(norm_id) = id_text.parse::<u32>() else {
-        return error_json(400, &format!("invalid symbol id '{id_text}'"));
-    };
-    let (_, service) = match active_service(store) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    match service.get_symbol(norm_id) {
-        Ok(response) => respond(&response),
-        Err(err) => query_error_response(&err),
+    #[test]
+    fn status_reports_503_when_the_daemon_is_unreachable() {
+        let source = FakeSource {
+            monitor_status: Err(SourceError::Connect("no daemon".to_owned())),
+            ..ok_source()
+        };
+        let (status_code, body) = handle("/api/status", &[], &source);
+        assert_eq!(status_code, 503);
+        assert!(body.contains("no daemon"));
     }
-}
 
-fn impact(store: &Arc<Store>, pairs: &[(String, String)]) -> (u16, String) {
-    let Some(raw) = query_param(pairs, "changed").filter(|raw| !raw.is_empty()) else {
-        return error_json(400, "missing required query parameter 'changed'");
-    };
-    let mut changed = Vec::new();
-    for part in raw.split(',') {
-        match part.trim().parse::<u32>() {
-            Ok(id) => changed.push(id),
-            Err(_) => {
-                return error_json(400, &format!("invalid symbol id '{part}' in 'changed'"));
-            }
-        }
+    #[test]
+    fn backlog_defaults_cursor_to_zero_when_absent() {
+        let (status_code, body) = handle("/api/backlog", &[], &ok_source());
+        assert_eq!(status_code, 200);
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["next_cursor"], 3);
     }
-    let (_, service) = match active_service(store) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    match service.change_impact(&changed, &QueryLimits::default()) {
-        Ok(response) => respond(&response),
-        Err(err) => query_error_response(&err),
-    }
-}
 
-fn effects(store: &Arc<Store>, pairs: &[(String, String)]) -> (u16, String) {
-    let Some(effect) = query_param(pairs, "effect").filter(|effect| !effect.is_empty()) else {
-        return error_json(400, "missing required query parameter 'effect'");
-    };
-    let (_, service) = match active_service(store) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    match service.effects(effect, &QueryLimits::default()) {
-        Ok(response) => respond(&response),
-        Err(err) => query_error_response(&err),
-    }
-}
-
-fn explain(store: &Arc<Store>, pairs: &[(String, String)]) -> (u16, String) {
-    let root_text = query_param(pairs, "root");
-    let affected_text = query_param(pairs, "affected");
-    let (Some(root_text), Some(affected_text)) = (root_text, affected_text) else {
-        return error_json(
-            400,
-            "missing required query parameters 'root' and 'affected'",
+    #[test]
+    fn backlog_reports_502_on_a_tool_level_failure() {
+        let source = FakeSource {
+            monitor_poll: Err(SourceError::Rpc("boom".to_owned())),
+            ..ok_source()
+        };
+        let (status_code, body) = handle(
+            "/api/backlog",
+            &[("cursor".to_owned(), "5".to_owned())],
+            &source,
         );
-    };
-    if root_text.is_empty() || affected_text.is_empty() {
-        return error_json(
-            400,
-            "missing required query parameters 'root' and 'affected'",
-        );
+        assert_eq!(status_code, 502);
+        assert!(body.contains("boom"));
     }
-    let Ok(root) = root_text.parse::<u32>() else {
-        return error_json(400, &format!("invalid symbol id '{root_text}' in 'root'"));
-    };
-    let Ok(affected) = affected_text.parse::<u32>() else {
-        return error_json(
-            400,
-            &format!("invalid symbol id '{affected_text}' in 'affected'"),
-        );
-    };
-    let (_, service) = match active_service(store) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    match service.explain_impact(root, affected) {
-        Ok(response) => respond(&response),
-        Err(err) => query_error_response(&err),
+
+    #[test]
+    fn unknown_route_is_404() {
+        let (status_code, _body) = handle("/api/nope", &[], &ok_source());
+        assert_eq!(status_code, 404);
     }
 }

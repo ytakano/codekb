@@ -97,8 +97,8 @@ enum Command {
         query: commands::query::QueryCommand,
     },
     /// Serve semantic queries to coding agents or human viewers
-    /// (`plan/codekb.md` Phase 10: "the MCP server"; Phase 14:
-    /// "Visualization").
+    /// (`plan/codekb.md` Phase 10: "the MCP server"; Phase 14: "the
+    /// live-monitoring dashboard").
     Serve {
         /// Repository root to serve. Defaults to the current directory.
         #[arg(long)]
@@ -108,8 +108,12 @@ enum Command {
         /// a bare `codekb serve` is never mistaken for a no-op.
         #[arg(long)]
         mcp: bool,
-        /// Serve the Phase 14 visualization HTTP API and frontend on
-        /// `127.0.0.1`. Mutually exclusive with `--mcp`.
+        /// Serve the live-monitoring dashboard on `127.0.0.1`: a real-time
+        /// feed of every coding-agent query the resident daemon answers,
+        /// plus an investigation-chain view. Ensures a resident daemon is
+        /// running first (auto-spawning one, exactly like `codekb query`)
+        /// -- there is no dashboard without it. Mutually exclusive with
+        /// `--mcp`.
         #[arg(long)]
         viz: bool,
         /// Port `--viz` binds on `127.0.0.1`. Ignored without `--viz`.

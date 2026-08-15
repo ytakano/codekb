@@ -810,6 +810,49 @@ async fn pump_stdio_and_socket(stream: tokio::net::UnixStream) -> std::io::Resul
     Ok(())
 }
 
+/// Ensures a resident, version-matched daemon is reachable for `codekb serve
+/// --viz` (`commands::serve::run_viz`), through the exact same auto-spawn/
+/// version-handshake path [`try_remote_read`]/[`remote_run_update`] use
+/// (this module's doc comment) -- "ensure the daemon like `codekb query`
+/// does". Unlike those two, a failure here is NOT a "fall back to the direct
+/// path" signal: `codekb-viz`'s dashboard rewrite has no direct path at all
+/// (every route answers through the daemon, see that crate's docs), so this
+/// function's only two outcomes are "a daemon is up" or a hard error.
+///
+/// The connection opened to confirm this is closed again immediately:
+/// `codekb-viz` opens its own connections against the same socket path as it
+/// needs them (`codekb_viz::daemon_link::DaemonLink`, and the background
+/// stream poll loop), entirely independently of this one-shot check.
+///
+/// # Errors
+///
+/// Returns [`CliError::VizDaemonUnavailable`] if no daemon could be reached,
+/// spawned, or version-matched (including under `$CODEKB_NO_DAEMON=1`/the
+/// unit-test harness, where the daemon path is structurally disabled --
+/// see [`daemon_disabled`]).
+pub(crate) fn ensure_viz_daemon(repo: &RepoRoot) -> Result<(), CliError> {
+    if daemon_disabled() {
+        return Err(CliError::VizDaemonUnavailable {
+            reason: "the daemon path is disabled ($CODEKB_NO_DAEMON=1, or running under a test \
+                     harness)"
+                .to_owned(),
+        });
+    }
+    let socket = socket_path(repo);
+    let runtime = build_runtime()?;
+    runtime.block_on(async {
+        let client = ensure_daemon_client(&socket, repo)
+            .await
+            .map_err(|reason| CliError::VizDaemonUnavailable { reason })?;
+        client
+            .close()
+            .await
+            .map_err(|err| CliError::VizDaemonUnavailable {
+                reason: err.to_string(),
+            })
+    })
+}
+
 /// `codekb doctor`'s daemon health check (`commands::doctor::check_daemon`):
 /// `Ok(None)` means no socket is present (not running -- not a failure),
 /// `Ok(Some(version))` means a live daemon answered its handshake, `Err`
