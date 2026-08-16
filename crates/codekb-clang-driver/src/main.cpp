@@ -441,7 +441,19 @@ load_matched_command(const std::string &compile_commands_path, const std::string
   }
 
   std::vector<std::string> args(matched->CommandLine.begin() + 1, matched->CommandLine.end());
-  if (!args.empty() && args.back() == matched->Filename) {
+  // Strip the trailing source-file argument: `FixedCompilationDatabase`
+  // appends the (absolute) source path itself, so leaving the database's
+  // copy in place hands clang TWO input files and the tool invocation
+  // dies with "expected exactly one compiler job". A plain string compare
+  // against `matched->Filename` is not enough -- the Linux kernel's
+  // `gen_compile_commands.py` writes an absolute `file` field but ends the
+  // command string with the RELATIVE source path (`arch/x86/...`), which
+  // is how every one of its 3,089 TUs failed at once. Resolve the last
+  // argument against the compile directory and compare absolutes instead.
+  if (!args.empty() &&
+      (args.back() == matched->Filename ||
+       resolve_path(matched_directory, args.back()) ==
+           resolve_path(matched_directory, matched->Filename))) {
     args.pop_back();
   }
   for (const std::string &extra : extra_args) {

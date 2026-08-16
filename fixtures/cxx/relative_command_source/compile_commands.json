@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/main.c",
+    "command": "cc -std=gnu11 -c ./src/main.c"
+  }
+]

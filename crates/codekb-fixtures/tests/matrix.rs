@@ -52,6 +52,7 @@ const CXX_FEATURES: &[&str] = &[
     // cross-language unification case (docs/semantic-model.md's C
     // language-coverage discussion).
     "c_basics",
+    "relative_command_source",
     // First-class C support: C's only dynamic-dispatch idiom (an
     // ops-struct of function pointers).
     "c_function_pointers",

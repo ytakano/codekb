@@ -1,0 +1,24 @@
+schema = 1
+language = "cxx"
+feature = "relative_command_source"
+note = "The kernel compile_commands shape: the entry's file field (src/main.c) and the command string's trailing source token (./src/main.c) are different spellings of one path. The driver strips the trailing source by RESOLVED path equality; with the old string-equality strip, FixedCompilationDatabase appended a second input and every TU failed with 'expected exactly one compiler job' (observed on all 3,089 Linux defconfig TUs). The symbols below existing at all is the regression assertion."
+
+[[symbol]]
+path = "helper"
+kind = "function"
+language = "c"
+has_definition = true
+
+[[symbol]]
+path = "entry"
+kind = "function"
+language = "c"
+has_definition = true
+
+[[call]]
+caller = "entry"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "helper", modality = "must" },
+]
