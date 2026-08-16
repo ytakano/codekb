@@ -24,7 +24,9 @@ use codekb_schema::{
     CallSiteId, CandidateCompleteness, EdgeProvenance, FileId, Language, RelationKind, Resolution,
     SemanticAuthority, SnapshotId, StableSymbolKey, SymbolFact, SymbolId, SymbolKind,
 };
-use codekb_store::{ExtractorRunStatus, NormSymbol, Store};
+use codekb_store::{
+    ExtractorRunStatus, NormSymbol, ShardGroup, ShardRegistration, Store, SymbolNormResolver,
+};
 
 use crate::error::NormalizeError;
 
@@ -186,15 +188,14 @@ fn rank_to_authority(rank: u8) -> Result<SemanticAuthority, NormalizeError> {
     }
 }
 
-/// One stable-key group's running aggregate over
-/// [`codekb_store::Store::normalization_symbols`]'s compact per-symbol scan
-/// (step 1 of [`normalize_snapshot`]): the canonical-selection tiebreak
-/// `(rank, no_def, virtual_id)` (docs/semantic-model.md section 8 --
-/// highest authority first, then a definition over none, then the lowest
-/// session symbol id), plus the group's authority-rank range and member
-/// count needed to derive `corroborated_by_lower_authority` and
-/// `representative_count` without ever buffering the group's members
-/// themselves.
+/// One stable-key group's running aggregate over a per-DISTINCT-PHYSICAL-SHARD
+/// scan (step 1 of [`normalize_snapshot`]; plan/codekb.md item 43 Stage 6b):
+/// the canonical-selection tiebreak `(rank, no_def, virtual_id)`
+/// (docs/semantic-model.md section 8 -- highest authority first, then a
+/// definition over none, then the lowest session symbol id), plus the
+/// group's authority-rank range and member count needed to derive
+/// `corroborated_by_lower_authority` and `representative_count` without ever
+/// buffering the group's members themselves.
 ///
 /// `corroborated_by_lower_authority == (max_rank > min_rank)` exactly, and
 /// the canonical tiebreak's own rank always equals `min_rank` (a member
@@ -224,11 +225,33 @@ impl GroupAggregate {
         }
     }
 
-    /// Folds one more group member's `(rank, no_def, virtual_id)` into this
-    /// aggregate: widens the `[min_rank, max_rank]` range, replaces the
-    /// canonical tiebreak if this member ranks ahead of it, and increments
-    /// the member count.
-    fn observe(&mut self, rank: u8, no_def: bool, virtual_id: u32) -> Result<(), NormalizeError> {
+    /// Folds one more PHYSICAL group member's `(rank, no_def, virtual_id)`
+    /// into this aggregate, `n` times at once (`n` is that physical row's
+    /// registration multiplicity -- how many build contexts share the
+    /// physical shard it came from): widens the `[min_rank, max_rank]`
+    /// range, replaces the canonical tiebreak if this member ranks ahead of
+    /// it, and adds `n` to the member count.
+    ///
+    /// Sound because a physical row's `(rank, no_def)` is identical across
+    /// every registration that shares its shard (both come from the row's
+    /// own evidence/definition, never from which build context is viewing
+    /// it), so the true argmin over all `n` of that row's virtual copies
+    /// always equals the argmin computed from just one representative
+    /// virtual id (the caller always passes the row's *lowest* virtual copy,
+    /// via the shard group's first registration -- see [`to_virtual_symbol`]):
+    /// any of the row's other, higher virtual copies would share the exact
+    /// same `(rank, no_def)` and therefore lose the tiebreak's third
+    /// coordinate to this one regardless. This is also why folding `n` in
+    /// at once, rather than looping this call `n` times, produces the exact
+    /// same `count` this aggregate would have accumulated by observing every
+    /// one of the row's `n` virtual copies individually.
+    fn observe_n(
+        &mut self,
+        rank: u8,
+        no_def: bool,
+        virtual_id: u32,
+        n: u32,
+    ) -> Result<(), NormalizeError> {
         self.min_rank = self.min_rank.min(rank);
         self.max_rank = self.max_rank.max(rank);
         let candidate = (rank, no_def, virtual_id);
@@ -244,20 +267,60 @@ impl GroupAggregate {
         }
         self.count = self
             .count
-            .checked_add(1)
+            .checked_add(n)
             .ok_or(NormalizeError::CountOverflow)?;
         Ok(())
     }
 }
 
-/// Looks up `symbol`'s slot in the dense `symbol_to_norm` placeholder built
-/// by [`normalize_snapshot`] (indexed by virtual symbol id), returning
-/// `None` if `symbol`'s id does not fit a `usize` or falls outside the
-/// dense array -- both mean "not a session symbol this run scanned",
-/// exactly like the `HashMap` lookup this replaces treated a missing key.
-fn dense_norm_of(symbol_to_norm: &[u32], symbol: SymbolId) -> Option<u32> {
-    let index = usize::try_from(symbol.0).ok()?;
-    symbol_to_norm.get(index).copied()
+/// The first registration a [`ShardGroup`] holds, or
+/// [`NormalizeError::Inconsistent`] if `group.registrations` is empty --
+/// [`codekb_store::Store::distinct_shard_groups`]'s own contract guarantees
+/// every group it returns has at least one registration (a group is only
+/// ever created alongside its first registration), so an empty group here
+/// is an internal invariant violation, not something this run's own input
+/// data could cause.
+fn first_registration(group: &ShardGroup) -> Result<&ShardRegistration, NormalizeError> {
+    group.registrations.first().ok_or_else(|| {
+        NormalizeError::Inconsistent(format!(
+            "shard group {} (physical shard id) has no registrations",
+            group.shard_id
+        ))
+    })
+}
+
+/// Translates a physical (shard-local) symbol id to a virtual symbol id by
+/// adding `symbol_offset` -- always a shard GROUP's *first* registration's
+/// own offset (plan/codekb.md item 43 Stage 6b), never any other
+/// registration's, since every registration of one physical shard shares
+/// the exact same underlying row and therefore the exact same norm id once
+/// [`SymbolNormResolver::resolve`] resolves whichever virtual id this
+/// produces: anchoring on the lowest offset is an arbitrary but consistent
+/// choice, not a semantic one.
+fn to_virtual_symbol(symbol_offset: i64, local: SymbolId) -> Result<SymbolId, NormalizeError> {
+    let virtual_id = symbol_offset
+        .checked_add(i64::from(local.0))
+        .ok_or(NormalizeError::IdOverflow)?;
+    let virtual_id = u32::try_from(virtual_id).map_err(|_| NormalizeError::IdOverflow)?;
+    Ok(SymbolId(virtual_id))
+}
+
+/// Translates a physical (shard-local) call-site id to a virtual call-site
+/// id by adding one registration's own `call_site_offset` -- unlike
+/// [`to_virtual_symbol`], every one of a shard GROUP's registrations calls
+/// this once, at output-emission time, since (unlike a norm id) a virtual
+/// call site id is genuinely per-registration: [`Store::write_widened_call_targets`]/
+/// [`Store::write_effective_completeness`] key their rows by the exact
+/// virtual call site every registration's own view of `snapshot` names.
+fn to_virtual_call_site(
+    call_site_offset: i64,
+    local: CallSiteId,
+) -> Result<CallSiteId, NormalizeError> {
+    let virtual_id = call_site_offset
+        .checked_add(i64::from(local.0))
+        .ok_or(NormalizeError::IdOverflow)?;
+    let virtual_id = u32::try_from(virtual_id).map_err(|_| NormalizeError::IdOverflow)?;
+    Ok(CallSiteId(virtual_id))
 }
 
 /// The result of matching `snapshot`'s extractor-local `fact_files` table
@@ -311,21 +374,24 @@ fn reconcile_files(
 }
 
 /// Runs Phase 5 normalization over every session symbol currently stored in
-/// `snapshot`: groups them by stable key (via
-/// [`codekb_store::Store::normalization_symbols`]'s compact per-symbol
-/// scan, not a full [`SymbolFact`] read), picks each group's canonical
-/// representative by authority precedence, assigns dense norm ids in a
-/// deterministic order, reconciles the extractor-local file table against
-/// the snapshot's discovery-time file table, and writes the result through
-/// [`Store::write_normalization`].
+/// `snapshot`: groups them by stable key (via a per-DISTINCT-PHYSICAL-SHARD
+/// scan, not a bulk per-session read -- plan/codekb.md item 43 Stage 6b),
+/// picks each group's canonical representative by authority precedence,
+/// assigns dense norm ids in a deterministic order, reconciles the
+/// extractor-local file table against the snapshot's discovery-time file
+/// table, and writes the result through [`Store::write_normalization`].
 ///
 /// Unlike before migration 11, there is no `symbol_map` to write alongside
 /// the [`NormSymbol`] rows: every session symbol's norm id is derived, at
 /// read time, from its own `stable_key_id` (`codekb-store`'s `norm.rs`
-/// module docs). This function still builds a dense `symbol_to_norm: Vec<u32>`
-/// in memory (indexed by virtual symbol id), but only as the private
-/// `widen_candidate_sets`'s own working input -- it is never written back
-/// to the store.
+/// module docs). Unlike before Stage 6b, this function also never builds a
+/// dense, virtual-symbol-id-indexed `Vec<u32>` in memory: on a snapshot with
+/// widely-shared header BLOCK shards, that vector's length is the
+/// snapshot's *synthesized session* count, which can be orders of magnitude
+/// larger than its physical symbol population. In its place, a
+/// [`SymbolNormResolver`] (`O(physical symbols + registrations)` memory)
+/// answers the same "virtual symbol id -> norm id" question for the private
+/// `widen_candidate_sets`'s own working input.
 ///
 /// # Errors
 ///
@@ -334,35 +400,55 @@ fn reconcile_files(
 /// [`codekb_store::StoreError::NotNormalizing`] if `snapshot` is not
 /// currently in the `Normalizing` lifecycle state --
 /// [`NormalizeError::CountOverflow`] if a counter would not fit its storage
-/// width, and [`NormalizeError::Inconsistent`] if the compact scan named a
+/// width, [`NormalizeError::IdOverflow`] if a virtual id computed from a
+/// shard offset would not fit its storage width, and
+/// [`NormalizeError::Inconsistent`] if the physical scan named a
 /// `stable_key_id`/canonical symbol id that a follow-up batch read could not
-/// resolve, or an authority rank outside the private `rank_to_authority`'s
-/// domain -- internal invariant violations, not something caused by the
-/// snapshot's own fact content.
+/// resolve, a shard group had no registrations, or an authority rank
+/// outside the private `rank_to_authority`'s domain -- internal invariant
+/// violations, not something caused by the snapshot's own fact content.
 pub fn normalize_snapshot(
     store: &Store,
     snapshot: SnapshotId,
 ) -> Result<NormalizeStats, NormalizeError> {
-    // Step 1: stream the compact scan, aggregating per `stable_key_id`
-    // (`argmin (rank, no_def, virtual_id)`, `min_rank`, `max_rank`, `count`)
-    // with no per-group member buffering, while simultaneously filling a
-    // dense `Vec<u32>` symbol -> norm placeholder (holding each slot's
-    // `stable_key_id` until `resolve_norm_rows` below rewrites it to the
-    // assigned norm id) -- O(session symbols) time, O(groups) + O(one dense
-    // vec) memory.
-    let compact = store.normalization_symbols(snapshot)?;
-    let session_symbols = compact.len();
+    // Step 1: one `distinct_shard_groups` call, then exactly one physical
+    // scan per DISTINCT shard (never once per registration): aggregate per
+    // `stable_key_id` (`argmin (rank, no_def, virtual_id)`, `min_rank`,
+    // `max_rank`, `count`) with no per-group member buffering, folding in
+    // each physical row's registration multiplicity via
+    // `GroupAggregate::observe_n` rather than by re-reading the same
+    // physical row once per registration -- O(physical symbols) time and
+    // memory (plus O(groups)), not O(synthesized sessions).
+    let groups = store.distinct_shard_groups(snapshot)?;
+    let authorities = store.authority_lookup_map()?;
 
     let mut aggregates: HashMap<u32, GroupAggregate> = HashMap::new();
-    let mut symbol_to_norm: Vec<u32> = Vec::with_capacity(session_symbols);
-    for symbol in &compact {
-        let rank = authority_rank(symbol.authority);
-        let no_def = !symbol.has_definition;
-        aggregates
-            .entry(symbol.stable_key_id)
-            .or_insert_with(|| GroupAggregate::starting_at(rank, no_def, symbol.id.0))
-            .observe(rank, no_def, symbol.id.0)?;
-        symbol_to_norm.push(symbol.stable_key_id);
+    let mut session_symbols: usize = 0;
+    for group in &groups {
+        let first = first_registration(group)?;
+        let multiplicity =
+            u32::try_from(group.registrations.len()).map_err(|_| NormalizeError::CountOverflow)?;
+        let multiplicity_usize =
+            usize::try_from(multiplicity).map_err(|_| NormalizeError::CountOverflow)?;
+
+        let physical_rows = store.shard_normalization_symbols(group.shard_id, &authorities)?;
+        let contribution = physical_rows
+            .len()
+            .checked_mul(multiplicity_usize)
+            .ok_or(NormalizeError::CountOverflow)?;
+        session_symbols = session_symbols
+            .checked_add(contribution)
+            .ok_or(NormalizeError::CountOverflow)?;
+
+        for symbol in &physical_rows {
+            let rank = authority_rank(symbol.authority);
+            let no_def = !symbol.has_definition;
+            let virtual_id = to_virtual_symbol(first.symbol_offset, symbol.id)?.0;
+            aggregates
+                .entry(symbol.stable_key_id)
+                .or_insert_with(|| GroupAggregate::starting_at(rank, no_def, virtual_id))
+                .observe_n(rank, no_def, virtual_id, multiplicity)?;
+        }
     }
 
     // Steps 2-3: resolve the used stable keys, sort into group order, assign
@@ -370,28 +456,21 @@ pub fn normalize_snapshot(
     // every `NormSymbol` row -- see `resolve_norm_rows`'s own doc comment.
     let resolved = resolve_norm_rows(store, snapshot, aggregates)?;
 
-    // Rewrite the dense placeholder in place, replacing each slot's
-    // temporary `stable_key_id` with its assigned norm id.
-    for slot in &mut symbol_to_norm {
-        let norm_id = resolved.id_to_norm.get(slot).copied().ok_or_else(|| {
-            NormalizeError::Inconsistent(format!(
-                "stable_key_id {slot} in the dense symbol->norm placeholder has no assigned \
-                 norm id"
-            ))
-        })?;
-        *slot = norm_id;
-    }
-
     let reconciliation = reconcile_files(store, snapshot)?;
     let norm_symbols = resolved.norm_rows.len();
 
     store.write_normalization(snapshot, &resolved.norm_rows, &reconciliation.file_map)?;
 
+    // Builds the `SymbolNormResolver` this run's widening pass needs, over
+    // the `stable_key_id -> norm_id` map `resolve_norm_rows` just assigned --
+    // see `Store::build_symbol_norm_resolver`'s own doc comment.
+    let norm_resolver = store.build_symbol_norm_resolver(&groups, &resolved.id_to_norm)?;
+
     // Part 3 of the merge-time candidate widening effort: the merge-time
     // candidate-set widening overlay, computed over the norm-id space this
-    // run just wrote, using the dense `symbol_to_norm` this function already
-    // built above rather than re-reading `store.all_norm_symbol_map`.
-    let widening = widen_candidate_sets(store, snapshot, &symbol_to_norm)?;
+    // run just wrote, via `norm_resolver` rather than a dense
+    // virtual-id-indexed vector or `store.all_norm_symbol_map`.
+    let widening = widen_candidate_sets(store, snapshot, &groups, &norm_resolver)?;
     store.write_widened_call_targets(snapshot, &widening.widened_rows)?;
     store.write_effective_completeness(snapshot, &widening.effective_rows)?;
 
@@ -411,7 +490,7 @@ pub fn normalize_snapshot(
 
 /// Output of [`resolve_norm_rows`]: every [`NormSymbol`] row it built (in
 /// assigned-norm-id order), the `stable_key_id -> norm_id` map
-/// [`normalize_snapshot`] uses to finish rewriting its dense placeholder,
+/// [`normalize_snapshot`] feeds into [`Store::build_symbol_norm_resolver`],
 /// and the two group-shape counters [`NormalizeStats`] reports.
 struct ResolvedNormRows {
     norm_rows: Vec<NormSymbol>,
@@ -453,8 +532,8 @@ fn resolve_norm_rows(
     for (stable_key_id, aggregate) in aggregates {
         let key = keys_by_id.get(&stable_key_id).cloned().ok_or_else(|| {
             NormalizeError::Inconsistent(format!(
-                "stable_key_id {stable_key_id} observed in normalization_symbols has no \
-                 matching stable_keys row"
+                "stable_key_id {stable_key_id} observed while aggregating session symbols has \
+                 no matching stable_keys row"
             ))
         })?;
         sortable.push((stable_key_id, key, aggregate));
@@ -564,16 +643,29 @@ struct WideningOutcome {
 ///    `Partial` -- must never be "degraded" up to it.
 ///
 /// Both are derived overlays: this function never reads or writes a
-/// `call_sites`/`call_targets` row itself beyond the read-only
-/// [`Store::all_call_sites`]/[`Store::all_call_targets`]/[`Store::all_relations`]/
+/// `call_sites`/`call_targets` row itself beyond the read-only per-shard
+/// [`Store::shard_call_sites`]/[`Store::shard_call_targets`]/[`Store::shard_relations`]/
 /// [`Store::extractor_runs`] calls needed to compute them.
+///
+/// Scans each of `groups`' distinct physical shards exactly once (plan/
+/// codekb.md item 43 Stage 6b), not once per registration: every widening
+/// decision input (a call site's `resolution`/`declared_target`, a relation's
+/// `subject`/`object`/`kind`, a call target's own `target`) lives on the
+/// PHYSICAL row and is identical across every registration that shares its
+/// shard, so the widening/degradation decision itself is computed once per
+/// physical call site and then EXPANDED into one output row per
+/// registration at emission time (`to_virtual_call_site`) -- and every
+/// counter [`NormalizeStats`] reports is likewise multiplied by the shard's
+/// registration count, so the reported totals stay identical to what a
+/// once-per-registration scan would have produced.
 fn widen_candidate_sets(
     store: &Store,
     snapshot: SnapshotId,
-    symbol_to_norm: &[u32],
+    groups: &[ShardGroup],
+    resolver: &SymbolNormResolver,
 ) -> Result<WideningOutcome, NormalizeError> {
     // The norm-space `overrides` graph, reversed (base -> its known
-    // overriders): built directly from `all_relations`, independent of
+    // overriders): built directly from `shard_relations`, independent of
     // `codekb-graph`/`codekb-logic` (which build their own copies from the
     // same `RelationKind::Overrides` facts for their own purposes) -- Phase
     // 5 normalization must not depend on later-phase crates. The same pass
@@ -582,8 +674,7 @@ fn widen_candidate_sets(
     // with `cfg(test)` enabled, e.g. a `PanicRunner`-style test double) --
     // consulted below so widening never offers such a symbol as a
     // cross-context candidate to a call site outside test code.
-    let overrides = build_overrides_and_sessions(store, snapshot, symbol_to_norm)?;
-    let base_targets_by_site = build_base_targets_by_site(store, snapshot, symbol_to_norm)?;
+    let overrides = build_overrides_and_sessions(store, groups, resolver)?;
 
     let has_failed_run = store.extractor_runs(snapshot)?.iter().any(|run| {
         matches!(
@@ -593,9 +684,78 @@ fn widen_candidate_sets(
     });
 
     let mut outcome = WideningOutcome::default();
+    for group in groups {
+        widen_shard_group(
+            store,
+            group,
+            resolver,
+            &overrides,
+            has_failed_run,
+            &mut outcome,
+        )?;
+    }
+    Ok(outcome)
+}
+
+/// Every `candidate_set` call site's own base targets, translated to norm
+/// ids and keyed by shard `group`'s own LOCAL call site id (never a virtual
+/// one -- this map is scoped to one shard, so a local id never collides
+/// across shards).
+///
+/// # Errors
+///
+/// Returns [`NormalizeError::Store`] on a store read failure, and
+/// [`NormalizeError::IdOverflow`] if a virtual id computed from a shard
+/// offset does not fit its storage width.
+fn build_shard_base_targets(
+    store: &Store,
+    group: &ShardGroup,
+    first: &ShardRegistration,
+    resolver: &SymbolNormResolver,
+) -> Result<HashMap<CallSiteId, BTreeSet<u32>>, NormalizeError> {
+    let mut base_targets_by_site: HashMap<CallSiteId, BTreeSet<u32>> = HashMap::new();
+    for target in store.shard_call_targets(group.shard_id)? {
+        let virtual_target = to_virtual_symbol(first.symbol_offset, target.target)?;
+        if let Some(norm) = resolver.resolve(virtual_target) {
+            base_targets_by_site
+                .entry(target.call_site)
+                .or_default()
+                .insert(norm);
+        }
+    }
+    Ok(base_targets_by_site)
+}
+
+/// [`widen_candidate_sets`]'s per-shard-group body: computes the
+/// widening/degradation decision once per PHYSICAL call site in `group`,
+/// then expands each decision into one row per registration (folding
+/// `outcome`'s counters by `group.registrations.len()` at the same time) --
+/// see [`widen_candidate_sets`]'s own doc comment for why this is sound.
+///
+/// # Errors
+///
+/// Returns [`NormalizeError::Store`] on a store read failure,
+/// [`NormalizeError::CountOverflow`] if a counter overflows,
+/// [`NormalizeError::IdOverflow`] if a virtual id computed from a shard
+/// offset does not fit its storage width, and
+/// [`NormalizeError::Inconsistent`] if `group` has no registrations.
+fn widen_shard_group(
+    store: &Store,
+    group: &ShardGroup,
+    resolver: &SymbolNormResolver,
+    overrides: &OverridesAndSessions,
+    has_failed_run: bool,
+    outcome: &mut WideningOutcome,
+) -> Result<(), NormalizeError> {
+    let first = first_registration(group)?;
+    let multiplicity =
+        u32::try_from(group.registrations.len()).map_err(|_| NormalizeError::CountOverflow)?;
+    let multiplicity_usize =
+        usize::try_from(multiplicity).map_err(|_| NormalizeError::CountOverflow)?;
+    let base_targets_by_site = build_shard_base_targets(store, group, first, resolver)?;
     let empty_targets: BTreeSet<u32> = BTreeSet::new();
 
-    for call_site in store.all_call_sites(snapshot)? {
+    for call_site in store.shard_call_sites(group.shard_id, first.build_context_id)? {
         let Resolution::CandidateSet(base_completeness) = call_site.resolution else {
             continue;
         };
@@ -617,22 +777,27 @@ fn widen_candidate_sets(
                 | CandidateCompleteness::RepositoryLocal
         );
         if has_failed_run && degradable {
-            outcome
-                .effective_rows
-                .push((call_site.id, CandidateCompleteness::Partial));
+            for registration in &group.registrations {
+                let virtual_call_site =
+                    to_virtual_call_site(registration.call_site_offset, call_site.id)?;
+                outcome
+                    .effective_rows
+                    .push((virtual_call_site, CandidateCompleteness::Partial));
+            }
             outcome.degraded_call_sites = outcome
                 .degraded_call_sites
-                .checked_add(1)
+                .checked_add(multiplicity_usize)
                 .ok_or(NormalizeError::CountOverflow)?;
         }
 
         let Some(declared_target) = call_site.declared_target else {
             continue;
         };
-        let Some(declared_norm) = dense_norm_of(symbol_to_norm, declared_target) else {
+        let declared_virtual = to_virtual_symbol(first.symbol_offset, declared_target)?;
+        let Some(declared_norm) = resolver.resolve(declared_virtual) else {
             outcome.corrupt_declared_targets = outcome
                 .corrupt_declared_targets
-                .checked_add(1)
+                .checked_add(multiplicity_usize)
                 .ok_or(NormalizeError::CountOverflow)?;
             continue;
         };
@@ -658,88 +823,126 @@ fn widen_candidate_sets(
         }
         outcome.widened_call_sites = outcome
             .widened_call_sites
-            .checked_add(1)
+            .checked_add(multiplicity_usize)
+            .ok_or(NormalizeError::CountOverflow)?;
+        let delta_contribution = delta
+            .len()
+            .checked_mul(multiplicity_usize)
             .ok_or(NormalizeError::CountOverflow)?;
         outcome.widened_targets = outcome
             .widened_targets
-            .checked_add(delta.len())
+            .checked_add(delta_contribution)
             .ok_or(NormalizeError::CountOverflow)?;
-        for target_norm in delta {
-            outcome
-                .widened_rows
-                .push((call_site.id, target_norm, EdgeProvenance::CrossContext));
+        for target_norm in &delta {
+            for registration in &group.registrations {
+                let virtual_call_site =
+                    to_virtual_call_site(registration.call_site_offset, call_site.id)?;
+                outcome.widened_rows.push((
+                    virtual_call_site,
+                    *target_norm,
+                    EdgeProvenance::CrossContext,
+                ));
+            }
         }
     }
-
-    Ok(outcome)
+    Ok(())
 }
 
 /// The norm-space `overrides` graph and test-gating data
 /// [`widen_candidate_sets`] needs, computed together since both come from
-/// the same `symbol_to_norm` pass or the same `all_relations` scan.
+/// the same per-shard scan.
 struct OverridesAndSessions {
     /// The norm-space `overrides` graph, reversed (base -> its known
-    /// overriders): built directly from `all_relations`, independent of
+    /// overriders): built directly from `shard_relations`, independent of
     /// `codekb-graph`/`codekb-logic` (which build their own copies from the
     /// same `RelationKind::Overrides` facts for their own purposes) -- Phase
     /// 5 normalization must not depend on later-phase crates.
     reverse_overrides: HashMap<u32, Vec<u32>>,
-    /// Every session symbol `RelationKind::TestGated` marks (plan/codekb.md
-    /// item 28: a Rust `impl` that only exists in a build with
-    /// `cfg(test)` enabled, e.g. a `PanicRunner`-style test double) --
-    /// consulted so widening never offers such a symbol as a cross-context
-    /// candidate to a call site outside test code.
+    /// One representative virtual symbol id per PHYSICAL symbol
+    /// [`RelationKind::TestGated`] marks (plan/codekb.md item 28: a Rust
+    /// `impl` that only exists in a build with `cfg(test)` enabled, e.g. a
+    /// `PanicRunner`-style test double) -- consulted so widening never
+    /// offers such a symbol as a cross-context candidate to a call site
+    /// outside test code. "One representative" (rather than every
+    /// registration's own virtual copy) is enough: a `TestGated` relation's
+    /// marking is a property of the PHYSICAL row, identical across every
+    /// registration that shares its shard, and [`is_fully_test_gated`]'s
+    /// per-norm AND-of-membership check gives the same boolean result
+    /// whether it is evaluated over one representative per physical member
+    /// or over every one of that member's `n` virtual copies (multiplying
+    /// every side of an AND by the same constant factor never changes its
+    /// result) -- see `norm_to_sessions`'s own doc comment for the matching
+    /// representative set this is checked against.
     test_gated_symbols: HashSet<SymbolId>,
-    /// The reverse of `symbol_to_norm`: every session symbol normalizing to
-    /// a given norm id, needed by `is_fully_test_gated` to decide whether
-    /// *every* originating session marks a candidate test-gated (a norm id
-    /// unifying a real production impl in one crate with a test-double impl
-    /// in another must still survive widening).
+    /// One representative virtual symbol id per PHYSICAL symbol normalizing
+    /// to a given norm id (the shard group's first registration's own
+    /// virtual copy, from [`to_virtual_symbol`]), needed by
+    /// [`is_fully_test_gated`] to decide whether *every* originating
+    /// PHYSICAL symbol marks a candidate test-gated (a norm id unifying a
+    /// real production impl in one shard with a test-double impl in another
+    /// must still survive widening). See `test_gated_symbols`'s own doc
+    /// comment for why one representative per physical member -- rather
+    /// than every registration's own virtual copy -- is equivalent.
     norm_to_sessions: HashMap<u32, Vec<SymbolId>>,
 }
 
 /// Builds [`OverridesAndSessions`] -- see [`widen_candidate_sets`]'s doc
-/// comment for the overall widening algorithm this feeds.
+/// comment for the overall widening algorithm this feeds. Scans each of
+/// `groups`' distinct physical shards exactly once: one
+/// [`Store::shard_relations`] call (for `reverse_overrides`/
+/// `test_gated_symbols`) and one [`Store::shard_symbol_stable_keys`] call
+/// (for `norm_to_sessions`, cheaper than re-deriving it from a second
+/// [`Store::shard_normalization_symbols`] scan since this only needs each
+/// physical symbol's presence, not its authority/definition).
 ///
 /// # Errors
 ///
-/// Returns [`NormalizeError::Store`] on a store read failure, and
-/// [`NormalizeError::CountOverflow`] if a virtual symbol id does not fit a
-/// `u32` (unreachable in practice: `symbol_to_norm`'s own length is bounded
-/// by the same session-symbol count every virtual id is drawn from).
+/// Returns [`NormalizeError::Store`] on a store read failure,
+/// [`NormalizeError::IdOverflow`] if a virtual id computed from a shard
+/// offset does not fit its storage width, and
+/// [`NormalizeError::Inconsistent`] if a shard group has no registrations.
 fn build_overrides_and_sessions(
     store: &Store,
-    snapshot: SnapshotId,
-    symbol_to_norm: &[u32],
+    groups: &[ShardGroup],
+    resolver: &SymbolNormResolver,
 ) -> Result<OverridesAndSessions, NormalizeError> {
     let mut reverse_overrides: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut test_gated_symbols: HashSet<SymbolId> = HashSet::new();
-    for relation in store.all_relations(snapshot)? {
-        match relation.kind {
-            RelationKind::Overrides => {
-                let overriding_norm = dense_norm_of(symbol_to_norm, relation.subject);
-                let base_norm = dense_norm_of(symbol_to_norm, relation.object);
-                if let (Some(overriding_norm), Some(base_norm)) = (overriding_norm, base_norm) {
-                    reverse_overrides
-                        .entry(base_norm)
-                        .or_default()
-                        .push(overriding_norm);
-                }
-            }
-            RelationKind::TestGated => {
-                test_gated_symbols.insert(relation.object);
-            }
-            _ => {}
-        }
-    }
-
     let mut norm_to_sessions: HashMap<u32, Vec<SymbolId>> = HashMap::new();
-    for (index, &norm) in symbol_to_norm.iter().enumerate() {
-        let symbol_id = u32::try_from(index).map_err(|_| NormalizeError::CountOverflow)?;
-        norm_to_sessions
-            .entry(norm)
-            .or_default()
-            .push(SymbolId(symbol_id));
+
+    for group in groups {
+        let first = first_registration(group)?;
+        let symbol_offset = first.symbol_offset;
+
+        for relation in store.shard_relations(group.shard_id, first.build_context_id)? {
+            match relation.kind {
+                RelationKind::Overrides => {
+                    let subject_virtual = to_virtual_symbol(symbol_offset, relation.subject)?;
+                    let object_virtual = to_virtual_symbol(symbol_offset, relation.object)?;
+                    let overriding_norm = resolver.resolve(subject_virtual);
+                    let base_norm = resolver.resolve(object_virtual);
+                    if let (Some(overriding_norm), Some(base_norm)) = (overriding_norm, base_norm) {
+                        reverse_overrides
+                            .entry(base_norm)
+                            .or_default()
+                            .push(overriding_norm);
+                    }
+                }
+                RelationKind::TestGated => {
+                    let object_virtual = to_virtual_symbol(symbol_offset, relation.object)?;
+                    test_gated_symbols.insert(object_virtual);
+                }
+                _ => {}
+            }
+        }
+
+        for (local_id, _stable_key_id) in store.shard_symbol_stable_keys(group.shard_id)? {
+            let local_id = u32::try_from(local_id).map_err(|_| NormalizeError::IdOverflow)?;
+            let virtual_id = to_virtual_symbol(symbol_offset, SymbolId(local_id))?;
+            if let Some(norm) = resolver.resolve(virtual_id) {
+                norm_to_sessions.entry(norm).or_default().push(virtual_id);
+            }
+        }
     }
 
     Ok(OverridesAndSessions {
@@ -747,31 +950,6 @@ fn build_overrides_and_sessions(
         test_gated_symbols,
         norm_to_sessions,
     })
-}
-
-/// Every `candidate_set` call site's own base targets, translated to norm
-/// ids -- see [`widen_candidate_sets`]'s doc comment for how this feeds the
-/// widening delta (`candidates.difference(base_targets)`).
-///
-/// # Errors
-///
-/// Returns [`NormalizeError::Store`] on a store read failure.
-fn build_base_targets_by_site(
-    store: &Store,
-    snapshot: SnapshotId,
-    symbol_to_norm: &[u32],
-) -> Result<HashMap<CallSiteId, BTreeSet<u32>>, NormalizeError> {
-    let call_targets = store.all_call_targets(snapshot)?;
-    let mut base_targets_by_site: HashMap<CallSiteId, BTreeSet<u32>> = HashMap::new();
-    for target in &call_targets {
-        if let Some(norm) = dense_norm_of(symbol_to_norm, target.target) {
-            base_targets_by_site
-                .entry(target.call_site)
-                .or_default()
-                .insert(norm);
-        }
-    }
-    Ok(base_targets_by_site)
 }
 
 /// Every norm id reachable from `start` by following `reverse` edges
@@ -802,9 +980,10 @@ fn transitive_overriders(reverse: &HashMap<u32, Vec<u32>>, start: u32) -> BTreeS
 /// production impl in one crate with a test-double impl in another
 /// survives, since at least one of its originating session symbols is not
 /// test-gated. `norm` having no recorded sessions at all (should not
-/// happen for a norm id `transitive_overriders` returned, since every
-/// norm id came from `symbol_to_norm`'s own value space) is conservatively
-/// "not test-gated" -- erring toward not excluding a candidate is the safe
+/// happen for a norm id `transitive_overriders` returned, since every norm
+/// id in `reverse` came from resolving a real physical symbol through
+/// [`SymbolNormResolver`]) is conservatively "not test-gated" -- erring
+/// toward not excluding a candidate is the safe
 /// direction, matching the Rust extractor's identically-motivated
 /// `cfg_requires_test` (`codekb-ra-worker/src/emit.rs`).
 fn is_fully_test_gated(

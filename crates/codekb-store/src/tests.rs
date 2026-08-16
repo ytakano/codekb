@@ -6,6 +6,7 @@
     reason = "test code"
 )]
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -3958,5 +3959,105 @@ fn shard_symbol_stable_keys_reconstructs_normalization_symbols_stable_keys() {
             got.push((symbol_id, u32::try_from(stable_key_id).unwrap()));
         }
     }
+    assert_eq!(got, expected);
+}
+
+/// [`Store::build_symbol_norm_resolver`], built over `dest`'s shared-and-
+/// unshared-shard fixture, must resolve every session symbol's virtual id to
+/// EXACTLY the norm id [`Store::all_norm_symbol_map`] reports for it --
+/// proving the O(physical + registrations) resolver answers the same
+/// question the O(synthesized) derived map does, including across a shard
+/// shared by two registrations (plan/codekb.md item 43 Stage 6b).
+#[test]
+fn build_symbol_norm_resolver_matches_all_norm_symbol_map_across_shared_and_unshared_shards() {
+    let (store, dest, _flat) =
+        setup_shared_and_unshared_shard_fixture("resolver-vs-all-norm-symbol-map");
+    store
+        .advance_snapshot(dest, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    store
+        .advance_snapshot(dest, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    // `full_fact_batch`'s two symbols (`app::foo` local id 0, `app::bar`
+    // local id 1) carry the exact same stable key in EVERY registration
+    // (shared shard and unshared shard alike), so one hand-built pair of
+    // `NormSymbol` rows covers the whole fixture.
+    let all_symbols = store.all_symbols(dest).expect("all symbols");
+    let foo = all_symbols
+        .iter()
+        .find(|symbol| symbol.qualified_name == "app::foo")
+        .cloned()
+        .expect("app::foo symbol");
+    let bar = all_symbols
+        .iter()
+        .find(|symbol| symbol.qualified_name == "app::bar")
+        .cloned()
+        .expect("app::bar symbol");
+
+    let norm_rows = vec![
+        NormSymbol {
+            id: 0,
+            stable_key: foo.stable_key.clone(),
+            display_name: foo.display_name.clone(),
+            qualified_name: foo.qualified_name.clone(),
+            kind: foo.kind,
+            canonical_symbol_id: foo.id,
+            authority: SemanticAuthority::CompilerResolved,
+            representative_count: 3,
+            corroborated_by_lower_authority: false,
+        },
+        NormSymbol {
+            id: 1,
+            stable_key: bar.stable_key.clone(),
+            display_name: bar.display_name.clone(),
+            qualified_name: bar.qualified_name.clone(),
+            kind: bar.kind,
+            canonical_symbol_id: bar.id,
+            authority: SemanticAuthority::CompilerResolved,
+            representative_count: 3,
+            corroborated_by_lower_authority: false,
+        },
+    ];
+    store
+        .write_normalization(dest, &norm_rows, &[])
+        .expect("write normalization");
+
+    let expected = store
+        .all_norm_symbol_map(dest)
+        .expect("all_norm_symbol_map");
+
+    // Build the `stable_key_id -> norm_id` map `build_symbol_norm_resolver`
+    // needs the same way `codekb-normalize`'s own aggregation would: read
+    // back ONE shard's own `(local_id, stable_key_id)` pairs (every shard in
+    // this fixture shares the same two stable keys, at the same local ids --
+    // `full_fact_batch`'s fixed layout) and assign norm ids matching
+    // `norm_rows` above (local id 0 -> `app::foo` -> norm 0, local id 1 ->
+    // `app::bar` -> norm 1).
+    let groups = store
+        .distinct_shard_groups(dest)
+        .expect("distinct shard groups");
+    let first_group = groups.first().expect("at least one shard group");
+    let mut stable_key_to_norm: HashMap<u32, u32> = HashMap::new();
+    for (local_id, stable_key_id) in store
+        .shard_symbol_stable_keys(first_group.shard_id)
+        .expect("shard symbol stable keys")
+    {
+        let norm_id = u32::from(local_id != 0);
+        stable_key_to_norm.insert(u32::try_from(stable_key_id).unwrap(), norm_id);
+    }
+
+    let resolver = store
+        .build_symbol_norm_resolver(&groups, &stable_key_to_norm)
+        .expect("build symbol norm resolver");
+
+    let mut got: Vec<(SymbolId, u32)> = Vec::new();
+    for symbol in &all_symbols {
+        if let Some(norm) = resolver.resolve(symbol.id) {
+            got.push((symbol.id, norm));
+        }
+    }
+    got.sort_by_key(|(symbol, _)| symbol.0);
+
     assert_eq!(got, expected);
 }

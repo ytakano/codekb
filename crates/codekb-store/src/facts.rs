@@ -1913,6 +1913,84 @@ impl Store {
         let guard = self.lock()?;
         shard_symbol_stable_keys_conn(&guard, shard_id)
     }
+
+    /// The small `(evidence.semantic_authority_id -> SemanticAuthority)`
+    /// lookup map [`Store::normalization_symbols`]/[`Store::shard_normalization_symbols`]
+    /// translate every row through -- see the private `authority_lookup_map`'s
+    /// doc comment for why this is five point lookups, not a join. Exposed as
+    /// a thin public wrapper (plan/codekb.md item 43 Stage 6b) so
+    /// `codekb-normalize` can build it once and pass it into a
+    /// per-distinct-shard [`Store::shard_normalization_symbols`] loop instead
+    /// of relying on the private connection-level helper it cannot reach
+    /// from outside this crate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn authority_lookup_map(&self) -> Result<HashMap<i64, SemanticAuthority>, StoreError> {
+        let guard = self.lock()?;
+        authority_lookup_map(&guard)
+    }
+
+    /// Builds a [`SymbolNormResolver`] that answers "what norm id does this
+    /// snapshot's virtual symbol id resolve to" in `O(log registrations)`
+    /// time and `O(physical symbols + registrations)` memory (plan/codekb.md
+    /// item 43 Stage 6b), for `groups` (typically
+    /// [`Store::distinct_shard_groups`]'s full result for one snapshot) --
+    /// replacing a dense `Vec<u32>` indexed by virtual symbol id, whose
+    /// length is the snapshot's *synthesized session* count rather than its
+    /// (far smaller, on a header-BLOCK-heavy snapshot) physical symbol
+    /// count.
+    ///
+    /// Reads each of `groups`' distinct physical shards' `(local_symbol_id,
+    /// stable_key_id)` pairs exactly once (via [`Store::shard_symbol_stable_keys`],
+    /// regardless of how many build contexts registered that shard),
+    /// translating each `stable_key_id` through `stable_key_to_norm`
+    /// (typically Phase 5 normalization's own freshly assigned
+    /// `stable_key_id -> norm_id` map) into that shard's own local,
+    /// `0`-based `Vec<Option<u32>>` of norm ids -- `None` at a local id with
+    /// no entry in `stable_key_to_norm` (normalization has not covered it)
+    /// or at a gap in a non-dense local id space (only possible via
+    /// [`Store::ingest_batch_unchecked`], test fixtures only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::IdOverflow`] if a stored local id does not fit a
+    /// `usize`.
+    pub fn build_symbol_norm_resolver(
+        &self,
+        groups: &[ShardGroup],
+        stable_key_to_norm: &HashMap<u32, u32>,
+    ) -> Result<SymbolNormResolver, StoreError> {
+        let mut shard_norm_ids: Vec<Vec<Option<u32>>> = Vec::with_capacity(groups.len());
+        let mut registrations: Vec<(i64, usize)> = Vec::new();
+        for (slot, group) in groups.iter().enumerate() {
+            let pairs = self.shard_symbol_stable_keys(group.shard_id)?;
+            let mut local_norms: Vec<Option<u32>> = Vec::new();
+            for (local_id, stable_key_id) in pairs {
+                let index = usize::try_from(local_id).map_err(|_| StoreError::IdOverflow)?;
+                let stable_key_id = i64_to_u32(stable_key_id)?;
+                let norm_id = stable_key_to_norm.get(&stable_key_id).copied();
+                if local_norms.len() <= index {
+                    let new_len = index.checked_add(1).ok_or(StoreError::IdOverflow)?;
+                    local_norms.resize(new_len, None);
+                }
+                if let Some(entry) = local_norms.get_mut(index) {
+                    *entry = norm_id;
+                }
+            }
+            shard_norm_ids.push(local_norms);
+            for registration in &group.registrations {
+                registrations.push((registration.symbol_offset, slot));
+            }
+        }
+        registrations.sort_by_key(|&(offset, _)| offset);
+        Ok(SymbolNormResolver {
+            registrations,
+            shard_norm_ids,
+        })
+    }
 }
 
 /// One row of [`Store::normalization_symbols`]'s compact per-symbol
@@ -2263,6 +2341,62 @@ pub struct ShardGroup {
     /// [`ShardRegistration::symbol_offset`] (equivalently, registration
     /// order -- see [`ShardRegistration`]'s doc comment).
     pub registrations: Vec<ShardRegistration>,
+}
+
+/// Resolves a snapshot's virtual symbol ids to norm ids in `O(log
+/// registrations)` time using `O(physical symbols + registrations)` memory
+/// (plan/codekb.md item 43 Stage 6b), replacing a dense `Vec<u32>` indexed by
+/// virtual symbol id -- on a snapshot with widely-shared header BLOCK shards,
+/// the virtual (synthesized-session) id space can be orders of magnitude
+/// larger than the physical symbol population that dense vector actually
+/// needed to describe.
+///
+/// Built once per normalization run via [`Store::build_symbol_norm_resolver`],
+/// then probed once per session symbol or relation endpoint whose norm id is
+/// needed, in place of a `symbol_to_norm[symbol.0 as usize]` dense lookup.
+#[derive(Debug, Clone, Default)]
+pub struct SymbolNormResolver {
+    /// Every registration's `(symbol_offset, shard_slot)`, sorted ascending
+    /// by `symbol_offset` across every shard group -- binary searched
+    /// exactly like [`Store::symbols_by_id`]'s own `partition_point` use
+    /// (see [`ShardRegistration`]'s doc comment for why any one family's
+    /// offset order works for every family). `shard_slot` indexes
+    /// `shard_norm_ids`.
+    registrations: Vec<(i64, usize)>,
+    /// One entry per distinct physical shard (`shard_slot`-indexed): that
+    /// shard's local symbol ids' norm ids, dense from local id `0`. `None`
+    /// at a slot means either the local id has no entry in the
+    /// `stable_key_id -> norm_id` map [`Store::build_symbol_norm_resolver`]
+    /// was given, or (only reachable via [`Store::ingest_batch_unchecked`],
+    /// test fixtures only) a gap in a non-dense local id space.
+    shard_norm_ids: Vec<Vec<Option<u32>>>,
+}
+
+impl SymbolNormResolver {
+    /// The norm id `symbol`'s virtual id resolves to, or `None` if `symbol`
+    /// names no registration this resolver was built from, or its physical
+    /// row's `stable_key_id` had no entry in the map this resolver was built
+    /// from.
+    #[must_use]
+    pub fn resolve(&self, symbol: SymbolId) -> Option<u32> {
+        let virtual_id = i64::from(symbol.0);
+        // `registrations` is ascending by `symbol_offset`, so the
+        // registration that could contain `virtual_id` is the last one
+        // whose offset does not exceed it -- identical reasoning to
+        // `Store::symbols_by_id`'s own `partition_point` use.
+        let candidate = self
+            .registrations
+            .partition_point(|&(offset, _)| offset <= virtual_id);
+        let index = candidate.checked_sub(1)?;
+        let &(offset, slot) = self.registrations.get(index)?;
+        let local = virtual_id.checked_sub(offset)?;
+        let local_index = usize::try_from(local).ok()?;
+        self.shard_norm_ids
+            .get(slot)?
+            .get(local_index)
+            .copied()
+            .flatten()
+    }
 }
 
 /// Adds a snapshot registration's family offset to a raw shard-local id via

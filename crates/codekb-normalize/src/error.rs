@@ -21,6 +21,16 @@ pub enum NormalizeError {
     #[error("a normalization counter overflowed")]
     CountOverflow,
 
+    /// A virtual id computed from a shard registration's family offset plus
+    /// a physical (shard-local) id did not fit its storage width (plan/
+    /// codekb.md item 43 Stage 6b: [`crate::normalize_snapshot`] derives a
+    /// physical row's virtual id itself, rather than reading it back
+    /// pre-offset from a bulk reader, so it must guard the same
+    /// `checked_add`/`try_from` this crate's `codekb-store` dependency
+    /// already guards internally).
+    #[error("a virtual id computed from a shard offset overflowed")]
+    IdOverflow,
+
     /// A stable-key group was empty when its canonical representative was
     /// picked.
     ///

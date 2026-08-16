@@ -1319,3 +1319,167 @@ fn widening_still_includes_a_target_test_gated_in_only_one_of_two_unified_sessio
          by bc0's 4-symbol shard) must unify into one norm id"
     );
 }
+
+// --- plan/codekb.md item 43 Stage 6b: a header-BLOCK-style shared physical
+// shard (one physical shard registered under TWO build contexts in one
+// snapshot, via `Store::reuse_session` -- mirroring `codekb-store`'s own
+// Stage 6a `setup_shared_and_unshared_shard_fixture`) must still produce
+// EXACTLY the counts and rows a once-per-registration (pre-Stage-6b) scan
+// would have: this is the equivalence proof for `GroupAggregate::observe_n`'s
+// multiplicity folding, `SymbolNormResolver`'s virtual-id resolution, and
+// `widen_shard_group`'s per-registration row/counter expansion.
+
+/// Ingests [`widening_scenario_batch`] once into a `source` snapshot under
+/// `source_context`, then registers that SAME physical shard under two
+/// build contexts (`context_a`, `context_b`) in a fresh `dest` snapshot via
+/// [`Store::reuse_session`] -- one physical shard, two registrations, in one
+/// snapshot. Advances `dest` to `Normalizing` and returns it.
+fn build_shared_shard_widening_snapshot(store: &Store) -> SnapshotId {
+    let source = store.create_snapshot(1, "test").expect("create source");
+    let source_context = store
+        .intern_build_context(source, Language::Cxx, "hash-shared-source", "{}")
+        .expect("intern source context");
+    let batch = widening_scenario_batch(
+        source_context,
+        false,
+        CandidateCompleteness::CompleteWithinBuildContext,
+    );
+    store
+        .ingest_batch(source, &batch, "1.0.0", Some(1))
+        .expect("ingest shared shard into source");
+
+    let dest = store.create_snapshot(1, "test").expect("create dest");
+    store
+        .advance_snapshot(dest, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let context_a = store
+        .intern_build_context(dest, Language::Cxx, "hash-shared-a", "{}")
+        .expect("intern context a");
+    let context_b = store
+        .intern_build_context(dest, Language::Cxx, "hash-shared-b", "{}")
+        .expect("intern context b");
+    store
+        .reuse_session(source, source_context, dest, context_a)
+        .expect("reuse into context a");
+    store
+        .reuse_session(source, source_context, dest, context_b)
+        .expect("reuse into context b, same physical shard as context a");
+
+    store
+        .advance_snapshot(dest, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    dest
+}
+
+#[test]
+fn shared_shard_aggregation_multiplies_counts_without_rereading_the_shard_per_registration() {
+    let (store, _path) = temp_store("shared-shard-aggregation");
+    let snapshot = build_shared_shard_widening_snapshot(&store);
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    // 4 physical symbols, read ONCE, each folded in with multiplicity 2 (two
+    // registrations sharing the one physical shard) -- exactly the total a
+    // once-per-registration scan of 4 symbols x 2 registrations would have
+    // produced.
+    assert_eq!(stats.session_symbols, 8);
+    // 4 distinct stable keys (Shape::area, Circle::area, Square::area,
+    // measure): sharing a shard across two build contexts must not merge or
+    // split any of them.
+    assert_eq!(stats.norm_symbols, 4);
+    assert_eq!(
+        stats.cross_context_groups, 4,
+        "every group has two members (one per registration of the shared shard)"
+    );
+    assert_eq!(
+        stats.corroborated, 0,
+        "every member shares one authority (compiler_resolved)"
+    );
+
+    let norm = store.norm_symbols(snapshot).expect("norm_symbols");
+    assert_eq!(norm.len(), 4);
+    for row in &norm {
+        assert_eq!(
+            row.representative_count, 2,
+            "row {row:?} must count both registrations of the shared shard, \
+             not just the one physical row"
+        );
+        assert!(!row.corroborated_by_lower_authority);
+        // The canonical member is always `context_a`'s own virtual copy: its
+        // offset (0) is lower than `context_b`'s (4), and every member of a
+        // shared physical row carries an identical `(rank, no_def)`, so the
+        // tiebreak's third coordinate (virtual id) decides -- see
+        // `GroupAggregate::observe_n`'s doc comment for the proof.
+        assert!(
+            row.canonical_symbol_id.0 < 4,
+            "canonical for {row:?} must be context_a's virtual copy (id < 4), got {}",
+            row.canonical_symbol_id.0
+        );
+    }
+
+    // Every one of the shared shard's 4 symbols must resolve, under BOTH
+    // registrations' own virtual ids, to the same norm id --
+    // `SymbolNormResolver` must treat `context_a`'s and `context_b`'s
+    // virtual copies of one physical row as interchangeable.
+    for local in 0..4u32 {
+        let first_copy = SymbolId(local);
+        let second_copy = SymbolId(local.checked_add(4).expect("no overflow"));
+        let norm_first = store
+            .norm_id_of(snapshot, first_copy)
+            .expect("norm_id_of context_a copy")
+            .unwrap_or_else(|| panic!("context_a's virtual id {local} must be mapped"));
+        let norm_second = store
+            .norm_id_of(snapshot, second_copy)
+            .expect("norm_id_of context_b copy")
+            .unwrap_or_else(|| panic!("context_b's virtual id {} must be mapped", second_copy.0));
+        assert_eq!(
+            norm_first, norm_second,
+            "both registrations' copies of physical symbol {local} must share one norm id"
+        );
+        let members = store
+            .session_symbols_of(snapshot, norm_first)
+            .expect("session_symbols_of");
+        assert_eq!(
+            members,
+            vec![first_copy, second_copy],
+            "norm id {norm_first}'s members must be exactly the two registrations' virtual copies"
+        );
+    }
+}
+
+#[test]
+fn shared_shard_widening_expands_one_physical_decision_into_one_row_per_registration() {
+    let (store, _path) = temp_store("shared-shard-widening");
+    let snapshot = build_shared_shard_widening_snapshot(&store);
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    // One physical call site widens (Square::area reachable through the
+    // overrides chain but absent from the call site's own base targets);
+    // folded in with multiplicity 2, matching what a once-per-registration
+    // scan of 2 virtual call sites would have counted.
+    assert_eq!(stats.widened_call_sites, 2);
+    assert_eq!(stats.widened_targets, 2);
+    assert_eq!(stats.degraded_call_sites, 0);
+    assert_eq!(stats.widening_corrupt_declared_targets, 0);
+
+    let square_norm = store
+        .norm_id_of(snapshot, SymbolId(SQUARE_AREA))
+        .expect("norm_id_of square")
+        .expect("square is mapped");
+
+    // `context_a` registers first (call_site_offset 0): its own virtual copy
+    // of `WIDENING_CALL_SITE` is `CallSiteId(0)`. `context_b` registers
+    // second, immediately past `context_a`'s one call site, at
+    // `call_site_offset` 1: its own copy is `CallSiteId(1)`. Both rows must
+    // be present -- the widening decision, computed once for the shared
+    // shard's one physical call site, must be expanded into one row per
+    // registration, not collapsed into one.
+    assert_eq!(
+        store
+            .all_widened_call_targets(snapshot)
+            .expect("all_widened_call_targets"),
+        vec![
+            (CallSiteId(0), square_norm, EdgeProvenance::CrossContext),
+            (CallSiteId(1), square_norm, EdgeProvenance::CrossContext),
+        ]
+    );
+}

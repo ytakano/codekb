@@ -76,8 +76,8 @@ mod tests;
 pub use contexts::{ExtractorRun, ExtractorRunRecord, ExtractorRunStatus};
 pub use error::StoreError;
 pub use facts::{
-    FactCounts, IngestStats, SessionPlacement, ShardGroup, ShardRegistration, ValidationEvidence,
-    ValidationSymbol,
+    FactCounts, IngestStats, SessionPlacement, ShardGroup, ShardRegistration, SymbolNormResolver,
+    ValidationEvidence, ValidationSymbol,
 };
 pub use norm::NormSymbol;
 pub use reuse::{CopyStats, ReuseStats};
