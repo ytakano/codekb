@@ -1837,10 +1837,23 @@ fn is_panic_macro(macro_call: &ast::MacroCall) -> bool {
     )
 }
 
+/// Bound on how many nested `macro_rules!` invocations [`scan_expansion`]
+/// will follow while scanning one macro's expansion (plan item 40): a
+/// recursive normalizing macro like `tokio::select!` re-invokes itself
+/// (internally, under a different arm) to canonicalize its arms before the
+/// user's call actually appears as a plain `CallExpr`/`MethodCallExpr`, so
+/// a single-level expansion misses it entirely. 16 is deep enough for that
+/// kind of bounded self-normalization while still bounding a pathologically
+/// self-recursive `macro_rules!` (rust-analyzer's own macro expansion has
+/// its own, separate recursion limit; this cap is this worker's independent
+/// backstop). Hitting the cap is a silent stop for that branch, exactly
+/// like `expand_macro_call` returning `None` below -- not an error.
+const MAX_MACRO_EXPANSION_DEPTH: u32 = 16;
+
 /// Expands `macro_call` and emits one `macro_generated` call fact for each
-/// direct function call found inside the expansion (the only shape
-/// `fixtures/rust/declarative_macros` exercises: a bare path call to a
-/// known function). Evidence keeps both the macro-use span (`macro_call`'s
+/// function/method call found inside the expansion, recursing into any
+/// further nested macro invocation the expansion itself contains (see
+/// [`scan_expansion`]). Evidence keeps both the macro-use span (`macro_call`'s
 /// own text range in the real file) and the expansion span (where the
 /// resolved call is *spelled* -- inside the macro's own definition body
 /// for tokens that were not substituted, via `Semantics::original_range_opt`'s
@@ -1871,38 +1884,123 @@ fn handle_macro_call(
         return Ok(());
     };
 
-    for node in expanded.value.descendants() {
-        let Some(call) = ast::CallExpr::cast(node) else {
-            continue;
-        };
-        let Some(ast::Expr::PathExpr(path_expr)) = call.expr() else {
-            continue;
-        };
-        let Some(path) = path_expr.path() else {
-            continue;
-        };
-        let Some(PathResolution::Def(hir::ModuleDef::Function(f))) = w.sema.resolve_path(&path)
-        else {
-            continue;
-        };
-        let Some(&(target_symbol, _)) = w.emitter.functions_by_def.get(&f) else {
-            continue;
-        };
-        let expansion_span = match w.sema.original_range_opt(call.syntax()) {
-            Some(file_range) => file_range_to_span(w.emitter, file_range)?,
-            None => None,
-        };
-        w.emitter.emit_call(
-            caller_symbol,
-            source_span,
-            expansion_span,
-            DispatchKind::MacroGenerated,
-            None,
-            None,
-            Resolution::Exact,
-            vec![(target_symbol, EdgeModality::Must)],
-        )?;
+    scan_expansion(w, caller_symbol, source_span, &expanded.value, 0)
+}
+
+/// Recursively scans one macro expansion tree (`root`) for direct function
+/// calls, method calls, and further nested macro invocations, emitting a
+/// `macro_generated` call fact for each function/method call it can resolve
+/// exactly (see [`handle_macro_call`]'s doc comment for the overall shape
+/// and evidence convention). `source_span` is always the ORIGINAL (outermost)
+/// macro invocation's own text span, unchanged across recursive calls: every
+/// call fact discovered anywhere in the expansion cites where the user wrote
+/// the macro invocation, not an intermediate expansion step.
+///
+/// Descending into a nested `ast::MacroCall` re-expands it via
+/// `Semantics::expand_macro_call` and recurses into that fresh tree; the
+/// nested macro call's own (unexpanded) syntax node is what `descendants()`
+/// sees here, which is a distinct tree from its expansion, so the same call
+/// is never visited twice by this walk.
+fn scan_expansion(
+    w: &mut Walker<'_, '_>,
+    caller_symbol: SymbolId,
+    source_span: SourceSpan,
+    root: &SyntaxNode,
+    depth: u32,
+) -> Result<()> {
+    for node in root.descendants() {
+        if let Some(call) = ast::CallExpr::cast(node.clone()) {
+            handle_expanded_call_expr(w, caller_symbol, source_span, &call)?;
+        }
+        if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
+            handle_expanded_method_call(w, caller_symbol, source_span, &call)?;
+        }
+        if depth < MAX_MACRO_EXPANSION_DEPTH
+            && let Some(nested) = ast::MacroCall::cast(node)
+            && let Some(expanded) = w.sema.expand_macro_call(&nested)
+        {
+            let next_depth = depth
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("macro expansion depth counter overflowed"))?;
+            scan_expansion(w, caller_symbol, source_span, &expanded.value, next_depth)?;
+        }
     }
+    Ok(())
+}
+
+/// [`scan_expansion`]'s `ast::CallExpr` arm: a bare path call to a known
+/// function (the only shape `fixtures/rust/declarative_macros` exercised
+/// before plan item 40 added recursion and method-call support).
+fn handle_expanded_call_expr(
+    w: &mut Walker<'_, '_>,
+    caller_symbol: SymbolId,
+    source_span: SourceSpan,
+    call: &ast::CallExpr,
+) -> Result<()> {
+    let Some(ast::Expr::PathExpr(path_expr)) = call.expr() else {
+        return Ok(());
+    };
+    let Some(path) = path_expr.path() else {
+        return Ok(());
+    };
+    let Some(PathResolution::Def(hir::ModuleDef::Function(f))) = w.sema.resolve_path(&path) else {
+        return Ok(());
+    };
+    let Some(&(target_symbol, _)) = w.emitter.functions_by_def.get(&f) else {
+        return Ok(());
+    };
+    let expansion_span = match w.sema.original_range_opt(call.syntax()) {
+        Some(file_range) => file_range_to_span(w.emitter, file_range)?,
+        None => None,
+    };
+    w.emitter.emit_call(
+        caller_symbol,
+        source_span,
+        expansion_span,
+        DispatchKind::MacroGenerated,
+        None,
+        None,
+        Resolution::Exact,
+        vec![(target_symbol, EdgeModality::Must)],
+    )?;
+    Ok(())
+}
+
+/// [`scan_expansion`]'s `ast::MethodCallExpr` arm (plan item 40's second
+/// gap): resolves via `Semantics::resolve_method_call`, the same
+/// resolution [`handle_method_call`] uses for a real (non-macro) method
+/// call, but WITHOUT its trait-object/candidate-set machinery -- a method
+/// call that resolves to a trait's dyn-dispatch or generic-bound candidate
+/// set inside a macro expansion is left unresolved by this pass rather than
+/// guessed at (documented future work: only the exactly-resolved target is
+/// ever emitted here, the same guarantee [`handle_expanded_call_expr`] gives
+/// for a plain path call).
+fn handle_expanded_method_call(
+    w: &mut Walker<'_, '_>,
+    caller_symbol: SymbolId,
+    source_span: SourceSpan,
+    call: &ast::MethodCallExpr,
+) -> Result<()> {
+    let Some(resolved) = w.sema.resolve_method_call(call) else {
+        return Ok(());
+    };
+    let Some(&(target_symbol, _)) = w.emitter.functions_by_def.get(&resolved) else {
+        return Ok(());
+    };
+    let expansion_span = match w.sema.original_range_opt(call.syntax()) {
+        Some(file_range) => file_range_to_span(w.emitter, file_range)?,
+        None => None,
+    };
+    w.emitter.emit_call(
+        caller_symbol,
+        source_span,
+        expansion_span,
+        DispatchKind::MacroGenerated,
+        None,
+        None,
+        Resolution::Exact,
+        vec![(target_symbol, EdgeModality::Must)],
+    )?;
     Ok(())
 }
 

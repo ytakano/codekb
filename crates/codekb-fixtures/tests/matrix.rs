@@ -64,6 +64,7 @@ const RUST_FEATURES: &[&str] = &[
     "closures",
     "function_pointers",
     "declarative_macros",
+    "nested_macro_calls",
     "procedural_macros",
     "async_functions",
     "cfg_and_features",

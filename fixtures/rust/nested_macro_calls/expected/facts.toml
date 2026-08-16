@@ -1,0 +1,50 @@
+schema = 1
+language = "rust"
+feature = "nested_macro_calls"
+note = "calls made visible only after a macro re-invokes itself (the tokio::select! shape) must still be recovered by recursing into nested macro expansions (plan/codekb.md item 40); also covers a method call reached through a macro expansion, and a deliberately infinitely-recursive macro that must contribute no call fact rather than hang or fail extraction"
+
+[[symbol]]
+path = "fixture_nested_macro_calls::target"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "fixture_nested_macro_calls::W"
+kind = "struct"
+has_definition = true
+
+[[symbol]]
+path = "fixture_nested_macro_calls::W::method"
+kind = "method"
+has_definition = true
+
+[[symbol]]
+path = "fixture_nested_macro_calls::caller"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "fixture_nested_macro_calls::method_caller"
+kind = "function"
+has_definition = true
+
+[[symbol]]
+path = "fixture_nested_macro_calls::recurses_forever"
+kind = "function"
+has_definition = true
+
+[[call]]
+caller = "fixture_nested_macro_calls::caller"
+dispatch = "macro_generated"
+resolution = "exact"
+targets = [
+    { symbol = "fixture_nested_macro_calls::target", modality = "must" },
+]
+
+[[call]]
+caller = "fixture_nested_macro_calls::method_caller"
+dispatch = "macro_generated"
+resolution = "exact"
+targets = [
+    { symbol = "fixture_nested_macro_calls::W::method", modality = "must" },
+]

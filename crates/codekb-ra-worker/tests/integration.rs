@@ -160,6 +160,30 @@ fn declarative_macros_fixture_keeps_both_spelling_and_expansion_spans() {
     assert_checks(&fixture.expected, &extraction);
 }
 
+/// plan/codekb.md item 40: a call reached only after a macro re-invokes
+/// itself (the `tokio::select!` shape) must still surface, and so must a
+/// method call inside a macro expansion; `tests/nested_macro_calls.rs`
+/// asserts the recovered call facts directly (dispatch, caller, target),
+/// this test covers the same fixture through the generic
+/// `expected/facts.toml` checker plus the "doesn't hang or fail" guarantee
+/// for the fixture's deliberately infinitely-recursive macro.
+#[test]
+fn nested_macro_calls_fixture_recovers_calls_through_recursive_macro_expansion() {
+    let fixture = find_fixture("nested_macro_calls");
+    let extraction = extract(
+        &fixture,
+        "fixture_nested_macro_calls",
+        &RustTarget::Lib,
+        false,
+    );
+    assert!(
+        !extraction.summary.failed,
+        "the deliberately infinitely-recursive forever!() macro must not fail extraction: {:?}",
+        extraction.summary
+    );
+    assert_checks(&fixture.expected, &extraction);
+}
+
 #[test]
 fn extern_abi_fixture_crosses_the_ffi_boundary() {
     let fixture = find_fixture("extern_abi");
