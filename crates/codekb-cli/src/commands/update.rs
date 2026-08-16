@@ -8,7 +8,7 @@
 //! [`run`] is the CLI-facing wrapper that discovers all three from `--dir`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZeroUsize;
@@ -1992,17 +1992,17 @@ fn expand_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Result<Vec<P
 /// order: copies every maximal contiguous run of reused shards' facts across
 /// in one batch ([`incremental::reuse_shards_batch`]), or records the
 /// context's main file content hash and -- when `cxx_driver` is `Some` --
-/// ingests the fact batches [`run_cxx_driver_phase`] already collected for
-/// it ([`ingest_cxx_extraction`]).
+/// runs [`run_cxx_driver_window`] for the next window of `Extract`-decided
+/// contexts and ingests its results ([`ingest_cxx_extraction`]).
 ///
 /// # Parallel extraction, sequential ingestion (plan/codekb.md item 5)
 ///
 /// `codekb-clang-driver` runs are the dominant cost of `codekb update` on a
 /// large C++ repository (Autoware: 774 translation units at roughly 2.7s
-/// each, serially). [`run_cxx_driver_phase`] runs every `Extract`-decided
-/// context's driver invocation in parallel, in windows of up to `jobs` at
-/// once -- but only the *driver* phase. Every store write below (this
-/// function's own loop, `record_main_file`, and everything
+/// each, serially). This function runs every `Extract`-decided context's
+/// driver invocation in parallel, in windows of up to `jobs` at once
+/// ([`run_cxx_driver_window`]) -- but only the *driver* phase. Every store
+/// write (this function's own loop, `record_main_file`, and everything
 /// [`ingest_cxx_extraction`] does: `ingest_session`, `record_shard_files`,
 /// `record_extractor_run`) still runs on this thread alone, in the exact
 /// per-context order [`decide_cxx`] produced. `ingest_session`/
@@ -2012,6 +2012,45 @@ fn expand_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Result<Vec<P
 /// preserving that call order is what keeps every golden `--json` output
 /// byte-identical to serial extraction for any `jobs` value -- parallelism
 /// changes wall-clock time, never fact-id assignment.
+///
+/// # Extraction and ingestion interleave, one window at a time (per-header-
+/// dedup plan, Stage 0)
+///
+/// Earlier, this loop first ran *every* window's driver invocations to
+/// completion, buffering every `Extract`-decided context's full
+/// [`codekb_extract_cxx::CxxExtraction`] (every batch's worth of facts) in
+/// memory at once, and only then walked `entries` to ingest them
+/// sequentially. On a repository whose translation units each emit on the
+/// order of 10^5 symbols (a full in-repo `include/` tree with full facts,
+/// e.g. the Linux kernel's roughly 3,089 translation units), that meant
+/// *every* translation unit's extraction was alive simultaneously -- the
+/// proximate cause of a 54 GB RSS orchestrator that was OOM-killed.
+///
+/// Instead, [`CxxExtractionPipeline`] (`pipeline` below) holds at most one
+/// window's worth of `Extract`-decided results at a time: this loop asks it
+/// for the next entry's result ([`CxxExtractionPipeline::result_for`]),
+/// which pulls and runs the next window from [`run_cxx_driver_window`] only
+/// once its own internal buffer is drained, ingests that window's entries
+/// (interleaved with any `Reuse`-decided entries between them, exactly as
+/// [`materialize_cxx_reuse_run`] always did) immediately, and only then
+/// pulls the window after it. Peak memory for buffered extractions is
+/// therefore bounded by one window's worth (`jobs` driver invocations),
+/// never the whole run's. This changes wall-clock overlap slightly at a
+/// window boundary (the next window's drivers do not start until this
+/// window's entries are ingested) but preserves every ordering guarantee
+/// below unchanged: the pipeline's results are only ever consumed in
+/// ascending index order, so fact-id assignment is exactly as before.
+///
+/// One consequence of interleaving ingestion between windows: if an entry in
+/// window *k* fails at the driver level (see "Errors" below), this loop
+/// propagates that error via `?` and returns before ever requesting window
+/// *k+1*'s driver invocations -- unlike the old buffer-everything design,
+/// which ran every window's drivers regardless of an earlier one's outcome
+/// as an accepted (and, since every result was already collected before any
+/// ingestion, unavoidable) tradeoff for its simpler shape. The new shape
+/// does strictly less wasted work on such a failure, and still satisfies the
+/// same contract: the same entry fails at the same point, and every
+/// earlier window's work is already durably ingested by the time it does.
 ///
 /// A driver-level error ([`codekb_extract_cxx::ExtractCxxError`]: the
 /// driver could not be spawned, its output violated the wire protocol, or
@@ -2030,8 +2069,8 @@ fn expand_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Result<Vec<P
 ///
 /// # PCH acceleration (plan/codekb.md item 30, Stage 2)
 ///
-/// Before dispatching each parallel window of driver invocations,
-/// [`run_cxx_driver_phase`] asks its [`pch::PchScheduler`] to build a
+/// Before dispatching each window's driver invocations,
+/// [`run_cxx_driver_window`] asks its [`pch::PchScheduler`] to build a
 /// shared PCH for any not-yet-attempted flag-compatibility class the
 /// window's members belong to (`pch_mode`'s `PchMode::Off` -- or a class
 /// too small, or with no external includes to build a prefix header from --
@@ -2045,13 +2084,20 @@ fn expand_compile_commands(repo: &RepoRoot, entries: &[PathBuf]) -> Result<Vec<P
 /// [`pch::PchScheduler::note_ingested`]), that class's `.pch` file is
 /// deleted eagerly rather than waiting for the whole run's scratch
 /// directory to be removed, keeping this update's PCH disk high-water small
-/// even when many classes are built across a full re-index.
+/// even when many classes are built across a full re-index. This lifecycle
+/// is unaffected by the windows now interleaving with ingestion: each
+/// class's build is still requested exactly once, right before the first
+/// window containing one of its not-yet-attempted members
+/// ([`pch::PchScheduler::classes_needing_build`] is itself idempotent per
+/// class, independent of call order relative to other classes'
+/// `note_ingested` calls), and `note_ingested` still fires exactly once per
+/// member, immediately after that member's own ingestion.
 ///
 /// # Errors
 ///
 /// Propagates [`CliError`] from [`incremental::reuse_shards_batch`],
 /// [`record_main_file`], a driver-level failure surfaced by
-/// [`run_cxx_driver_phase`], or [`ingest_cxx_extraction`].
+/// [`run_cxx_driver_window`], or [`ingest_cxx_extraction`].
 #[expect(
     clippy::too_many_arguments,
     reason = "threads the decide pass's already-computed decision set plus the extraction-\
@@ -2080,20 +2126,23 @@ fn materialize_cxx(
 
     let mut pch_scheduler = pch::PchScheduler::plan(pch_mode, &contexts, &entries);
 
-    let mut driver_results = run_cxx_driver_phase(
-        repo,
-        cxx_driver,
-        &contexts,
-        &entries,
-        jobs,
-        &mut pch_scheduler,
-    )?;
+    // Every `Extract`-decided entry's index, in ascending (decision) order;
+    // `pipeline` below pulls one `window_size`-sized chunk of this list at a
+    // time (this function's own doc comment, "Extraction and ingestion
+    // interleave, one window at a time").
+    let extract_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| matches!(entry.decision, incremental::ShardDecision::Extract { .. }))
+        .map(|(index, _)| index)
+        .collect();
 
-    increment_by(&mut summary.cxx_pch_built, pch_scheduler.built_count())?;
-    increment_by(&mut summary.cxx_pch_failed, pch_scheduler.failed_count())?;
-    summary
-        .phase_timings
-        .push(("cxx pch (build)".into(), pch_scheduler.build_duration()));
+    // `chunks` panics on a zero chunk size; `jobs` is user-controlled
+    // (`codekb update --jobs`), so clamp defensively rather than trusting
+    // the caller's validation (`--jobs 0` becomes `--jobs 1`, the most
+    // conservative reading of "at most zero concurrent drivers").
+    let window_size = jobs.max(1);
+    let mut pipeline = CxxExtractionPipeline::new(&extract_indices, window_size);
 
     // Timed separately from the rest of this loop (mirroring
     // `materialize_rust`'s "rust shard reuse (registration)" bucket) so a
@@ -2167,7 +2216,15 @@ fn materialize_cxx(
                 .ok_or_else(|| CliError::Internal("cxx decision index out of range".to_owned()))?;
             record_main_file(repo, &context.main_file, store, snapshot, summary)?;
 
-            if let Some(extraction_result) = driver_results.get_mut(index).and_then(Option::take) {
+            if let Some(driver) = cxx_driver {
+                let extraction_result = pipeline.result_for(
+                    repo,
+                    driver,
+                    &contexts,
+                    &entries,
+                    &mut pch_scheduler,
+                    index,
+                )?;
                 let extraction = extraction_result?;
                 ingest_cxx_extraction(
                     repo,
@@ -2186,6 +2243,11 @@ fn materialize_cxx(
         }
     }
 
+    increment_by(&mut summary.cxx_pch_built, pch_scheduler.built_count())?;
+    increment_by(&mut summary.cxx_pch_failed, pch_scheduler.failed_count())?;
+    summary
+        .phase_timings
+        .push(("cxx pch (build)".into(), pch_scheduler.build_duration()));
     summary
         .phase_timings
         .push(("cxx shard reuse (registration)".into(), reuse_total));
@@ -2273,15 +2335,120 @@ fn materialize_cxx_reuse_run(
     Ok((run_end, elapsed))
 }
 
-/// Runs `codekb-clang-driver` once for every `Extract`-decided entry of
-/// `entries`, in parallel windows of up to `jobs` invocations at a time
-/// (plan/codekb.md item 5's "parallel extraction" lever), and returns one
-/// slot per `entries` index: `Some(Ok(extraction))`/`Some(Err(_))` for an
-/// `Extract`-decided entry when `cxx_driver` is `Some`, `None` for every
-/// `Reuse`-decided entry (nothing to run there) and for every entry when
-/// `cxx_driver` is `None` (extraction skipped entirely, matching the
-/// pre-parallel behavior of never invoking a driver that could not be
-/// located).
+/// One `Extract`-decided entry's driver outcome, alongside the
+/// [`CxxDecisionSet`] index it belongs to (`run_cxx_driver_window`'s results
+/// are not necessarily consumed in the same order they're produced *within*
+/// a call -- callers key on the index -- though in practice a window's
+/// members are visited in ascending order both ways).
+type CxxExtractionSlot = (usize, Result<codekb_extract_cxx::CxxExtraction, CliError>);
+
+/// Lazily supplies each `Extract`-decided entry's driver outcome to
+/// [`materialize_cxx`], one window at a time (its own doc comment,
+/// "Extraction and ingestion interleave, one window at a time"):
+/// [`Self::result_for`] only calls [`run_cxx_driver_window`] for the next
+/// chunk of `extract_indices` once every result of the previous chunk has
+/// been handed back, so at most one window's worth of completed-but-not-
+/// yet-ingested extractions is ever buffered in `pending`.
+struct CxxExtractionPipeline<'a> {
+    windows: std::slice::Chunks<'a, usize>,
+    window_size: usize,
+    pending: VecDeque<CxxExtractionSlot>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only high-water mark of `pending`'s length across every
+    /// [`CxxExtractionPipeline`] this process constructs (per-header-dedup
+    /// plan, Stage 0's memory-shape gate): thread-local rather than a single
+    /// shared `static`, since `pending` is only ever touched from the thread
+    /// that owns the `CxxExtractionPipeline` in question (`materialize_cxx`'s
+    /// calling thread -- see its own doc comment), and `cargo test`'s
+    /// default harness runs each `#[test]` fn on its own thread, so
+    /// concurrently-running tests never share -- or race on -- one instance
+    /// of this counter. Compiled out entirely in a non-test build: this is a
+    /// test probe, not a production counter (see this module's test
+    /// `cxx_parallel_extraction_buffers_at_most_one_window`).
+    static CXX_PIPELINE_MAX_PENDING_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> CxxExtractionPipeline<'a> {
+    /// Prepares to hand out `extract_indices`' results in `window_size`-sized
+    /// chunks; no driver runs until [`Self::result_for`] is first called.
+    fn new(extract_indices: &'a [usize], window_size: usize) -> Self {
+        Self {
+            windows: extract_indices.chunks(window_size),
+            window_size,
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// Returns `index`'s own driver outcome (the inner `Result`: `Ok` for a
+    /// successful driver session -- which may still record a *failed*
+    /// translation unit inside it, see [`materialize_cxx`]'s doc comment --
+    /// or `Err` for a driver-level failure), running the next window first
+    /// if `pending` has been fully drained.
+    ///
+    /// # Errors
+    ///
+    /// The outer `Result` is [`CliError::Internal`] if `pending` runs out
+    /// before every window has been requested, or if a window's next result
+    /// does not belong to `index` -- both unreachable in practice, since
+    /// [`materialize_cxx`] only calls this once per `Extract`-decided index
+    /// in ascending order, matching `extract_indices`' own order exactly.
+    /// Otherwise propagates whatever [`run_cxx_driver_window`] itself
+    /// returns (a PCH-scheduler tally overflow).
+    fn result_for(
+        &mut self,
+        repo: &RepoRoot,
+        driver: &DriverConfig,
+        contexts: &[codekb_build_cxx::CxxBuildContext],
+        entries: &[CxxDecisionEntry],
+        pch_scheduler: &mut pch::PchScheduler,
+        index: usize,
+    ) -> Result<Result<codekb_extract_cxx::CxxExtraction, CliError>, CliError> {
+        if self.pending.is_empty() {
+            let window = self.windows.next().ok_or_else(|| {
+                CliError::Internal(
+                    "cxx driver windows exhausted before every Extract-decided entry was visited"
+                        .to_owned(),
+                )
+            })?;
+            let window_results = run_cxx_driver_window(
+                repo,
+                driver,
+                contexts,
+                entries,
+                window,
+                self.window_size,
+                pch_scheduler,
+            )?;
+            self.pending.extend(window_results);
+            #[cfg(test)]
+            CXX_PIPELINE_MAX_PENDING_LEN.with(|watermark| {
+                if self.pending.len() > watermark.get() {
+                    watermark.set(self.pending.len());
+                }
+            });
+        }
+        let (result_index, extraction_result) = self.pending.pop_front().ok_or_else(|| {
+            CliError::Internal("cxx driver window produced no result for this entry".to_owned())
+        })?;
+        if result_index != index {
+            return Err(CliError::Internal(format!(
+                "cxx driver window result out of order: expected entry {index}, got \
+                 {result_index}"
+            )));
+        }
+        Ok(extraction_result)
+    }
+}
+
+/// Runs `codekb-clang-driver` once for every entry of `window` (a slice of
+/// [`CxxDecisionSet`] indices, all `Extract`-decided -- one chunk of
+/// [`materialize_cxx`]'s `extract_indices.chunks(window_size)`), in parallel
+/// across up to `window_size` threads at once (plan/codekb.md item 5's
+/// "parallel extraction" lever), and returns each member's outcome in
+/// `window`'s own (ascending) order.
 ///
 /// # Why only this phase leaves the calling thread
 ///
@@ -2293,41 +2460,31 @@ fn materialize_cxx_reuse_run(
 /// decision order, is required for fact-id determinism, not just a
 /// convenient simplification.
 ///
-/// # Errors are collected in-order, never short-circuited early
+/// # Errors are collected in-order, never short-circuited early -- within
+/// this window
 ///
 /// A driver-level failure for one entry does not stop this function from
-/// running every other window (every entry's driver phase runs regardless
-/// of any other entry's outcome) -- and it does not fail this function
-/// itself either: the `Err` is stored in that entry's slot, for
-/// [`materialize_cxx`]'s sequential pass to propagate with `?` exactly when
-/// it reaches that entry, matching the point serial (single-threaded)
-/// extraction would have failed at. Running later entries' drivers despite
-/// an earlier one having already failed is wasted work compared to serial
-/// code (which would have stopped immediately) -- an accepted tradeoff for
-/// a simple, uniform full-buffer windowed pool rather than one that also
-/// has to watch for and react to a poison flag mid-run.
+/// joining every other handle in *this* window (every member's driver phase
+/// runs regardless of any other member's outcome): the `Err` is stored in
+/// that entry's slot for [`materialize_cxx`]'s sequential pass to propagate
+/// with `?` exactly when it reaches that entry, matching the point serial
+/// (single-threaded) extraction would have failed at. Whether a *later*
+/// window is ever requested at all once this one contains a failing entry
+/// is [`materialize_cxx`]'s call, not this function's -- see its own doc
+/// comment's "Extraction and ingestion interleave" section.
 ///
 /// `--jobs 1` runs one single-spawn-then-join window per entry, which is
 /// behaviorally indistinguishable from calling `run_driver` directly in a
 /// loop (no batching, no cross-entry concurrency) -- so it needs no special
 /// case to match the pre-parallel serial path.
 ///
-/// # Memory
-///
-/// Every completed extraction (every batch's facts, for every
-/// `Extract`-decided entry) is held in memory at once until
-/// [`materialize_cxx`]'s sequential pass consumes it, rather than draining
-/// window-by-window. Accepted here: post-dedup batches are small (roughly
-/// 400 facts per translation unit on a repository the size of Autoware), so
-/// even a full `compile_commands.json`'s worth of results comfortably fits
-/// in memory.
-///
 /// # PCH acceleration (plan/codekb.md item 30, Stage 2)
 ///
-/// Before spawning each window's driver invocations, this function asks
+/// Before spawning `window`'s driver invocations, this function asks
 /// `pch_scheduler` to build a shared PCH (in parallel, across the same
-/// `jobs` budget) for every not-yet-attempted flag-compatibility class the
-/// window's members belong to ([`pch::PchScheduler::classes_needing_build`]/
+/// `window_size` budget) for every not-yet-attempted flag-compatibility
+/// class `window`'s members belong to
+/// ([`pch::PchScheduler::classes_needing_build`]/
 /// [`pch::PchScheduler::build_missing`]), then passes
 /// [`pch::PchScheduler::pch_path_for`] through to [`run_one_cxx_driver`] for
 /// every member of a class whose PCH built successfully -- `None`
@@ -2340,72 +2497,43 @@ fn materialize_cxx_reuse_run(
 /// Every other failure here (a driver-level error, or a PCH build failure)
 /// is captured per-entry/per-class instead of failing this function; see
 /// this doc comment and [`materialize_cxx`]'s.
-fn run_cxx_driver_phase(
+fn run_cxx_driver_window(
     repo: &RepoRoot,
-    cxx_driver: Option<&DriverConfig>,
+    driver: &DriverConfig,
     contexts: &[codekb_build_cxx::CxxBuildContext],
     entries: &[CxxDecisionEntry],
-    jobs: usize,
+    window: &[usize],
+    window_size: usize,
     pch_scheduler: &mut pch::PchScheduler,
-) -> Result<Vec<Option<Result<codekb_extract_cxx::CxxExtraction, CliError>>>, CliError> {
-    let mut results: Vec<Option<Result<codekb_extract_cxx::CxxExtraction, CliError>>> =
-        entries.iter().map(|_| None).collect();
-
-    let Some(driver) = cxx_driver else {
-        return Ok(results);
-    };
-
-    let extract_indices: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| matches!(entry.decision, incremental::ShardDecision::Extract { .. }))
-        .map(|(index, _)| index)
-        .collect();
-
-    // `chunks` panics on a zero chunk size; `jobs` is user-controlled
-    // (`codekb update --jobs`), so clamp defensively rather than trusting
-    // the caller's validation (`--jobs 0` becomes `--jobs 1`, the most
-    // conservative reading of "at most zero concurrent drivers").
-    let window_size = jobs.max(1);
-
-    for window in extract_indices.chunks(window_size) {
-        let to_build = pch_scheduler.classes_needing_build(window);
-        if !to_build.is_empty() {
-            pch_scheduler.build_missing(repo, driver, contexts, entries, &to_build, window_size)?;
-        }
-
-        thread::scope(|scope| {
-            let handles: Vec<(usize, thread::ScopedJoinHandle<'_, _>)> = window
-                .iter()
-                .map(|&index| {
-                    let pch_path = pch_scheduler.pch_path_for(index).map(Path::to_path_buf);
-                    let handle = scope.spawn(move || {
-                        run_one_cxx_driver(
-                            repo,
-                            driver,
-                            contexts,
-                            entries,
-                            index,
-                            pch_path.as_deref(),
-                        )
-                    });
-                    (index, handle)
-                })
-                .collect();
-            for (index, handle) in handles {
-                let outcome = match handle.join() {
-                    Ok(result) => result,
-                    Err(payload) => Err(CliError::Internal(format!(
-                        "cxx extraction worker thread panicked at decision index {index}: {}",
-                        panic_message(payload.as_ref())
-                    ))),
-                };
-                if let Some(slot) = results.get_mut(index) {
-                    *slot = Some(outcome);
-                }
-            }
-        });
+) -> Result<Vec<CxxExtractionSlot>, CliError> {
+    let to_build = pch_scheduler.classes_needing_build(window);
+    if !to_build.is_empty() {
+        pch_scheduler.build_missing(repo, driver, contexts, entries, &to_build, window_size)?;
     }
+
+    let mut results: Vec<CxxExtractionSlot> = Vec::with_capacity(window.len());
+    thread::scope(|scope| {
+        let handles: Vec<(usize, thread::ScopedJoinHandle<'_, _>)> = window
+            .iter()
+            .map(|&index| {
+                let pch_path = pch_scheduler.pch_path_for(index).map(Path::to_path_buf);
+                let handle = scope.spawn(move || {
+                    run_one_cxx_driver(repo, driver, contexts, entries, index, pch_path.as_deref())
+                });
+                (index, handle)
+            })
+            .collect();
+        for (index, handle) in handles {
+            let outcome = match handle.join() {
+                Ok(result) => result,
+                Err(payload) => Err(CliError::Internal(format!(
+                    "cxx extraction worker thread panicked at decision index {index}: {}",
+                    panic_message(payload.as_ref())
+                ))),
+            };
+            results.push((index, outcome));
+        }
+    });
 
     Ok(results)
 }
@@ -2425,7 +2553,7 @@ fn run_cxx_driver_phase(
 /// [`pch::PchScheduler::pch_path_for`]'s result for `index` (plan/codekb.md
 /// item 30, Stage 2): `Some` when `index` belongs to a flag-compatibility
 /// class whose shared PCH was already built successfully by
-/// [`run_cxx_driver_phase`], `None` otherwise -- including whenever PCH
+/// [`run_cxx_driver_window`], `None` otherwise -- including whenever PCH
 /// acceleration is disabled entirely, matching this function's pre-Stage-2
 /// behavior exactly.
 ///
@@ -2466,7 +2594,7 @@ fn run_one_cxx_driver(
 
 /// Recovers a human-readable message from a caught panic's payload
 /// (`std::thread::Result`'s `Err` case), for
-/// [`run_cxx_driver_phase`]'s [`CliError::Internal`] report. `panic!`/
+/// [`run_cxx_driver_window`]'s [`CliError::Internal`] report. `panic!`/
 /// `assert!` payloads are always either `&'static str` or `String`; any
 /// other payload type (from a custom `panic_any`) falls back to a fixed
 /// placeholder rather than guessing.
@@ -2567,7 +2695,7 @@ fn stat_candidate_file(repo: &RepoRoot, path: &str) -> Option<FileStat> {
 /// `to_hash` (the miss set) is divided into up to `jobs` contiguous chunks
 /// (never more chunks than paths, and never fewer than one thread when
 /// `to_hash` is non-empty), and one thread hashes each chunk sequentially --
-/// unlike [`run_cxx_driver_phase`]'s one-thread-per-invocation windowing
+/// unlike [`run_cxx_driver_window`]'s one-thread-per-invocation windowing
 /// (apt there because spawning an external driver process is the expensive
 /// part), hashing a single file is cheap enough that one thread per *path*
 /// would spend more on thread-spawn overhead than the hashing itself for a
@@ -2598,7 +2726,7 @@ fn stat_candidate_file(repo: &RepoRoot, path: &str) -> Option<FileStat> {
 /// Returns [`CliError::Internal`] if a worker thread panics -- unexpected,
 /// since [`hash_input_file`] itself never panics, but modeled as a typed
 /// error rather than propagating the panic across the `join`, mirroring
-/// [`run_cxx_driver_phase`]'s own panic handling.
+/// [`run_cxx_driver_window`]'s own panic handling.
 fn prehash_input_files(
     repo: &RepoRoot,
     paths: &HashSet<String>,
@@ -2715,7 +2843,7 @@ struct IngestSink<'a> {
 
 /// Ingests every fact batch one already-completed `codekb-clang-driver`
 /// session (`extraction`, produced by [`run_one_cxx_driver`] as part of
-/// [`run_cxx_driver_phase`]'s parallel driver phase) carries
+/// [`run_cxx_driver_window`]'s parallel driver phase) carries
 /// ([`codekb_store::Store::ingest_session`] shifts its ids past whatever
 /// `sink.snapshot` already holds for each fact family, so it cannot collide
 /// with a batch already ingested into it), records every file the batch's
@@ -3276,10 +3404,11 @@ const MAX_RUST_GROUP_JOBS: usize = 3;
 /// reaches that group's position -- the same point serial (single-group-
 /// at-a-time) extraction would have failed at -- even though, because the
 /// worker phase runs every group's process regardless of any other group's
-/// outcome (mirrors [`run_cxx_driver_phase`]'s own no-short-circuit
-/// rationale), a group *after* the failing one in `BTreeMap` order may
-/// already have finished running its own worker process by the time this
-/// happens. Also propagates [`CliError`] from [`ingest_rust_extraction`], or
+/// outcome (this function's own accepted tradeoff, unlike C++ extraction's
+/// windowed interleaving -- see [`materialize_cxx`]'s doc comment), a group
+/// *after* the failing one in `BTreeMap` order may already have finished
+/// running its own worker process by the time this happens. Also propagates
+/// [`CliError`] from [`ingest_rust_extraction`], or
 /// [`CliError::Internal`] if [`run_rust_worker_phase`] did not fill a
 /// group's result slot (unreachable in practice: every group index in
 /// `groups` is visited by exactly one window).
@@ -3336,30 +3465,35 @@ fn run_rust_batch_groups(
 /// index into both, one entry per batch group [`run_rust_batch_groups`]
 /// built), in parallel windows of up to `jobs.clamp(1, `
 /// [`MAX_RUST_GROUP_JOBS`]`)` at once -- the Rust-specific memory-bound
-/// sibling of [`run_cxx_driver_phase`]'s own `--jobs`-sized windowing.
+/// sibling of [`run_cxx_driver_window`]'s own `--jobs`-sized windowing.
 ///
 /// Touches no `Store` handle: [`run_one_rust_group`] only spawns
 /// `codekb-ra-worker` and decodes its protocol sessions, exactly as
 /// [`run_one_cxx_driver`] does for the C++ driver, so running it from a
-/// worker thread carries no ordering-sensitive side effect. Every completed
-/// group's full extraction result is held in memory until
-/// [`run_rust_batch_groups`]'s sequential ingest pass consumes it (mirrors
-/// [`run_cxx_driver_phase`]'s own memory tradeoff: post-dedup batches are
-/// small enough that a whole update's worth of results fits comfortably).
+/// worker thread carries no ordering-sensitive side effect. Unlike the C++
+/// extraction phase (which now interleaves each window's ingestion between
+/// driver windows -- see [`materialize_cxx`]'s doc comment, "Extraction and
+/// ingestion interleave, one window at a time"), this function still runs
+/// every window here to completion before [`run_rust_batch_groups`]'s
+/// sequential ingest pass consumes any of them, so every completed group's
+/// full extraction result is held in memory at once. Accepted here because
+/// Rust batch-group counts stay small relative to C++ translation units
+/// (`MAX_RUST_GROUP_JOBS`-bounded windows over a handful of feature/cfg
+/// batch groups per crate, not one entry per translation unit).
 ///
-/// Returns one slot per `keys`/`batch_entries` index, always `Some` (unlike
-/// [`run_cxx_driver_phase`]'s `None`-for-`Reuse` slots: every entry passed
-/// in here already needs fresh extraction, by construction of
-/// [`run_rust_batch_groups`]'s `ordered` list) -- `None` would mean a
-/// window failed to visit that index at all, which cannot happen since
-/// `indices.chunks(window_size)` partitions the whole `0..keys.len()` range.
+/// Returns one slot per `keys`/`batch_entries` index, always `Some` once
+/// every window has run: every entry passed in here already needs fresh
+/// extraction, by construction of [`run_rust_batch_groups`]'s `ordered` list
+/// -- `None` would mean a window failed to visit that index at all, which
+/// cannot happen since `indices.chunks(window_size)` partitions the whole
+/// `0..keys.len()` range.
 ///
 /// A group-level failure does not stop this function from running every
-/// other window (mirrors [`run_cxx_driver_phase`]'s own no-short-circuit
-/// rationale): the `Err` is stored in that group's slot for
-/// [`run_rust_batch_groups`]'s sequential pass to propagate with `?` when it
-/// reaches that group, matching the point serial extraction would have
-/// failed at.
+/// other window (this function's own accepted tradeoff, matching its
+/// run-every-window-then-ingest shape): the `Err` is stored in that group's
+/// slot for [`run_rust_batch_groups`]'s sequential pass to propagate with
+/// `?` when it reaches that group, matching the point serial extraction
+/// would have failed at.
 fn run_rust_worker_phase(
     worker: &RaWorkerConfig,
     workspace_root: &Path,
@@ -3373,7 +3507,7 @@ fn run_rust_worker_phase(
     // `chunks` panics on a zero chunk size; `jobs` is user-controlled
     // (`codekb update --jobs`), so `.max(1)` clamps defensively rather than
     // trusting the caller's validation, mirroring
-    // `run_cxx_driver_phase`'s own `window_size`. `.min(MAX_RUST_GROUP_JOBS)`
+    // `run_cxx_driver_window`'s own `window_size`. `.min(MAX_RUST_GROUP_JOBS)`
     // is the memory-bound clamp this function exists to enforce.
     let window_size = jobs.clamp(1, MAX_RUST_GROUP_JOBS);
     let indices: Vec<usize> = (0..keys.len()).collect();
@@ -4864,7 +4998,8 @@ mod tests {
         // 7 translation units with `--jobs 2` needs four windows
         // (`[2, 2, 2, 1]`): the last window is smaller than `jobs`, and the
         // decision list itself does not divide evenly by the window size,
-        // exercising `run_cxx_driver_phase`'s `chunks(window_size)` wrap.
+        // exercising `materialize_cxx`'s `extract_indices.chunks(window_size)`
+        // wrap.
         let (store, summary) = run_cxx_update_with_jobs("cxx-parallel-window-wrap", 7, None, 2);
 
         assert_eq!(summary.cxx_failed_shards, 0);
@@ -4951,6 +5086,50 @@ mod tests {
                 "helper_{index} must be present: {symbol_names:?}"
             );
         }
+    }
+
+    #[test]
+    fn cxx_parallel_extraction_buffers_at_most_one_window() {
+        // Per-header-dedup plan, Stage 0: `materialize_cxx` used to run
+        // *every* window's driver invocations to completion before ingesting
+        // any of them, buffering every `Extract`-decided context's full
+        // `CxxExtraction` in memory at once -- the proximate cause of a
+        // 54 GB RSS orchestrator OOM-killed while indexing the Linux kernel
+        // (3,089 translation units, each with ~10^5 symbols). 9 translation
+        // units with `--jobs 2` needs 5 windows (`[2, 2, 2, 2, 1]`), well
+        // over the ">= 3 windows' worth" this test exists to exercise.
+        //
+        // `CXX_PIPELINE_MAX_PENDING_LEN` is `CxxExtractionPipeline`'s
+        // test-only high-water mark of how many completed-but-not-yet-
+        // ingested `Extract` results were ever buffered at once (its own doc
+        // comment): this run's own materialize pass runs entirely on this
+        // test's thread, so reading it immediately after `run_update`
+        // returns observes exactly this run's peak, uncontaminated by any
+        // other concurrently-running test.
+        CXX_PIPELINE_MAX_PENDING_LEN.with(|watermark| watermark.set(0));
+
+        let (store, summary) = run_cxx_update_with_jobs("cxx-parallel-memory-shape", 9, None, 2);
+
+        assert_eq!(summary.cxx_failed_shards, 0);
+        assert_eq!(summary.shards_extracted, 9);
+        assert_eq!(
+            store.extractor_runs(summary.snapshot).unwrap().len(),
+            9,
+            "every shard across every one of the 5 windows must have run"
+        );
+
+        let peak_pending = CXX_PIPELINE_MAX_PENDING_LEN.with(std::cell::Cell::get);
+        assert!(
+            peak_pending >= 1,
+            "the probe itself must have observed at least one window's results \
+             (peak_pending = {peak_pending}); a 0 here would mean the pipeline was never \
+             exercised, not that it stayed empty"
+        );
+        assert!(
+            peak_pending <= 2,
+            "at most one window's worth of Extract results (--jobs 2 here) should ever be \
+             buffered at once, not the whole 9-shard run's worth: peak_pending = {peak_pending}"
+        );
     }
 
     // --- Rust semantic extraction wiring (plan/codekb.md Phase 4/6) ---
