@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use codekb_graph::{CallGraph, callees_of};
 use codekb_schema::{EdgeModality, RelationKind, SnapshotId, SymbolId, Visibility};
-use codekb_store::Store;
+use codekb_store::{ShardGroup, ShardRegistration, Store, SymbolNormResolver};
 
 use crate::effects::EffectKind;
 use crate::error::LogicError;
@@ -104,33 +104,47 @@ pub struct LogicInputs {
 /// logic queries and route it through the per-snapshot disk cache
 /// (`codekb_graph::load_call_graph_cached`; plan/codekb.md item 19 --
 /// previously this function rebuilt the graph, uncached, on every call).
-/// Every other relation is read via
-/// [`codekb_store::Store::all_relations`] and translated through the norm
-/// map directly. `uses` is populated from the same pass: every
-/// `RelationKind::References` or `RelationKind::Constructs` relation
-/// contributes its `(subject, object)` pair, translated through the norm map
-/// exactly like every other relation here (see [`LogicInputs::uses`]'s own
-/// doc comment for why the two kinds are unioned). `public_api`
-/// cross-references [`codekb_store::Store::norm_symbols`]' canonical symbol
-/// against [`codekb_store::Store::all_symbols`]' visibility. `effect_sources`
-/// groups every relation whose kind is one of [`EffectKind::ALL`]'s eight
-/// relation kinds by [`EffectKind::from_relation_kind`], collecting each
-/// relation's subject.
+///
+/// Every other relation is read via a per-DISTINCT-PHYSICAL-SHARD scan
+/// (plan/codekb.md item 43 Stage 6c), not [`codekb_store::Store::all_relations`]'s
+/// per-*registration* one: `inherits`/`implements`/`contains`/`overrides`/
+/// `tests`/`uses`/`effect_sources` are all norm-id-keyed sets, and a physical
+/// relation row's endpoints resolve to the SAME norm ids under every
+/// registration that shares its shard (the shared bytes carry the same
+/// `stable_key_id`s), so scanning each distinct shard once yields exactly the
+/// set a once-per-registration scan would have produced -- see
+/// [`SymbolNormResolver`]'s own doc comment for the resolver this relies on.
+/// `uses` is populated from the same pass: every `RelationKind::References`
+/// or `RelationKind::Constructs` relation contributes its `(subject, object)`
+/// pair, translated through the norm map exactly like every other relation
+/// here (see [`LogicInputs::uses`]'s own doc comment for why the two kinds
+/// are unioned). `public_api` cross-references
+/// [`codekb_store::Store::norm_symbols`]' canonical symbol against a batch
+/// [`codekb_store::Store::symbols_by_id`] lookup of just those canonical ids
+/// -- not [`codekb_store::Store::all_symbols`]'s full per-session scan, since
+/// only the (far smaller) set of canonical representatives is ever consulted.
+/// `effect_sources` groups every relation whose kind is one of
+/// [`EffectKind::ALL`]'s eight relation kinds by
+/// [`EffectKind::from_relation_kind`], collecting each relation's subject.
 ///
 /// # Errors
 ///
 /// Returns [`LogicError::Store`] on any store failure,
 /// [`LogicError::UnmappedSymbol`] if a relation endpoint has no norm-id
-/// mapping, and [`LogicError::MissingCanonicalSymbol`] if a norm symbol's
-/// canonical symbol id has no matching row -- all of which indicate
-/// normalization has not (yet, or successfully) completed for `snapshot`.
+/// mapping, [`LogicError::MissingCanonicalSymbol`] if a norm symbol's
+/// canonical symbol id has no matching row (both indicating normalization
+/// has not, yet or successfully, completed for `snapshot`),
+/// [`LogicError::IdOverflow`] if a virtual id computed from a shard offset
+/// does not fit its storage width, and [`LogicError::Inconsistent`] if a
+/// shard group has no registrations.
 pub fn load_inputs(
     store: &Store,
     snapshot: SnapshotId,
     graph: &CallGraph,
 ) -> Result<LogicInputs, LogicError> {
-    let symbol_to_norm = store.all_norm_symbol_map(snapshot)?;
-    let norm_of = build_norm_lookup(&symbol_to_norm);
+    let groups = store.distinct_shard_groups(snapshot)?;
+    let stable_key_to_norm = store.stable_key_norm_map(snapshot)?;
+    let resolver = store.build_symbol_norm_resolver(&groups, &stable_key_to_norm)?;
 
     let mut inherits = BTreeSet::new();
     let mut implements = BTreeSet::new();
@@ -140,34 +154,38 @@ pub fn load_inputs(
     let mut uses = BTreeSet::new();
     let mut effect_sources: BTreeMap<EffectKind, BTreeSet<u32>> = BTreeMap::new();
 
-    for relation in store.all_relations(snapshot)? {
-        if let Some(effect) = EffectKind::from_relation_kind(relation.kind) {
-            effect_sources
-                .entry(effect)
-                .or_default()
-                .insert(norm_of(relation.subject)?);
-            continue;
-        }
-        match relation.kind {
-            RelationKind::Inherits => {
-                inherits.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
+    for group in &groups {
+        let first = first_registration(group)?;
+        for relation in store.shard_relations(group.shard_id, first.build_context_id)? {
+            let resolve = |local: SymbolId| resolve_norm(&resolver, first.symbol_offset, local);
+            if let Some(effect) = EffectKind::from_relation_kind(relation.kind) {
+                effect_sources
+                    .entry(effect)
+                    .or_default()
+                    .insert(resolve(relation.subject)?);
+                continue;
             }
-            RelationKind::Implements => {
-                implements.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
+            match relation.kind {
+                RelationKind::Inherits => {
+                    inherits.insert((resolve(relation.subject)?, resolve(relation.object)?));
+                }
+                RelationKind::Implements => {
+                    implements.insert((resolve(relation.subject)?, resolve(relation.object)?));
+                }
+                RelationKind::Contains => {
+                    contains.insert((resolve(relation.subject)?, resolve(relation.object)?));
+                }
+                RelationKind::Overrides => {
+                    overrides.insert((resolve(relation.subject)?, resolve(relation.object)?));
+                }
+                RelationKind::DeclaresTest => {
+                    tests.insert(resolve(relation.object)?);
+                }
+                RelationKind::References | RelationKind::Constructs => {
+                    uses.insert((resolve(relation.subject)?, resolve(relation.object)?));
+                }
+                _ => {}
             }
-            RelationKind::Contains => {
-                contains.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
-            }
-            RelationKind::Overrides => {
-                overrides.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
-            }
-            RelationKind::DeclaresTest => {
-                tests.insert(norm_of(relation.object)?);
-            }
-            RelationKind::References | RelationKind::Constructs => {
-                uses.insert((norm_of(relation.subject)?, norm_of(relation.object)?));
-            }
-            _ => {}
         }
     }
 
@@ -186,13 +204,18 @@ pub fn load_inputs(
         }
     }
 
+    let norm_symbols = store.norm_symbols(snapshot)?;
+    let canonical_ids: Vec<SymbolId> = norm_symbols
+        .iter()
+        .map(|norm| norm.canonical_symbol_id)
+        .collect();
     let visibility_by_symbol: HashMap<SymbolId, Visibility> = store
-        .all_symbols(snapshot)?
+        .symbols_by_id(snapshot, &canonical_ids)?
         .into_iter()
         .map(|symbol| (symbol.id, symbol.visibility))
         .collect();
     let mut public_api = BTreeSet::new();
-    for norm in store.norm_symbols(snapshot)? {
+    for norm in &norm_symbols {
         let visibility = visibility_by_symbol.get(&norm.canonical_symbol_id).ok_or(
             LogicError::MissingCanonicalSymbol {
                 norm_id: norm.id,
@@ -221,17 +244,58 @@ pub fn load_inputs(
     })
 }
 
-/// Builds a lookup closure over `symbol_to_norm`, without a second store
-/// round trip.
-fn build_norm_lookup(
-    symbol_to_norm: &[(SymbolId, u32)],
-) -> impl Fn(SymbolId) -> Result<u32, LogicError> + '_ {
-    let map: HashMap<SymbolId, u32> = symbol_to_norm.iter().copied().collect();
-    move |symbol: SymbolId| {
-        map.get(&symbol)
-            .copied()
-            .ok_or(LogicError::UnmappedSymbol { symbol })
-    }
+/// The first registration a [`ShardGroup`] holds, or
+/// [`LogicError::Inconsistent`] if `group.registrations` is empty --
+/// [`codekb_store::Store::distinct_shard_groups`]'s own contract guarantees
+/// every group it returns has at least one registration (a group is only
+/// ever created alongside its first registration), so an empty group here is
+/// an internal invariant violation, not something this snapshot's own fact
+/// content could cause.
+fn first_registration(group: &ShardGroup) -> Result<&ShardRegistration, LogicError> {
+    group.registrations.first().ok_or_else(|| {
+        LogicError::Inconsistent(format!(
+            "shard group {} (physical shard id) has no registrations",
+            group.shard_id
+        ))
+    })
+}
+
+/// Translates a physical (shard-local) symbol id to a virtual symbol id by
+/// adding `symbol_offset` -- always a shard GROUP's *first* registration's
+/// own offset, never any other registration's, since every registration of
+/// one physical shard shares the exact same underlying row and therefore the
+/// exact same norm id once [`SymbolNormResolver::resolve`] resolves whichever
+/// virtual id this produces: anchoring on the lowest offset is an arbitrary
+/// but consistent choice, not a semantic one (mirrors
+/// `codekb-normalize`'s own `to_virtual_symbol`, duplicated here since Phase
+/// 5/7/8 crates each build their own copy of this arithmetic rather than
+/// share one across the pipeline's layering boundary).
+fn to_virtual_symbol(symbol_offset: i64, local: SymbolId) -> Result<SymbolId, LogicError> {
+    let virtual_id = symbol_offset
+        .checked_add(i64::from(local.0))
+        .ok_or(LogicError::IdOverflow)?;
+    let virtual_id = u32::try_from(virtual_id).map_err(|_| LogicError::IdOverflow)?;
+    Ok(SymbolId(virtual_id))
+}
+
+/// Resolves a physical (shard-local) symbol id to its norm id, via
+/// [`to_virtual_symbol`] and `resolver`.
+///
+/// # Errors
+///
+/// Returns [`LogicError::IdOverflow`] if the virtual id computed from
+/// `symbol_offset` does not fit its storage width, and
+/// [`LogicError::UnmappedSymbol`] if the resulting virtual id has no norm-id
+/// mapping.
+fn resolve_norm(
+    resolver: &SymbolNormResolver,
+    symbol_offset: i64,
+    local: SymbolId,
+) -> Result<u32, LogicError> {
+    let virtual_id = to_virtual_symbol(symbol_offset, local)?;
+    resolver
+        .resolve(virtual_id)
+        .ok_or(LogicError::UnmappedSymbol { symbol: virtual_id })
 }
 
 #[cfg(test)]
@@ -242,15 +306,17 @@ fn build_norm_lookup(
     reason = "test code"
 )]
 mod tests {
-    use super::build_norm_lookup;
+    use super::to_virtual_symbol;
     use codekb_schema::SymbolId;
 
     #[test]
-    fn norm_lookup_resolves_and_reports_missing() {
-        let map = vec![(SymbolId(0), 10u32), (SymbolId(1), 11u32)];
-        let lookup = build_norm_lookup(&map);
-        assert_eq!(lookup(SymbolId(0)).unwrap(), 10);
-        assert_eq!(lookup(SymbolId(1)).unwrap(), 11);
-        assert!(lookup(SymbolId(2)).is_err());
+    fn to_virtual_symbol_adds_the_offset() {
+        assert_eq!(to_virtual_symbol(4, SymbolId(2)).unwrap(), SymbolId(6));
+        assert_eq!(to_virtual_symbol(0, SymbolId(0)).unwrap(), SymbolId(0));
+    }
+
+    #[test]
+    fn to_virtual_symbol_reports_overflow() {
+        assert!(to_virtual_symbol(i64::from(u32::MAX), SymbolId(1)).is_err());
     }
 }

@@ -194,6 +194,46 @@ impl Store {
         Ok(out)
     }
 
+    /// The small `(stable_key_id -> norm_id)` map every session symbol's
+    /// norm id is derived from (this module's own doc comment) -- the exact
+    /// map [`Store::all_norm_symbol_map`] builds as a private local variable
+    /// before translating every session symbol's *virtual* id through it.
+    ///
+    /// Exposed as its own method (plan/codekb.md item 43 Stage 6c) so a
+    /// caller that already has its own per-distinct-physical-shard local id
+    /// (via [`Store::shard_symbol_stable_keys`], typically fed through
+    /// [`Store::build_symbol_norm_resolver`] or resolved directly against a
+    /// local `stable_key_id`) can translate it to a norm id without paying
+    /// for [`Store::all_norm_symbol_map`]'s per-*registration* virtual-id
+    /// scan -- on a snapshot with widely-shared header BLOCK shards, that
+    /// scan's cost is the snapshot's synthesized session count, which can be
+    /// orders of magnitude larger than this map's own size (bounded by the
+    /// number of distinct norm symbols).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored id does not fit its storage
+    /// width.
+    pub fn stable_key_norm_map(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<HashMap<u32, u32>, StoreError> {
+        let guard = self.lock()?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt =
+            guard.prepare("SELECT stable_key_id, id FROM norm_symbols WHERE snapshot_id = ?1")?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (stable_key_id, norm_id) = row?;
+            map.insert(i64_to_u32(stable_key_id)?, i64_to_u32(norm_id)?);
+        }
+        Ok(map)
+    }
+
     /// The norm ID `symbol` was mapped to in `snapshot`, if normalization
     /// has run and included it.
     ///

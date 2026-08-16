@@ -2,10 +2,9 @@
 //! normalized call sites and call targets (plan/codekb.md Phase 7).
 //!
 //! Nodes are dense norm ids (`u32`, from `codekb-store`'s derived
-//! symbol-to-norm-id map -- `Store::all_norm_symbol_map`, see
-//! `crates/codekb-store/src/norm.rs`), not session
-//! [`codekb_schema::SymbolId`]s: the same source symbol observed from several
-//! build contexts is one node here. Edges are `calls`-only ([`CallEdge`],
+//! symbol-to-norm-id mapping -- see `crates/codekb-store/src/norm.rs`), not
+//! session [`codekb_schema::SymbolId`]s: the same source symbol observed from
+//! several build contexts is one node here. Edges are `calls`-only ([`CallEdge`],
 //! built from `call_site`/`call_target` facts); `contains` and every other
 //! structural relation are out of scope for this graph.
 
@@ -13,9 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use codekb_schema::{
     CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, EdgeModality, EdgeProvenance,
-    Resolution, SnapshotId, SymbolId,
+    EvidenceId, FileId, Resolution, SnapshotId, SourceSpan, SymbolId,
 };
-use codekb_store::Store;
+use codekb_store::{ShardGroup, ShardRegistration, Store, SymbolNormResolver};
 use serde::{Deserialize, Serialize};
 
 use crate::edge::{CallEdge, EmptyCandidateSite, UnresolvedSite};
@@ -154,207 +153,410 @@ impl CallGraph {
 /// site widening backfills with a cross-context target is, by construction,
 /// no longer empty.
 ///
+/// # Physical shards, not per-registration bulk reads (plan/codekb.md item
+/// # 43 Stage 6c)
+///
+/// A call site's/call target's virtual id (`call_site`, `evidence`) and its
+/// `build_context` are genuinely per-*registration*: a header BLOCK shard
+/// shared by several build contexts in one snapshot must still contribute one
+/// distinct [`CallEdge`]/[`UnresolvedSite`]/[`EmptyCandidateSite`] per
+/// registration, each citing that registration's own virtual ids (unlike a
+/// norm-id-keyed set, which is registration-invariant and so needs only one
+/// scan per shard -- see `codekb-logic`'s `LogicInputs`/`load_inputs`).
+/// What this function still avoids is the expensive, redundant part of a
+/// once-per-registration scan: resolving a caller/target symbol to its norm
+/// id is done exactly once per DISTINCT PHYSICAL shard (via
+/// [`SymbolNormResolver`], `O(physical symbols + registrations)` memory,
+/// rather than [`codekb_store::Store::all_norm_symbol_map`]'s
+/// per-registration virtual-id map), and each physical call site's own base
+/// targets are read and norm-resolved exactly once (via
+/// [`codekb_store::Store::shard_call_sites`]/[`codekb_store::Store::shard_call_targets`])
+/// and only then expanded into one output row per registration.
+///
 /// # Errors
 ///
-/// Returns [`GraphError::Store`] on any store failure, and
+/// Returns [`GraphError::Store`] on any store failure,
 /// [`GraphError::UnmappedSymbol`] if a call site's caller or a call target's
-/// target symbol has no norm-id mapping -- `codekb-validate` guarantees a
+/// target symbol has no norm-id mapping (`codekb-validate` guarantees a
 /// validated snapshot's map is complete, so this indicates normalization has
-/// not (yet, or successfully) run for `snapshot`.
+/// not, yet or successfully, run for `snapshot`),
+/// [`GraphError::IdOverflow`] if a virtual id computed from a shard offset
+/// does not fit its storage width, and [`GraphError::Inconsistent`] if a
+/// shard group has no registrations.
 pub fn load_call_graph(store: &Store, snapshot: SnapshotId) -> Result<CallGraph, GraphError> {
     let norm_symbols = store.norm_symbols(snapshot)?;
-    let mut nodes: BTreeSet<u32> = norm_symbols.iter().map(|s| s.id).collect();
+    let nodes: BTreeSet<u32> = norm_symbols.iter().map(|s| s.id).collect();
 
-    let symbol_to_norm: HashMap<SymbolId, u32> =
-        store.all_norm_symbol_map(snapshot)?.into_iter().collect();
+    let groups = store.distinct_shard_groups(snapshot)?;
+    let stable_key_to_norm = store.stable_key_norm_map(snapshot)?;
+    let resolver = store.build_symbol_norm_resolver(&groups, &stable_key_to_norm)?;
 
-    let call_sites = store.all_call_sites(snapshot)?;
-    let call_targets = store.all_call_targets(snapshot)?;
     let widened_targets = store.all_widened_call_targets(snapshot)?;
     let effective_completeness: HashMap<CallSiteId, CandidateCompleteness> = store
         .all_effective_completeness(snapshot)?
         .into_iter()
         .collect();
-    let (targets_by_site, widened_by_site) = index_targets(&call_targets, &widened_targets);
+    let widened_by_site = index_widened(&widened_targets);
 
-    let mut forward: HashMap<u32, Vec<CallEdge>> = HashMap::new();
-    let mut reverse: HashMap<u32, Vec<CallEdge>> = HashMap::new();
-    let mut unresolved: HashMap<u32, Vec<UnresolvedSite>> = HashMap::new();
-    let mut empty_candidates: HashMap<u32, Vec<EmptyCandidateSite>> = HashMap::new();
+    let mut accumulator = GraphAccumulator {
+        nodes,
+        forward: HashMap::new(),
+        reverse: HashMap::new(),
+        unresolved: HashMap::new(),
+        empty_candidates: HashMap::new(),
+    };
 
-    for call_site in &call_sites {
-        let caller_norm =
-            *symbol_to_norm
-                .get(&call_site.caller)
-                .ok_or(GraphError::UnmappedSymbol {
-                    call_site: call_site.id,
-                    symbol: call_site.caller,
-                })?;
-        nodes.insert(caller_norm);
-
-        let Resolution::Unresolved(reason) = &call_site.resolution else {
-            let site_targets = targets_by_site.get(&call_site.id);
-            let site_widened = widened_by_site.get(&call_site.id);
-
-            let Resolution::CandidateSet(base) = &call_site.resolution else {
-                // Exact: a single Must edge, no completeness, never widened
-                // (widening only ever targets a `candidate_set` call site).
-                for edge in candidate_set_edges(
-                    call_site,
-                    caller_norm,
-                    None,
-                    &symbol_to_norm,
-                    site_targets,
-                    None,
-                )? {
-                    insert_edge(&mut nodes, &mut forward, &mut reverse, edge);
-                }
-                continue;
-            };
-            let completeness = effective_completeness
-                .get(&call_site.id)
-                .copied()
-                .unwrap_or(*base);
-
-            let has_any_target = site_targets.is_some_and(|t| !t.is_empty())
-                || site_widened.is_some_and(|w| !w.is_empty());
-            if !has_any_target {
-                empty_candidates
-                    .entry(caller_norm)
-                    .or_default()
-                    .push(EmptyCandidateSite {
-                        call_site: call_site.id,
-                        dispatch: call_site.dispatch,
-                        completeness,
-                        build_context: call_site.build_context,
-                        span: call_site.span,
-                    });
-            }
-
-            for edge in candidate_set_edges(
-                call_site,
-                caller_norm,
-                Some(completeness),
-                &symbol_to_norm,
-                site_targets,
-                site_widened,
-            )? {
-                insert_edge(&mut nodes, &mut forward, &mut reverse, edge);
-            }
-            continue;
-        };
-        unresolved
-            .entry(caller_norm)
-            .or_default()
-            .push(UnresolvedSite {
-                call_site: call_site.id,
-                reason: reason.clone(),
-                build_context: call_site.build_context,
-                span: call_site.span,
-            });
+    for group in &groups {
+        load_shard_group(
+            store,
+            group,
+            &resolver,
+            &widened_by_site,
+            &effective_completeness,
+            &mut accumulator,
+        )?;
     }
 
     Ok(CallGraph {
-        nodes,
-        forward,
-        reverse,
-        unresolved,
-        empty_candidates,
+        nodes: accumulator.nodes,
+        forward: accumulator.forward,
+        reverse: accumulator.reverse,
+        unresolved: accumulator.unresolved,
+        empty_candidates: accumulator.empty_candidates,
     })
 }
 
-/// Maps a call site to its base `call_target` rows.
-type TargetsBySite<'a> = BTreeMap<CallSiteId, Vec<&'a CallTargetFact>>;
-/// Maps a call site to its widened targets, as `(norm id, provenance)` pairs.
+/// Maps a call site to its widened targets, as `(norm id, provenance)` pairs
+/// -- keyed by the widened target's already-virtual `call_site` id (Part 3 of
+/// the merge-time candidate widening effort materializes one row per
+/// registration itself, at normalization time), so this index is built once
+/// from the flat [`codekb_store::Store::all_widened_call_targets`] read,
+/// never per shard.
 type WidenedBySite = BTreeMap<CallSiteId, Vec<(u32, EdgeProvenance)>>;
 
-/// The `(call_site -> base targets)` and `(call_site -> widened targets)`
-/// indexes [`load_call_graph`] looks up per call site, built once from the
-/// flat `call_targets`/`widened_call_targets` reads.
-fn index_targets<'a>(
-    call_targets: &'a [CallTargetFact],
-    widened_targets: &'a [(CallSiteId, u32, EdgeProvenance)],
-) -> (TargetsBySite<'a>, WidenedBySite) {
-    let mut targets_by_site: BTreeMap<CallSiteId, Vec<&CallTargetFact>> = BTreeMap::new();
-    for target in call_targets {
-        targets_by_site
-            .entry(target.call_site)
-            .or_default()
-            .push(target);
-    }
-    let mut widened_by_site: BTreeMap<CallSiteId, Vec<(u32, EdgeProvenance)>> = BTreeMap::new();
+/// Builds [`WidenedBySite`] from a flat `widened_call_targets` read.
+fn index_widened(widened_targets: &[(CallSiteId, u32, EdgeProvenance)]) -> WidenedBySite {
+    let mut widened_by_site: WidenedBySite = BTreeMap::new();
     for (call_site, target_norm, provenance) in widened_targets {
         widened_by_site
             .entry(*call_site)
             .or_default()
             .push((*target_norm, *provenance));
     }
-    (targets_by_site, widened_by_site)
+    widened_by_site
 }
 
-/// Builds the [`CallEdge`]s one call site contributes: one `Base` edge per
-/// entry in `site_targets` (its own `call_target` rows, `Must` when
-/// `completeness` is `None` -- an `Exact` call site -- and `May` otherwise),
-/// followed by one `CrossContext` `May` edge per entry in `site_widened`
-/// (citing `call_site`'s own evidence -- see [`CallEdge::evidence`]'s doc
-/// comment). `completeness` is applied uniformly to every edge produced.
+/// The mutable graph-under-construction state [`load_call_graph`] threads
+/// through [`load_shard_group`]: the same five collections [`CallGraph`]
+/// itself carries, bundled into one struct instead of five separate `&mut`
+/// parameters.
+struct GraphAccumulator {
+    nodes: BTreeSet<u32>,
+    forward: HashMap<u32, Vec<CallEdge>>,
+    reverse: HashMap<u32, Vec<CallEdge>>,
+    unresolved: HashMap<u32, Vec<UnresolvedSite>>,
+    empty_candidates: HashMap<u32, Vec<EmptyCandidateSite>>,
+}
+
+impl GraphAccumulator {
+    /// Registers `edge`'s target as a graph node and files it into both the
+    /// forward (by caller) and reverse (by target) edge indexes.
+    fn insert_edge(&mut self, edge: CallEdge) {
+        self.nodes.insert(edge.target);
+        self.forward.entry(edge.caller).or_default().push(edge);
+        self.reverse.entry(edge.target).or_default().push(edge);
+    }
+}
+
+/// One physical call site's resolved base targets, computed once per
+/// DISTINCT physical shard and then reused for every one of that shard's
+/// registrations -- see [`load_call_graph`]'s doc comment.
+struct ResolvedTarget {
+    target_norm: u32,
+    modality: EdgeModality,
+    /// This target's own (shard-local) evidence -- still needs a
+    /// registration's own `evidence_offset` added before use.
+    local_evidence: EvidenceId,
+}
+
+/// [`load_call_graph`]'s per-shard-group body: reads `group`'s physical
+/// shard exactly once (`shard_call_sites`/`shard_call_targets`), resolves
+/// every call site's caller and every base target to a norm id exactly once,
+/// then expands each physical call site's contribution into one set of
+/// [`CallEdge`]s/[`UnresolvedSite`]/[`EmptyCandidateSite`] per registration
+/// (each citing that registration's own virtual `call_site`/`evidence` ids
+/// and `build_context`).
 ///
 /// # Errors
 ///
-/// Returns [`GraphError::UnmappedSymbol`] if a base target's symbol has no
-/// norm-id mapping.
-fn candidate_set_edges(
-    call_site: &CallSiteFact,
+/// Returns [`GraphError::Store`] on a store read failure,
+/// [`GraphError::UnmappedSymbol`] if a caller or base target symbol has no
+/// norm-id mapping, [`GraphError::IdOverflow`] if a virtual id computed from
+/// a shard offset does not fit its storage width, and
+/// [`GraphError::Inconsistent`] if `group` has no registrations.
+fn load_shard_group(
+    store: &Store,
+    group: &ShardGroup,
+    resolver: &SymbolNormResolver,
+    widened_by_site: &WidenedBySite,
+    effective_completeness: &HashMap<CallSiteId, CandidateCompleteness>,
+    accumulator: &mut GraphAccumulator,
+) -> Result<(), GraphError> {
+    let first = first_registration(group)?;
+    let call_sites = store.shard_call_sites(group.shard_id, first.build_context_id)?;
+    let call_targets = store.shard_call_targets(group.shard_id)?;
+    let targets_by_site = index_local_targets(&call_targets);
+
+    for call_site in &call_sites {
+        let caller_virtual = to_virtual_symbol(first.symbol_offset, call_site.caller)?;
+        let caller_norm = resolver
+            .resolve(caller_virtual)
+            .ok_or(GraphError::UnmappedSymbol {
+                call_site: to_virtual_call_site(first.call_site_offset, call_site.id)?,
+                symbol: caller_virtual,
+            })?;
+        accumulator.nodes.insert(caller_norm);
+
+        let resolved_targets = resolve_site_targets(
+            call_site,
+            targets_by_site.get(&call_site.id),
+            resolver,
+            first.symbol_offset,
+            first.call_site_offset,
+        )?;
+
+        for registration in &group.registrations {
+            let virtual_call_site =
+                to_virtual_call_site(registration.call_site_offset, call_site.id)?;
+
+            let Resolution::Unresolved(reason) = &call_site.resolution else {
+                let Resolution::CandidateSet(base) = &call_site.resolution else {
+                    // Exact: Must edges only, no completeness, never widened
+                    // (widening only ever targets a `candidate_set` call site).
+                    for edge in base_edges(
+                        &resolved_targets,
+                        caller_norm,
+                        virtual_call_site,
+                        registration,
+                        None,
+                    )? {
+                        accumulator.insert_edge(edge);
+                    }
+                    continue;
+                };
+                let completeness = effective_completeness
+                    .get(&virtual_call_site)
+                    .copied()
+                    .unwrap_or(*base);
+                let site_widened = widened_by_site.get(&virtual_call_site);
+
+                let has_any_target =
+                    !resolved_targets.is_empty() || site_widened.is_some_and(|w| !w.is_empty());
+                if !has_any_target {
+                    accumulator
+                        .empty_candidates
+                        .entry(caller_norm)
+                        .or_default()
+                        .push(EmptyCandidateSite {
+                            call_site: virtual_call_site,
+                            dispatch: call_site.dispatch,
+                            completeness,
+                            build_context: registration.build_context_id,
+                            span: to_virtual_span(call_site.span, registration.fact_file_offset)?,
+                        });
+                }
+
+                for edge in base_edges(
+                    &resolved_targets,
+                    caller_norm,
+                    virtual_call_site,
+                    registration,
+                    Some(completeness),
+                )? {
+                    accumulator.insert_edge(edge);
+                }
+                for &(target_norm, provenance) in site_widened.into_iter().flatten() {
+                    let evidence =
+                        to_virtual_evidence(registration.evidence_offset, call_site.evidence)?;
+                    accumulator.insert_edge(CallEdge {
+                        caller: caller_norm,
+                        target: target_norm,
+                        modality: EdgeModality::May,
+                        completeness: Some(completeness),
+                        call_site: virtual_call_site,
+                        evidence,
+                        build_context: registration.build_context_id,
+                        provenance,
+                    });
+                }
+                continue;
+            };
+            accumulator
+                .unresolved
+                .entry(caller_norm)
+                .or_default()
+                .push(UnresolvedSite {
+                    call_site: virtual_call_site,
+                    reason: reason.clone(),
+                    build_context: registration.build_context_id,
+                    span: to_virtual_span(call_site.span, registration.fact_file_offset)?,
+                });
+        }
+    }
+    Ok(())
+}
+
+/// Builds one `Base`-provenance [`CallEdge`] per entry in `resolved_targets`,
+/// for `registration`'s own virtual `evidence`/`build_context`.
+///
+/// # Errors
+///
+/// Returns [`GraphError::IdOverflow`] if a virtual evidence id computed from
+/// `registration`'s offset does not fit its storage width.
+fn base_edges(
+    resolved_targets: &[ResolvedTarget],
     caller_norm: u32,
+    virtual_call_site: CallSiteId,
+    registration: &ShardRegistration,
     completeness: Option<CandidateCompleteness>,
-    symbol_to_norm: &HashMap<SymbolId, u32>,
-    site_targets: Option<&Vec<&CallTargetFact>>,
-    site_widened: Option<&Vec<(u32, EdgeProvenance)>>,
 ) -> Result<Vec<CallEdge>, GraphError> {
-    let mut edges = Vec::new();
-    for target in site_targets.into_iter().flatten() {
-        let target_norm =
-            *symbol_to_norm
-                .get(&target.target)
-                .ok_or(GraphError::UnmappedSymbol {
-                    call_site: call_site.id,
-                    symbol: target.target,
-                })?;
+    let mut edges = Vec::with_capacity(resolved_targets.len());
+    for target in resolved_targets {
+        let evidence = to_virtual_evidence(registration.evidence_offset, target.local_evidence)?;
         edges.push(CallEdge {
             caller: caller_norm,
-            target: target_norm,
+            target: target.target_norm,
             modality: target.modality,
             completeness,
-            call_site: call_site.id,
-            evidence: target.evidence,
-            build_context: call_site.build_context,
+            call_site: virtual_call_site,
+            evidence,
+            build_context: registration.build_context_id,
             provenance: EdgeProvenance::Base,
-        });
-    }
-    for &(target_norm, provenance) in site_widened.into_iter().flatten() {
-        edges.push(CallEdge {
-            caller: caller_norm,
-            target: target_norm,
-            modality: EdgeModality::May,
-            completeness,
-            call_site: call_site.id,
-            evidence: call_site.evidence,
-            build_context: call_site.build_context,
-            provenance,
         });
     }
     Ok(edges)
 }
 
-/// Registers `edge`'s target as a graph node and files it into both the
-/// forward (by caller) and reverse (by target) edge indexes.
-fn insert_edge(
-    nodes: &mut BTreeSet<u32>,
-    forward: &mut HashMap<u32, Vec<CallEdge>>,
-    reverse: &mut HashMap<u32, Vec<CallEdge>>,
-    edge: CallEdge,
-) {
-    nodes.insert(edge.target);
-    forward.entry(edge.caller).or_default().push(edge);
-    reverse.entry(edge.target).or_default().push(edge);
+/// Maps a call site to its base `call_target` rows, both shard-local
+/// (`call_site`'s own local id, from a single [`Store::shard_call_targets`]
+/// read).
+type LocalTargetsBySite<'a> = BTreeMap<CallSiteId, Vec<&'a CallTargetFact>>;
+
+/// Builds [`LocalTargetsBySite`] from one physical shard's `call_targets`.
+fn index_local_targets(call_targets: &[CallTargetFact]) -> LocalTargetsBySite<'_> {
+    let mut targets_by_site: LocalTargetsBySite<'_> = BTreeMap::new();
+    for target in call_targets {
+        targets_by_site
+            .entry(target.call_site)
+            .or_default()
+            .push(target);
+    }
+    targets_by_site
+}
+
+/// Resolves `call_site`'s own base targets (`site_targets`, shard-local) to
+/// norm ids exactly once -- reused for every one of the physical call site's
+/// registrations by [`load_shard_group`]. `first_call_site_offset` is used
+/// only to name a representative virtual call site id in a returned error.
+///
+/// # Errors
+///
+/// Returns [`GraphError::UnmappedSymbol`] if a target's symbol has no norm-id
+/// mapping, and [`GraphError::IdOverflow`] if a virtual id computed from a
+/// shard offset does not fit its storage width.
+fn resolve_site_targets(
+    call_site: &CallSiteFact,
+    site_targets: Option<&Vec<&CallTargetFact>>,
+    resolver: &SymbolNormResolver,
+    symbol_offset: i64,
+    first_call_site_offset: i64,
+) -> Result<Vec<ResolvedTarget>, GraphError> {
+    let mut out = Vec::new();
+    for target in site_targets.into_iter().flatten() {
+        let target_virtual = to_virtual_symbol(symbol_offset, target.target)?;
+        let target_norm = resolver
+            .resolve(target_virtual)
+            .ok_or(GraphError::UnmappedSymbol {
+                call_site: to_virtual_call_site(first_call_site_offset, call_site.id)?,
+                symbol: target_virtual,
+            })?;
+        out.push(ResolvedTarget {
+            target_norm,
+            modality: target.modality,
+            local_evidence: target.evidence,
+        });
+    }
+    Ok(out)
+}
+
+/// The first registration a [`ShardGroup`] holds, or
+/// [`GraphError::Inconsistent`] if `group.registrations` is empty --
+/// [`codekb_store::Store::distinct_shard_groups`]'s own contract guarantees
+/// every group it returns has at least one registration (a group is only
+/// ever created alongside its first registration), so an empty group here is
+/// an internal invariant violation, not something this snapshot's own fact
+/// content could cause.
+fn first_registration(group: &ShardGroup) -> Result<&ShardRegistration, GraphError> {
+    group.registrations.first().ok_or_else(|| {
+        GraphError::Inconsistent(format!(
+            "shard group {} (physical shard id) has no registrations",
+            group.shard_id
+        ))
+    })
+}
+
+/// Translates a physical (shard-local) symbol id to a virtual symbol id by
+/// adding `symbol_offset` (mirrors `codekb-normalize`'s own
+/// `to_virtual_symbol`, duplicated here since Phase 5/7/8 crates each build
+/// their own copy of this arithmetic rather than share one across the
+/// pipeline's layering boundary).
+fn to_virtual_symbol(symbol_offset: i64, local: SymbolId) -> Result<SymbolId, GraphError> {
+    let virtual_id = symbol_offset
+        .checked_add(i64::from(local.0))
+        .ok_or(GraphError::IdOverflow)?;
+    let virtual_id = u32::try_from(virtual_id).map_err(|_| GraphError::IdOverflow)?;
+    Ok(SymbolId(virtual_id))
+}
+
+/// Translates a physical (shard-local) call-site id to a virtual call-site id
+/// by adding one registration's own `call_site_offset` -- unlike
+/// [`to_virtual_symbol`], every one of a shard group's registrations calls
+/// this once, at output-emission time, since a virtual call site id is
+/// genuinely per-registration (mirrors `codekb-normalize`'s own
+/// `to_virtual_call_site`).
+fn to_virtual_call_site(
+    call_site_offset: i64,
+    local: CallSiteId,
+) -> Result<CallSiteId, GraphError> {
+    let virtual_id = call_site_offset
+        .checked_add(i64::from(local.0))
+        .ok_or(GraphError::IdOverflow)?;
+    let virtual_id = u32::try_from(virtual_id).map_err(|_| GraphError::IdOverflow)?;
+    Ok(CallSiteId(virtual_id))
+}
+
+/// Translates a physical (shard-local) evidence id to a virtual evidence id
+/// by adding one registration's own `evidence_offset` -- genuinely
+/// per-registration, exactly like [`to_virtual_call_site`].
+fn to_virtual_evidence(evidence_offset: i64, local: EvidenceId) -> Result<EvidenceId, GraphError> {
+    let local_id = i64::try_from(local.0).map_err(|_| GraphError::IdOverflow)?;
+    let virtual_id = evidence_offset
+        .checked_add(local_id)
+        .ok_or(GraphError::IdOverflow)?;
+    let virtual_id = u64::try_from(virtual_id).map_err(|_| GraphError::IdOverflow)?;
+    Ok(EvidenceId(virtual_id))
+}
+
+/// Translates a physical (shard-local) source span's file id to a virtual
+/// one by adding one registration's own `fact_file_offset` -- genuinely
+/// per-registration, exactly like [`to_virtual_call_site`].
+fn to_virtual_span(span: SourceSpan, fact_file_offset: i64) -> Result<SourceSpan, GraphError> {
+    let virtual_file = fact_file_offset
+        .checked_add(i64::from(span.file.0))
+        .ok_or(GraphError::IdOverflow)?;
+    let virtual_file = u32::try_from(virtual_file).map_err(|_| GraphError::IdOverflow)?;
+    Ok(SourceSpan {
+        file: FileId(virtual_file),
+        ..span
+    })
 }

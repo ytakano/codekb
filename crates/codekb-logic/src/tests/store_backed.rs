@@ -14,6 +14,7 @@
 //!   calls an override of it, and `impact.rs`'s override-mediated
 //!   `possible_reverse_dependency` rule is exactly what should catch that.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use codekb_normalize::normalize_snapshot;
@@ -713,5 +714,290 @@ fn end_to_end_snapshot_to_affected_test() {
         reach.definite.contains(&(norm_test_fn, norm_helper)),
         "test_reaches_symbol must forward-reach the symbol its declared test calls: {:?}",
         reach.definite
+    );
+}
+
+/// Plan/codekb.md item 43 Stage 6c equivalence proof: [`load_inputs`] must
+/// produce exactly the same norm-id-keyed sets over a shared physical shard
+/// (one physical shard registered under TWO build contexts in one snapshot,
+/// via [`Store::reuse_session`] -- mirroring `codekb-store`'s own Stage 6a
+/// fixture and `codekb-normalize`'s Stage 6b equivalence tests) as a
+/// once-per-registration scan would have. The oracle here is computed
+/// straight from the pre-Stage-6c bulk readers
+/// ([`Store::all_relations`]/[`Store::all_symbols`]/
+/// [`Store::all_norm_symbol_map`], all still byte-identical -- Stage 6a's own
+/// contract), so this test would fail if the per-distinct-shard rewrite ever
+/// diverged from that reference behavior.
+///
+/// One relation of each `load_inputs`-consumed kind (`inherits`,
+/// `implements`, `contains`, `overrides`, `declares_test`, `references`, and
+/// `panics` as the `effect_sources` representative) plus a public/private
+/// symbol pair for `public_api`, all on the shared shard.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "test code: one equivalence fixture covering every load_inputs-consumed relation kind"
+)]
+fn shared_shard_load_inputs_matches_a_once_per_registration_oracle() {
+    let (store, _path) = temp_store("shared-shard-inputs");
+
+    let source = store.create_snapshot(1, "test").expect("create source");
+    let source_context = store
+        .intern_build_context(source, Language::Rust, "hash-shared-source", "{}")
+        .expect("intern source context");
+    let file0 = FileId(0);
+
+    const BASE: u32 = 0;
+    const BASE_METHOD: u32 = 1;
+    const DERIVED_METHOD: u32 = 2;
+    const TESTS_MODULE: u32 = 3;
+    const TEST_FN: u32 = 4;
+    const PANICKER: u32 = 5;
+    const USER: u32 = 6;
+    const USED: u32 = 7;
+    const DERIVED: u32 = 8;
+    const IMPL_TYPE: u32 = 9;
+    const TRAIT: u32 = 10;
+
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/lib.rs".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            symbol(BASE, "app::Base", Visibility::Public, source_context, 0),
+            symbol(
+                BASE_METHOD,
+                "app::Base::method",
+                Visibility::Public,
+                source_context,
+                1,
+            ),
+            symbol(
+                DERIVED_METHOD,
+                "app::Derived::method",
+                Visibility::Public,
+                source_context,
+                2,
+            ),
+            symbol(
+                TESTS_MODULE,
+                "app::tests",
+                Visibility::Private,
+                source_context,
+                3,
+            ),
+            symbol(
+                TEST_FN,
+                "app::tests::it_works",
+                Visibility::Private,
+                source_context,
+                4,
+            ),
+            symbol(
+                PANICKER,
+                "app::panicker",
+                Visibility::Private,
+                source_context,
+                5,
+            ),
+            symbol(USER, "app::user", Visibility::Public, source_context, 6),
+            symbol(USED, "app::Used", Visibility::Public, source_context, 7),
+            symbol(
+                DERIVED,
+                "app::Derived",
+                Visibility::Public,
+                source_context,
+                8,
+            ),
+            symbol(
+                IMPL_TYPE,
+                "app::ImplType",
+                Visibility::Public,
+                source_context,
+                9,
+            ),
+            symbol(TRAIT, "app::Trait", Visibility::Public, source_context, 10),
+        ],
+        relations: vec![
+            relation(
+                BASE,
+                RelationKind::Contains,
+                BASE_METHOD,
+                source_context,
+                11,
+            ),
+            relation(
+                DERIVED_METHOD,
+                RelationKind::Overrides,
+                BASE_METHOD,
+                source_context,
+                12,
+            ),
+            relation(
+                TESTS_MODULE,
+                RelationKind::DeclaresTest,
+                TEST_FN,
+                source_context,
+                13,
+            ),
+            relation(USER, RelationKind::References, USED, source_context, 14),
+            relation(PANICKER, RelationKind::Panics, PANICKER, source_context, 15),
+            relation(DERIVED, RelationKind::Inherits, BASE, source_context, 16),
+            relation(
+                IMPL_TYPE,
+                RelationKind::Implements,
+                TRAIT,
+                source_context,
+                17,
+            ),
+        ],
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: (0..=17)
+            .map(|id| evidence(id, source_context, file0))
+            .collect(),
+    };
+    store
+        .ingest_batch(source, &batch, "1.0.0", Some(1))
+        .expect("ingest shared shard into source");
+
+    let dest = store.create_snapshot(1, "test").expect("create dest");
+    store
+        .advance_snapshot(dest, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let context_a = store
+        .intern_build_context(dest, Language::Rust, "hash-shared-a", "{}")
+        .expect("intern context a");
+    let context_b = store
+        .intern_build_context(dest, Language::Rust, "hash-shared-b", "{}")
+        .expect("intern context b");
+    store
+        .reuse_session(source, source_context, dest, context_a)
+        .expect("reuse into context a");
+    store
+        .reuse_session(source, source_context, dest, context_b)
+        .expect("reuse into context b, same physical shard as context a");
+
+    store
+        .advance_snapshot(dest, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    normalize_snapshot(&store, dest).expect("normalize snapshot");
+
+    // Oracle: the pre-Stage-6c `load_inputs` logic, spelled out directly
+    // against the O(synthesized-session) bulk readers Stage 6a guarantees
+    // stay byte-identical.
+    let symbol_to_norm: HashMap<SymbolId, u32> = store
+        .all_norm_symbol_map(dest)
+        .expect("all_norm_symbol_map")
+        .into_iter()
+        .collect();
+    let norm_of = |id: SymbolId| {
+        *symbol_to_norm
+            .get(&id)
+            .unwrap_or_else(|| panic!("{id:?} must be mapped"))
+    };
+
+    let mut expected_inherits = BTreeSet::new();
+    let mut expected_implements = BTreeSet::new();
+    let mut expected_contains = BTreeSet::new();
+    let mut expected_overrides = BTreeSet::new();
+    let mut expected_tests = BTreeSet::new();
+    let mut expected_uses = BTreeSet::new();
+    let mut expected_panics = BTreeSet::new();
+    for relation in store.all_relations(dest).expect("all_relations") {
+        match relation.kind {
+            RelationKind::Inherits => {
+                expected_inherits.insert((norm_of(relation.subject), norm_of(relation.object)));
+            }
+            RelationKind::Implements => {
+                expected_implements.insert((norm_of(relation.subject), norm_of(relation.object)));
+            }
+            RelationKind::Contains => {
+                expected_contains.insert((norm_of(relation.subject), norm_of(relation.object)));
+            }
+            RelationKind::Overrides => {
+                expected_overrides.insert((norm_of(relation.subject), norm_of(relation.object)));
+            }
+            RelationKind::DeclaresTest => {
+                expected_tests.insert(norm_of(relation.object));
+            }
+            RelationKind::References => {
+                expected_uses.insert((norm_of(relation.subject), norm_of(relation.object)));
+            }
+            RelationKind::Panics => {
+                expected_panics.insert(norm_of(relation.subject));
+            }
+            _ => {}
+        }
+    }
+
+    let expected_visibility: HashMap<SymbolId, Visibility> = store
+        .all_symbols(dest)
+        .expect("all_symbols")
+        .into_iter()
+        .map(|symbol| (symbol.id, symbol.visibility))
+        .collect();
+    let mut expected_public_api = BTreeSet::new();
+    for norm in store.norm_symbols(dest).expect("norm_symbols") {
+        if expected_visibility.get(&norm.canonical_symbol_id) == Some(&Visibility::Public) {
+            expected_public_api.insert(norm.id);
+        }
+    }
+
+    let graph = codekb_graph::load_call_graph(&store, dest).expect("load call graph");
+    let inputs = load_inputs(&store, dest, &graph).expect("load logic inputs");
+
+    assert_eq!(
+        inputs.inherits.iter().copied().collect::<BTreeSet<_>>(),
+        expected_inherits
+    );
+    assert_eq!(
+        inputs.implements.iter().copied().collect::<BTreeSet<_>>(),
+        expected_implements
+    );
+    assert_eq!(
+        inputs.contains.iter().copied().collect::<BTreeSet<_>>(),
+        expected_contains
+    );
+    assert_eq!(
+        inputs.overrides.iter().copied().collect::<BTreeSet<_>>(),
+        expected_overrides
+    );
+    assert_eq!(
+        inputs.tests.iter().copied().collect::<BTreeSet<_>>(),
+        expected_tests
+    );
+    assert_eq!(
+        inputs.uses.iter().copied().collect::<BTreeSet<_>>(),
+        expected_uses
+    );
+    assert_eq!(
+        inputs.public_api.iter().copied().collect::<BTreeSet<_>>(),
+        expected_public_api
+    );
+    assert_eq!(
+        inputs
+            .effect_sources
+            .get(&EffectKind::Panics)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        expected_panics
+    );
+
+    // Sanity check the fixture is really exercising a shared physical shard,
+    // not two independent copies: both registrations' virtual copies of
+    // `Base` (local id 0) must unify to one norm id.
+    let members = store
+        .session_symbols_of(dest, norm_of(SymbolId(BASE)))
+        .expect("session_symbols_of");
+    assert_eq!(
+        members,
+        vec![SymbolId(BASE), SymbolId(11 + BASE)],
+        "context_a's and context_b's virtual copies of the shared shard's \
+         `Base` symbol (11 physical symbols per registration) must unify"
     );
 }

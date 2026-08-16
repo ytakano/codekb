@@ -35,4 +35,25 @@ pub enum GraphError {
         /// The unmapped session symbol.
         symbol: SymbolId,
     },
+
+    /// A virtual id computed from a shard registration's family offset plus
+    /// a physical (shard-local) id did not fit its storage width (plan/
+    /// codekb.md item 43 Stage 6c: [`crate::load_call_graph`] derives every
+    /// call site's/call target's virtual id itself, per distinct physical
+    /// shard, rather than reading it back pre-offset from a bulk reader, so
+    /// it must guard the same `checked_add`/`try_from` its `codekb-store`
+    /// dependency already guards internally).
+    #[error("a virtual id computed from a shard offset overflowed")]
+    IdOverflow,
+
+    /// An internal invariant was violated while scanning a snapshot's
+    /// distinct physical shards.
+    ///
+    /// Covers a [`codekb_store::ShardGroup`] with no registrations --
+    /// [`codekb_store::Store::distinct_shard_groups`]'s own contract
+    /// guarantees every group it returns has at least one, so this should be
+    /// unreachable in practice. Modeled as a typed error rather than a panic
+    /// per the project's no-panic rule for non-test code.
+    #[error("internal invariant violated while scanning distinct shards: {0}")]
+    Inconsistent(String),
 }
