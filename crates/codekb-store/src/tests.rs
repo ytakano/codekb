@@ -17,7 +17,11 @@ use codekb_schema::{
     Visibility,
 };
 
-use crate::{ExtractorRunStatus, FactCounts, IngestStats, NormSymbol, Store, StoreError};
+use crate::facts::{NormalizationSymbol, authority_lookup_map, offset_i64};
+use crate::{
+    ExtractorRunStatus, FactCounts, IngestStats, NormSymbol, SessionPlacement, ShardGroup,
+    ShardRegistration, Store, StoreError, ValidationEvidence, ValidationSymbol,
+};
 
 /// The schema version [`Store::open`] migrates a fresh database to, kept as
 /// an independent oracle here (rather than derived from the migration list)
@@ -3575,4 +3579,384 @@ fn garbage_collection_incremental_vacuum_leaves_a_queryable_database() {
             .expect("all symbols after reopen"),
         batch_2.symbols
     );
+}
+
+// ---------------------------------------------------------------------
+// Plan/codekb.md item 43 Stage 6a: physical per-shard readers
+// ---------------------------------------------------------------------
+
+fn off_symbol(id: SymbolId, offset: i64) -> SymbolId {
+    SymbolId(u32::try_from(offset_i64(i64::from(id.0), offset).unwrap()).unwrap())
+}
+
+fn off_evidence(id: EvidenceId, offset: i64) -> EvidenceId {
+    let local = i64::try_from(id.0).unwrap();
+    EvidenceId(u64::try_from(offset_i64(local, offset).unwrap()).unwrap())
+}
+
+fn off_call_site(id: CallSiteId, offset: i64) -> CallSiteId {
+    CallSiteId(u32::try_from(offset_i64(i64::from(id.0), offset).unwrap()).unwrap())
+}
+
+fn off_type(id: TypeId, offset: i64) -> TypeId {
+    TypeId(u32::try_from(offset_i64(i64::from(id.0), offset).unwrap()).unwrap())
+}
+
+fn off_file(id: FileId, offset: i64) -> FileId {
+    FileId(u32::try_from(offset_i64(i64::from(id.0), offset).unwrap()).unwrap())
+}
+
+fn off_span(span: SourceSpan, file_offset: i64) -> SourceSpan {
+    SourceSpan {
+        file: off_file(span.file, file_offset),
+        ..span
+    }
+}
+
+fn off_span_opt(span: Option<SourceSpan>, file_offset: i64) -> Option<SourceSpan> {
+    span.map(|value| off_span(value, file_offset))
+}
+
+/// Builds `dest`, a snapshot with exactly the shape plan/codekb.md item 43
+/// Stage 6a's equivalence tests need: one PHYSICAL shard (`full_fact_batch`,
+/// two symbols/three call sites/two relations/three call targets/two
+/// evidence records/one file/one type) registered under TWO contexts
+/// (`context_a`, `context_b` -- mirroring `reuse.rs`'s
+/// `reuse_sessions_batch_does_not_inflate_counts_for_a_shard_shared_across_contexts`),
+/// plus a second, unshared shard registered under a third context
+/// (`context_c`). Returns `dest` and its registrations flattened in (group
+/// order, registration order) -- identical to `dest`'s own registration
+/// order in this fixture, since it never interleaves two different shards'
+/// registrations.
+fn setup_shared_and_unshared_shard_fixture(
+    tag: &str,
+) -> (Store, SnapshotId, Vec<(i64, ShardRegistration)>) {
+    let (store, _path) = open_store(tag);
+
+    let source = store.create_snapshot(1, "t").expect("create source");
+    let source_context = store
+        .intern_build_context(source, Language::Cxx, "hash-shared", "{}")
+        .expect("intern source context");
+    ingest(&store, source, &full_fact_batch(source_context)).expect("ingest shared shard");
+
+    let dest = store.create_snapshot(1, "t").expect("create dest");
+    let context_a = store
+        .intern_build_context(dest, Language::Cxx, "hash-shared", "{}")
+        .expect("intern context a");
+    let context_b = store
+        .intern_build_context(dest, Language::Cxx, "hash-shared-2", "{}")
+        .expect("intern context b");
+    store
+        .reuse_session(source, source_context, dest, context_a)
+        .expect("reuse into context a");
+    store
+        .reuse_session(source, source_context, dest, context_b)
+        .expect("reuse into context b, same shard as context a");
+
+    let context_c = store
+        .intern_build_context(dest, Language::Cxx, "hash-unshared", "{}")
+        .expect("intern context c");
+    ingest(&store, dest, &full_fact_batch(context_c)).expect("ingest unshared shard");
+
+    let groups: Vec<ShardGroup> = store
+        .distinct_shard_groups(dest)
+        .expect("distinct shard groups");
+    let flat: Vec<(i64, ShardRegistration)> = groups
+        .iter()
+        .flat_map(|group| {
+            group
+                .registrations
+                .iter()
+                .map(move |registration| (group.shard_id, *registration))
+        })
+        .collect();
+    (store, dest, flat)
+}
+
+/// [`Store::distinct_shard_groups`] must group `dest`'s three registrations
+/// (two contexts sharing one physical shard, one unshared shard) into
+/// exactly two groups -- one per PHYSICAL shard, not one per registration --
+/// ordered by first appearance, with each group's own registrations ordered
+/// ascending by `symbol_offset`.
+#[test]
+fn distinct_shard_groups_groups_by_physical_shard_not_registration() {
+    let (store, dest, _flat) = setup_shared_and_unshared_shard_fixture("distinct-shard-groups");
+    let groups: Vec<ShardGroup> = store
+        .distinct_shard_groups(dest)
+        .expect("distinct shard groups");
+
+    assert_eq!(
+        groups.len(),
+        2,
+        "one group per PHYSICAL shard, not one per registration"
+    );
+    assert_eq!(
+        groups[0].registrations.len(),
+        2,
+        "the shared shard's group must hold both its registrations"
+    );
+    assert_eq!(groups[1].registrations.len(), 1);
+    assert!(
+        groups[0].registrations[0].symbol_offset < groups[0].registrations[1].symbol_offset,
+        "registrations within a group are ordered ascending by symbol_offset"
+    );
+    assert!(
+        groups[0].registrations[0].symbol_offset < groups[1].registrations[0].symbol_offset,
+        "groups are ordered by first appearance"
+    );
+    assert_ne!(
+        groups[0].shard_id, groups[1].shard_id,
+        "the two groups must name two different physical shards"
+    );
+}
+
+/// [`Store::shard_symbols`], applied per registration through
+/// [`Store::distinct_shard_groups`], must reconstruct exactly what
+/// [`Store::all_symbols`] returns.
+#[test]
+fn shard_symbols_reconstructs_all_symbols_across_shared_and_unshared_shards() {
+    let (store, dest, flat) = setup_shared_and_unshared_shard_fixture("shard-symbols");
+    let expected = store.all_symbols(dest).expect("all symbols");
+    assert_eq!(expected.len(), 6, "2 symbols x 3 registrations");
+
+    let mut got = Vec::new();
+    for (shard_id, registration) in &flat {
+        for local in store
+            .shard_symbols(*shard_id, registration.build_context_id)
+            .expect("shard symbols")
+        {
+            got.push(SymbolFact {
+                id: off_symbol(local.id, registration.symbol_offset),
+                definition: off_span_opt(local.definition, registration.fact_file_offset),
+                evidence: off_evidence(local.evidence, registration.evidence_offset),
+                ..local
+            });
+        }
+    }
+    assert_eq!(got, expected);
+}
+
+/// [`Store::shard_placements`], applied per registration, must reconstruct
+/// exactly what [`Store::session_placements`] returns.
+#[test]
+fn shard_placements_reconstructs_session_placements_across_shared_and_unshared_shards() {
+    let (store, dest, flat) = setup_shared_and_unshared_shard_fixture("shard-placements");
+    let expected = store.session_placements(dest).expect("session placements");
+
+    let mut got = Vec::new();
+    for (shard_id, registration) in &flat {
+        for local in store
+            .shard_placements(*shard_id, registration.build_context_id)
+            .expect("shard placements")
+        {
+            got.push(SessionPlacement {
+                id: off_symbol(local.id, registration.symbol_offset),
+                definition: off_span_opt(local.definition, registration.fact_file_offset),
+                ..local
+            });
+        }
+    }
+    assert_eq!(got, expected);
+}
+
+/// [`Store::shard_validation_symbols`], applied per registration, must
+/// reconstruct exactly what [`Store::validation_symbols`] returns.
+#[test]
+fn shard_validation_symbols_reconstructs_validation_symbols_across_shared_and_unshared_shards() {
+    let (store, dest, flat) = setup_shared_and_unshared_shard_fixture("shard-validation-symbols");
+    let expected = store.validation_symbols(dest).expect("validation symbols");
+
+    let mut got = Vec::new();
+    for (shard_id, registration) in &flat {
+        for local in store
+            .shard_validation_symbols(*shard_id, registration.build_context_id)
+            .expect("shard validation symbols")
+        {
+            got.push(ValidationSymbol {
+                id: off_symbol(local.id, registration.symbol_offset),
+                definition: off_span_opt(local.definition, registration.fact_file_offset),
+                evidence: off_evidence(local.evidence, registration.evidence_offset),
+                ..local
+            });
+        }
+    }
+    assert_eq!(got, expected);
+}
+
+/// [`Store::shard_validation_evidence`], applied per registration, must
+/// reconstruct exactly what [`Store::validation_evidence`] returns.
+#[test]
+fn shard_validation_evidence_reconstructs_validation_evidence_across_shared_and_unshared_shards() {
+    let (store, dest, flat) = setup_shared_and_unshared_shard_fixture("shard-validation-evidence");
+    let expected = store
+        .validation_evidence(dest)
+        .expect("validation evidence");
+
+    let mut got = Vec::new();
+    for (shard_id, registration) in &flat {
+        for local in store
+            .shard_validation_evidence(*shard_id, registration.build_context_id)
+            .expect("shard validation evidence")
+        {
+            got.push(ValidationEvidence {
+                id: off_evidence(local.id, registration.evidence_offset),
+                source_span: off_span_opt(local.source_span, registration.fact_file_offset),
+                expansion_span: off_span_opt(local.expansion_span, registration.fact_file_offset),
+                build_context: local.build_context,
+            });
+        }
+    }
+    assert_eq!(got, expected);
+}
+
+/// [`Store::shard_relations`], applied per registration, must reconstruct
+/// exactly what [`Store::all_relations`] returns.
+#[test]
+fn shard_relations_reconstructs_all_relations_across_shared_and_unshared_shards() {
+    let (store, dest, flat) = setup_shared_and_unshared_shard_fixture("shard-relations");
+    let expected = store.all_relations(dest).expect("all relations");
+
+    let mut got = Vec::new();
+    for (shard_id, registration) in &flat {
+        for local in store
+            .shard_relations(*shard_id, registration.build_context_id)
+            .expect("shard relations")
+        {
+            got.push(RelationFact {
+                subject: off_symbol(local.subject, registration.symbol_offset),
+                object: off_symbol(local.object, registration.symbol_offset),
+                evidence: off_evidence(local.evidence, registration.evidence_offset),
+                ..local
+            });
+        }
+    }
+    assert_eq!(got, expected);
+}
+
+/// [`Store::shard_call_sites`], applied per registration, must reconstruct
+/// exactly what [`Store::all_call_sites`] returns -- exercising every
+/// `Resolution` variant and both the `Some`/`None` shapes of
+/// `declared_target`/`receiver_type` that `full_fact_batch` mixes.
+#[test]
+fn shard_call_sites_reconstructs_all_call_sites_across_shared_and_unshared_shards() {
+    let (store, dest, flat) = setup_shared_and_unshared_shard_fixture("shard-call-sites");
+    let expected = store.all_call_sites(dest).expect("all call sites");
+    assert_eq!(expected.len(), 9, "3 call sites x 3 registrations");
+
+    let mut got = Vec::new();
+    for (shard_id, registration) in &flat {
+        for local in store
+            .shard_call_sites(*shard_id, registration.build_context_id)
+            .expect("shard call sites")
+        {
+            got.push(CallSiteFact {
+                id: off_call_site(local.id, registration.call_site_offset),
+                caller: off_symbol(local.caller, registration.symbol_offset),
+                span: off_span(local.span, registration.fact_file_offset),
+                declared_target: local
+                    .declared_target
+                    .map(|id| off_symbol(id, registration.symbol_offset)),
+                receiver_type: local
+                    .receiver_type
+                    .map(|id| off_type(id, registration.fact_type_offset)),
+                evidence: off_evidence(local.evidence, registration.evidence_offset),
+                ..local
+            });
+        }
+    }
+    assert_eq!(got, expected);
+}
+
+/// [`Store::shard_call_targets`], applied per registration, must reconstruct
+/// exactly what [`Store::all_call_targets`] returns. Unlike every other
+/// `shard_*` reader, it needs no `build_context` argument at all
+/// ([`CallTargetFact`] carries no such field).
+#[test]
+fn shard_call_targets_reconstructs_all_call_targets_across_shared_and_unshared_shards() {
+    let (store, dest, flat) = setup_shared_and_unshared_shard_fixture("shard-call-targets");
+    let expected = store.all_call_targets(dest).expect("all call targets");
+
+    let mut got = Vec::new();
+    for (shard_id, registration) in &flat {
+        for local in store
+            .shard_call_targets(*shard_id)
+            .expect("shard call targets")
+        {
+            got.push(CallTargetFact {
+                call_site: off_call_site(local.call_site, registration.call_site_offset),
+                target: off_symbol(local.target, registration.symbol_offset),
+                evidence: off_evidence(local.evidence, registration.evidence_offset),
+                ..local
+            });
+        }
+    }
+    assert_eq!(got, expected);
+}
+
+/// [`Store::shard_normalization_symbols`], applied per registration, must
+/// reconstruct exactly what [`Store::normalization_symbols`] returns.
+#[test]
+fn shard_normalization_symbols_reconstructs_normalization_symbols_across_shared_and_unshared_shards()
+ {
+    let (store, dest, flat) =
+        setup_shared_and_unshared_shard_fixture("shard-normalization-symbols");
+    let expected = store
+        .normalization_symbols(dest)
+        .expect("normalization symbols");
+    let authorities = {
+        let guard = store.lock().expect("lock connection");
+        authority_lookup_map(&guard).expect("authority lookup map")
+    };
+
+    let mut got = Vec::new();
+    for (shard_id, registration) in &flat {
+        for local in store
+            .shard_normalization_symbols(*shard_id, &authorities)
+            .expect("shard normalization symbols")
+        {
+            got.push(NormalizationSymbol {
+                id: off_symbol(local.id, registration.symbol_offset),
+                ..local
+            });
+        }
+    }
+    assert_eq!(got, expected);
+}
+
+/// [`Store::shard_symbol_stable_keys`], applied per registration, must
+/// reconstruct exactly the `(id, stable_key_id)` pairs
+/// [`Store::normalization_symbols`] reports -- the oracle used here instead
+/// of `norm.rs`'s `all_norm_symbol_map`, since the latter additionally
+/// requires a `write_normalization` pass to populate `norm_symbols` before
+/// it reports anything, which is already exercised end-to-end (through the
+/// very `all_norm_symbol_map` call this stage refactored) by
+/// `codekb-normalize`'s own test suite. Comparing against
+/// `normalization_symbols` instead directly proves the thing this stage
+/// actually changed -- the shard-local-plus-offset reconstruction of
+/// `symbols.id`/`symbols.stable_key_id` -- without needing that unrelated
+/// setup.
+#[test]
+fn shard_symbol_stable_keys_reconstructs_normalization_symbols_stable_keys() {
+    let (store, dest, flat) = setup_shared_and_unshared_shard_fixture("shard-symbol-stable-keys");
+    let expected: Vec<(SymbolId, u32)> = store
+        .normalization_symbols(dest)
+        .expect("normalization symbols")
+        .iter()
+        .map(|symbol| (symbol.id, symbol.stable_key_id))
+        .collect();
+
+    let mut got = Vec::new();
+    for (shard_id, registration) in &flat {
+        for (local_symbol_id, stable_key_id) in store
+            .shard_symbol_stable_keys(*shard_id)
+            .expect("shard symbol stable keys")
+        {
+            let symbol_id = off_symbol(
+                SymbolId(u32::try_from(local_symbol_id).unwrap()),
+                registration.symbol_offset,
+            );
+            got.push((symbol_id, u32::try_from(stable_key_id).unwrap()));
+        }
+    }
+    assert_eq!(got, expected);
 }

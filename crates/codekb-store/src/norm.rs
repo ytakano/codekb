@@ -49,7 +49,8 @@ use crate::contexts::language_from_text;
 use crate::error::StoreError;
 use crate::facts::{
     enum_from_text, enum_to_text, file_id_to_sql, locate_symbol, lookup_stable_key_id,
-    map_duplicate, snapshot_shard_entries, sql_to_symbol_id, stable_key_tuple, symbol_id_to_sql,
+    map_duplicate, offset_i64, shard_symbol_stable_keys_conn, snapshot_shard_entries,
+    sql_to_symbol_id, stable_key_tuple, symbol_id_to_sql,
 };
 use crate::store::{Store, i64_to_u32, snapshot_id_to_sql, snapshot_state_conn, sql_to_file_id};
 
@@ -337,18 +338,13 @@ impl Store {
         }
 
         let shards = snapshot_shard_entries(&guard, snapshot)?;
-        let mut stmt = guard.prepare_cached(
-            "SELECT id + :off, stable_key_id FROM symbols WHERE shard_id = :shard ORDER BY id",
-        )?;
         let mut out = Vec::new();
         for shard in &shards {
-            let rows = stmt.query_map(
-                named_params! { ":shard": shard.shard_id, ":off": shard.symbol_offset },
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )?;
-            for row in rows {
-                let (symbol_id, stable_key_id) = row?;
+            for (local_symbol_id, stable_key_id) in
+                shard_symbol_stable_keys_conn(&guard, shard.shard_id)?
+            {
                 if let Some(&norm_id) = key_to_norm.get(&stable_key_id) {
+                    let symbol_id = offset_i64(local_symbol_id, shard.symbol_offset)?;
                     out.push((sql_to_symbol_id(symbol_id)?, i64_to_u32(norm_id)?));
                 }
             }

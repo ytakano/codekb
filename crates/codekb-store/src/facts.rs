@@ -86,6 +86,7 @@
 //! the full `serde_json` encoding of the failure (a JSON string for the fixed
 //! reasons, a JSON object for `Other`) in the `failure` column instead.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -1245,23 +1246,11 @@ impl Store {
     pub fn all_symbols(&self, snapshot: SnapshotId) -> Result<Vec<SymbolFact>, StoreError> {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
-        let mut stmt = guard.prepare_cached(&format!(
-            "SELECT {SYMBOL_COLUMNS} FROM {SYMBOL_JOINS} WHERE s.shard_id = :shard ORDER BY s.id"
-        ))?;
         let mut out = Vec::new();
         for shard in &shards {
-            let rows = stmt.query_map(
-                named_params! {
-                    ":shard": shard.shard_id,
-                    ":soff": shard.symbol_offset,
-                    ":foff": shard.fact_file_offset,
-                    ":eoff": shard.evidence_offset,
-                    ":bc": shard.build_context_id,
-                },
-                read_symbol_row,
-            )?;
-            for row in rows {
-                out.push(symbol_from_row(row?)?);
+            let build_context = sql_to_build_context_id(shard.build_context_id)?;
+            for local in shard_symbols_conn(&guard, shard.shard_id, build_context)? {
+                out.push(offset_symbol_fact(local, shard)?);
             }
         }
         Ok(out)
@@ -1286,25 +1275,11 @@ impl Store {
     ) -> Result<Vec<SessionPlacement>, StoreError> {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
-        let mut stmt = guard.prepare_cached(
-            "SELECT s.id + :soff, :bc, s.visibility, \
-                    s.def_file_id + :foff, s.def_start_line, s.def_start_col, \
-                    s.def_end_line, s.def_end_col \
-             FROM symbols s WHERE s.shard_id = :shard ORDER BY s.id",
-        )?;
         let mut out = Vec::new();
         for shard in &shards {
-            let rows = stmt.query_map(
-                named_params! {
-                    ":shard": shard.shard_id,
-                    ":soff": shard.symbol_offset,
-                    ":foff": shard.fact_file_offset,
-                    ":bc": shard.build_context_id,
-                },
-                read_session_placement_row,
-            )?;
-            for row in rows {
-                out.push(session_placement_from_row(&row?)?);
+            let build_context = sql_to_build_context_id(shard.build_context_id)?;
+            for local in shard_placements_conn(&guard, shard.shard_id, build_context)? {
+                out.push(offset_session_placement(local, shard)?);
             }
         }
         Ok(out)
@@ -1328,26 +1303,11 @@ impl Store {
     ) -> Result<Vec<ValidationSymbol>, StoreError> {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
-        let mut stmt = guard.prepare_cached(
-            "SELECT s.id + :soff, :bc, \
-                    s.def_file_id + :foff, s.def_start_line, s.def_start_col, \
-                    s.def_end_line, s.def_end_col, s.evidence_id + :eoff, s.language \
-             FROM symbols s WHERE s.shard_id = :shard ORDER BY s.id",
-        )?;
         let mut out = Vec::new();
         for shard in &shards {
-            let rows = stmt.query_map(
-                named_params! {
-                    ":shard": shard.shard_id,
-                    ":soff": shard.symbol_offset,
-                    ":foff": shard.fact_file_offset,
-                    ":eoff": shard.evidence_offset,
-                    ":bc": shard.build_context_id,
-                },
-                read_validation_symbol_row,
-            )?;
-            for row in rows {
-                out.push(validation_symbol_from_row(&row?)?);
+            let build_context = sql_to_build_context_id(shard.build_context_id)?;
+            for local in shard_validation_symbols_conn(&guard, shard.shard_id, build_context)? {
+                out.push(offset_validation_symbol(local, shard)?);
             }
         }
         Ok(out)
@@ -1368,27 +1328,11 @@ impl Store {
     ) -> Result<Vec<ValidationEvidence>, StoreError> {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
-        let mut stmt = guard.prepare_cached(
-            "SELECT e.id + :eoff, \
-                    e.source_file_id + :foff, e.source_start_line, e.source_start_col, \
-                    e.source_end_line, e.source_end_col, \
-                    e.expansion_file_id + :foff, e.expansion_start_line, e.expansion_start_col, \
-                    e.expansion_end_line, e.expansion_end_col, :bc \
-             FROM evidence e WHERE e.shard_id = :shard ORDER BY e.id",
-        )?;
         let mut out = Vec::new();
         for shard in &shards {
-            let rows = stmt.query_map(
-                named_params! {
-                    ":shard": shard.shard_id,
-                    ":eoff": shard.evidence_offset,
-                    ":foff": shard.fact_file_offset,
-                    ":bc": shard.build_context_id,
-                },
-                read_validation_evidence_row,
-            )?;
-            for row in rows {
-                out.push(validation_evidence_from_row(&row?)?);
+            let build_context = sql_to_build_context_id(shard.build_context_id)?;
+            for local in shard_validation_evidence_conn(&guard, shard.shard_id, build_context)? {
+                out.push(offset_validation_evidence(&local, shard)?);
             }
         }
         Ok(out)
@@ -1405,24 +1349,11 @@ impl Store {
     pub fn all_relations(&self, snapshot: SnapshotId) -> Result<Vec<RelationFact>, StoreError> {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
-        let mut stmt = guard.prepare_cached(
-            "SELECT r.subject_id + :soff, r.kind, r.object_id + :soff, :bc, r.evidence_id + :eoff \
-             FROM relations r WHERE r.shard_id = :shard \
-             ORDER BY r.subject_id, r.kind, r.object_id",
-        )?;
         let mut out = Vec::new();
         for shard in &shards {
-            let rows = stmt.query_map(
-                named_params! {
-                    ":shard": shard.shard_id,
-                    ":soff": shard.symbol_offset,
-                    ":eoff": shard.evidence_offset,
-                    ":bc": shard.build_context_id,
-                },
-                read_relation_row,
-            )?;
-            for row in rows {
-                out.push(relation_from_row(row?)?);
+            let build_context = sql_to_build_context_id(shard.build_context_id)?;
+            for local in shard_relations_conn(&guard, shard.shard_id, build_context)? {
+                out.push(offset_relation_fact(local, shard)?);
             }
         }
         Ok(out)
@@ -1440,26 +1371,11 @@ impl Store {
     pub fn all_call_sites(&self, snapshot: SnapshotId) -> Result<Vec<CallSiteFact>, StoreError> {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
-        let mut stmt = guard.prepare_cached(&format!(
-            "SELECT {CALL_SITE_COLUMNS} FROM call_sites cs \
-             WHERE cs.shard_id = :shard ORDER BY cs.id"
-        ))?;
         let mut out = Vec::new();
         for shard in &shards {
-            let rows = stmt.query_map(
-                named_params! {
-                    ":shard": shard.shard_id,
-                    ":csoff": shard.call_site_offset,
-                    ":soff": shard.symbol_offset,
-                    ":foff": shard.fact_file_offset,
-                    ":toff": shard.fact_type_offset,
-                    ":eoff": shard.evidence_offset,
-                    ":bc": shard.build_context_id,
-                },
-                read_call_site_row,
-            )?;
-            for row in rows {
-                out.push(call_site_from_row(row?)?);
+            let build_context = sql_to_build_context_id(shard.build_context_id)?;
+            for local in shard_call_sites_conn(&guard, shard.shard_id, build_context)? {
+                out.push(offset_call_site_fact(local, shard)?);
             }
         }
         Ok(out)
@@ -1480,38 +1396,10 @@ impl Store {
     ) -> Result<Vec<CallTargetFact>, StoreError> {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
-        let mut stmt = guard.prepare_cached(
-            "SELECT ct.call_site_id + :csoff, ct.target_id + :soff, \
-                    ct.modality, ct.evidence_id + :eoff \
-             FROM call_targets ct WHERE ct.shard_id = :shard \
-             ORDER BY ct.call_site_id, ct.target_id",
-        )?;
         let mut out = Vec::new();
         for shard in &shards {
-            let rows = stmt.query_map(
-                named_params! {
-                    ":shard": shard.shard_id,
-                    ":csoff": shard.call_site_offset,
-                    ":soff": shard.symbol_offset,
-                    ":eoff": shard.evidence_offset,
-                },
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (call_site_id, target_id, modality, evidence_id) = row?;
-                out.push(CallTargetFact {
-                    call_site: sql_to_call_site_id(call_site_id)?,
-                    target: sql_to_symbol_id(target_id)?,
-                    modality: enum_from_text(&modality)?,
-                    evidence: sql_to_evidence_id(evidence_id)?,
-                });
+            for local in shard_call_targets_conn(&guard, shard.shard_id)? {
+                out.push(offset_call_target_fact(local, shard)?);
             }
         }
         Ok(out)
@@ -1591,39 +1479,10 @@ impl Store {
         let guard = self.lock()?;
         let shards = snapshot_shard_entries(&guard, snapshot)?;
         let authorities = authority_lookup_map(&guard)?;
-        let mut stmt = guard.prepare_cached(
-            "SELECT s.id + :soff, s.stable_key_id, e.semantic_authority_id, \
-                    s.def_file_id IS NOT NULL \
-             FROM symbols s \
-             CROSS JOIN evidence e ON e.shard_id = s.shard_id AND e.id = s.evidence_id \
-             WHERE s.shard_id = :shard ORDER BY s.id",
-        )?;
         let mut out = Vec::new();
         for shard in &shards {
-            let rows = stmt.query_map(
-                named_params! { ":shard": shard.shard_id, ":soff": shard.symbol_offset },
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, bool>(3)?,
-                    ))
-                },
-            )?;
-            for row in rows {
-                let (id, stable_key_id, authority_id, has_definition) = row?;
-                let authority = authorities.get(&authority_id).copied().ok_or_else(|| {
-                    StoreError::Corruption(format!(
-                        "evidence semantic_authority_id {authority_id} has no interned text"
-                    ))
-                })?;
-                out.push(NormalizationSymbol {
-                    id: sql_to_symbol_id(id)?,
-                    stable_key_id: i64_to_u32(stable_key_id)?,
-                    authority,
-                    has_definition,
-                });
+            for local in shard_normalization_symbols_conn(&guard, shard.shard_id, &authorities)? {
+                out.push(offset_normalization_symbol(local, shard)?);
             }
         }
         Ok(out)
@@ -1814,6 +1673,246 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// `snapshot`'s registrations grouped by physical shard (plan/codekb.md
+    /// item 43 Stage 6a), so a caller can query a shard's own fact rows
+    /// exactly once (via the `shard_*` physical readers below) and translate
+    /// that one result into every registration's own virtual-id view,
+    /// instead of re-querying once per registration -- the fix for the
+    /// O(synthesized sessions) bulk-read cost a snapshot with widely-shared
+    /// header BLOCK shards otherwise pays.
+    ///
+    /// Groups are ordered by their first registration's position in the
+    /// private `snapshot_shard_entries`'s own registration-order list (a
+    /// previously-unseen shard's group is appended the moment its first
+    /// registration is encountered); each group's own `registrations` stays
+    /// in that same relative order (see [`ShardRegistration`]'s doc comment
+    /// for why any one family's offset order is every other family's order
+    /// too).
+    ///
+    /// Purely additive (Stage 6a): every existing bulk reader (`all_symbols`
+    /// and friends) still reads one registration at a time, byte-identical
+    /// to before -- only a later stage migrates them to use this grouping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`]/[`StoreError::IdOverflow`] if a stored
+    /// `snapshot_shards` row cannot be decoded.
+    pub fn distinct_shard_groups(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<ShardGroup>, StoreError> {
+        let guard = self.lock()?;
+        let entries = snapshot_shard_entries(&guard, snapshot)?;
+        let mut groups: Vec<ShardGroup> = Vec::new();
+        let mut index_of_shard: HashMap<i64, usize> = HashMap::new();
+        for entry in entries {
+            let registration = ShardRegistration {
+                build_context_id: sql_to_build_context_id(entry.build_context_id)?,
+                symbol_offset: entry.symbol_offset,
+                evidence_offset: entry.evidence_offset,
+                call_site_offset: entry.call_site_offset,
+                fact_file_offset: entry.fact_file_offset,
+                fact_type_offset: entry.fact_type_offset,
+            };
+            match index_of_shard.entry(entry.shard_id) {
+                Entry::Occupied(occupied) => {
+                    let index = *occupied.get();
+                    let group = groups.get_mut(index).ok_or_else(|| {
+                        StoreError::Corruption(format!(
+                            "distinct_shard_groups: index {index} out of range for shard \
+                             {}",
+                            entry.shard_id
+                        ))
+                    })?;
+                    group.registrations.push(registration);
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(groups.len());
+                    groups.push(ShardGroup {
+                        shard_id: entry.shard_id,
+                        registrations: vec![registration],
+                    });
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Every symbol physically stored in shard `shard_id`, with
+    /// **shard-local** ids (as if this shard's own registration offsets were
+    /// all `0`): `id` (symbol family), `definition`'s file (fact-file
+    /// family), and `evidence` (evidence family) all still need a
+    /// registration's own offset added by the caller before the result is a
+    /// real virtual-id [`SymbolFact`] -- see [`ShardRegistration`]'s doc
+    /// comment. `build_context` is stamped onto every returned row exactly
+    /// as given: this physical, per-shard query has no way to know which of
+    /// a BLOCK shard's several registering contexts a caller means
+    /// (plan/codekb.md item 43), so the caller supplies it -- and may
+    /// overwrite the field afterward, with no further query, when stamping
+    /// several registrations from one physical read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed
+    /// into a [`SymbolFact`].
+    pub fn shard_symbols(
+        &self,
+        shard_id: i64,
+        build_context: BuildContextId,
+    ) -> Result<Vec<SymbolFact>, StoreError> {
+        let guard = self.lock()?;
+        shard_symbols_conn(&guard, shard_id, build_context)
+    }
+
+    /// Every session symbol's [`SessionPlacement`] physically stored in
+    /// shard `shard_id`, with shard-local ids -- the physical counterpart of
+    /// [`Store::session_placements`]. See [`Store::shard_symbols`]'s doc
+    /// comment for the `build_context`-stamping rule this and every other
+    /// `shard_*` reader below shares.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`]/[`StoreError::IdOverflow`] if a row cannot
+    /// be decoded.
+    pub fn shard_placements(
+        &self,
+        shard_id: i64,
+        build_context: BuildContextId,
+    ) -> Result<Vec<SessionPlacement>, StoreError> {
+        let guard = self.lock()?;
+        shard_placements_conn(&guard, shard_id, build_context)
+    }
+
+    /// Every session symbol's [`ValidationSymbol`] physically stored in
+    /// shard `shard_id`, with shard-local ids -- the physical counterpart of
+    /// [`Store::validation_symbols`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`]/[`StoreError::IdOverflow`] if a row cannot
+    /// be decoded.
+    pub fn shard_validation_symbols(
+        &self,
+        shard_id: i64,
+        build_context: BuildContextId,
+    ) -> Result<Vec<ValidationSymbol>, StoreError> {
+        let guard = self.lock()?;
+        shard_validation_symbols_conn(&guard, shard_id, build_context)
+    }
+
+    /// Every evidence record's [`ValidationEvidence`] physically stored in
+    /// shard `shard_id`, with shard-local ids -- the physical counterpart of
+    /// [`Store::validation_evidence`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`]/[`StoreError::IdOverflow`] if a row cannot
+    /// be decoded.
+    pub fn shard_validation_evidence(
+        &self,
+        shard_id: i64,
+        build_context: BuildContextId,
+    ) -> Result<Vec<ValidationEvidence>, StoreError> {
+        let guard = self.lock()?;
+        shard_validation_evidence_conn(&guard, shard_id, build_context)
+    }
+
+    /// Every relation physically stored in shard `shard_id`, with
+    /// shard-local ids -- the physical counterpart of [`Store::all_relations`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed
+    /// into a [`RelationFact`].
+    pub fn shard_relations(
+        &self,
+        shard_id: i64,
+        build_context: BuildContextId,
+    ) -> Result<Vec<RelationFact>, StoreError> {
+        let guard = self.lock()?;
+        shard_relations_conn(&guard, shard_id, build_context)
+    }
+
+    /// Every call site physically stored in shard `shard_id`, with
+    /// shard-local ids -- the physical counterpart of [`Store::all_call_sites`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed
+    /// into a [`CallSiteFact`] (including an unrepresentable
+    /// `Resolution`/completeness/failure combination).
+    pub fn shard_call_sites(
+        &self,
+        shard_id: i64,
+        build_context: BuildContextId,
+    ) -> Result<Vec<CallSiteFact>, StoreError> {
+        let guard = self.lock()?;
+        shard_call_sites_conn(&guard, shard_id, build_context)
+    }
+
+    /// Every call target physically stored in shard `shard_id`, with
+    /// shard-local ids -- the physical counterpart of
+    /// [`Store::all_call_targets`]. Unlike every `shard_*` reader above,
+    /// [`CallTargetFact`] carries no `build_context` field at all, so this
+    /// one needs no context parameter to stamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed
+    /// into a [`CallTargetFact`].
+    pub fn shard_call_targets(&self, shard_id: i64) -> Result<Vec<CallTargetFact>, StoreError> {
+        let guard = self.lock()?;
+        shard_call_targets_conn(&guard, shard_id)
+    }
+
+    /// Every symbol's compact `NormalizationSymbol` projection physically
+    /// stored in shard `shard_id`, with a shard-local `id` -- the physical
+    /// counterpart of [`Store::normalization_symbols`]. `stable_key_id` is
+    /// never offset (it already names a global, snapshot-independent
+    /// `stable_keys` row). `authorities` is the same small
+    /// `(evidence.semantic_authority_id -> SemanticAuthority)` map
+    /// [`Store::normalization_symbols`] builds once per call via the private
+    /// `authority_lookup_map` -- taken as a parameter here (rather than
+    /// rebuilt per shard) so a caller reading many shards pays that lookup
+    /// once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure, or
+    /// [`StoreError::Corruption`] if a stored row cannot be reconstructed.
+    pub fn shard_normalization_symbols(
+        &self,
+        shard_id: i64,
+        authorities: &HashMap<i64, SemanticAuthority>,
+    ) -> Result<Vec<NormalizationSymbol>, StoreError> {
+        let guard = self.lock()?;
+        shard_normalization_symbols_conn(&guard, shard_id, authorities)
+    }
+
+    /// Every session symbol physically stored in shard `shard_id`, as
+    /// `(local_symbol_id, stable_key_id)` pairs ordered by `local_symbol_id`
+    /// -- the physical counterpart of `norm.rs`'s
+    /// [`Store::all_norm_symbol_map`]. `stable_key_id` is never offset (see
+    /// [`Store::shard_normalization_symbols`]'s doc comment); `local_symbol_id`
+    /// still needs the caller's own registration's `symbol_offset` added to
+    /// become a virtual [`SymbolId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn shard_symbol_stable_keys(&self, shard_id: i64) -> Result<Vec<(i64, i64)>, StoreError> {
+        let guard = self.lock()?;
+        shard_symbol_stable_keys_conn(&guard, shard_id)
+    }
 }
 
 /// One row of [`Store::normalization_symbols`]'s compact per-symbol
@@ -1858,10 +1957,15 @@ fn id_as_to_sql(value: &i64) -> &dyn rusqlite::ToSql {
 /// (nothing has ever recorded evidence with that authority) is simply
 /// absent from the returned map, not an error.
 ///
+/// `pub(crate)` so `tests.rs` can build the same map [`Store::normalization_symbols`]
+/// uses when it exercises [`Store::shard_normalization_symbols`] directly.
+///
 /// # Errors
 ///
 /// Returns [`StoreError::Sqlite`] on database failure.
-fn authority_lookup_map(conn: &Connection) -> Result<HashMap<i64, SemanticAuthority>, StoreError> {
+pub(crate) fn authority_lookup_map(
+    conn: &Connection,
+) -> Result<HashMap<i64, SemanticAuthority>, StoreError> {
     const AUTHORITIES: [SemanticAuthority; 5] = [
         SemanticAuthority::CompilerResolved,
         SemanticAuthority::SemanticIndexer,
@@ -2107,6 +2211,540 @@ fn locate_call_site(
         Ok((entry, local))
     })
     .transpose()
+}
+
+// ---------------------------------------------------------------------
+// Physical per-shard readers (plan/codekb.md item 43 Stage 6a)
+// ---------------------------------------------------------------------
+
+/// One snapshot's registration of a physical shard under one build context:
+/// the caller-facing counterpart of a `snapshot_shards` row (the private
+/// `ShardEntry` carries the same six values but is `pub(crate)`-only, as raw
+/// SQL columns). [`Store::distinct_shard_groups`] groups these by physical
+/// `shard_id`.
+///
+/// # Offset invariant
+///
+/// Within one snapshot, the private `register_shard` advances every one of
+/// a shard's five family offsets together, once per registration, in strict
+/// registration order (that function's own doc comment). That means a
+/// snapshot's registrations, sorted by any *one* family's offset, come out
+/// in the same order as sorted by any *other* family's offset -- so a
+/// virtual id in family F can be mapped back to the registration that
+/// produced it by binary-searching *family F's own* offsets over this same
+/// ordered registration list (`partition_point`, exactly as
+/// [`Store::symbols_by_id`] already does for the symbol family alone), with
+/// no need to carry or cross-check every other family's offset to do it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardRegistration {
+    /// Build context this registration placed the shard's facts under.
+    pub build_context_id: BuildContextId,
+    /// This registration's symbol-family virtual-id offset.
+    pub symbol_offset: i64,
+    /// This registration's evidence-family virtual-id offset.
+    pub evidence_offset: i64,
+    /// This registration's call-site-family virtual-id offset.
+    pub call_site_offset: i64,
+    /// This registration's fact-file-family virtual-id offset.
+    pub fact_file_offset: i64,
+    /// This registration's fact-type-family virtual-id offset.
+    pub fact_type_offset: i64,
+}
+
+/// One physical shard's registrations within one snapshot, as grouped by
+/// [`Store::distinct_shard_groups`]: `registrations.len() > 1` exactly when
+/// this shard is a BLOCK shard shared by more than one build context in this
+/// snapshot (plan/codekb.md item 43).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardGroup {
+    /// The physical `shards.id` every registration in this group shares.
+    pub shard_id: i64,
+    /// This shard's registrations, ordered ascending by
+    /// [`ShardRegistration::symbol_offset`] (equivalently, registration
+    /// order -- see [`ShardRegistration`]'s doc comment).
+    pub registrations: Vec<ShardRegistration>,
+}
+
+/// Adds a snapshot registration's family offset to a raw shard-local id via
+/// `checked_add`, the shared arithmetic every `offset_*` adapter below
+/// funnels through -- an overflow here is [`StoreError::IdOverflow`],
+/// exactly like every other id-width failure in this module. `pub(crate)`
+/// so `norm.rs`'s [`Store::all_norm_symbol_map`] can apply the same
+/// arithmetic to [`shard_symbol_stable_keys_conn`]'s raw local ids.
+pub(crate) fn offset_i64(value: i64, offset: i64) -> Result<i64, StoreError> {
+    value.checked_add(offset).ok_or(StoreError::IdOverflow)
+}
+
+/// Adds `file_offset` to `span.file`, leaving the line/column fields
+/// untouched (spans never carry a family id besides their file).
+fn offset_span(span: SourceSpan, file_offset: i64) -> Result<SourceSpan, StoreError> {
+    Ok(SourceSpan {
+        file: sql_to_file_id(offset_i64(file_id_to_sql(span.file), file_offset)?)?,
+        ..span
+    })
+}
+
+/// [`offset_span`] lifted over `Option`, for the definition/expansion spans
+/// that may be absent.
+fn offset_span_opt(
+    span: Option<SourceSpan>,
+    file_offset: i64,
+) -> Result<Option<SourceSpan>, StoreError> {
+    span.map(|value| offset_span(value, file_offset))
+        .transpose()
+}
+
+/// Physical, shard-local (offset-`0`) read of `symbols`, shared by
+/// [`Store::shard_symbols`] and, per registration inside its own loop, by
+/// [`Store::all_symbols`] -- see [`ShardRegistration`]'s doc comment for why
+/// splitting the query from the offset arithmetic like this is what lets a
+/// later stage query a shared physical shard once and reuse this same
+/// result for every registration that shares it.
+fn shard_symbols_conn(
+    conn: &Connection,
+    shard_id: i64,
+    build_context: BuildContextId,
+) -> Result<Vec<SymbolFact>, StoreError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {SYMBOL_COLUMNS} FROM {SYMBOL_JOINS} WHERE s.shard_id = :shard ORDER BY s.id"
+    ))?;
+    let rows = stmt.query_map(
+        named_params! {
+            ":shard": shard_id,
+            ":soff": 0i64,
+            ":foff": 0i64,
+            ":eoff": 0i64,
+            ":bc": build_context_id_to_sql(build_context),
+        },
+        read_symbol_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(symbol_from_row(row?)?);
+    }
+    Ok(out)
+}
+
+/// Translates a [`shard_symbols_conn`] row from shard-local ids to `shard`'s
+/// own virtual-id space: `id` (symbol family), `definition`'s file
+/// (fact-file family), and `evidence` (evidence family). `build_context` is
+/// left as-is (already correct, since [`Store::all_symbols`] passes this
+/// shard's own build context into [`shard_symbols_conn`] before calling
+/// this).
+fn offset_symbol_fact(local: SymbolFact, shard: &ShardEntry) -> Result<SymbolFact, StoreError> {
+    let id = sql_to_symbol_id(offset_i64(symbol_id_to_sql(local.id), shard.symbol_offset)?)?;
+    let definition = offset_span_opt(local.definition, shard.fact_file_offset)?;
+    let evidence = sql_to_evidence_id(offset_i64(
+        evidence_id_to_sql(local.evidence)?,
+        shard.evidence_offset,
+    )?)?;
+    Ok(SymbolFact {
+        id,
+        definition,
+        evidence,
+        ..local
+    })
+}
+
+/// Physical, shard-local read of the no-join [`SessionPlacement`]
+/// projection -- see [`shard_symbols_conn`]'s doc comment.
+fn shard_placements_conn(
+    conn: &Connection,
+    shard_id: i64,
+    build_context: BuildContextId,
+) -> Result<Vec<SessionPlacement>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.id + :soff, :bc, s.visibility, \
+                s.def_file_id + :foff, s.def_start_line, s.def_start_col, \
+                s.def_end_line, s.def_end_col \
+         FROM symbols s WHERE s.shard_id = :shard ORDER BY s.id",
+    )?;
+    let rows = stmt.query_map(
+        named_params! {
+            ":shard": shard_id,
+            ":soff": 0i64,
+            ":foff": 0i64,
+            ":bc": build_context_id_to_sql(build_context),
+        },
+        read_session_placement_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(session_placement_from_row(&row?)?);
+    }
+    Ok(out)
+}
+
+/// Translates a [`shard_placements_conn`] row to `shard`'s virtual-id space.
+fn offset_session_placement(
+    local: SessionPlacement,
+    shard: &ShardEntry,
+) -> Result<SessionPlacement, StoreError> {
+    Ok(SessionPlacement {
+        id: sql_to_symbol_id(offset_i64(symbol_id_to_sql(local.id), shard.symbol_offset)?)?,
+        definition: offset_span_opt(local.definition, shard.fact_file_offset)?,
+        ..local
+    })
+}
+
+/// Physical, shard-local read of the no-join [`ValidationSymbol`]
+/// projection -- see [`shard_symbols_conn`]'s doc comment.
+fn shard_validation_symbols_conn(
+    conn: &Connection,
+    shard_id: i64,
+    build_context: BuildContextId,
+) -> Result<Vec<ValidationSymbol>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.id + :soff, :bc, \
+                s.def_file_id + :foff, s.def_start_line, s.def_start_col, \
+                s.def_end_line, s.def_end_col, s.evidence_id + :eoff, s.language \
+         FROM symbols s WHERE s.shard_id = :shard ORDER BY s.id",
+    )?;
+    let rows = stmt.query_map(
+        named_params! {
+            ":shard": shard_id,
+            ":soff": 0i64,
+            ":foff": 0i64,
+            ":eoff": 0i64,
+            ":bc": build_context_id_to_sql(build_context),
+        },
+        read_validation_symbol_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(validation_symbol_from_row(&row?)?);
+    }
+    Ok(out)
+}
+
+/// Translates a [`shard_validation_symbols_conn`] row to `shard`'s
+/// virtual-id space.
+fn offset_validation_symbol(
+    local: ValidationSymbol,
+    shard: &ShardEntry,
+) -> Result<ValidationSymbol, StoreError> {
+    Ok(ValidationSymbol {
+        id: sql_to_symbol_id(offset_i64(symbol_id_to_sql(local.id), shard.symbol_offset)?)?,
+        definition: offset_span_opt(local.definition, shard.fact_file_offset)?,
+        evidence: sql_to_evidence_id(offset_i64(
+            evidence_id_to_sql(local.evidence)?,
+            shard.evidence_offset,
+        )?)?,
+        ..local
+    })
+}
+
+/// Physical, shard-local read of the no-join [`ValidationEvidence`]
+/// projection -- see [`shard_symbols_conn`]'s doc comment.
+fn shard_validation_evidence_conn(
+    conn: &Connection,
+    shard_id: i64,
+    build_context: BuildContextId,
+) -> Result<Vec<ValidationEvidence>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT e.id + :eoff, \
+                e.source_file_id + :foff, e.source_start_line, e.source_start_col, \
+                e.source_end_line, e.source_end_col, \
+                e.expansion_file_id + :foff, e.expansion_start_line, e.expansion_start_col, \
+                e.expansion_end_line, e.expansion_end_col, :bc \
+         FROM evidence e WHERE e.shard_id = :shard ORDER BY e.id",
+    )?;
+    let rows = stmt.query_map(
+        named_params! {
+            ":shard": shard_id,
+            ":eoff": 0i64,
+            ":foff": 0i64,
+            ":bc": build_context_id_to_sql(build_context),
+        },
+        read_validation_evidence_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(validation_evidence_from_row(&row?)?);
+    }
+    Ok(out)
+}
+
+/// Translates a [`shard_validation_evidence_conn`] row to `shard`'s
+/// virtual-id space. Takes `local` by reference (every field it reads is
+/// `Copy`, so ownership buys nothing -- `clippy::needless_pass_by_value`).
+fn offset_validation_evidence(
+    local: &ValidationEvidence,
+    shard: &ShardEntry,
+) -> Result<ValidationEvidence, StoreError> {
+    Ok(ValidationEvidence {
+        id: sql_to_evidence_id(offset_i64(
+            evidence_id_to_sql(local.id)?,
+            shard.evidence_offset,
+        )?)?,
+        source_span: offset_span_opt(local.source_span, shard.fact_file_offset)?,
+        expansion_span: offset_span_opt(local.expansion_span, shard.fact_file_offset)?,
+        build_context: local.build_context,
+    })
+}
+
+/// Physical, shard-local read of `relations` -- see [`shard_symbols_conn`]'s
+/// doc comment.
+fn shard_relations_conn(
+    conn: &Connection,
+    shard_id: i64,
+    build_context: BuildContextId,
+) -> Result<Vec<RelationFact>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.subject_id + :soff, r.kind, r.object_id + :soff, :bc, r.evidence_id + :eoff \
+         FROM relations r WHERE r.shard_id = :shard \
+         ORDER BY r.subject_id, r.kind, r.object_id",
+    )?;
+    let rows = stmt.query_map(
+        named_params! {
+            ":shard": shard_id,
+            ":soff": 0i64,
+            ":eoff": 0i64,
+            ":bc": build_context_id_to_sql(build_context),
+        },
+        read_relation_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(relation_from_row(row?)?);
+    }
+    Ok(out)
+}
+
+/// Translates a [`shard_relations_conn`] row to `shard`'s virtual-id space.
+fn offset_relation_fact(
+    local: RelationFact,
+    shard: &ShardEntry,
+) -> Result<RelationFact, StoreError> {
+    Ok(RelationFact {
+        subject: sql_to_symbol_id(offset_i64(
+            symbol_id_to_sql(local.subject),
+            shard.symbol_offset,
+        )?)?,
+        object: sql_to_symbol_id(offset_i64(
+            symbol_id_to_sql(local.object),
+            shard.symbol_offset,
+        )?)?,
+        evidence: sql_to_evidence_id(offset_i64(
+            evidence_id_to_sql(local.evidence)?,
+            shard.evidence_offset,
+        )?)?,
+        ..local
+    })
+}
+
+/// Physical, shard-local read of `call_sites` -- see [`shard_symbols_conn`]'s
+/// doc comment.
+fn shard_call_sites_conn(
+    conn: &Connection,
+    shard_id: i64,
+    build_context: BuildContextId,
+) -> Result<Vec<CallSiteFact>, StoreError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {CALL_SITE_COLUMNS} FROM call_sites cs WHERE cs.shard_id = :shard ORDER BY cs.id"
+    ))?;
+    let rows = stmt.query_map(
+        named_params! {
+            ":shard": shard_id,
+            ":csoff": 0i64,
+            ":soff": 0i64,
+            ":foff": 0i64,
+            ":toff": 0i64,
+            ":eoff": 0i64,
+            ":bc": build_context_id_to_sql(build_context),
+        },
+        read_call_site_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(call_site_from_row(row?)?);
+    }
+    Ok(out)
+}
+
+/// Translates a [`shard_call_sites_conn`] row to `shard`'s virtual-id space:
+/// `id` (call-site family), `caller`/`declared_target` (symbol family),
+/// `span`'s file (fact-file family), `receiver_type` (fact-type family), and
+/// `evidence` (evidence family). `resolution` carries no id of its own
+/// (`Resolution`/`CandidateCompleteness`/`ResolutionFailure` are pure enums).
+fn offset_call_site_fact(
+    local: CallSiteFact,
+    shard: &ShardEntry,
+) -> Result<CallSiteFact, StoreError> {
+    let declared_target = local
+        .declared_target
+        .map(|id| -> Result<SymbolId, StoreError> {
+            sql_to_symbol_id(offset_i64(symbol_id_to_sql(id), shard.symbol_offset)?)
+        })
+        .transpose()?;
+    let receiver_type = local
+        .receiver_type
+        .map(|id| -> Result<TypeId, StoreError> {
+            sql_to_type_id(offset_i64(i64::from(id.0), shard.fact_type_offset)?)
+        })
+        .transpose()?;
+    Ok(CallSiteFact {
+        id: sql_to_call_site_id(offset_i64(
+            call_site_id_to_sql(local.id),
+            shard.call_site_offset,
+        )?)?,
+        caller: sql_to_symbol_id(offset_i64(
+            symbol_id_to_sql(local.caller),
+            shard.symbol_offset,
+        )?)?,
+        span: offset_span(local.span, shard.fact_file_offset)?,
+        declared_target,
+        receiver_type,
+        evidence: sql_to_evidence_id(offset_i64(
+            evidence_id_to_sql(local.evidence)?,
+            shard.evidence_offset,
+        )?)?,
+        ..local
+    })
+}
+
+/// Physical, shard-local read of `call_targets` -- see
+/// [`shard_symbols_conn`]'s doc comment. Unlike every reader above,
+/// [`CallTargetFact`] carries no `build_context` field, so this query binds
+/// no `:bc` at all.
+fn shard_call_targets_conn(
+    conn: &Connection,
+    shard_id: i64,
+) -> Result<Vec<CallTargetFact>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT ct.call_site_id + :csoff, ct.target_id + :soff, \
+                ct.modality, ct.evidence_id + :eoff \
+         FROM call_targets ct WHERE ct.shard_id = :shard \
+         ORDER BY ct.call_site_id, ct.target_id",
+    )?;
+    let rows = stmt.query_map(
+        named_params! {
+            ":shard": shard_id,
+            ":csoff": 0i64,
+            ":soff": 0i64,
+            ":eoff": 0i64,
+        },
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        },
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (call_site_id, target_id, modality, evidence_id) = row?;
+        out.push(CallTargetFact {
+            call_site: sql_to_call_site_id(call_site_id)?,
+            target: sql_to_symbol_id(target_id)?,
+            modality: enum_from_text(&modality)?,
+            evidence: sql_to_evidence_id(evidence_id)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Translates a [`shard_call_targets_conn`] row to `shard`'s virtual-id
+/// space.
+fn offset_call_target_fact(
+    local: CallTargetFact,
+    shard: &ShardEntry,
+) -> Result<CallTargetFact, StoreError> {
+    Ok(CallTargetFact {
+        call_site: sql_to_call_site_id(offset_i64(
+            call_site_id_to_sql(local.call_site),
+            shard.call_site_offset,
+        )?)?,
+        target: sql_to_symbol_id(offset_i64(
+            symbol_id_to_sql(local.target),
+            shard.symbol_offset,
+        )?)?,
+        evidence: sql_to_evidence_id(offset_i64(
+            evidence_id_to_sql(local.evidence)?,
+            shard.evidence_offset,
+        )?)?,
+        ..local
+    })
+}
+
+/// Physical, shard-local read of [`Store::normalization_symbols`]'s compact
+/// per-symbol projection -- see [`shard_symbols_conn`]'s doc comment.
+/// `authorities` is the same small lookup map [`authority_lookup_map`]
+/// builds, threaded in rather than rebuilt per shard.
+fn shard_normalization_symbols_conn(
+    conn: &Connection,
+    shard_id: i64,
+    authorities: &HashMap<i64, SemanticAuthority>,
+) -> Result<Vec<NormalizationSymbol>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.id + :soff, s.stable_key_id, e.semantic_authority_id, \
+                s.def_file_id IS NOT NULL \
+         FROM symbols s \
+         CROSS JOIN evidence e ON e.shard_id = s.shard_id AND e.id = s.evidence_id \
+         WHERE s.shard_id = :shard ORDER BY s.id",
+    )?;
+    let rows = stmt.query_map(named_params! { ":shard": shard_id, ":soff": 0i64 }, |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, bool>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, stable_key_id, authority_id, has_definition) = row?;
+        let authority = authorities.get(&authority_id).copied().ok_or_else(|| {
+            StoreError::Corruption(format!(
+                "evidence semantic_authority_id {authority_id} has no interned text"
+            ))
+        })?;
+        out.push(NormalizationSymbol {
+            id: sql_to_symbol_id(id)?,
+            stable_key_id: i64_to_u32(stable_key_id)?,
+            authority,
+            has_definition,
+        });
+    }
+    Ok(out)
+}
+
+/// Translates a [`shard_normalization_symbols_conn`] row to `shard`'s
+/// virtual-id space: only `id` (symbol family) needs it, since
+/// `stable_key_id` already names a global, snapshot-independent
+/// `stable_keys` row.
+fn offset_normalization_symbol(
+    local: NormalizationSymbol,
+    shard: &ShardEntry,
+) -> Result<NormalizationSymbol, StoreError> {
+    Ok(NormalizationSymbol {
+        id: sql_to_symbol_id(offset_i64(symbol_id_to_sql(local.id), shard.symbol_offset)?)?,
+        ..local
+    })
+}
+
+/// Physical, shard-local read of `(id, stable_key_id)` pairs -- the raw
+/// per-symbol projection `norm.rs`'s [`Store::all_norm_symbol_map`] derives
+/// its output from. `pub(crate)` so `norm.rs` can call it directly while
+/// already holding this crate's connection lock (mirroring how it already
+/// imports [`snapshot_shard_entries`] for the same reason).
+pub(crate) fn shard_symbol_stable_keys_conn(
+    conn: &Connection,
+    shard_id: i64,
+) -> Result<Vec<(i64, i64)>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, stable_key_id FROM symbols WHERE shard_id = :shard ORDER BY id",
+    )?;
+    let rows = stmt.query_map(named_params! { ":shard": shard_id }, |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 /// Reads one `(shard_id, build_context_id, symbol_offset, evidence_offset,
