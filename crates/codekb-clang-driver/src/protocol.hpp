@@ -8,13 +8,18 @@
 #include <vector>
 
 #include "facts.hpp"
+#include "grouping.hpp"
 
 namespace codekb {
 
 // The extractor wire protocol version this driver speaks. Must match
 // `codekb_schema::protocol::PROTOCOL_VERSION` on the Rust side
 // (crates/codekb-schema/src/protocol.rs).
-constexpr uint32_t kProtocolVersion = 1;
+//
+// Bumped to 2 for the per-header-dedup plan's Stage 2: the new
+// `facts_group` message (`FrameWriter::emit_facts_group`, mirroring
+// `codekb_schema::protocol::ExtractorMessage::FactsGroup`).
+constexpr uint32_t kProtocolVersion = 2;
 
 // The semantic fact schema version this driver was built against. Must
 // match `codekb_schema::SCHEMA_VERSION` on the Rust side
@@ -63,6 +68,14 @@ public:
   // either way (`codekb_schema::protocol::FactBatch`'s doc comment: "a
   // batch may be empty").
   void emit_facts(const FactBatch &batch);
+
+  // Emits one `facts_group` message carrying `group` (per-header-dedup plan
+  // Stage 2): the anchored, group-local-id counterpart of `emit_facts`,
+  // mirroring `codekb_schema::protocol::ExtractorMessage::FactsGroup`.
+  // `main.cpp` sends one of these per `FactGroup` `grouping.hpp`'s
+  // `group_facts` returns, main group first, then the rest sorted ascending
+  // by `anchor_path`.
+  void emit_facts_group(const FactGroup &group);
 
   // Emits the session's terminal `Done` message. Must be the last frame
   // written.

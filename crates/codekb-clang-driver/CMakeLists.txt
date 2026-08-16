@@ -29,6 +29,7 @@ add_executable(codekb-clang-driver
   src/protocol.cpp
   src/facts.cpp
   src/extractor.cpp
+  src/grouping.cpp
 )
 
 target_include_directories(codekb-clang-driver SYSTEM PRIVATE

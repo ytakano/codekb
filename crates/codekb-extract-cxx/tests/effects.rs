@@ -159,12 +159,12 @@ fn effects_scratch_tu_extracts_throws_allocates_and_accesses_global_state() {
         extraction.summary
     );
     assert_eq!(
-        extraction.batches.len(),
+        extraction.groups.len(),
         1,
-        "expected exactly one Facts batch, got {:?}",
-        extraction.batches
+        "expected exactly one FactsGroup, got {:?}",
+        extraction.groups
     );
-    let batch = extraction.batches.remove(0);
+    let batch = extraction.groups.remove(0).batch;
 
     let local_error = symbol_by_qualified_name(&batch, "app::LocalError");
     let throw_local = symbol_by_qualified_name(&batch, "app::throw_local");

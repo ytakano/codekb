@@ -191,7 +191,11 @@ pub fn check_cxx_fixture(config: &DriverConfig, fixture: Fixture) -> Vec<String>
         }
     }
 
-    let batches: Vec<FactBatch> = extractions.into_iter().flat_map(|e| e.batches).collect();
+    let batches: Vec<FactBatch> = extractions
+        .into_iter()
+        .flat_map(|e| e.groups)
+        .map(|group| group.batch)
+        .collect();
     for violation in codekb_fixtures::check(&expected, &batches) {
         problems.push(format!("{}: {violation}", fixture.name));
     }
@@ -238,7 +242,7 @@ fn assert_some_translation_unit_failed(
 fn any_batch_file_matches(extractions: &[CxxExtraction], suffix: &str) -> bool {
     extractions
         .iter()
-        .flat_map(|extraction| &extraction.batches)
-        .flat_map(|batch| &batch.files)
+        .flat_map(|extraction| &extraction.groups)
+        .flat_map(|group| &group.batch.files)
         .any(|file| file.relative_path.ends_with(suffix))
 }

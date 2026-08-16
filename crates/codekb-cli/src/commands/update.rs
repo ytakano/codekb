@@ -2841,26 +2841,35 @@ struct IngestSink<'a> {
     summary: &'a mut UpdateSummary,
 }
 
-/// Ingests every fact batch one already-completed `codekb-clang-driver`
+/// Ingests every anchor-file group one already-completed `codekb-clang-driver`
 /// session (`extraction`, produced by [`run_one_cxx_driver`] as part of
-/// [`run_cxx_driver_window`]'s parallel driver phase) carries
-/// ([`codekb_store::Store::ingest_session`] shifts its ids past whatever
-/// `sink.snapshot` already holds for each fact family, so it cannot collide
-/// with a batch already ingested into it), records every file the batch's
-/// extractor session referenced ([`record_shard_files`]), and records the
-/// run's outcome. See [`materialize_cxx`]'s doc comment for the
-/// driver-error-vs-failed-shard distinction, and for why this ingestion
-/// always runs on the calling thread even though the driver invocation that
-/// produced `extraction` may not have.
+/// [`run_cxx_driver_window`]'s parallel driver phase) carries, each as its
+/// own shard on `build_context` ([`codekb_store::Store::ingest_session`]
+/// shifts its ids past whatever `sink.snapshot` already holds for each fact
+/// family, so it cannot collide with a group already ingested into it),
+/// records every file each group's batch referenced ([`record_shard_files`]),
+/// and records the run's outcome. Per-header-dedup plan Stage 2
+/// (plan/codekb.md item 43): `extraction.groups` is ingested in order (the
+/// driver sends the main group first, then every other group sorted
+/// ascending by anchor path -- see [`codekb_extract_cxx::CxxExtraction`]'s
+/// own doc comment), and `codekb-store`'s existing shard-registration
+/// machinery (Stage 1: one build context can own N ordered shards) already
+/// assigns each successive call's shard the next slice of the snapshot's
+/// virtual-id space, so this loop needs no new store API: calling
+/// `ingest_session` once per group, in order, is sufficient. See
+/// [`materialize_cxx`]'s doc comment for the driver-error-vs-failed-shard
+/// distinction, and for why this ingestion always runs on the calling thread
+/// even though the driver invocation that produced `extraction` may not
+/// have.
 ///
 /// # Empty-but-succeeded extractions register an empty shard
 ///
 /// A translation unit that parses successfully but yields zero facts in
 /// every family (a literally empty source file, as opposed to the
 /// already-handled external-main-file case where nothing under `--repo-root`
-/// is emitted) leaves `extraction.batches` empty -- the driver never sends a
-/// `Facts` message at all -- so the loop above never calls `ingest_session`
-/// and no `shards` row for `build_context` is ever written.
+/// is emitted) leaves `extraction.groups` empty -- the driver never sends a
+/// `FactsGroup` message at all -- so the loop above never calls
+/// `ingest_session` and no `shards` row for `build_context` is ever written.
 /// [`codekb_store::Store::has_registered_shard`] is checked once the loop
 /// finishes (after any batch that *did* carry facts has already registered
 /// its shard) and, for a `Succeeded` run that still registered nothing,
@@ -2884,7 +2893,8 @@ fn ingest_cxx_extraction(
     identity_hash: &str,
     sink: &mut IngestSink<'_>,
 ) -> Result<(), CliError> {
-    for batch in &extraction.batches {
+    for group in &extraction.groups {
+        let batch = &group.batch;
         let stats = sink.store.ingest_session(
             sink.snapshot,
             batch,

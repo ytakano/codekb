@@ -112,7 +112,14 @@ use crate::ids::BuildContextId;
 /// reader's own `PROTOCOL_VERSION` before anything else is read, so an
 /// incompatible extractor build fails clearly instead of having its bytes
 /// misinterpreted under the wrong layout.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Bumped to 2 for the per-header-dedup plan's Stage 2 (item 43's
+/// architectural-limit follow-up): the new [`ExtractorMessage::FactsGroup`]
+/// variant. Any reader built against version 1 would silently mis-decode an
+/// externally tagged enum carrying a variant it does not know, so this is a
+/// breaking wire change even though every *existing* message shape
+/// ([`ExtractorMessage::Facts`] included) is unchanged.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum permitted length of one frame's `MessagePack` payload, in bytes (64
 /// MiB).
@@ -178,17 +185,58 @@ pub enum ExtractorCapability {
 /// One message in the extractor output stream.
 ///
 /// A valid stream is exactly: one [`ExtractorMessage::Header`] first, then
-/// any interleaving of [`ExtractorMessage::Facts`] and
-/// [`ExtractorMessage::Diagnostic`], then exactly one
-/// [`ExtractorMessage::Done`]. [`ExtractorSession`] and [`ExtractorWriter`]
-/// enforce that ordering; this enum only defines the message shapes.
+/// any interleaving of [`ExtractorMessage::Facts`]/
+/// [`ExtractorMessage::FactsGroup`] and [`ExtractorMessage::Diagnostic`],
+/// then exactly one [`ExtractorMessage::Done`]. [`ExtractorSession`] and
+/// [`ExtractorWriter`] enforce that ordering; this enum only defines the
+/// message shapes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtractorMessage {
     Header(ExtractorOutputHeader),
     Facts(FactBatch),
+    /// A batch anchored at one file within a translation unit
+    /// (per-header-dedup plan Stage 2, plan/codekb.md item 43): every
+    /// `codekb-clang-driver` session now partitions its facts by anchor file
+    /// (the TU's own main file, or one in-repo header it declared something
+    /// in) and sends one `FactsGroup` per anchor, main file first, then the
+    /// rest sorted ascending by [`FactsGroup::anchor_path`]. See
+    /// [`FactsGroup`]'s own doc comment for why this is a distinct variant
+    /// rather than a field added to [`FactBatch`] itself.
+    ///
+    /// `codekb-ra-worker` and the SCIP importer are unaffected: they have no
+    /// per-file grouping concept and continue to send a single plain
+    /// [`ExtractorMessage::Facts`] (still legal — a session may interleave
+    /// any number of `Facts`/`FactsGroup` messages of either shape).
+    FactsGroup(FactsGroup),
     Diagnostic(ExtractorDiagnostic),
     Done(ExtractorSummary),
+}
+
+/// One [`FactBatch`] anchored at a specific file within its translation
+/// unit, per [`ExtractorMessage::FactsGroup`].
+///
+/// # Why a new message instead of a field on [`FactBatch`]
+///
+/// `FactBatch` is constructed as a struct literal at well over a hundred call
+/// sites across this workspace (extractors, tests, benches, fixtures); adding
+/// a field to it — even an `Option` defaulted by `#[serde(default)]` for
+/// deserialization — would still force every one of those literals to name
+/// the new field, for a concept (`anchor_path`) that is meaningful only to
+/// `codekb-clang-driver`'s grouped output. Wrapping the existing,
+/// already-unchanged `FactBatch` in a small new type confines that concept to
+/// the one message variant that produces it, leaving every other emitter
+/// (`codekb-ra-worker`, the SCIP importer) and every existing `FactBatch`
+/// construction site untouched.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FactsGroup {
+    /// `None` for the translation unit's own main-file group; `Some(path)`
+    /// for a group anchored at a specific file other than the main file —
+    /// a repository-relative path for an in-repo header, or an absolute
+    /// path for a file outside the repository (mirroring
+    /// [`FileFact::relative_path`]'s own convention).
+    pub anchor_path: Option<String>,
+    pub batch: FactBatch,
 }
 
 /// One batch of facts streamed from an extractor.
@@ -446,6 +494,7 @@ fn fill_or_eof(r: &mut impl Read, buf: &mut [u8]) -> Result<Fill, ProtocolError>
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
     Facts(FactBatch),
+    FactsGroup(FactsGroup),
     Diagnostic(ExtractorDiagnostic),
     Done(ExtractorSummary),
 }
@@ -543,6 +592,7 @@ impl<R: Read> ExtractorSession<R> {
             Some(ExtractorMessage::Header(_)) => Err(ProtocolError::DuplicateHeader),
             Some(_) if self.done => Err(ProtocolError::MessageAfterDone),
             Some(ExtractorMessage::Facts(batch)) => Ok(Some(SessionEvent::Facts(batch))),
+            Some(ExtractorMessage::FactsGroup(group)) => Ok(Some(SessionEvent::FactsGroup(group))),
             Some(ExtractorMessage::Diagnostic(diagnostic)) => {
                 Ok(Some(SessionEvent::Diagnostic(diagnostic)))
             }
@@ -604,6 +654,15 @@ impl<W: Write> ExtractorWriter<W> {
         write_frame(&mut self.writer, &ExtractorMessage::Facts(batch))
     }
 
+    /// Sends one anchored fact group (see [`FactsGroup`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns a framing or I/O error if `group` cannot be written.
+    pub fn send_facts_group(&mut self, group: FactsGroup) -> Result<(), ProtocolError> {
+        write_frame(&mut self.writer, &ExtractorMessage::FactsGroup(group))
+    }
+
     /// Sends one diagnostic.
     ///
     /// # Errors
@@ -640,7 +699,8 @@ mod tests {
     use super::{
         DiagnosticSeverity, ExtractorCapability, ExtractorDiagnostic, ExtractorMessage,
         ExtractorOutputHeader, ExtractorSession, ExtractorSummary, ExtractorWriter, FactBatch,
-        MAX_FRAME_LEN, PROTOCOL_VERSION, ProtocolError, SessionEvent, read_frame, write_frame,
+        FactsGroup, MAX_FRAME_LEN, PROTOCOL_VERSION, ProtocolError, SessionEvent, read_frame,
+        write_frame,
     };
     use crate::SCHEMA_VERSION;
     use crate::enums::{
@@ -807,6 +867,49 @@ mod tests {
             Some(SessionEvent::Done(summary))
         );
         assert_eq!(session.next_event().expect("event 5"), None);
+    }
+
+    #[test]
+    fn facts_group_roundtrips_through_a_byte_buffer() {
+        let mut buf = Vec::new();
+        let header = sample_header();
+        let mut writer = ExtractorWriter::new(&mut buf, header.clone()).expect("writer header");
+        let main_group = FactsGroup {
+            anchor_path: None,
+            batch: sample_fact_batch(),
+        };
+        let block_group = FactsGroup {
+            anchor_path: Some("include/widget.hpp".to_owned()),
+            batch: empty_fact_batch(),
+        };
+        writer
+            .send_facts_group(main_group.clone())
+            .expect("send main group");
+        writer
+            .send_facts_group(block_group.clone())
+            .expect("send block group");
+        let summary = ExtractorSummary {
+            batches_sent: 2,
+            facts_sent: 5,
+            failed: false,
+            failure_reason: None,
+        };
+        writer.finish(summary.clone()).expect("finish");
+
+        let mut session = ExtractorSession::new(Cursor::new(buf));
+        assert_eq!(session.header().expect("header"), &header);
+        assert_eq!(
+            session.next_event().expect("event 1"),
+            Some(SessionEvent::FactsGroup(main_group))
+        );
+        assert_eq!(
+            session.next_event().expect("event 2"),
+            Some(SessionEvent::FactsGroup(block_group))
+        );
+        assert_eq!(
+            session.next_event().expect("event 3"),
+            Some(SessionEvent::Done(summary))
+        );
     }
 
     #[test]

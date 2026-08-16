@@ -210,11 +210,19 @@ fn scaffold_symlinked_project(scratch: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Runs the driver over `compile_commands`/`main_file` with `repo_root`,
-/// asserting the session completed and produced exactly one batch.
-fn run_scaffold(compile_commands: &Path, main_file: &Path, repo_root: Option<&Path>) -> FactBatch {
-    let config = driver_config();
-    let mut extraction = run_driver(
-        &config,
+/// asserting the session completed, and returns every group's batch, in the
+/// driver's own order (main group first -- see [`CxxExtraction::groups`]'s
+/// doc comment). Per-header-dedup plan Stage 2: when `VehicleInfo` is
+/// genuinely in-repo (the positive, `--repo-root`-scoped case), it gets its
+/// own group (`src/vehicle_info.hpp`), so callers must not assume exactly
+/// one group -- only [`run_scaffold_one_group`] does.
+fn run_scaffold(
+    compile_commands: &Path,
+    main_file: &Path,
+    repo_root: Option<&Path>,
+) -> Vec<FactBatch> {
+    let extraction = run_driver(
+        &driver_config(),
         compile_commands,
         main_file,
         BuildContextId(0),
@@ -227,13 +235,42 @@ fn run_scaffold(compile_commands: &Path, main_file: &Path, repo_root: Option<&Pa
         "the symlinked scaffold must parse cleanly: {:?}",
         extraction.diagnostics
     );
+    extraction.groups.into_iter().map(|g| g.batch).collect()
+}
+
+/// As [`run_scaffold`], for a scenario where the whole session is expected
+/// to stay in one group (e.g. the negative, no-`--repo-root` case, where
+/// `VehicleInfo` never becomes in-repo at all).
+fn run_scaffold_one_group(
+    compile_commands: &Path,
+    main_file: &Path,
+    repo_root: Option<&Path>,
+) -> FactBatch {
+    let mut batches = run_scaffold(compile_commands, main_file, repo_root);
     assert_eq!(
-        extraction.batches.len(),
+        batches.len(),
         1,
-        "expected exactly one Facts batch, got {:?}",
-        extraction.batches
+        "expected exactly one FactsGroup for this scenario, got {} batches",
+        batches.len()
     );
-    extraction.batches.remove(0)
+    batches.remove(0)
+}
+
+/// Finds the `qualified_name`-matching symbol across every pooled `batches`
+/// entry that satisfies `predicate` (e.g. "has a definition") -- mirroring
+/// `codekb_fixtures::check`'s "some pooled instance satisfies this" rule,
+/// since a cross-group identity (a real row in one group, a declaration-only
+/// stub in another) is now expected to appear more than once across the
+/// pool.
+fn find_symbol_matching<'a>(
+    batches: &'a [FactBatch],
+    qualified_name: &str,
+    predicate: impl Fn(&codekb_schema::SymbolFact) -> bool,
+) -> Option<&'a codekb_schema::SymbolFact> {
+    batches
+        .iter()
+        .flat_map(|batch| &batch.symbols)
+        .find(|symbol| symbol.qualified_name == qualified_name && predicate(symbol))
 }
 
 /// The positive case: `--repo-root` scoped to the whole scratch tree (so it
@@ -250,85 +287,92 @@ fn symlinked_isystem_header_under_repo_root_gets_full_facts_and_canonical_path()
         return;
     };
 
-    let batch = run_scaffold(&compile_commands, &main_file, Some(&scratch));
+    // Per-header-dedup plan Stage 2: `VehicleInfo` is genuinely in-repo here
+    // (reached only via `-isystem`, but its declaring file resolves under
+    // `--repo-root` once symlink-canonicalized), so it now gets its own
+    // group (`src/vehicle_info.hpp`) alongside the main group -- the driver
+    // no longer emits exactly one `FactsGroup` for this scaffold. Every
+    // assertion below therefore pools every group's batch, mirroring how
+    // `codekb_fixtures::check` already pools multiple translation units'
+    // batches together.
+    let batches = run_scaffold(&compile_commands, &main_file, Some(&scratch));
 
-    // (1) VehicleInfo, reached only via -isystem, must get FULL facts: a
-    // definition span, not a declaration-only stub. Before the item 34 fix,
-    // `isInSystemHeader` decided first and this class was misclassified as
-    // external -- exactly the failure mode measured on Autoware's
-    // VehicleInfo (7 of 11 sessions were declaration-only stubs).
-    let vehicle_info = batch
-        .symbols
-        .iter()
-        .find(|symbol| symbol.qualified_name == "vehicle_info_utils::VehicleInfo")
+    // (1) VehicleInfo, reached only via -isystem, must get FULL facts
+    // SOMEWHERE in the pool: a definition span, not only declaration-only
+    // stubs. Before the item 34 fix, `isInSystemHeader` decided first and
+    // this class was misclassified as external -- exactly the failure mode
+    // measured on Autoware's VehicleInfo (7 of 11 sessions were
+    // declaration-only stubs).
+    let vehicle_info =
+        find_symbol_matching(&batches, "vehicle_info_utils::VehicleInfo", |symbol| {
+            symbol.definition.is_some()
+        })
         .unwrap_or_else(|| {
             panic!(
-                "expected vehicle_info_utils::VehicleInfo among the extracted symbols, got: {:?}",
-                batch
-                    .symbols
+                "expected a vehicle_info_utils::VehicleInfo symbol with a definition span \
+             somewhere in the pool, got: {:?}",
+                batches
                     .iter()
-                    .map(|symbol| &symbol.qualified_name)
+                    .flat_map(|batch| &batch.symbols)
+                    .map(|symbol| (&symbol.qualified_name, symbol.definition.is_some()))
                     .collect::<Vec<_>>()
             )
         });
-    assert!(
-        vehicle_info.definition.is_some(),
-        "VehicleInfo reached via -isystem under --repo-root must have a definition span, \
-         not a declaration-only stub"
-    );
-    let vehicle_info_id = vehicle_info.id;
+    assert!(vehicle_info.definition.is_some());
 
     // (2) The recorded file path is the symlink TARGET's repo-relative
     // path (src/vehicle_info.hpp), not the symlink's own path
     // (install/include/vehicle_info.hpp) -- both TUs that ever see this
     // physical file (one directly from src/, one through the symlink) must
     // agree on the same path.
+    let all_files: Vec<&str> = batches
+        .iter()
+        .flat_map(|batch| &batch.files)
+        .map(|file| file.relative_path.as_str())
+        .collect();
     assert!(
-        batch
-            .files
-            .iter()
-            .any(|file| file.relative_path == "src/vehicle_info.hpp"),
+        all_files.contains(&"src/vehicle_info.hpp"),
         "expected the header to be recorded at its symlink target's repo-relative path \
-         src/vehicle_info.hpp, got: {:?}",
-        batch
-            .files
-            .iter()
-            .map(|file| file.relative_path.as_str())
-            .collect::<Vec<_>>()
+         src/vehicle_info.hpp, got: {all_files:?}"
     );
     assert!(
-        !batch
-            .files
-            .iter()
-            .any(|file| file.relative_path.contains("install")),
+        !all_files.iter().any(|path| path.contains("install")),
         "the header must not ALSO be recorded under its symlink path \
          (install/include/vehicle_info.hpp): every consumer of this physical file must \
-         agree on ONE repo-relative path, got: {:?}",
-        batch
-            .files
-            .iter()
-            .map(|file| file.relative_path.as_str())
-            .collect::<Vec<_>>()
+         agree on ONE repo-relative path, got: {all_files:?}"
     );
 
     // (3) A type-position `references` edge from app::make_vehicle_info to
     // VehicleInfo (plan/codekb.md item 33's capability, which the item 34
     // defect suppressed for every -isystem-reached repository header).
-    let has_reference = batch.relations.iter().any(|relation| {
-        relation.kind == RelationKind::References
-            && relation.object == vehicle_info_id
-            && batch.symbols.iter().any(|symbol| {
-                symbol.id == relation.subject && symbol.qualified_name == "app::make_vehicle_info"
-            })
+    // Scoped to a single batch at a time: `make_vehicle_info` (the main
+    // group, where it is defined) references VehicleInfo through a
+    // same-group stub when VehicleInfo's own definition lives in a
+    // different group -- the endpoint rule's whole point.
+    let has_reference = batches.iter().any(|batch| {
+        batch.relations.iter().any(|relation| {
+            relation.kind == RelationKind::References
+                && batch.symbols.iter().any(|symbol| {
+                    symbol.id == relation.object
+                        && symbol.qualified_name == "vehicle_info_utils::VehicleInfo"
+                })
+                && batch.symbols.iter().any(|symbol| {
+                    symbol.id == relation.subject
+                        && symbol.qualified_name == "app::make_vehicle_info"
+                })
+        })
     });
     assert!(
         has_reference,
         "expected a type-position references edge from app::make_vehicle_info to \
-         VehicleInfo, relations: {:?}",
-        batch
-            .relations
+         VehicleInfo within some single group, relations by group: {:?}",
+        batches
             .iter()
-            .map(|relation| (relation.kind, relation.subject, relation.object))
+            .map(|batch| batch
+                .relations
+                .iter()
+                .map(|relation| (relation.kind, relation.subject, relation.object))
+                .collect::<Vec<_>>())
             .collect::<Vec<_>>()
     );
 }
@@ -345,7 +389,7 @@ fn symlinked_isystem_header_without_repo_root_stays_external() {
         return;
     };
 
-    let batch = run_scaffold(&compile_commands, &main_file, None);
+    let batch = run_scaffold_one_group(&compile_commands, &main_file, None);
 
     // A type-position mention of an external type gets no stub at all
     // (mirroring fixtures/cxx/external_header_filter's `ext::Widget`

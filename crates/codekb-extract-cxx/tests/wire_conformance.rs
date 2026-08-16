@@ -30,9 +30,9 @@ use std::io::Cursor;
 
 use codekb_schema::{
     BuildContextId, DiagnosticSeverity, EvidenceId, ExtractorCapability, ExtractorDiagnostic,
-    ExtractorOutputHeader, ExtractorSession, ExtractorSummary, FactBatch, FactOrigin, FileId,
-    Language, PROTOCOL_VERSION, SCHEMA_VERSION, SemanticAuthority, SessionEvent, SourceSpan,
-    StableSymbolKey, SymbolFact, SymbolId, SymbolKind, Visibility,
+    ExtractorOutputHeader, ExtractorSession, ExtractorSummary, FactBatch, FactOrigin, FactsGroup,
+    FileId, Language, PROTOCOL_VERSION, SCHEMA_VERSION, SemanticAuthority, SessionEvent,
+    SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, Visibility,
 };
 
 /// A tiny hand-rolled `MessagePack` byte builder, mirroring the design of
@@ -465,6 +465,143 @@ fn hand_assembled_foreign_encoded_session_decodes_fully() {
         session.next_event().expect("clean end of stream"),
         None,
         "the stream must end cleanly right after Done"
+    );
+}
+
+/// Wraps an already-encoded `batch` sub-map with `anchor_path` (`nil` for
+/// `None`, a `str` otherwise), mirroring `codekb-clang-driver`'s
+/// `FrameWriter::emit_facts_group` -- the per-header-dedup plan Stage 2
+/// message (`codekb_schema::protocol::ExtractorMessage::FactsGroup`) this
+/// test proves a foreign (non-`rmp_serde`) encoder can produce.
+fn encode_facts_group(anchor_path: Option<&str>, batch_bytes: &[u8]) -> Vec<u8> {
+    let mut b = Builder::new();
+    b.map(2).str("anchor_path");
+    match anchor_path {
+        Some(path) => {
+            b.str(path);
+        }
+        None => {
+            b.nil();
+        }
+    }
+    b.str("batch").raw(batch_bytes);
+    b.buf
+}
+
+/// Proves the `facts_group` message this crate's `codekb-clang-driver`
+/// support now decodes (`codekb_extract_cxx::CxxExtraction::groups`) round
+/// trips through a hand-assembled, non-`rmp_serde` encoding for both an
+/// anchor-less (main) group and an anchored (block) one -- the same
+/// foreign-encoder contract `hand_assembled_foreign_encoded_session_decodes_fully`
+/// proves for the older `facts` message.
+#[test]
+fn hand_assembled_facts_group_decodes_fully() {
+    let symbol = sample_symbol_fact();
+    let evidence_id = EvidenceId(1);
+    let span = sample_span();
+    let build_context = BuildContextId(1);
+
+    let symbol_bytes = encode_symbol_fact(&symbol, span);
+    let evidence_bytes = encode_evidence(evidence_id, span, build_context);
+
+    let mut main_batch_builder = Builder::new();
+    main_batch_builder
+        .map(7)
+        .str("files")
+        .array(0)
+        .str("types")
+        .array(0)
+        .str("symbols")
+        .array(1)
+        .raw(&symbol_bytes)
+        .str("relations")
+        .array(0)
+        .str("call_sites")
+        .array(0)
+        .str("call_targets")
+        .array(0)
+        .str("evidence")
+        .array(1)
+        .raw(&evidence_bytes);
+
+    let mut empty_batch_builder = Builder::new();
+    empty_batch_builder
+        .map(7)
+        .str("files")
+        .array(0)
+        .str("types")
+        .array(0)
+        .str("symbols")
+        .array(0)
+        .str("relations")
+        .array(0)
+        .str("call_sites")
+        .array(0)
+        .str("call_targets")
+        .array(0)
+        .str("evidence")
+        .array(0);
+
+    let header_bytes = encode_header(build_context);
+    let main_group_bytes = encode_facts_group(None, &main_batch_builder.buf);
+    let block_group_bytes =
+        encode_facts_group(Some("include/widget.hpp"), &empty_batch_builder.buf);
+    let summary_bytes = encode_summary();
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&frame(&tagged("header", &header_bytes)));
+    stream.extend_from_slice(&frame(&tagged("facts_group", &main_group_bytes)));
+    stream.extend_from_slice(&frame(&tagged("facts_group", &block_group_bytes)));
+    stream.extend_from_slice(&frame(&tagged("done", &summary_bytes)));
+
+    let mut session = ExtractorSession::new(Cursor::new(stream));
+    session.header().expect("header decodes");
+
+    let expected_main_batch = FactBatch {
+        files: Vec::new(),
+        types: Vec::new(),
+        symbols: vec![symbol],
+        relations: vec![],
+        call_sites: vec![],
+        call_targets: vec![],
+        evidence: vec![codekb_schema::Evidence {
+            id: evidence_id,
+            source_span: Some(span),
+            expansion_span: None,
+            origin: FactOrigin::Clang,
+            extractor_version: "0.1.0-test".to_owned(),
+            build_context,
+            semantic_authority: SemanticAuthority::CompilerResolved,
+        }],
+    };
+    assert_eq!(
+        session.next_event().expect("main facts_group decodes"),
+        Some(SessionEvent::FactsGroup(FactsGroup {
+            anchor_path: None,
+            batch: expected_main_batch,
+        }))
+    );
+
+    let expected_block_batch = FactBatch {
+        files: Vec::new(),
+        types: Vec::new(),
+        symbols: Vec::new(),
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: Vec::new(),
+    };
+    assert_eq!(
+        session.next_event().expect("block facts_group decodes"),
+        Some(SessionEvent::FactsGroup(FactsGroup {
+            anchor_path: Some("include/widget.hpp".to_owned()),
+            batch: expected_block_batch,
+        }))
+    );
+
+    assert_eq!(
+        session.next_event().expect("done event decodes"),
+        Some(SessionEvent::Done(sample_summary()))
     );
 }
 

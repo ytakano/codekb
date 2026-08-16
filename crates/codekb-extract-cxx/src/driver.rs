@@ -25,7 +25,7 @@ use std::os::unix::process::CommandExt;
 
 use codekb_schema::{
     BuildContextId, ExtractorDiagnostic, ExtractorOutputHeader, ExtractorSession, ExtractorSummary,
-    FactBatch, ProtocolError, SessionEvent,
+    FactsGroup, ProtocolError, SessionEvent,
 };
 
 use crate::config::DriverConfig;
@@ -39,15 +39,34 @@ const STDERR_TAIL_LEN: usize = 4096;
 /// well-formed protocol session.
 ///
 /// "Completed" means the driver sent a `Header`, any number of
-/// `Facts`/`Diagnostic` messages, then `Done` — `summary.failed` may still
-/// be `true` if the translation unit itself failed to parse. That is data
-/// about the translation unit for the caller to record, not a process
-/// error (plan/codekb.md Phase 3: "Preserve diagnostics from failed
-/// translation units").
+/// `Facts`/`FactsGroup`/`Diagnostic` messages, then `Done` —
+/// `summary.failed` may still be `true` if the translation unit itself
+/// failed to parse. That is data about the translation unit for the caller
+/// to record, not a process error (plan/codekb.md Phase 3: "Preserve
+/// diagnostics from failed translation units").
+///
+/// # `groups`: the ordered per-anchor-file group list
+///
+/// Per-header-dedup plan Stage 2 (plan/codekb.md item 43): `groups` holds
+/// one entry per `FactsGroup` message the driver session sent, in the exact
+/// order received — the driver itself sends the main-file group first, then
+/// every other group sorted ascending by [`FactsGroup::anchor_path`], and
+/// [`crate::run_driver`]'s reader preserves that order (`Vec::push`, never
+/// reordered). `codekb-cli`'s `ingest_cxx_extraction` relies on exactly this
+/// order: it ingests each group as its own shard, in sequence, onto the same
+/// build context, and `codekb-store`'s shard registration assigns each
+/// successive shard's virtual-id offset from the snapshot's current tail —
+/// so the main group ends up first and the rest ascending, matching Stage
+/// 1's own ordered-shard-list contract, purely from insertion order.
+///
+/// A plain, legacy-shaped `codekb_schema::SessionEvent::Facts` message
+/// (never sent by `codekb-clang-driver` itself, but tolerated defensively by
+/// this crate's session reader) is folded in here as a group with
+/// `anchor_path: None`, indistinguishable from an explicit main group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CxxExtraction {
     pub header: ExtractorOutputHeader,
-    pub batches: Vec<FactBatch>,
+    pub groups: Vec<FactsGroup>,
     pub diagnostics: Vec<ExtractorDiagnostic>,
     pub summary: ExtractorSummary,
 }
@@ -58,7 +77,7 @@ enum ReaderMessage {
     /// A complete protocol session was decoded.
     Session {
         header: ExtractorOutputHeader,
-        batches: Vec<FactBatch>,
+        groups: Vec<FactsGroup>,
         diagnostics: Vec<ExtractorDiagnostic>,
         summary: ExtractorSummary,
     },
@@ -191,7 +210,7 @@ pub fn run_driver(
     match reader_rx.recv_timeout(config.timeout) {
         Ok(ReaderMessage::Session {
             header,
-            batches,
+            groups,
             diagnostics,
             summary,
         }) => {
@@ -202,7 +221,7 @@ pub fn run_driver(
             reap_child(&mut child)?;
             Ok(CxxExtraction {
                 header,
-                batches,
+                groups,
                 diagnostics,
                 summary,
             })
@@ -432,16 +451,25 @@ fn pump_session<R: Read>(reader: R) -> ReaderMessage {
         Err(err) => return ReaderMessage::ProtocolFailure(err),
     };
 
-    let mut batches = Vec::new();
+    let mut groups = Vec::new();
     let mut diagnostics = Vec::new();
     loop {
         match session.next_event() {
-            Ok(Some(SessionEvent::Facts(batch))) => batches.push(batch),
+            // A plain `Facts` message is folded in as an anchor-less group
+            // (`CxxExtraction::groups`'s own doc comment): no production
+            // `codekb-clang-driver` build sends this shape any more, but a
+            // fake/legacy driver that does is treated exactly like an
+            // explicit main group rather than rejected.
+            Ok(Some(SessionEvent::Facts(batch))) => groups.push(FactsGroup {
+                anchor_path: None,
+                batch,
+            }),
+            Ok(Some(SessionEvent::FactsGroup(group))) => groups.push(group),
             Ok(Some(SessionEvent::Diagnostic(diagnostic))) => diagnostics.push(diagnostic),
             Ok(Some(SessionEvent::Done(summary))) => {
                 return ReaderMessage::Session {
                     header,
-                    batches,
+                    groups,
                     diagnostics,
                     summary,
                 };

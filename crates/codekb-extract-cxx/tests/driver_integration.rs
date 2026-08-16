@@ -154,12 +154,12 @@ fn run_driver_expect_one_batch(name: &str, main_file_relative: &str) -> (Fixture
         extraction.summary
     );
     assert_eq!(
-        extraction.batches.len(),
+        extraction.groups.len(),
         1,
-        "expected exactly one Facts batch for {name}, got {:?}",
-        extraction.batches
+        "expected exactly one FactsGroup for {name}, got {:?}",
+        extraction.groups
     );
-    (fixture, extraction.batches.remove(0))
+    (fixture, extraction.groups.remove(0).batch)
 }
 
 #[test]
@@ -765,8 +765,8 @@ fn run_external_header_filter() -> FactBatch {
         "external_header_filter must parse cleanly: {:?}",
         extraction.diagnostics
     );
-    assert_eq!(extraction.batches.len(), 1);
-    extraction.batches.remove(0)
+    assert_eq!(extraction.groups.len(), 1);
+    extraction.groups.remove(0).batch
 }
 
 /// `--repo-root` (plan/codekb.md item 24, docs/semantic-model.md section

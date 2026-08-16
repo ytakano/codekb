@@ -76,8 +76,13 @@ fn find_cxx_fixture(name: &str) -> Fixture {
 }
 
 /// Runs the driver against `fixture`'s `main_file_relative` (one entry of
-/// its `compile_commands.json`), returning its single non-empty `Facts`
-/// batch.
+/// its `compile_commands.json`), returning its MAIN group's batch (per-
+/// header-dedup plan Stage 2: `types.h`'s shared declarations now land in
+/// their own group, but every symbol this file's assertions look up is
+/// either defined in the main file itself or referenced from it, so the
+/// main group alone -- always first, per `group_facts`'s ordering
+/// guarantee -- carries either the real fact or a same-`stable_key` stub of
+/// it, exactly as a single pre-Stage-2 batch would have).
 fn extract_one_tu(fixture: &Fixture, main_file_relative: &str) -> FactBatch {
     let config = driver_config();
     let compile_commands = fixture.dir.join("compile_commands.json");
@@ -97,13 +102,11 @@ fn extract_one_tu(fixture: &Fixture, main_file_relative: &str) -> FactBatch {
         "{main_file_relative} is valid and must not report summary.failed: {:?}",
         extraction.summary
     );
-    assert_eq!(
-        extraction.batches.len(),
-        1,
-        "expected exactly one Facts batch for {main_file_relative}, got {:?}",
-        extraction.batches
+    assert!(
+        !extraction.groups.is_empty(),
+        "expected at least one FactsGroup for {main_file_relative}, got none"
     );
-    extraction.batches.remove(0)
+    extraction.groups.remove(0).batch
 }
 
 fn find_shared_add(batch: &FactBatch) -> &SymbolFact {

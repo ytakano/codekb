@@ -542,6 +542,23 @@ public:
   // frontend action) keeps the previous behavior.
   void set_language(Language language) { language_ = language; }
 
+  // Records `file_id` (already interned via `intern_file`) as this
+  // session's translation unit main file, for the per-header-dedup plan's
+  // Stage 2 grouping pass (`grouping.hpp`'s `group_facts`): a fact whose
+  // anchor file is the main file belongs to the MAIN group, matching
+  // `codekb_schema::protocol::FactsGroup::anchor_path`'s `None` case.
+  // Called exactly once per session, from
+  // `SemanticFrontendAction::BeginSourceFileAction`, right after this
+  // builder interns `SourceManager::getMainFileID()` -- before that call
+  // there is nothing to record, so this has no "unset" sentinel behavior to
+  // document beyond `main_file_id()` returning `std::nullopt` until then.
+  void set_main_file_id(uint32_t file_id) { main_file_id_ = file_id; }
+
+  // The file id `set_main_file_id` recorded, or `std::nullopt` if it was
+  // never called (a test constructing `FactBuilder` directly, mirroring
+  // `language()`'s own "no production caller skips this" doc comment).
+  std::optional<uint32_t> main_file_id() const { return main_file_id_; }
+
 private:
   uint32_t build_context_;
   std::string extractor_version_;
@@ -549,6 +566,7 @@ private:
   std::optional<std::string> repo_root_;
   uint32_t schema_version_;
   Language language_ = Language::Cxx;
+  std::optional<uint32_t> main_file_id_;
 
   uint32_t next_file_id_ = 0;
   // `clang::FileID` has no `std::hash` specialization (only the

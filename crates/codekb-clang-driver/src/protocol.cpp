@@ -208,6 +208,48 @@ void write_type_fact(MsgpackWriter &w, const TypeFact &type) {
   write_optional_uint(w, type.symbol);
 }
 
+// Writes `batch`'s wire shape (the 7-key map both `emit_facts`'s `facts`
+// frame and `emit_facts_group`'s `batch` sub-map use), matching
+// `codekb_schema::protocol::FactBatch`'s field order.
+void write_fact_batch(MsgpackWriter &w, const FactBatch &batch) {
+  w.write_map_header(7);
+  w.write_str("files");
+  w.write_array_header(batch.files.size());
+  for (const FileFact &file : batch.files) {
+    write_file_fact(w, file);
+  }
+  w.write_str("types");
+  w.write_array_header(batch.types.size());
+  for (const TypeFact &type : batch.types) {
+    write_type_fact(w, type);
+  }
+  w.write_str("symbols");
+  w.write_array_header(batch.symbols.size());
+  for (const SymbolFact &symbol : batch.symbols) {
+    write_symbol_fact(w, symbol);
+  }
+  w.write_str("relations");
+  w.write_array_header(batch.relations.size());
+  for (const RelationFact &relation : batch.relations) {
+    write_relation_fact(w, relation);
+  }
+  w.write_str("call_sites");
+  w.write_array_header(batch.call_sites.size());
+  for (const CallSiteFact &call_site : batch.call_sites) {
+    write_call_site_fact(w, call_site);
+  }
+  w.write_str("call_targets");
+  w.write_array_header(batch.call_targets.size());
+  for (const CallTargetFact &call_target : batch.call_targets) {
+    write_call_target_fact(w, call_target);
+  }
+  w.write_str("evidence");
+  w.write_array_header(batch.evidence.size());
+  for (const Evidence &evidence : batch.evidence) {
+    write_evidence(w, evidence);
+  }
+}
+
 } // namespace
 
 void FrameWriter::write_frame(const std::vector<uint8_t> &payload) {
@@ -301,43 +343,23 @@ void FrameWriter::emit_diagnostic(Severity severity, const std::string &message,
 void FrameWriter::emit_facts(const FactBatch &batch) {
   std::vector<uint8_t> body;
   MsgpackWriter w(body);
-  w.write_map_header(7);
-  w.write_str("files");
-  w.write_array_header(batch.files.size());
-  for (const FileFact &file : batch.files) {
-    write_file_fact(w, file);
-  }
-  w.write_str("types");
-  w.write_array_header(batch.types.size());
-  for (const TypeFact &type : batch.types) {
-    write_type_fact(w, type);
-  }
-  w.write_str("symbols");
-  w.write_array_header(batch.symbols.size());
-  for (const SymbolFact &symbol : batch.symbols) {
-    write_symbol_fact(w, symbol);
-  }
-  w.write_str("relations");
-  w.write_array_header(batch.relations.size());
-  for (const RelationFact &relation : batch.relations) {
-    write_relation_fact(w, relation);
-  }
-  w.write_str("call_sites");
-  w.write_array_header(batch.call_sites.size());
-  for (const CallSiteFact &call_site : batch.call_sites) {
-    write_call_site_fact(w, call_site);
-  }
-  w.write_str("call_targets");
-  w.write_array_header(batch.call_targets.size());
-  for (const CallTargetFact &call_target : batch.call_targets) {
-    write_call_target_fact(w, call_target);
-  }
-  w.write_str("evidence");
-  w.write_array_header(batch.evidence.size());
-  for (const Evidence &evidence : batch.evidence) {
-    write_evidence(w, evidence);
-  }
+  write_fact_batch(w, batch);
   write_tagged_frame("facts", body);
+}
+
+void FrameWriter::emit_facts_group(const FactGroup &group) {
+  std::vector<uint8_t> body;
+  MsgpackWriter w(body);
+  w.write_map_header(2);
+  w.write_str("anchor_path");
+  if (group.anchor_path.has_value()) {
+    w.write_str(*group.anchor_path);
+  } else {
+    w.write_nil();
+  }
+  w.write_str("batch");
+  write_fact_batch(w, group.batch);
+  write_tagged_frame("facts_group", body);
 }
 
 void FrameWriter::emit_done(uint64_t batches_sent, uint64_t facts_sent,

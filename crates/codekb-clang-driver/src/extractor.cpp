@@ -1934,6 +1934,15 @@ public:
     // translation unit's language (see `language_of`'s and
     // `FactBuilder::set_language`'s doc comments).
     builder_.set_language(language_of(compiler.getLangOpts()));
+    // Records this session's main file id (per-header-dedup plan Stage 2,
+    // `grouping.hpp`'s `group_facts`): a driver invocation is always exactly
+    // one translation unit (see `main.cpp::run`), so one call here, before
+    // any traversal or preprocessor callback runs, covers the whole
+    // session. `getMainFileID()` is already valid at this point --
+    // `BeginSourceFileAction` runs after `CompilerInstance` initializes the
+    // source manager with the main file entered.
+    clang::SourceManager &source_manager = compiler.getSourceManager();
+    builder_.set_main_file_id(builder_.intern_file(source_manager, source_manager.getMainFileID()));
     clang::Preprocessor &preprocessor = compiler.getPreprocessor();
     preprocessor.addPPCallbacks(std::make_unique<PreprocessorRecorder>(
         builder_, compiler.getSourceManager(), compiler.getLangOpts()));

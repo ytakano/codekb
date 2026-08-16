@@ -584,6 +584,18 @@ fn pump_sessions<R: Read>(mut reader: R, expected: usize) -> ReaderOutcome {
         loop {
             match session.next_event() {
                 Ok(Some(SessionEvent::Facts(batch))) => batches.push(batch),
+                // `codekb-ra-worker` has no per-header-anchor grouping concept
+                // (per-header-dedup plan Stage 2 is C++-only) and never sends
+                // this message; seeing one here is a protocol violation, not
+                // a shape this reader silently tolerates.
+                Ok(Some(SessionEvent::FactsGroup(_))) => {
+                    return ReaderOutcome::ProtocolFailure {
+                        source: ProtocolError::UnexpectedMessage {
+                            expected: "facts",
+                            got: "facts_group",
+                        },
+                    };
+                }
                 Ok(Some(SessionEvent::Diagnostic(diagnostic))) => diagnostics.push(diagnostic),
                 Ok(Some(SessionEvent::Done(summary))) => {
                     completed.push(PumpedSession {

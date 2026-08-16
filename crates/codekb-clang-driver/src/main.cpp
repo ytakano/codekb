@@ -90,6 +90,7 @@
 
 #include "extractor.hpp"
 #include "facts.hpp"
+#include "grouping.hpp"
 #include "protocol.hpp"
 
 namespace {
@@ -652,16 +653,32 @@ int run(const Cli &cli) {
     failure_reason = "translation unit failed to parse or compile";
   }
 
-  // One `Facts` frame carries the whole batch (chunking large translation
-  // units into several frames can come later); only sent when non-empty,
-  // per `FrameWriter::emit_facts`'s doc comment.
+  // The whole batch is partitioned into per-anchor-file groups
+  // (per-header-dedup plan Stage 2, `grouping.hpp`'s `group_facts`) and sent
+  // as one `facts_group` frame per group: the main group first, then every
+  // other group sorted ascending by anchor path, matching
+  // `codekb_schema::protocol::ExtractorMessage::FactsGroup`'s registration
+  // order (codekb-store's Stage 1 ordered-shard-list machinery). Only sent
+  // at all when the session carries any facts; within that, an empty BLOCK
+  // group (in practice never produced -- a group is only ever created when
+  // some symbol needs one) is skipped, but an empty MAIN group is still
+  // sent whenever some other group is not, so the context still gets an
+  // explicit (if empty) first shard rather than a block group silently
+  // becoming its first registration.
   uint64_t batches_sent = 0;
   uint64_t facts_sent = 0;
   if (!active_builder->empty()) {
-    facts_sent = active_builder->total_facts();
-    const codekb::FactBatch batch = active_builder->take_batch();
-    writer.emit_facts(batch);
-    batches_sent = 1;
+    codekb::FactBatch batch = active_builder->take_batch();
+    const std::vector<codekb::FactGroup> groups =
+        codekb::group_facts(std::move(batch), active_builder->main_file_id());
+    for (const codekb::FactGroup &group : groups) {
+      if (group.batch.empty() && group.anchor_path.has_value()) {
+        continue;
+      }
+      facts_sent += group.batch.total_facts();
+      writer.emit_facts_group(group);
+      ++batches_sent;
+    }
   }
 
   writer.emit_done(batches_sent, facts_sent, failed, failure_reason);
