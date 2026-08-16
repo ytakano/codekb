@@ -7054,4 +7054,451 @@ mod tests {
              unreferenced"
         );
     }
+
+    /// Like [`write_shared_header_cxx_sources`], but only the first
+    /// `n_including` of `n_tus` translation units include the LAST header
+    /// (index `n_headers - 1`); every TU (including or not) includes every
+    /// OTHER header. This lets a Stage 4 test (plan/codekb.md item 43) edit
+    /// that one header and observe the reuse/extract split it should
+    /// produce: the including TUs' tracked-file union contains the changed
+    /// header and must decide `Extract`, while the non-including TUs' union
+    /// never referenced it and must decide `Reuse`, re-registering their
+    /// full shard list (main shard plus every block shard) unchanged.
+    fn write_partially_shared_header_cxx_sources(
+        repo: &RepoRoot,
+        n_tus: usize,
+        n_headers: usize,
+        n_including: usize,
+    ) -> Vec<String> {
+        assert!(
+            n_headers >= 1,
+            "need at least one header to partially share"
+        );
+        assert!(
+            n_including <= n_tus,
+            "cannot have more including TUs than TUs"
+        );
+        for header_index in 0..n_headers {
+            let rel = format!("src/header_{header_index}.hpp");
+            let abs = repo.path().join(&rel);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            fs::write(
+                &abs,
+                format!(
+                    "#pragma once\n\
+                     inline int header_{header_index}_value() {{ return {header_index}; }}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let last_header = n_headers.checked_sub(1).unwrap();
+        let mut sources = Vec::with_capacity(n_tus);
+        for tu_index in 0..n_tus {
+            let includes_last = tu_index < n_including;
+            let header_count = if includes_last {
+                n_headers
+            } else {
+                last_header
+            };
+            let rel = format!("src/tu_{tu_index}.cpp");
+            let abs = repo.path().join(&rel);
+            let mut contents = String::new();
+            for header_index in 0..header_count {
+                writeln!(contents, "#include \"header_{header_index}.hpp\"").unwrap();
+            }
+            writeln!(contents, "int tu_{tu_index}_entry() {{\n    int total = 0;").unwrap();
+            for header_index in 0..header_count {
+                writeln!(contents, "    total += header_{header_index}_value();").unwrap();
+            }
+            contents.push_str("    return total;\n}\n");
+            fs::write(&abs, contents).unwrap();
+            sources.push(rel);
+        }
+        sources
+    }
+
+    /// [`write_partially_shared_header_cxx_sources`] plus the
+    /// `compile_commands.json` chaining every TU, as a `Config` pointing at
+    /// it with Rust disabled.
+    fn config_with_partially_shared_header_cxx_sources(
+        repo: &RepoRoot,
+        n_tus: usize,
+        n_headers: usize,
+        n_including: usize,
+    ) -> Config {
+        let sources =
+            write_partially_shared_header_cxx_sources(repo, n_tus, n_headers, n_including);
+        let source_refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+        write_compile_commands(repo, &source_refs);
+        config_with_cxx_compile_commands()
+    }
+
+    /// plan/codekb.md item 43 Stage 4, verification item 1: a second
+    /// `codekb update` with nothing changed on disk must short-circuit
+    /// (`unchanged`, the previously active snapshot stays active) exactly
+    /// as it does without shared headers, even though this context's
+    /// tracked-file union now spans more than one physical shard (its own
+    /// main shard plus every header block it includes) -- proving
+    /// `has_registered_shard`'s "at least one shard" semantics and the
+    /// no-change short-circuit's `context_sets_equal` (which compares
+    /// build-context identity, never shard counts) are unaffected by a
+    /// context owning N shards.
+    #[test]
+    fn no_change_update_short_circuits_with_shared_header_blocks() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-shared-header-no-change");
+        let config = config_with_shared_header_cxx_sources(&repo, 3, 2);
+        let store = Arc::new(Store::open(&repo.db_path()).unwrap());
+
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(first.shards_extracted, 3);
+        assert_eq!(first.cxx_blocks_interned, 2);
+        assert_eq!(first.cxx_blocks_reused, 4);
+        let counts_first = store.fact_counts(first.snapshot).unwrap();
+        let keys_first = stable_symbol_keys(&store, first.snapshot);
+        let shard_count_first = store.distinct_shard_count(first.snapshot).unwrap();
+
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert!(
+            second.unchanged,
+            "an unchanged repo with shared header blocks must still short-circuit"
+        );
+        assert_eq!(second.snapshot, first.snapshot);
+        assert_eq!(second.shards_extracted, 0);
+        // Every TU's full shard list (main + 2 header blocks) is
+        // re-registered as a `Reuse`: 3 TUs.
+        assert_eq!(second.shards_reused, 3);
+        assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
+        assert_eq!(store.fact_counts(first.snapshot).unwrap(), counts_first);
+        assert_eq!(stable_symbol_keys(&store, first.snapshot), keys_first);
+        assert_eq!(
+            store.distinct_shard_count(first.snapshot).unwrap(),
+            shard_count_first
+        );
+        assert_eq!(
+            store.list_snapshots().unwrap(),
+            vec![(first.snapshot, SnapshotState::Active)],
+            "the short-circuited snapshot must be gc'd away immediately"
+        );
+    }
+
+    /// plan/codekb.md item 43 Stage 4, verification item 2: editing ONE
+    /// shared header must flip every INCLUDING TU's context to `Extract`
+    /// (its tracked-file union now names a changed file), while a TU that
+    /// never included that header decides `Reuse` and re-registers its
+    /// full shard list (main shard plus its own header block) untouched.
+    /// The re-extracted TUs must hash-hit the UNCHANGED header's block
+    /// (`cxx_blocks_reused`) and intern the changed header's new content
+    /// exactly once (`cxx_blocks_interned == 1`); the previous snapshot's
+    /// now-orphaned block dies at GC.
+    #[test]
+    fn single_header_edit_flips_only_including_tus_to_extract() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-shared-header-partial-edit");
+        // header_0 is shared by all 3 TUs; header_1 (the one that will
+        // change) is included only by tu_0 and tu_1 -- tu_2 never
+        // references it.
+        let config = config_with_partially_shared_header_cxx_sources(&repo, 3, 2, 2);
+        let store = Arc::new(Store::open(&repo.db_path()).unwrap());
+
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(first.shards_extracted, 3);
+        // tu_0: header_0 (intern), header_1 (intern) = 2 interned.
+        // tu_1: header_0 (reuse), header_1 (reuse) = 2 reused.
+        // tu_2: header_0 (reuse) = 1 reused.
+        assert_eq!(first.cxx_blocks_interned, 2, "{first:#?}");
+        assert_eq!(first.cxx_blocks_reused, 3, "{first:#?}");
+        assert_eq!(
+            store.distinct_shard_count(first.snapshot).unwrap(),
+            5,
+            "3 main shards + header_0 block + header_1 block"
+        );
+        let old_hashes = store.known_block_hashes().unwrap();
+        assert_eq!(old_hashes.len(), 2);
+
+        // Edit header_1's content -- included only by tu_0/tu_1.
+        fs::write(
+            repo.path().join("src/header_1.hpp"),
+            "#pragma once\ninline int header_1_value() { return 999; }\n",
+        )
+        .unwrap();
+
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(
+            second.shards_extracted, 2,
+            "only tu_0 and tu_1 include the changed header: {second:#?}"
+        );
+        assert_eq!(
+            second.shards_reused, 1,
+            "tu_2 never included header_1 and must reuse its full shard list: {second:#?}"
+        );
+        assert_eq!(second.invalidation_reasons.len(), 2);
+        assert!(
+            second
+                .invalidation_reasons
+                .values()
+                .all(|reason| reason == "changed file src/header_1.hpp"),
+            "{:#?}",
+            second.invalidation_reasons
+        );
+
+        // header_0 is unchanged, so both re-extracted TUs hash-hit it;
+        // header_1's new content is interned exactly once (whichever of
+        // tu_0/tu_1 is ingested first) and the other re-extracted TU
+        // hash-hits that freshly interned block -- 3 hash-hits total
+        // (tu_0's header_0, tu_1's header_0, and the second-ingested TU's
+        // header_1), 1 fresh intern.
+        assert_eq!(
+            second.cxx_blocks_interned, 1,
+            "only the changed header's new content is freshly interned: {second:#?}"
+        );
+        assert_eq!(second.cxx_blocks_reused, 3, "{second:#?}");
+
+        let new_hashes = store.known_block_hashes().unwrap();
+        assert_eq!(new_hashes.len(), 2, "header_0 unchanged, header_1 new");
+        assert_ne!(
+            old_hashes, new_hashes,
+            "the changed header's content hash must differ from the original"
+        );
+        assert_eq!(
+            old_hashes.intersection(&new_hashes).count(),
+            1,
+            "header_0's block hash must be unchanged; header_1's must be replaced"
+        );
+        assert_eq!(
+            store.distinct_shard_count(second.snapshot).unwrap(),
+            5,
+            "3 main shards (2 fresh, 1 reused) + header_0 block (reused) + header_1 block (new): \
+             {second:#?}"
+        );
+
+        // Order/virtual-id integrity for the reused context (tu_2): it
+        // must still resolve as a caller of header_0_value through the
+        // query layer, exactly as before the edit -- proving its
+        // re-registered shard list (main shard, then header_0's block, in
+        // the same relative order) still translates correctly.
+        let norm_symbols = store.norm_symbols(second.snapshot).unwrap();
+        let header_0_symbol = norm_symbols
+            .iter()
+            .find(|symbol| symbol.qualified_name == "header_0_value")
+            .unwrap();
+        let query = codekb_query::QueryService::open(Arc::clone(&store), second.snapshot).unwrap();
+        let limits = codekb_query::QueryLimits::default();
+        let callers = query
+            .find_callers(header_0_symbol.id, false, &limits)
+            .unwrap();
+        let caller_names: BTreeSet<String> = callers
+            .results
+            .iter()
+            .map(|call| call.from.qualified_name.clone())
+            .collect();
+        let expected_callers: BTreeSet<String> = (0..3)
+            .map(|tu_index| format!("tu_{tu_index}_entry"))
+            .collect();
+        assert_eq!(
+            caller_names, expected_callers,
+            "header_0_value must still show all 3 TUs as callers after tu_2's shard-list reuse"
+        );
+    }
+
+    /// plan/codekb.md item 43 Stage 4, verification item 3: editing only a
+    /// TU's OWN main-file content (no header touched) must re-extract only
+    /// that TU; every header block it references still hash-hits (zero
+    /// fresh interns, one reuse per included header), and every other TU's
+    /// context reuses its full shard list untouched.
+    #[test]
+    fn single_source_edit_reextracts_only_that_tu_and_hash_hits_its_blocks() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-shared-header-source-edit");
+        let config = config_with_shared_header_cxx_sources(&repo, 3, 2);
+        let store = Arc::new(Store::open(&repo.db_path()).unwrap());
+
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(first.shards_extracted, 3);
+
+        // Edit only tu_0.cpp's own body -- an extra no-op statement, no
+        // header touched.
+        let tu0_path = repo.path().join("src/tu_0.cpp");
+        let original = fs::read_to_string(&tu0_path).unwrap();
+        fs::write(&tu0_path, format!("{original}// a trailing comment\n")).unwrap();
+
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(
+            second.shards_extracted, 1,
+            "only tu_0 changed on disk: {second:#?}"
+        );
+        assert_eq!(
+            second.shards_reused, 2,
+            "tu_1 and tu_2 must reuse their full shard lists: {second:#?}"
+        );
+        assert_eq!(second.invalidation_reasons.len(), 1);
+        assert_eq!(
+            second.invalidation_reasons.values().next().unwrap(),
+            "changed file src/tu_0.cpp"
+        );
+        assert_eq!(
+            second.cxx_blocks_interned, 0,
+            "no header content changed, so nothing is freshly interned: {second:#?}"
+        );
+        assert_eq!(
+            second.cxx_blocks_reused, 2,
+            "tu_0's re-extraction hash-hits both of its unchanged headers: {second:#?}"
+        );
+        assert_eq!(
+            store.distinct_shard_count(second.snapshot).unwrap(),
+            5,
+            "3 main shards (1 fresh, 2 reused) + 2 unchanged, reused header blocks: {second:#?}"
+        );
+    }
+
+    /// plan/codekb.md item 43 Stage 4, verification item 4: a window that
+    /// mixes `Reuse` and `Extract` decisions across contexts that share
+    /// headers (the contiguous-run reuse batching of item 38 interleaved
+    /// with per-context block registration) must leave the same logical
+    /// facts as a from-scratch full index of the identical final tree --
+    /// compared at the norm/query level (stable keys, relation and
+    /// call-site projections), not by raw virtual/physical ids, since
+    /// nothing here promises the incremental path and a fresh full index
+    /// assign ids or interning order the same way.
+    #[test]
+    fn mixed_window_reuse_and_extract_interleave_matches_a_fresh_full_reindex() {
+        let driver = real_cxx_driver_config();
+
+        // tu_0/tu_1 include the header that will change; tu_2/tu_3 do not.
+        // All four run in one window (`--jobs 4`), so the decision loop
+        // must interleave tu_0/tu_1's `Extract` entries with tu_2/tu_3's
+        // contiguous `Reuse` run correctly.
+        let repo = temp_repo("cxx-shared-header-mixed-window");
+        let config = config_with_partially_shared_header_cxx_sources(&repo, 4, 2, 2);
+        let store = Arc::new(Store::open(&repo.db_path()).unwrap());
+        run_update(&repo, &config, &store, Some(&driver), None, false, 4).unwrap();
+
+        fs::write(
+            repo.path().join("src/header_1.hpp"),
+            "#pragma once\ninline int header_1_value() { return 999; }\n",
+        )
+        .unwrap();
+        let incremental =
+            run_update(&repo, &config, &store, Some(&driver), None, false, 4).unwrap();
+        assert_eq!(incremental.shards_extracted, 2);
+        assert_eq!(incremental.shards_reused, 2);
+
+        // Build a completely independent repository with the SAME final
+        // file contents and index it from scratch in one shot.
+        let fresh_repo = temp_repo("cxx-shared-header-mixed-window-fresh");
+        let fresh_config = config_with_partially_shared_header_cxx_sources(&fresh_repo, 4, 2, 2);
+        fs::write(
+            fresh_repo.path().join("src/header_1.hpp"),
+            "#pragma once\ninline int header_1_value() { return 999; }\n",
+        )
+        .unwrap();
+        let fresh_store = Arc::new(Store::open(&fresh_repo.db_path()).unwrap());
+        let fresh = run_update(
+            &fresh_repo,
+            &fresh_config,
+            &fresh_store,
+            Some(&driver),
+            None,
+            false,
+            4,
+        )
+        .unwrap();
+        assert_eq!(fresh.shards_extracted, 4);
+
+        assert_eq!(
+            stable_symbol_keys(&store, incremental.snapshot),
+            stable_symbol_keys(&fresh_store, fresh.snapshot),
+            "an incrementally-updated tree with mixed reuse/extract decisions must carry the \
+             same symbol identities as a from-scratch full index of the same final tree"
+        );
+        assert_eq!(
+            relation_stable_projection(&store, incremental.snapshot),
+            relation_stable_projection(&fresh_store, fresh.snapshot)
+        );
+        assert_eq!(
+            call_site_stable_counts(&store, incremental.snapshot),
+            call_site_stable_counts(&fresh_store, fresh.snapshot)
+        );
+    }
+
+    /// plan/codekb.md item 43 Stage 4, verification item 5: mirrors
+    /// [`incremental_update_reuses_unchanged_shards_and_full_matches_incremental`]
+    /// for a fixture with shared header blocks, closing the Phase 6
+    /// full-vs-incremental equivalence gate for the dedup design.
+    ///
+    /// # Why logical projections, not `fact_counts`/raw ids
+    ///
+    /// [`Store::fact_counts`] sums `snapshot_shards`-scoped counts, i.e. it
+    /// already counts a shared block once PER REGISTRATION (its
+    /// documented multiplicity semantics -- plan item 43's "synthesized
+    /// session counts unchanged" note), and that count is a property of
+    /// how many TUs include a header, not of how the header's block was
+    /// computed -- so it is expected to match between the incremental and
+    /// `--full` snapshots here exactly as it does without shared headers.
+    /// What is NOT expected to match is which PHYSICAL shard id backs a
+    /// given registration: `--full` re-extracts and re-interns every
+    /// header from scratch in decide order, so the same header's block can
+    /// land under a different physical shard id than the incremental
+    /// path's (reused) one even though its content -- and therefore every
+    /// symbol/relation/call-site derived from it -- is identical. The
+    /// comparison below therefore stays at the stable-key/query level
+    /// ([`stable_symbol_keys`]/[`relation_stable_projection`]/
+    /// [`call_site_stable_counts`]), matching what the plan's Phase 6 gate
+    /// has always actually asked for (semantic equivalence, not byte
+    /// identity of physical storage).
+    #[test]
+    fn incremental_lifecycle_with_shared_header_blocks_matches_a_full_reindex() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-shared-header-lifecycle");
+        // header_0 shared by all 3 TUs; header_1 shared only by tu_0/tu_1.
+        let config = config_with_partially_shared_header_cxx_sources(&repo, 3, 2, 2);
+        let store = Arc::new(Store::open(&repo.db_path()).unwrap());
+
+        // (a) First update: everything is new.
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(first.shards_extracted, 3);
+
+        // (b) No-change update: short-circuits.
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert!(second.unchanged);
+        assert_eq!(second.snapshot, first.snapshot);
+
+        // (c) Edit the partially-shared header: tu_0/tu_1 extract, tu_2
+        // reuses.
+        fs::write(
+            repo.path().join("src/header_1.hpp"),
+            "#pragma once\ninline int header_1_value() { return 999; }\n",
+        )
+        .unwrap();
+        let third = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(third.shards_extracted, 2);
+        assert_eq!(third.shards_reused, 1);
+
+        let symbols_third = stable_symbol_keys(&store, third.snapshot);
+        let relations_third = relation_stable_projection(&store, third.snapshot);
+        let call_sites_third = call_site_stable_counts(&store, third.snapshot);
+        let counts_third = store.fact_counts(third.snapshot).unwrap();
+
+        // (d) `--full` re-extracts and re-interns everything from scratch;
+        // the result must be logically equivalent to (c) -- see this
+        // test's doc comment for why the comparison is at the stable-key
+        // level rather than `fact_counts`/raw ids.
+        let fourth = run_update(&repo, &config, &store, Some(&driver), None, true, 1).unwrap();
+        assert_eq!(fourth.shards_reused, 0);
+        assert_eq!(fourth.shards_extracted, 3);
+
+        assert_eq!(stable_symbol_keys(&store, fourth.snapshot), symbols_third);
+        assert_eq!(
+            relation_stable_projection(&store, fourth.snapshot),
+            relations_third
+        );
+        assert_eq!(
+            call_site_stable_counts(&store, fourth.snapshot),
+            call_sites_third
+        );
+        // `fact_counts` (session-level, multiplicity-scoped) IS expected
+        // to match here too -- see this test's doc comment.
+        assert_eq!(store.fact_counts(fourth.snapshot).unwrap(), counts_third);
+    }
 }

@@ -1055,6 +1055,32 @@ fn merge_copy_stats(first: CopyStats, second: CopyStats) -> Result<CopyStats, St
 /// statement text with `format!` carries no injection risk --
 /// `rusqlite` has no bind-parameter syntax for table identifiers.
 ///
+/// # Fan-out regression (plan/codekb.md item 43 Stage 4, found dogfooding
+/// on Autoware)
+///
+/// The scoping subquery below `SELECT DISTINCT shard_id ...` is load-
+/// bearing, not a style choice: a header block shard (Stage 3) can be
+/// registered under many DIFFERENT build contexts within the SAME
+/// `prev_snapshot` -- that is the entire point of sharing it. A naive
+/// `JOIN snapshot_shards ss ON ss.shard_id = f.shard_id WHERE ss.snapshot_id
+/// = ?1` fans `f`'s rows out once per REGISTRATION of that shard, so
+/// `COUNT(*) ... GROUP BY f.shard_id` counted a shared shard's relations (or
+/// call targets) once per referencing context instead of once, inflating
+/// every count by that shard's sharing multiplicity. `Store::
+/// reuse_sessions_batch` then read this inflated per-shard count for EVERY
+/// pair reusing that shard, so the error compounded on both the
+/// already-registered side and the newly-reused side. Measured on Autoware
+/// (2,592 C++ contexts, header blocks shared widely): a single-source-file
+/// incremental update reported "C++ facts ingested: 44,101,208" against a
+/// directly-queried true session-level total of 8,218,893 (5.4x). This
+/// counter is display/statistics only -- [`register_shard`]'s own offset
+/// arithmetic reads `shards.symbol_count`/etc. (a stored per-shard scalar,
+/// never this join) and every reader resolves relations/call targets by
+/// `shard_id` directly, so no fact data was ever duplicated or lost -- but
+/// the inflated count is exactly what `codekb update`'s own summary and
+/// [`super::UpdateSummary::cxx_facts`]/[`super::UpdateSummary::rust_facts`]
+/// report to a caller, so it must be correct.
+///
 /// # Errors
 ///
 /// Returns [`StoreError::Sqlite`] on database failure.
@@ -1065,8 +1091,9 @@ fn grouped_shard_counts(
 ) -> Result<HashMap<i64, i64>, StoreError> {
     let sql = format!(
         "SELECT f.shard_id, COUNT(*) FROM {table} f \
-         JOIN snapshot_shards ss ON ss.shard_id = f.shard_id \
-         WHERE ss.snapshot_id = ?1 GROUP BY f.shard_id"
+         JOIN (SELECT DISTINCT shard_id FROM snapshot_shards WHERE snapshot_id = ?1) ss \
+         ON ss.shard_id = f.shard_id \
+         GROUP BY f.shard_id"
     );
     let mut stmt = tx.prepare(&sql)?;
     let rows = stmt.query_map(params![prev_snapshot_sql], |row| {
@@ -2485,6 +2512,82 @@ mod tests {
         assert_eq!(
             raw_snapshot_shards, 2,
             "one snapshot_shards row per owning context, within this one snapshot"
+        );
+    }
+
+    /// Regression (plan/codekb.md item 43 Stage 4, found dogfooding on
+    /// Autoware): [`Store::reuse_sessions_batch`]'s relations/call-target
+    /// counts must reflect a shard's TRUE physical row count, never
+    /// inflated by how many DIFFERENT contexts already share that shard in
+    /// `prev_snapshot`. `grouped_shard_counts`'s old `JOIN snapshot_shards
+    /// ss ON ss.shard_id = f.shard_id` fanned a shared shard's relations
+    /// out once per registration (measured on Autoware: a single-TU
+    /// incremental update over 2,592 widely-shared header blocks reported
+    /// "C++ facts ingested: 44,101,208" against a directly-queried true
+    /// total of 8,218,893, 5.4x). This test reproduces the minimal trigger:
+    /// one shard shared by TWO contexts within `prev_snapshot` (mirroring
+    /// [`fact_counts_sums_a_shard_shared_by_two_contexts_in_one_snapshot`]'s
+    /// setup), then reuses only ONE of those two registrations into a new
+    /// snapshot -- the returned [`ReuseStats`] must report that shard's
+    /// singular relations/call-target count, not double it.
+    #[test]
+    fn reuse_sessions_batch_does_not_inflate_counts_for_a_shard_shared_across_contexts() {
+        let store = open("shared-shard-batch-no-inflation");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let source_context = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern source ctx");
+        store
+            .ingest_batch(
+                source,
+                &one_shard_batch(source_context, "shared"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest shared shard");
+
+        // `prev_snapshot`: the SAME physical shard registered under TWO
+        // different contexts -- exactly what a header block shared by two
+        // TUs looks like.
+        let prev_snapshot = store.create_snapshot(1, "t").expect("create prev");
+        let context_a = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern context a");
+        let context_b = store
+            .intern_build_context(prev_snapshot, Language::Cxx, "hash-b", "{}")
+            .expect("intern context b");
+        store
+            .reuse_session(source, source_context, prev_snapshot, context_a)
+            .expect("reuse into context a");
+        store
+            .reuse_session(source, source_context, prev_snapshot, context_b)
+            .expect("reuse into context b, same prev_snapshot, same shard");
+
+        // Reuse only context_a's registration into a fresh destination
+        // snapshot via the BATCHED path under test.
+        let dest = store.create_snapshot(1, "t").expect("create dest");
+        let context_c = store
+            .intern_build_context(dest, Language::Cxx, "hash-a", "{}")
+            .expect("intern context c");
+        let stats = store
+            .reuse_sessions_batch(prev_snapshot, dest, &[(context_a, context_c)])
+            .expect("reuse_sessions_batch");
+
+        assert_eq!(stats.len(), 1);
+        assert_eq!(
+            stats[0].copy,
+            CopyStats {
+                files: 1,
+                types: 1,
+                symbols: 1,
+                relations: 1,
+                call_sites: 1,
+                call_targets: 1,
+                evidence: 2,
+            },
+            "a shard registered under TWO contexts in prev_snapshot must still report its own \
+             singular relations/call-target counts when only ONE of those registrations is \
+             reused, not one count per prev_snapshot registration"
         );
     }
 
