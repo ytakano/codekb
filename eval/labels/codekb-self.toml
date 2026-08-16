@@ -2,10 +2,11 @@
 # (plan/codekb.md remaining-work item 1, Phase 6: "precision/recall
 # measurement on manually labeled real-repository samples").
 #
-# Labeling method: every case was verified by hand on 2026-08-10 -- the
-# codekb answer cross-checked against `grep -rn` for every call site plus a
-# reading of each site's source. Re-verify a case before editing it; a
-# label is a claim about the CODE, not about codekb's current answer.
+# Labeling method: every case was verified by hand on 2026-08-10 and
+# re-verified on 2026-08-17 -- the codekb answer cross-checked against
+# `grep -rn` for every call site plus a reading of each site's source.
+# Re-verify a case before editing it; a label is a claim about the CODE,
+# not about codekb's current answer.
 #
 # SCOPE: ground truth is defined within indexed build contexts (workspace
 # lib/bin targets). Integration-test targets (`tests/*.rs` binaries) and
@@ -43,6 +44,7 @@ notes = "grep shows one more call in crates/codekb-cli/tests/cli.rs (integration
 target = "codekb_graph::cache::load_call_graph_cached"
 query = "callers"
 must = [
+    "codekb_graph::tests::cache::a_gc_reissued_snapshot_id_does_not_serve_the_previous_snapshots_graph",
     "codekb_graph::tests::cache::corrupted_cache_file_falls_back_to_a_correct_rebuild",
     "codekb_graph::tests::cache::no_cache_dir_behaves_exactly_like_load_call_graph",
     "codekb_graph::tests::cache::second_call_returns_the_same_graph_from_the_cache",
@@ -50,7 +52,7 @@ must = [
     "codekb_query::service::QueryService::graph::{closure#0}",
 ]
 may = []
-notes = "7 call sites over 5 unique callers (two tests call twice); the QueryService caller is a closure-scoped symbol"
+notes = "9 call sites over 6 unique callers (three tests call twice); the QueryService caller is a closure-scoped symbol. Re-verified 2026-08-17: added a_gc_reissued_snapshot_id_does_not_serve_the_previous_snapshots_graph (new GC test, calls at cache.rs:252 and :317)"
 
 # --- dyn dispatch through &dyn Trait, same-crate + cross-crate callers ----
 
@@ -75,7 +77,7 @@ may = [
 ]
 notes = "Arc<dyn UpdateRunner> receiver inside the daemon job-worker thread closure; trait lives in codekb-mcp, impl in codekb-cli -- the case that exposed the 2026-08-10 smart-pointer-receiver and cross-crate-overrides extraction defects"
 
-# --- large caller set (31 unique), production + unit tests ----------------
+# --- large caller set (38 unique), production + unit tests ----------------
 
 [[case]]
 target = "codekb_normalize::normalize::normalize_snapshot"
@@ -83,9 +85,11 @@ query = "callers"
 must = [
     "codekb::commands::query::tests::prepared_repo",
     "codekb::commands::update::normalize_and_validate",
+    "codekb_bench::eval::tests::overload_service",
     "codekb_bench::micro::bench_normalize",
     "codekb_bench::synthetic::build_synthetic_snapshot",
     "codekb_context::tests::fixture::build_fixture",
+    "codekb_graph::tests::cache::a_gc_reissued_snapshot_id_does_not_serve_the_previous_snapshots_graph",
     "codekb_graph::tests::cache::build_snapshot",
     "codekb_graph::tests::store_backed::empty_candidate_set_call_site_is_recorded_separately_from_unresolved",
     "codekb_graph::tests::store_backed::end_to_end_snapshot_to_call_graph_to_path_query",
@@ -93,27 +97,32 @@ must = [
     "codekb_logic::tests::store_backed::end_to_end_snapshot_to_affected_test",
     "codekb_logic::tests::store_backed::end_to_end_snapshot_to_change_impact",
     "codekb_logic::tests::store_backed::end_to_end_snapshot_to_effect_reachability",
+    "codekb_logic::tests::store_backed::end_to_end_snapshot_to_use_edge_impact",
     "codekb_mcp::tests::build_active_snapshot_with_one_symbol",
     "codekb_normalize::tests::cross_tu_header_symbol_converges_with_lowest_id_canonical",
     "codekb_normalize::tests::degradation_demotes_a_non_partial_candidate_set_to_partial_when_a_run_failed",
     "codekb_normalize::tests::degradation_leaves_an_already_partial_candidate_set_unrecorded",
+    "codekb_normalize::tests::degradation_never_promotes_an_unknown_candidate_set_to_partial",
     "codekb_normalize::tests::degradation_only_fires_when_an_extractor_run_failed",
     "codekb_normalize::tests::distinct_fingerprints_stay_separate_norm_symbols",
+    "codekb_normalize::tests::equivalence_hand_computed_expectation_across_tiebreaks_and_corroboration",
     "codekb_normalize::tests::file_reconciliation_matches_exact_path_and_leaves_others_unmatched",
     "codekb_normalize::tests::normalization_is_deterministic_across_identically_built_snapshots",
     "codekb_normalize::tests::normalize_snapshot_rejects_a_snapshot_not_in_normalizing_state",
     "codekb_normalize::tests::scip_and_clang_duplicate_prefers_compiler_resolved_and_marks_corroborated",
+    "codekb_normalize::tests::scip_shaped_batch_with_declared_files_reconciles_by_exact_path",
     "codekb_normalize::tests::widening_adds_a_cross_context_override_the_call_sites_own_targets_missed",
     "codekb_normalize::tests::widening_and_degradation_are_deterministic_across_identically_built_snapshots",
+    "codekb_normalize::tests::widening_excludes_a_target_test_gated_in_its_only_originating_session",
     "codekb_normalize::tests::widening_is_a_no_op_when_every_known_override_is_already_a_base_target",
     "codekb_normalize::tests::widening_skips_and_counts_a_declared_target_with_no_norm_mapping",
+    "codekb_normalize::tests::widening_still_includes_a_target_test_gated_in_only_one_of_two_unified_sessions",
     "codekb_query::tests::effects::build_effects_fixture",
     "codekb_query::tests::fixture::build_fixture",
-    "codekb_viz::tests::fixture::build_diff_snapshot",
-    "codekb_viz::tests::fixture::build_route_fixture",
+    "codekb_query::tests::resolve::subsequence_fixture",
 ]
 may = []
-notes = "grep cross-check: every grep call-site file maps into this set; the one extra grep hit is crates/codekb-cli/tests/daemon.rs (integration test, out of scope)"
+notes = "Re-verified 2026-08-17: removed codekb_viz::tests::fixture::{build_diff_snapshot,build_route_fixture} (deleted with the old viz query UI in commit b9f7fff); added 9 callers introduced since 2026-08-10 (bench eval overload_service, graph GC cache test, logic use-edge-impact test, five new normalize unit tests, query resolve subsequence_fixture). grep cross-check: every grep call-site file maps into this set; the extra grep hits are crates/codekb-cli/tests/daemon.rs, crates/codekb-cli/tests/mcp_stdio_proxy.rs, and crates/codekb-scip/tests/e2e_store.rs (integration tests, out of scope)"
 
 # --- zero callers: the binary entry point ---------------------------------
 
