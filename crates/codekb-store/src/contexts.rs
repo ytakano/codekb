@@ -37,6 +37,7 @@ pub(crate) fn language_to_text(language: Language) -> &'static str {
     match language {
         Language::Cxx => "cxx",
         Language::Rust => "rust",
+        Language::C => "c",
     }
 }
 
@@ -44,6 +45,7 @@ pub(crate) fn language_from_text(text: &str) -> Result<Language, StoreError> {
     match text {
         "cxx" => Ok(Language::Cxx),
         "rust" => Ok(Language::Rust),
+        "c" => Ok(Language::C),
         other => Err(StoreError::Corruption(format!(
             "unrecognized language {other:?}"
         ))),

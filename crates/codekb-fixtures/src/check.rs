@@ -263,11 +263,16 @@ fn check_symbol(view: &BatchView<'_>, expected: &ExpectedSymbol, violations: &mu
             && expected
                 .has_definition
                 .is_none_or(|want| want == symbol.definition.is_some())
+            && expected
+                .language
+                .as_deref()
+                .is_none_or(|want| snake_case_tag(&symbol.language) == want)
     });
     if !satisfied {
         violations.push(format!(
-            "expected symbol `{}` (kind = {:?}, has_definition = {:?}) was not found",
-            expected.path, expected.kind, expected.has_definition
+            "expected symbol `{}` (kind = {:?}, has_definition = {:?}, language = {:?}) \
+             was not found",
+            expected.path, expected.kind, expected.has_definition, expected.language
         ));
     }
 }

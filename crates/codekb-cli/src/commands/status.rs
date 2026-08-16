@@ -203,6 +203,7 @@ fn print_stale_contexts(
                     match language {
                         Language::Cxx => "cxx",
                         Language::Rust => "rust",
+                        Language::C => "c",
                     }
                 );
             }

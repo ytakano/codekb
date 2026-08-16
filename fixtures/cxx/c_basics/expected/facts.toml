@@ -1,0 +1,154 @@
+schema = 1
+language = "cxx"
+feature = "c_basics"
+note = "First-class C support (docs/semantic-model.md's C language-coverage discussion): plain functions with direct calls, a struct + enum + typedef, a `static` (TU-local) function called locally, an `extern` declaration in the header with the definition in a different translation unit (cross-TU unification), type-position references firing on a plain C RecordDecl/EnumDecl (item 33's hooks), and one C++ translation unit (consumer.cpp) sharing the same header -- the mixed C/C++ case. `language = \"cxx\"` above is this fixture's HARNESS subtree (fixtures/cxx/, the Clang-family harness FixtureLanguage); the per-symbol `language` assertions below (\"c\" vs \"cxx\") are the new per-fact distinction this fixture exists to pin. The stable-key byte-identity half of the mixed-header case (same StableSymbolKey, different `language`) cannot be expressed by this subset-matching checker and is asserted directly in crates/codekb-extract-cxx/tests/c_language.rs instead."
+
+[[symbol]]
+path = "point"
+kind = "class"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "point_t"
+kind = "type_alias"
+language = "c"
+
+[[symbol]]
+path = "color"
+kind = "enum"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "color_red"
+kind = "enum_variant"
+language = "c"
+
+[[symbol]]
+path = "square"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "helper_sum"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "compute"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "point_sum"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "point_x"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "next_color"
+kind = "function"
+has_definition = true
+language = "c"
+
+# The extern-declared, cross-TU-defined function: has_definition = true is
+# satisfied by shared_impl.c's own session once pooled with main.c's.
+[[symbol]]
+path = "shared_add"
+kind = "function"
+has_definition = true
+language = "c"
+
+# The SAME function, seen from consumer.cpp's C++ session: only a
+# declaration there (no local definition), and language = "cxx" instead of
+# "c" -- both symbols share one StableSymbolKey (see this file's note and
+# c_language.rs).
+[[symbol]]
+path = "shared_add"
+kind = "function"
+language = "cxx"
+
+[[symbol]]
+path = "consume"
+kind = "function"
+has_definition = true
+language = "cxx"
+
+# Struct contains its fields (proves is_container_kind's C-struct fix
+# alongside classify_kind's).
+[[relation]]
+kind = "contains"
+from = "point"
+to = "point::x"
+
+# Enum contains its variants.
+[[relation]]
+kind = "contains"
+from = "color"
+to = "color_red"
+
+# A typedef's own right-hand side: point_t -> point.
+[[relation]]
+kind = "references"
+from = "point_t"
+to = "point"
+
+# A parameter type through the alias: point_sum -> point_t (a two-hop
+# chain together with the relation above, mirroring
+# fixtures/cxx/type_position_references's WidgetAlias case).
+[[relation]]
+kind = "references"
+from = "point_sum"
+to = "point_t"
+
+# A parameter type naming the plain C struct DIRECTLY (not through the
+# typedef): the direct proof that VisitRecordTypeLoc's getDecl() hook
+# fires on a C RecordDecl, not just a C++ CXXRecordDecl.
+[[relation]]
+kind = "references"
+from = "point_x"
+to = "point"
+
+# The EnumDecl mirror of the direct-struct case above.
+[[relation]]
+kind = "references"
+from = "next_color"
+to = "color"
+
+# Direct call to a TU-local `static` function.
+[[call]]
+caller = "helper_sum"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "square", modality = "must" },
+]
+
+# Direct call to the extern function whose definition is in a different
+# translation unit.
+[[call]]
+caller = "compute"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "shared_add", modality = "must" },
+]
+
+# The C++ consumer's own call to the same shared_add.
+[[call]]
+caller = "consume"
+dispatch = "direct"
+resolution = "exact"
+targets = [
+    { symbol = "shared_add", modality = "must" },
+]

@@ -7,11 +7,32 @@
 use serde::{Deserialize, Serialize};
 
 /// The source language a fact was extracted from.
+///
+/// `C` is additive (no migration; TEXT storage, `snake_case` wire `"c"`),
+/// following the same pattern `RelationKind::TestGated` did. It matters only
+/// on [`crate::facts::SymbolFact::language`] and other *fact*-level fields:
+/// [`crate::facts::StableSymbolKey::language`] deliberately stays `Cxx` for
+/// facts extracted from EITHER a C or a C++ translation unit, never `C`.
+/// This is load-bearing, not an oversight -- a header shared by a `.c` and a
+/// `.cpp` translation unit declares the same symbol, and per
+/// `docs/semantic-model.md` section 4.3 ("facts, not keys, carry the
+/// context") those two extraction sessions must unify into one cross-
+/// snapshot identity; splitting the stable key by C vs. C++ would fracture
+/// "callers of foo" into two disjoint answers in a mixed C/C++ repository.
+/// So `language` on the stable key names a *unification family*
+/// (c-family vs. Rust) rather than a precise source language: every fact
+/// still carries its own precise [`Language`] (including `C`), only the
+/// cross-snapshot identity groups C and C++ together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
     Cxx,
     Rust,
+    /// A C translation unit's fact, detected authoritatively from Clang's
+    /// parsed `LangOptions` (`!LangOptions::CPlusPlus`), never from a file
+    /// extension. Never appears on a [`crate::facts::StableSymbolKey`] --
+    /// see this enum's own doc comment.
+    C,
 }
 
 /// The kind of a symbol (docs/semantic-model.md section 4.1).
@@ -391,6 +412,7 @@ mod tests {
     fn language_roundtrips() {
         roundtrip(&Language::Cxx);
         roundtrip(&Language::Rust);
+        roundtrip(&Language::C);
     }
 
     #[test]

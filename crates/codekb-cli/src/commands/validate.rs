@@ -90,8 +90,10 @@ fn print_metrics(metrics: &Metrics) {
         metrics.norm.session_symbols, metrics.norm.norm_symbols, metrics.norm.cross_context_groups
     );
     println!(
-        "  symbols by language: cxx={} rust={}",
-        metrics.symbols_by_language.cxx, metrics.symbols_by_language.rust
+        "  symbols by language: cxx={} rust={} c={}",
+        metrics.symbols_by_language.cxx,
+        metrics.symbols_by_language.rust,
+        metrics.symbols_by_language.c
     );
 }
 

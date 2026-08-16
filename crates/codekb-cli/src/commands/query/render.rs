@@ -474,6 +474,7 @@ fn language_text(language: Language) -> &'static str {
     match language {
         Language::Cxx => "cxx",
         Language::Rust => "rust",
+        Language::C => "c",
     }
 }
 

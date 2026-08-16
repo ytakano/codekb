@@ -46,6 +46,15 @@ void write_stable_key(MsgpackWriter &w, const StableSymbolKey &key) {
   w.write_map_header(6);
   w.write_str("schema_version");
   w.write_uint(key.schema_version);
+  // DELIBERATELY always "cxx", never per-instance -- unlike
+  // `write_symbol_fact`'s own `language` field just below, which DOES vary
+  // (`language_name(fact.language)`, `C` or `Cxx`). A stable key's
+  // `language` names the C/C++ unification family, not the precise
+  // language of the fact that produced it, so a C and a C++ translation
+  // unit's facts about the same declaration (e.g. a shared header) get
+  // byte-identical stable keys and unify into one cross-snapshot identity.
+  // See `codekb_schema::enums::Language`'s doc comment and
+  // `docs/semantic-model.md` section 4.3.
   w.write_str("language");
   w.write_str("cxx");
   w.write_str("package_or_crate");
@@ -65,7 +74,7 @@ void write_symbol_fact(MsgpackWriter &w, const SymbolFact &fact) {
   w.write_str("stable_key");
   write_stable_key(w, fact.stable_key);
   w.write_str("language");
-  w.write_str("cxx");
+  w.write_str(language_name(fact.language));
   w.write_str("kind");
   w.write_str(symbol_kind_name(fact.kind));
   w.write_str("display_name");
@@ -239,6 +248,14 @@ void FrameWriter::emit_header(uint32_t build_context,
   w.write_str("codekb-clang-driver");
   w.write_str("extractor_version");
   w.write_str(kExtractorVersion);
+  // The extractor-family identity (this is the Clang C/C++ driver, as
+  // opposed to codekb-ra-worker), not a per-translation-unit classification
+  // -- and it could not be the latter anyway: the header is emitted here,
+  // in `main.cpp::run`, before the compiler has parsed anything, so
+  // whether THIS translation unit is C or C++ is not yet knowable from
+  // `LangOptions`. Each translation unit's own `SymbolFact::language` (see
+  // `protocol.cpp`'s `write_symbol_fact`) carries that precise,
+  // per-instance answer once parsing has actually happened.
   w.write_str("language");
   w.write_str("cxx");
   w.write_str("build_context");

@@ -3674,6 +3674,10 @@ fn scip_language_tag(language: Language) -> &'static str {
     match language {
         Language::Cxx => "cxx",
         Language::Rust => "rust",
+        // SCIP indexes never carry a distinct C language (see
+        // `codekb_scip::import`'s own `Language::C` handling); this arm
+        // exists only to keep the match exhaustive.
+        Language::C => "c",
     }
 }
 

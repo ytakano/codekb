@@ -143,6 +143,8 @@ pub struct LanguageCounts {
     pub cxx: usize,
     /// Number of `Language::Rust` symbols.
     pub rust: usize,
+    /// Number of `Language::C` symbols.
+    pub c: usize,
 }
 
 /// The subset of plan Phase 6's "Initial quality metrics" computable from a
@@ -1051,6 +1053,7 @@ fn compute_metrics(
         let counter = match symbol.language {
             Language::Cxx => &mut symbols_by_language.cxx,
             Language::Rust => &mut symbols_by_language.rust,
+            Language::C => &mut symbols_by_language.c,
         };
         *counter = counter.checked_add(1).ok_or(ValidateError::CountOverflow)?;
     }

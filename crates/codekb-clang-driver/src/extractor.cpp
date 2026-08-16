@@ -114,6 +114,19 @@ std::string qualified_name_of(const clang::NamedDecl *decl, const clang::LangOpt
   return out;
 }
 
+// The precise per-fact language for a translation unit whose parsed
+// `LangOptions` is `lang_opts`: authoritative and the ONLY source consulted
+// -- never the source file's extension or the compile command's driver
+// mode string, both of which a compilation database can spell in ways that
+// do not match Clang's own parse (e.g. a `.h` header compiled as C++, or an
+// explicit `-x c`/`-x c++` override) -- so this is always Clang's own
+// answer to "did this translation unit actually parse as C++". Called once
+// per session by `SemanticFrontendAction::BeginSourceFileAction`, which
+// feeds the result into `FactBuilder::set_language`.
+Language language_of(const clang::LangOptions &lang_opts) {
+  return lang_opts.CPlusPlus ? Language::Cxx : Language::C;
+}
+
 // The `FunctionDecl` whose parameter list determines `decl`'s printed
 // signature suffix (see `signature_suffix_of` below): `decl` itself when it
 // already is one (covers plain functions, methods, constructors, and
@@ -317,11 +330,11 @@ std::optional<SymbolKind> classify_kind(const clang::NamedDecl *decl) {
   if (llvm::isa<clang::NamespaceDecl>(decl)) {
     return SymbolKind::Namespace;
   }
-  if (const auto *record = llvm::dyn_cast<clang::CXXRecordDecl>(decl)) {
-    if (record->isLambda()) {
+  if (const auto *cxx_record = llvm::dyn_cast<clang::CXXRecordDecl>(decl)) {
+    if (cxx_record->isLambda()) {
       return std::nullopt;
     }
-    switch (record->getTagKind()) {
+    switch (cxx_record->getTagKind()) {
     case clang::TagTypeKind::Union:
       return SymbolKind::Union;
     case clang::TagTypeKind::Struct:
@@ -333,6 +346,29 @@ std::optional<SymbolKind> classify_kind(const clang::NamedDecl *decl) {
       return SymbolKind::Class;
     default:
       return std::nullopt; // __interface and other MSVC-isms: not modeled.
+    }
+  }
+  // A C translation unit's `struct`/`union` is a plain `clang::RecordDecl`,
+  // never a `CXXRecordDecl` -- that subclass exists only when compiling as
+  // C++ (`CPlusPlus` in `LangOptions`), so this branch is checked separately
+  // AFTER the `CXXRecordDecl` one above (which it would never reach:
+  // `CXXRecordDecl` derives from `RecordDecl`, so the `dyn_cast` above
+  // already claims every C++ record). Without this branch, every C
+  // struct/union `RecordDecl` fell through to the final `return
+  // std::nullopt` below and the driver silently produced no `SymbolFact`
+  // for any C struct at all (found auditing `fixtures/cxx/c_basics`; see
+  // `docs/semantic-model.md`'s C language-coverage note). `isLambda`/
+  // `getTagKind() == Class` never arise on a plain `RecordDecl` (a lambda
+  // closure and a `class` keyword both require C++), so this branch is
+  // simpler than the one above rather than a truncated copy of it.
+  if (const auto *record = llvm::dyn_cast<clang::RecordDecl>(decl)) {
+    switch (record->getTagKind()) {
+    case clang::TagTypeKind::Union:
+      return SymbolKind::Union;
+    case clang::TagTypeKind::Struct:
+      return SymbolKind::Class;
+    default:
+      return std::nullopt;
     }
   }
   if (llvm::isa<clang::EnumDecl>(decl)) {
@@ -365,8 +401,14 @@ std::optional<SymbolKind> classify_kind(const clang::NamedDecl *decl) {
 // Whether `context` is a kind of container this driver records `contains`
 // edges for (docs/semantic-model.md section 5.1: "namespace->type,
 // module->item, type->member").
+//
+// `RecordDecl` rather than `CXXRecordDecl`: a plain C struct/union is a
+// `RecordDecl`, not a `CXXRecordDecl` (see `classify_kind`'s C branch), and
+// `isa<RecordDecl>` already matches every `CXXRecordDecl` too (it is the
+// base class), so this one check covers both a C struct's fields and a C++
+// class/struct/union's members without a separate C-specific arm.
 bool is_container_kind(const clang::DeclContext *context) {
-  return llvm::isa<clang::NamespaceDecl>(context) || llvm::isa<clang::CXXRecordDecl>(context) ||
+  return llvm::isa<clang::NamespaceDecl>(context) || llvm::isa<clang::RecordDecl>(context) ||
          llvm::isa<clang::EnumDecl>(context);
 }
 
@@ -1695,8 +1737,9 @@ private:
     const Visibility visibility = external ? Visibility::Public : visibility_of(decl);
 
     StableSymbolKey key{builder_.schema_version(), qualified, *kind, fingerprint};
-    builder_.push_symbol(SymbolFact{id, key, *kind, display, qualified, definition_span,
-                                     builder_.build_context(), visibility, evidence_id});
+    builder_.push_symbol(SymbolFact{id, key, builder_.language(), *kind, display, qualified,
+                                     definition_span, builder_.build_context(), visibility,
+                                     evidence_id});
 
     if (!external) {
       const clang::DeclContext *parent_context = decl->getDeclContext();
@@ -1885,6 +1928,12 @@ public:
   explicit SemanticFrontendAction(FactBuilder &builder) : builder_(builder) {}
 
   bool BeginSourceFileAction(clang::CompilerInstance &compiler) override {
+    // Set before anything else in this method: every `SymbolFact` this
+    // session pushes (from here on, whether via the AST visitor or the
+    // preprocessor callback registered right below) is tagged with this
+    // translation unit's language (see `language_of`'s and
+    // `FactBuilder::set_language`'s doc comments).
+    builder_.set_language(language_of(compiler.getLangOpts()));
     clang::Preprocessor &preprocessor = compiler.getPreprocessor();
     preprocessor.addPPCallbacks(std::make_unique<PreprocessorRecorder>(
         builder_, compiler.getSourceManager(), compiler.getLangOpts()));

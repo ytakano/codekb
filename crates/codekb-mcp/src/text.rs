@@ -16,6 +16,7 @@ pub(crate) fn language_text(language: Language) -> &'static str {
     match language {
         Language::Cxx => "cxx",
         Language::Rust => "rust",
+        Language::C => "c",
     }
 }
 
@@ -60,6 +61,7 @@ mod tests {
     fn language_text_matches_schema_vocabulary() {
         assert_eq!(language_text(Language::Cxx), "cxx");
         assert_eq!(language_text(Language::Rust), "rust");
+        assert_eq!(language_text(Language::C), "c");
     }
 
     #[test]

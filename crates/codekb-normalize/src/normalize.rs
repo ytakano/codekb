@@ -102,10 +102,18 @@ fn authority_rank(authority: SemanticAuthority) -> u8 {
 /// Deterministic ranking for [`Language`], used only to order stable-key
 /// groups before dense norm ids are assigned (step 3 of
 /// [`normalize_snapshot`]). Arbitrary but total and stable across runs.
+///
+/// `Language::C` is ranked here for future-proofing only: a
+/// [`StableSymbolKey::language`] never actually carries `C` today (it stays
+/// the c-family `Cxx` constant for both C and C++ facts, per
+/// `codekb_schema::enums::Language`'s doc comment), so this arm is presently
+/// unreachable through `group_sort_key`. The rank chosen (adjacent to `Cxx`)
+/// is, like the other two, arbitrary but total and stable.
 fn language_rank(language: Language) -> u8 {
     match language {
         Language::Cxx => 0,
-        Language::Rust => 1,
+        Language::C => 1,
+        Language::Rust => 2,
     }
 }
 

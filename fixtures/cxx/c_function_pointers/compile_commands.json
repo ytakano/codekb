@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "src/ops.c",
+    "arguments": ["cc", "-x", "c", "-std=c11", "-c", "src/ops.c"]
+  }
+]

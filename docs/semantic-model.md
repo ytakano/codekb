@@ -355,6 +355,15 @@ pub struct StableSymbolKey {
 * The stable key deliberately excludes the build context: the same symbol seen from
   two contexts shares one key. Context-dependent facts stay separate because facts,
   not keys, carry the context.
+* `language` on the stable key names a **unification family**, not a fact's precise
+  source language: it is `Rust` for Rust facts, and `Cxx` for BOTH C and C++ facts
+  (`Language::C` never appears here — see section 9.2). This is the same "facts, not
+  keys, carry the context" principle applied to language specifically: a header
+  shared by a `.c` and a `.cpp` translation unit declares the same symbol, and
+  splitting the stable key by C vs. C++ would fracture "callers of `foo`" into two
+  disjoint answers in a mixed C/C++ repository. Every fact still carries its own
+  exact `Language` (`SymbolFact::language` can be `C`); only the cross-snapshot
+  identity groups C and C++ into one c-family bucket.
 
 Cross-snapshot matching quality:
 
@@ -636,7 +645,64 @@ Omitting `--repo-root` preserves this driver's original, narrower boundary:
 only actual system headers (`-isystem`/angle-bracket system search paths) get
 stub treatment.
 
-### 9.2 Rust
+### 9.2 C
+
+C is first-class, not a degraded mode of the C++ driver: `codekb-clang-driver`
+already parses C translation units (proven at scale on ~700 rosidl-generated
+`.c` translation units), and the language a C symbol's facts carry is set from
+Clang's own parsed `LangOptions` (`!LangOptions::CPlusPlus`), never guessed
+from a `.c`/`.h` file extension or a compile command's driver-mode string —
+the driver-mode detection in `codekb-build-cxx::DriverMode` (`cc`/`gcc`/
+`-x c`/`--driver-mode=gcc`) only chooses which compiler flags to run; what the
+compiler *actually* parsed is the sole authority for a fact's language.
+
+Supported: plain functions and direct calls, structs/unions/enums/typedefs
+(a plain C `RecordDecl`/`EnumDecl`, not a C++ `CXXRecordDecl`, still produces a
+`Struct`/`Union`/`Enum`-family [`SymbolKind::Class`/`Union`/`Enum`] symbol, its
+own `Contains` edges to its fields/enumerators, and type-position
+`References` edges per section 5.1/5.3 and item 33's hooks — a C mirror of
+the C++ discussion above), file-scoped `static` functions (TU-local, plain
+direct calls from within the same translation unit), and `extern`
+declarations whose definition lives in a different translation unit
+(ordinary cross-translation-unit unification, section 4.3 — no different
+from two C++ translation units sharing a declaration).
+
+Unsupported (recorded as unresolved, never guessed): function pointers as a
+dynamic-dispatch mechanism. C's only such mechanism is a plain function
+pointer, typically stored in a struct field and assigned one of several
+concrete functions at runtime (an "ops-struct" or vtable-by-hand pattern).
+The driver's function-pointer resolution heuristic
+(`SemanticVisitor::resolve_pointer_callee`) only inspects a callee that is
+itself a reference to a local variable with a single, syntactically visible
+initializer; a call through a struct field (`ops->read(x)`) is a `MemberExpr`
+callee, which that heuristic does not attempt to trace, so it is recorded as
+`Unresolved(UnknownFunctionPointerTarget)` rather than a candidate set (see
+`fixtures/cxx/c_function_pointers`). This is a documented limitation, not a
+soundness gap: an absent candidate set here is visible as an unresolved call
+site, never silently omitted.
+
+**Fact language vs. stable-key language.** Every [`SymbolFact`] (and other
+fact-level record) carries its own precise `Language`: `Cxx`, `Rust`, or `C`.
+A [`StableSymbolKey`], by contrast, never carries `C` — its `language` field
+stays `Cxx` for facts extracted from *either* a C or a C++ translation unit.
+This is deliberate: a header shared by a `.c` and a `.cpp` translation unit
+(the standard `#ifdef __cplusplus extern "C" { ... }` idiom) declares the same
+symbol, and per section 4.3 ("facts, not keys, carry the context") those two
+extraction sessions must unify into one cross-snapshot identity — splitting
+the stable key by C vs. C++ would fracture "callers of `foo`" into two
+disjoint answers in a mixed C/C++ repository, which is not a distinction any
+consumer of codekb's query surface should have to reason about. So
+`StableSymbolKey::language` names a *unification family* (c-family vs. Rust)
+rather than a precise source language, while every fact still carries its own
+exact one. `fixtures/cxx/c_basics` pins this directly: a `.c` translation
+unit defining `shared_add` and a `.cpp` translation unit only declaring it
+(via the shared, `extern "C"`-guarded header) produce `SymbolFact`s with
+byte-identical `StableSymbolKey`s and differing `language` fields
+(`crates/codekb-extract-cxx/tests/c_language.rs` asserts this at the driver
+level; the golden-fixture checker asserts the presence of both language
+variants but cannot itself assert key equality).
+
+### 9.3 Rust
 
 Supported: modules, visibility, re-exports, inherent impls, trait impls (incl.
 blanket impls as impl-level facts), generic bounds, associated items, static trait

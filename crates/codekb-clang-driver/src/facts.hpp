@@ -61,6 +61,21 @@ enum class SymbolKind {
 // `codekb_schema::enums::SymbolKind`'s serde representation.
 std::string_view symbol_kind_name(SymbolKind kind);
 
+// Mirrors the subset of `codekb_schema::enums::Language` this driver ever
+// produces (never `Rust`). Unlike `StableSymbolKey::language` below --
+// always the `"cxx"` c-family constant `protocol.cpp`'s `write_stable_key`
+// writes directly, deliberately never varying (see that function's
+// comment and `codekb_schema::enums::Language`'s doc comment: C and C++
+// facts must unify into one cross-snapshot identity) -- `SymbolFact`'s own
+// `language` field is precise per-instance data: a fact extracted from a C
+// translation unit is tagged `C`, a C++ one `Cxx`. Set once per driver
+// invocation by `FactBuilder::set_language`, from Clang's parsed
+// `LangOptions` (`SemanticFrontendAction::BeginSourceFileAction`), never
+// from the source file's extension.
+enum class Language { Cxx, C };
+
+std::string_view language_name(Language language);
+
 // Mirrors `codekb_schema::enums::Visibility`.
 enum class Visibility { Public, Crate, Restricted, Private };
 
@@ -185,13 +200,18 @@ struct StableSymbolKey {
   std::string signature_fingerprint;
 };
 
-// Mirrors `codekb_schema::facts::SymbolFact`. `language` and
-// `package_or_crate` are always `"cxx"` / `"."` for this driver, so unlike
-// the Rust struct they are not stored per-instance; `protocol.cpp` writes
-// the constants directly.
+// Mirrors `codekb_schema::facts::SymbolFact`. `package_or_crate` is always
+// `"."` for this driver, so unlike the Rust struct it is not stored
+// per-instance; `protocol.cpp` writes that constant directly. `language`,
+// unlike `package_or_crate`, IS stored per-instance: a C and a C++
+// translation unit can coexist in one repository (a header included by
+// both), so each `SymbolFact` needs its own precise language even though
+// `stable_key` never varies by it (see the `Language` enum's doc comment
+// above).
 struct SymbolFact {
   uint32_t id = 0;
   StableSymbolKey stable_key;
+  Language language = Language::Cxx;
   SymbolKind kind = SymbolKind::Function;
   std::string display_name;
   std::string qualified_name;
@@ -505,12 +525,30 @@ public:
   // needing its own copy of the constant.
   uint32_t schema_version() const { return schema_version_; }
 
+  // The language every `SymbolFact` this builder pushes from now on gets
+  // tagged with; see `set_language`.
+  Language language() const { return language_; }
+
+  // Sets the language this whole translation unit's facts carry. Called
+  // exactly once per session, from
+  // `SemanticFrontendAction::BeginSourceFileAction`, as soon as Clang's
+  // `LangOptions` are available (before any AST traversal or preprocessor
+  // callback runs) -- `!LangOptions::CPlusPlus` is the sole, authoritative
+  // test; a driver invocation is always exactly one translation unit (see
+  // `main.cpp::run`), so one call covers the whole batch. Defaults to
+  // `Language::Cxx` (this builder's original, only behavior) until set, so
+  // a caller that never calls this (none in production; only a test
+  // constructing a `FactBuilder` directly without going through the real
+  // frontend action) keeps the previous behavior.
+  void set_language(Language language) { language_ = language; }
+
 private:
   uint32_t build_context_;
   std::string extractor_version_;
   std::string compile_directory_;
   std::optional<std::string> repo_root_;
   uint32_t schema_version_;
+  Language language_ = Language::Cxx;
 
   uint32_t next_file_id_ = 0;
   // `clang::FileID` has no `std::hash` specialization (only the

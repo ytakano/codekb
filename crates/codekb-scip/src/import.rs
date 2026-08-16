@@ -121,9 +121,17 @@ impl ScipIndex {
         build_context: BuildContextId,
         resolver: &mut dyn FileResolver,
     ) -> Result<ScipImport, ScipError> {
-        let documents = match language {
+        // SCIP indexers only ever tag a document `"cpp"`/`"c++"`/`"cxx"` or
+        // `"rust"` (see `map_document_language`); there is no distinct SCIP
+        // language tag for C, so this index never has a `Language::C`
+        // document bucket to begin with. Requesting it yields zero
+        // documents, consistent with requesting any other language absent
+        // from the index (e.g. `Language::Rust` against a C++-only index),
+        // rather than silently substituting the C++ bucket.
+        let documents: &[Document] = match language {
             Language::Cxx => &self.cxx_documents,
             Language::Rust => &self.rust_documents,
+            Language::C => &[],
         };
         import_documents(
             documents,
@@ -206,7 +214,12 @@ pub fn from_index(index: Index) -> Result<ScipIndex, ScipError> {
         match map_document_language(&document.language) {
             Some(Language::Cxx) => cxx_documents.push(document),
             Some(Language::Rust) => rust_documents.push(document),
-            None => {
+            // `map_document_language` never actually produces
+            // `Some(Language::C)` -- no SCIP indexer tags a document as
+            // plain C, only `"cpp"`/`"c++"`/`"cxx"` or `"rust"` -- but the
+            // match must still be exhaustive over `Option<Language>`. Fold
+            // it into the same "skipped, not cpp/rust" bucket `None` gets.
+            None | Some(Language::C) => {
                 skipped_documents = skipped_documents
                     .checked_add(1)
                     .ok_or(ScipError::IdOverflow)?;

@@ -1,0 +1,43 @@
+schema = 1
+language = "cxx"
+feature = "c_function_pointers"
+note = "C's only dynamic-dispatch idiom: an ops-struct of function pointers. `invoke`'s call through `o->read(x)` is Unresolved (unknown_function_pointer_target), NOT a candidate set: the driver's resolve_pointer_callee heuristic (extractor.cpp) only resolves a callee that is itself a DeclRefExpr to a local VarDecl with a directly-visible initializer, and never tracks value flow through a struct field assigned in one function (configure) and read in another (invoke) -- `o->read` is a MemberExpr, not a DeclRefExpr, so it falls straight to unknown-target. This is a documented, accepted limitation for this pass; no new resolution machinery was added to change it."
+
+[[symbol]]
+path = "ops"
+kind = "class"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "read_fast"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "read_slow"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "configure"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "invoke"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[relation]]
+kind = "contains"
+from = "ops"
+to = "ops::read"
+
+[[unresolved]]
+within = "invoke"
+reason = "unknown_function_pointer_target"

@@ -116,6 +116,17 @@ pub struct ExpectedSymbol {
     /// Whether a definition (not just declarations) must be found.
     #[serde(default)]
     pub has_definition: Option<bool>,
+    /// The symbol's own precise [`codekb_schema::Language`] in
+    /// `snake_case` (e.g. `"c"`, `"cxx"`, `"rust"`) -- subset semantics like
+    /// `has_definition`: checked only when given, so a fixture predating
+    /// this field is unaffected. Distinct from this fixture's own
+    /// [`FixtureLanguage`] header field, which names the harness subtree
+    /// (`fixtures/cxx/` vs. `fixtures/rust/`), not any individual symbol's
+    /// language -- a `fixtures/cxx/` fixture can assert `language = "c"` on
+    /// one symbol and `language = "cxx"` on another (see
+    /// `fixtures/cxx/c_basics`).
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 /// A non-call relation edge the extractor must produce.

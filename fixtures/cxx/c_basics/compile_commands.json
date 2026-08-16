@@ -1,0 +1,17 @@
+[
+  {
+    "directory": ".",
+    "file": "src/main.c",
+    "arguments": ["cc", "-x", "c", "-std=c11", "-c", "src/main.c"]
+  },
+  {
+    "directory": ".",
+    "file": "src/shared_impl.c",
+    "arguments": ["cc", "-x", "c", "-std=c11", "-c", "src/shared_impl.c"]
+  },
+  {
+    "directory": ".",
+    "file": "src/consumer.cpp",
+    "arguments": ["clang++", "-std=c++17", "-c", "src/consumer.cpp"]
+  }
+]

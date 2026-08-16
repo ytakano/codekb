@@ -334,6 +334,7 @@ fn fully_valid_snapshot_has_zero_violations_and_expected_metrics() {
     assert_eq!(metrics.norm.cross_context_groups, 0);
     assert_eq!(metrics.symbols_by_language.cxx, 4);
     assert_eq!(metrics.symbols_by_language.rust, 0);
+    assert_eq!(metrics.symbols_by_language.c, 0);
 }
 
 // --- One deliberately broken batch per rule ---

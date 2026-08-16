@@ -48,6 +48,13 @@ const CXX_FEATURES: &[&str] = &[
     // Supplementary type-position-references fixture (plan/codekb.md item
     // 33 Stage 1).
     "type_position_references",
+    // First-class C support: pure C constructs plus the mixed-header C/C++
+    // cross-language unification case (docs/semantic-model.md's C
+    // language-coverage discussion).
+    "c_basics",
+    // First-class C support: C's only dynamic-dispatch idiom (an
+    // ops-struct of function pointers).
+    "c_function_pointers",
 ];
 
 const RUST_FEATURES: &[&str] = &[
@@ -152,6 +159,7 @@ const DISPATCH_KINDS: &[&str] = &[
     "unknown",
 ];
 
+const LANGUAGES: &[&str] = &["cxx", "rust", "c"];
 const RESOLUTIONS: &[&str] = &["exact", "candidate_set", "unresolved"];
 const MODALITIES: &[&str] = &["must", "may"];
 const COMPLETENESS: &[&str] = &[
@@ -249,6 +257,12 @@ fn vocabulary_is_known() {
                 "unknown symbol kind {:?} in {at}",
                 s.kind
             );
+            if let Some(language) = &s.language {
+                assert!(
+                    LANGUAGES.contains(&language.as_str()),
+                    "unknown language {language:?} in {at}"
+                );
+            }
         }
         for r in &fixture.expected.relations {
             assert!(

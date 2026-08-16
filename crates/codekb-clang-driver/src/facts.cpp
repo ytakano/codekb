@@ -52,6 +52,16 @@ std::string_view symbol_kind_name(SymbolKind kind) {
   return "function";
 }
 
+std::string_view language_name(Language language) {
+  switch (language) {
+  case Language::Cxx:
+    return "cxx";
+  case Language::C:
+    return "c";
+  }
+  return "cxx";
+}
+
 std::string_view visibility_name(Visibility visibility) {
   switch (visibility) {
   case Visibility::Public:
@@ -449,6 +459,7 @@ uint32_t FactBuilder::intern_file_symbol(uint32_t file_id, const std::string &re
   const uint64_t evidence_id = add_evidence(std::nullopt);
   SymbolFact fact{id,
                   key,
+                  language_,
                   SymbolKind::File,
                   relative_path,
                   semantic_path,
@@ -469,8 +480,8 @@ uint32_t FactBuilder::intern_macro_symbol(const std::string &name,
   StableSymbolKey key{schema_version_, name, SymbolKind::Macro, fingerprint};
 
   const uint64_t evidence_id = add_evidence(definition_span);
-  SymbolFact fact{id,          key,       SymbolKind::Macro,   name,
-                  name,        definition_span, build_context_, Visibility::Public,
+  SymbolFact fact{id,   key,  language_,      SymbolKind::Macro, name,
+                  name, definition_span, build_context_, Visibility::Public,
                   evidence_id};
   push_symbol(std::move(fact));
   return id;
