@@ -875,6 +875,83 @@ CREATE TABLE norm_symbols (
 );
 ";
 
+/// Migration 12 (`plan/codekb.md`'s per-header-dedup design, Stage 1: a
+/// build context can own more than one shard): `snapshot_shards` previously
+/// enforced `PRIMARY KEY (snapshot_id, shard_id)` plus a separate `UNIQUE
+/// (snapshot_id, build_context_id)`, so within one snapshot a shard could
+/// belong to at most one build context, AND a build context could register
+/// at most one shard. The dedup design's shared "header block" shards need
+/// BOTH restrictions gone at once: one context's shard list spans more than
+/// one shard (its own main shard plus zero or more block shards, ordered
+/// ascending by anchor file path), and one block shard is referenced by
+/// EVERY context whose translation unit/crate instance includes that header,
+/// all within the SAME snapshot -- not just reused across snapshots, which
+/// the old `PRIMARY KEY (snapshot_id, shard_id)` already supported (see
+/// `reuse.rs`'s existing cross-snapshot sharing tests). Only widening the
+/// `UNIQUE` clause, as originally scoped, would have left the old primary
+/// key blocking exactly that same-snapshot, cross-context sharing case, so
+/// this migration widens the PRIMARY KEY itself to `(snapshot_id,
+/// build_context_id, shard_id)` and drops the now-redundant separate
+/// `UNIQUE` clause (a second unique index over the same three columns the
+/// primary key already covers would buy nothing). This stage is
+/// deliberately degenerate: production still registers exactly one shard per
+/// context (see `reuse.rs`'s module docs), so this migration and the
+/// read-side changes alongside it are provably an identity change on every
+/// existing shape of database -- the new primary key accepts every row the
+/// old one did, plus rows no production code path emits yet.
+///
+/// SQLite has no `ALTER TABLE ... ALTER CONSTRAINT`/`DROP CONSTRAINT`: a
+/// primary key can only be changed by rebuilding the table. Following
+/// migrations 7/10/11's precedent, this migration is destructive rather than
+/// data-preserving: `DELETE FROM snapshots` cascades away every
+/// `snapshot_shards` row (`ON DELETE CASCADE` on `snapshot_id`) along with
+/// every other snapshot-scoped table, `DELETE FROM shards` then removes the
+/// now-orphaned `shards` rows (cascading away their `evidence`/`symbols`/
+/// `relations`/`call_sites`/`call_targets`/`fact_files`/`fact_types` rows in
+/// turn, exactly like migration 11's own `DELETE FROM shards` reasoning), and
+/// `snapshot_shards` -- now empty -- is dropped and recreated with the wider
+/// primary key. The next `codekb update` after this migration re-extracts
+/// and re-normalizes everything from source, the same one-time cost
+/// migrations 7/10/11 already established.
+///
+/// This migration also adds `idx_snapshot_shards_snapshot_symbol_offset` on
+/// `(snapshot_id, symbol_offset)`: [`crate::facts::snapshot_shard_entries`]
+/// reads a snapshot's whole shard list `ORDER BY symbol_offset`, and with
+/// registration rows reaching ~10^6.5 across the database once header-block
+/// sharing lands (Stage 2/3), the new primary key -- ordered `(snapshot_id,
+/// build_context_id, shard_id)` -- can filter to one snapshot's own rows but
+/// cannot avoid a sort to satisfy that particular `ORDER BY`. The other two
+/// offset-range probes (`locate_symbol`'s `symbol_offset` range,
+/// `locate_call_site`'s `call_site_offset` range, both in `facts.rs`) do not
+/// get their own matching index: both already filter by `snapshot_id` first
+/// (an equality match against this new index's or the primary key's leading
+/// column), which bounds the rows they then range-scan to one snapshot's own
+/// shard count -- bounded by that snapshot's build-context count, not by the
+/// whole table's ~10^6.5 total -- so a dedicated index for either would only
+/// ever save scanning a row count already small enough not to matter.
+const MIGRATION_12: &str = r"
+DELETE FROM snapshots;
+
+DELETE FROM shards;
+
+DROP TABLE snapshot_shards;
+
+CREATE TABLE snapshot_shards (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    shard_id INTEGER NOT NULL REFERENCES shards(id),
+    build_context_id INTEGER NOT NULL,
+    symbol_offset INTEGER NOT NULL,
+    evidence_offset INTEGER NOT NULL,
+    call_site_offset INTEGER NOT NULL,
+    fact_file_offset INTEGER NOT NULL,
+    fact_type_offset INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, build_context_id, shard_id),
+    FOREIGN KEY (snapshot_id, build_context_id) REFERENCES build_contexts(snapshot_id, id)
+);
+CREATE INDEX idx_snapshot_shards_shard ON snapshot_shards(shard_id);
+CREATE INDEX idx_snapshot_shards_snapshot_symbol_offset ON snapshot_shards(snapshot_id, symbol_offset);
+";
+
 /// SQL executed by each migration step, in order.
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -888,6 +965,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_9,
     MIGRATION_10,
     MIGRATION_11,
+    MIGRATION_12,
 ];
 
 /// Every migration's SQL for schema versions 1 through 9, in order --
@@ -928,15 +1006,35 @@ pub(crate) const MIGRATIONS_THROUGH_10: [&str; 10] = [
     MIGRATION_10,
 ];
 
+/// Every migration's SQL for schema versions 1 through 11, in order --
+/// test-only, mirroring [`MIGRATIONS_THROUGH_10`] one migration further so
+/// `tests.rs` can build a schema-11 database (pre-dating migration 12's
+/// destructive `snapshot_shards` primary-key widening) and exercise that
+/// specific upgrade step in isolation.
+#[cfg(test)]
+pub(crate) const MIGRATIONS_THROUGH_11: [&str; 11] = [
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+    MIGRATION_6,
+    MIGRATION_7,
+    MIGRATION_8,
+    MIGRATION_9,
+    MIGRATION_10,
+    MIGRATION_11,
+];
+
 /// 1-based migration indices (matching [`MIGRATIONS`]'s numbering) after
 /// which [`run_migrations`] must run a standalone `VACUUM`: migrations 7,
-/// 10, and 11 each drop and recreate a substantial fraction of the
+/// 10, 11, and 12 each drop and recreate a substantial fraction of the
 /// database's fact tables, so the database file is left with a large
 /// amount of free space `VACUUM` reclaims. `VACUUM` cannot run inside
 /// [`apply_migration`]'s own transaction (SQLite rejects it there), so it
 /// runs once, in autocommit mode, immediately after that migration's own
 /// transaction commits.
-const VACUUM_AFTER_MIGRATIONS: [u32; 3] = [7, 10, 11];
+const VACUUM_AFTER_MIGRATIONS: [u32; 4] = [7, 10, 11, 12];
 
 /// The one migration after which [`run_migrations`] additionally switches
 /// the database to incremental auto-vacuum mode before the mandatory

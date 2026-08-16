@@ -24,7 +24,7 @@ use crate::{ExtractorRunStatus, FactCounts, IngestStats, NormSymbol, Store, Stor
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 11;
+const CURRENT_SCHEMA_VERSION: u32 = 12;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -3385,6 +3385,72 @@ fn database_created_at_version_10_upgrades_to_11_and_discards_snapshots() {
         !norm_symbols_columns.contains(&"stable_semantic_path".to_owned()),
         "norm_symbols must no longer carry the denormalized stable_* columns, \
          got {norm_symbols_columns:?}"
+    );
+}
+
+/// A schema-11 database (pre-dating migration 12's destructive
+/// `snapshot_shards` primary-key widening) must migrate cleanly to the
+/// current schema, following migrations 7/10/11's own precedent: every
+/// existing snapshot is discarded, and `snapshot_shards` ends up with the
+/// wider `(snapshot_id, build_context_id, shard_id)` primary key that lets
+/// one build context register more than one shard, and one shard be
+/// registered under more than one build context in the same snapshot
+/// (plan/codekb.md's per-header-dedup design, Stage 1).
+#[test]
+fn database_created_at_version_11_upgrades_to_12_and_discards_snapshots() {
+    let path = temp_db_path("upgrade-11-to-12");
+    {
+        let raw = rusqlite::Connection::open(&path).expect("open raw connection");
+        for sql in crate::migrations::MIGRATIONS_THROUGH_11 {
+            raw.execute_batch(sql).expect("apply migration through 11");
+        }
+        raw.execute(
+            "INSERT INTO snapshots (id, state, schema_version, tool_version, created_at) \
+             VALUES (1, 'ready', 1, 't', '2024-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert legacy snapshot row");
+        raw.pragma_update(None, "user_version", 11_i64)
+            .expect("set user_version to 11");
+    }
+
+    let store = Store::open(&path).expect("open must upgrade from version 11 cleanly");
+    assert_eq!(
+        store.list_snapshots().expect("list snapshots"),
+        Vec::new(),
+        "migration 12 must discard every existing snapshot, exactly like migrations 7, 10, and 11"
+    );
+
+    // The new schema is fully usable: a fresh ingest round-trips normally.
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    ingest(&store, snapshot, &full_fact_batch(build_context)).expect("ingest batch");
+    assert_eq!(store.all_symbols(snapshot).expect("all symbols").len(), 2);
+    drop(store);
+
+    let raw = rusqlite::Connection::open(&path).expect("reopen raw connection");
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+
+    let snapshot_shards_sql: String = raw
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'snapshot_shards'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read snapshot_shards schema");
+    assert!(
+        snapshot_shards_sql.contains("PRIMARY KEY (snapshot_id, build_context_id, shard_id)"),
+        "migration 12 must widen snapshot_shards' primary key, got: {snapshot_shards_sql}"
+    );
+    assert!(
+        !snapshot_shards_sql.to_uppercase().contains("UNIQUE"),
+        "migration 12 must not leave a redundant UNIQUE constraint alongside the widened \
+         primary key, got: {snapshot_shards_sql}"
     );
 }
 

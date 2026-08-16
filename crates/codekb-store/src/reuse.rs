@@ -6,15 +6,31 @@
 //! module docs) -- the C++ translation unit or Rust crate instance that
 //! context represents. A shard's own rows never move once written: they are
 //! *referenced* by every snapshot that includes them, via one
-//! `snapshot_shards` row per (snapshot, shard) pair carrying the per-fact-
-//! family id offset that snapshot happens to have assigned it. Reusing an
-//! unchanged shard across an incremental `codekb update` ([`Store::
-//! reuse_session`]) is therefore a single small `INSERT` into
-//! `snapshot_shards` -- looking up which shard the previous snapshot
+//! `snapshot_shards` row per (snapshot, build context, shard) triple
+//! carrying the per-fact-family id offset that snapshot happens to have
+//! assigned it. Reusing an unchanged shard across an incremental `codekb
+//! update` ([`Store::reuse_session`]) is therefore a single small `INSERT`
+//! into `snapshot_shards` -- looking up which shard the previous snapshot
 //! registered for that build context and registering that same shard,
 //! under a (possibly different) offset, into the new snapshot -- never a
 //! copy of any fact row. [`register_shard`] is the offset-assignment logic
 //! both that path and `facts.rs`'s freshly-ingested-shard path share.
+//!
+//! One build context can own more than one shard, ordered by registration
+//! (`ORDER BY symbol_offset` throughout this module and `facts.rs`):
+//! plan/codekb.md's per-header-dedup design registers a context's own main
+//! shard first, then shared "header block" shards it references, ascending
+//! by anchor file path. This stage (Stage 1) only builds that machinery in
+//! degenerate form -- production still ingests exactly one shard per
+//! context (`facts.rs`'s `ingest`), so every context's list has length 0 or
+//! 1 in practice -- see [`resolve_shard_opt`] for the read-side entry point
+//! every multi-shard-aware caller in this module goes through. Symmetrically,
+//! one shard can be registered under more than one build context WITHIN one
+//! snapshot (a shared header block, referenced by every translation unit
+//! that includes it) -- this is what distinguishes it from the
+//! already-supported CROSS-snapshot sharing above: `snapshot_shards`' primary
+//! key is `(snapshot_id, build_context_id, shard_id)`, not `(snapshot_id,
+//! shard_id)`, precisely so both axes of sharing coexist.
 //!
 //! A shard survives for as long as at least one snapshot still references
 //! it: [`crate::Store::collect_garbage`] deletes every `shards` row no
@@ -36,7 +52,7 @@ use codekb_schema::{
     BuildContextId, CallSiteId, CallTargetFact, EvidenceId, FactBatch, FileId, Language,
     SnapshotId, SymbolId, TypeFact, TypeId,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use crate::contexts::{ensure_mutable, language_to_text};
 use crate::error::StoreError;
@@ -118,7 +134,7 @@ impl Store {
         build_context: BuildContextId,
     ) -> Result<bool, StoreError> {
         let guard = self.lock()?;
-        Ok(resolve_shard_opt(&guard, snapshot, build_context)?.is_some())
+        Ok(!resolve_shard_opt(&guard, snapshot, build_context)?.is_empty())
     }
 
     /// Reads shard `context`'s facts back from `snapshot` verbatim, by
@@ -271,8 +287,14 @@ impl Store {
         })
     }
 
-    /// The relative paths of shard `context`'s own `fact_files` rows within
-    /// `snapshot`, ordered by id.
+    /// The relative paths of every `fact_files` row owned by context
+    /// `context`'s shards within `snapshot`: the order-preserving
+    /// concatenation, in shard-registration order, of each of `context`'s
+    /// shards' own `fact_files` rows (each ordered by id) -- a context's
+    /// shard list can hold more than one entry (plan/codekb.md's
+    /// per-header-dedup design; this stage's production callers only ever
+    /// see a list of length 0 or 1, for which this is exactly the previous
+    /// single-shard behavior).
     ///
     /// Returns an empty list (rather than [`StoreError::ShardNotFound`]) if
     /// no shard is registered for `context` at all: a build context whose
@@ -293,15 +315,15 @@ impl Store {
     ) -> Result<Vec<String>, StoreError> {
         let guard = self.lock()?;
         snapshot_state_conn(&guard, snapshot)?;
-        let Some(shard_id) = resolve_shard_opt(&guard, snapshot, context)? else {
-            return Ok(Vec::new());
-        };
+        let shard_ids = resolve_shard_opt(&guard, snapshot, context)?;
         let mut stmt = guard
             .prepare("SELECT relative_path FROM fact_files WHERE shard_id = ?1 ORDER BY id")?;
-        let rows = stmt.query_map(params![shard_id], |row| row.get::<_, String>(0))?;
         let mut paths = Vec::new();
-        for row in rows {
-            paths.push(row?);
+        for shard_id in shard_ids {
+            let rows = stmt.query_map(params![shard_id], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                paths.push(row?);
+            }
         }
         Ok(paths)
     }
@@ -342,10 +364,16 @@ impl Store {
         let guard = self.lock()?;
         snapshot_state_conn(&guard, snapshot)?;
         let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        // Ordered by `(build_context_id, symbol_offset, ff.id)`, not just
+        // `(build_context_id, ff.id)`: a context with more than one shard
+        // (plan/codekb.md's per-header-dedup design) must concatenate its
+        // shards' file lists in registration order, matching
+        // [`Store::shard_file_paths`]'s per-shard loop -- `ff.id` alone only
+        // orders each *shard's own* rows, since it restarts at 0 per shard.
         let mut stmt = guard.prepare(
             "SELECT ss.build_context_id, ff.relative_path \
              FROM snapshot_shards ss LEFT JOIN fact_files ff ON ff.shard_id = ss.shard_id \
-             WHERE ss.snapshot_id = ?1 ORDER BY ss.build_context_id, ff.id",
+             WHERE ss.snapshot_id = ?1 ORDER BY ss.build_context_id, ss.symbol_offset, ff.id",
         )?;
         let rows = stmt.query_map(params![snapshot_sql], |row| {
             let build_context_id: i64 = row.get(0)?;
@@ -388,11 +416,12 @@ impl Store {
     ///
     /// Returns [`StoreError::ShardNotFound`] if no shard is registered for
     /// `prev_context` in `prev_snapshot`, [`StoreError::FrozenSnapshot`] if
-    /// `snapshot` is not in a mutable state, [`StoreError::Sqlite`] if
-    /// `new_context` is already registered in `snapshot` (a `UNIQUE`
-    /// constraint violation on `snapshot_shards`), and
-    /// [`StoreError::IdOverflow`] if an id or offset does not fit its
-    /// storage width.
+    /// `snapshot` is not in a mutable state, [`StoreError::Sqlite`] if any
+    /// shard `prev_context` owns is ALREADY registered under `new_context`
+    /// in `snapshot` (the widened `PRIMARY KEY (snapshot_id,
+    /// build_context_id, shard_id)` on `snapshot_shards`, `migrations.rs`'s
+    /// migration 12), and [`StoreError::IdOverflow`] if an id or offset does
+    /// not fit its storage width.
     pub fn reuse_session(
         &self,
         prev_snapshot: SnapshotId,
@@ -447,10 +476,11 @@ impl Store {
     /// Returns [`StoreError::ShardNotFound`] if any pair's `prev_context` has
     /// no registered shard in `prev_snapshot`, [`StoreError::FrozenSnapshot`]
     /// if `snapshot` is not in a mutable state, [`StoreError::Sqlite`] if any
-    /// pair's `new_context` is already registered in `snapshot` (the
-    /// `UNIQUE (snapshot_id, build_context_id)` constraint), and
-    /// [`StoreError::IdOverflow`] if an id, offset, or count does not fit its
-    /// storage width.
+    /// shard a pair's `prev_context` owns is already registered under that
+    /// pair's `new_context` in `snapshot` (the widened `PRIMARY KEY
+    /// (snapshot_id, build_context_id, shard_id)` constraint,
+    /// `migrations.rs`'s migration 12), and [`StoreError::IdOverflow`] if an
+    /// id, offset, or count does not fit its storage width.
     pub fn reuse_sessions_batch(
         &self,
         prev_snapshot: SnapshotId,
@@ -502,7 +532,15 @@ impl Store {
             )?;
 
             for (prev_context, new_context) in pairs {
-                let (shard_id, counts) =
+                // `prev_context`'s WHOLE ordered shard list (this stage's
+                // production callers always see a list of length 0 or 1 --
+                // see [`resolve_shard_opt`]'s doc comment for why the list
+                // can be longer once header-block sharing lands): every
+                // shard registers, in order, before this pair's own
+                // aggregate [`ReuseStats`] is pushed, so a later pair's
+                // shards land immediately past this whole list, exactly
+                // reproducing [`Store::reuse_session`] called once per pair.
+                let shard_list =
                     prev_shards
                         .get(prev_context)
                         .ok_or(StoreError::ShardNotFound {
@@ -510,20 +548,39 @@ impl Store {
                             build_context: *prev_context,
                         })?;
                 let bc_sql = build_context_id_to_sql(*new_context);
-                insert_stmt.execute(params![
-                    snapshot_sql,
-                    shard_id,
-                    bc_sql,
-                    offsets.symbol,
-                    offsets.evidence,
-                    offsets.call_site,
-                    offsets.fact_file,
-                    offsets.fact_type,
-                ])?;
 
-                let relations = relation_counts.get(shard_id).copied().unwrap_or(0);
-                let call_targets = call_target_counts.get(shard_id).copied().unwrap_or(0);
-                results.push(offsets.advance(counts, relations, call_targets)?);
+                let mut pair_stats: Option<ReuseStats> = None;
+                for (shard_id, counts) in shard_list {
+                    insert_stmt.execute(params![
+                        snapshot_sql,
+                        shard_id,
+                        bc_sql,
+                        offsets.symbol,
+                        offsets.evidence,
+                        offsets.call_site,
+                        offsets.fact_file,
+                        offsets.fact_type,
+                    ])?;
+
+                    let relations = relation_counts.get(shard_id).copied().unwrap_or(0);
+                    let call_targets = call_target_counts.get(shard_id).copied().unwrap_or(0);
+                    let stats = offsets.advance(counts, relations, call_targets)?;
+                    pair_stats = Some(match pair_stats {
+                        None => stats,
+                        Some(accumulated) => merge_reuse_stats(accumulated, stats)?,
+                    });
+                }
+                // `load_prev_shard_counts` never inserts an empty `Vec` (see
+                // its own doc comment: a context absent from `prev_shards`
+                // is exactly the `ShardNotFound` case above), so `shard_list`
+                // is never empty here -- this is an internal-invariant
+                // guard, not a real "no shard" outcome.
+                results.push(pair_stats.ok_or_else(|| {
+                    StoreError::Corruption(format!(
+                        "build context {prev_context:?} was present in prev_shards with an \
+                         empty shard list"
+                    ))
+                })?);
             }
         }
 
@@ -558,13 +615,20 @@ impl Store {
     /// unregistered context's, so `decide_shard`'s file loop stays vacuous
     /// and it decides `Reuse` -- no reader needs to change.
     ///
+    /// Always inserts a brand-new `shards` row (`insert_shard_row` is backed
+    /// by `AUTOINCREMENT`), so -- unlike [`Store::reuse_session`], which
+    /// registers an EXISTING shard and can therefore collide with a prior
+    /// registration of that same shard -- this can never collide on
+    /// `snapshot_shards`' primary key: calling it more than once for the
+    /// same `build_context` in the same `snapshot` simply registers more
+    /// than one (empty) shard for that context, which this stage's widened
+    /// primary key (`migrations.rs`'s migration 12) now permits.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
-    /// mutable state, [`StoreError::Sqlite`] if `build_context` is already
-    /// registered in `snapshot` (the `UNIQUE (snapshot_id,
-    /// build_context_id)` constraint on `snapshot_shards`), or on any other
-    /// database failure.
+    /// mutable state, or [`StoreError::Sqlite`] on any other database
+    /// failure.
     pub fn register_empty_shard(
         &self,
         snapshot: SnapshotId,
@@ -593,9 +657,20 @@ impl Store {
     }
 }
 
-/// Resolves the shard registered for `build_context` in `snapshot`, or
-/// `None` if none is (see [`Store::shard_file_paths`]'s doc comment for why
+/// Resolves every shard registered for `build_context` in `snapshot`,
+/// ordered by `symbol_offset` (equivalently, registration order -- see
+/// [`crate::facts::snapshot_shard_entries`]'s doc comment), or an empty
+/// `Vec` if none is (see [`Store::shard_file_paths`]'s doc comment for why
 /// that is a legitimate, non-error outcome for some callers).
+///
+/// One build context can own more than one shard (plan/codekb.md's
+/// per-header-dedup design: a context's own main shard first, then shared
+/// "header block" shards ordered ascending by anchor file path) -- this
+/// stage is deliberately degenerate, so every production caller today still
+/// sees a `Vec` of length 0 or 1, but every reader that walks a context's
+/// shard list goes through this function so later stages only need to make
+/// the *registration* side write more than one shard, never touch the
+/// read-side plumbing again.
 ///
 /// # Errors
 ///
@@ -605,24 +680,28 @@ fn resolve_shard_opt(
     conn: &Connection,
     snapshot: SnapshotId,
     build_context: BuildContextId,
-) -> Result<Option<i64>, StoreError> {
+) -> Result<Vec<i64>, StoreError> {
     let snapshot_sql = snapshot_id_to_sql(snapshot)?;
     let bc_sql = build_context_id_to_sql(build_context);
-    let shard_id: Option<i64> = conn
-        .query_row(
-            "SELECT shard_id FROM snapshot_shards WHERE snapshot_id = ?1 AND build_context_id = ?2",
-            params![snapshot_sql, bc_sql],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(shard_id)
+    let mut stmt = conn.prepare(
+        "SELECT shard_id FROM snapshot_shards \
+         WHERE snapshot_id = ?1 AND build_context_id = ?2 ORDER BY symbol_offset",
+    )?;
+    let rows = stmt.query_map(params![snapshot_sql, bc_sql], |row| row.get(0))?;
+    let mut shard_ids = Vec::new();
+    for row in rows {
+        shard_ids.push(row?);
+    }
+    Ok(shard_ids)
 }
 
 /// Like [`resolve_shard_opt`], but treats "no shard registered" as
-/// [`StoreError::ShardNotFound`] -- the right behavior for a caller (like
-/// [`Store::reuse_session`]) that is asking for a *specific* shard it
-/// expects to already exist, as opposed to a caller that treats "nothing
-/// extracted for this context yet" as a legitimate, empty answer.
+/// [`StoreError::ShardNotFound`] and returns only the FIRST (lowest
+/// `symbol_offset`, i.e. earliest-registered) shard of `build_context`'s
+/// ordered list -- the right behavior for a caller (like
+/// [`Store::shard_batch`]) that is asking for *a* specific shard it expects
+/// to already exist and, in this stage's degenerate single-shard-per-context
+/// world, is the only one there is.
 ///
 /// # Errors
 ///
@@ -633,17 +712,22 @@ pub(crate) fn resolve_shard(
     snapshot: SnapshotId,
     build_context: BuildContextId,
 ) -> Result<i64, StoreError> {
-    resolve_shard_opt(conn, snapshot, build_context)?.ok_or(StoreError::ShardNotFound {
-        snapshot,
-        build_context,
-    })
+    resolve_shard_opt(conn, snapshot, build_context)?
+        .into_iter()
+        .next()
+        .ok_or(StoreError::ShardNotFound {
+            snapshot,
+            build_context,
+        })
 }
 
 /// Every build context `prev_snapshot` has a registered shard for, alongside
-/// that shard's own stored counts (`shards.symbol_count`/etc.) -- one query,
-/// used by [`Store::reuse_sessions_batch`] in place of the per-pair
-/// `resolve_shard` lookup plus per-shard counts query [`Store::reuse_session`]
-/// used to run.
+/// that shard's own stored counts (`shards.symbol_count`/etc.), as an
+/// ordered `Vec` per context (`ORDER BY ss.symbol_offset`, equivalently
+/// registration order -- see [`resolve_shard_opt`]'s doc comment for why a
+/// context's shard list can hold more than one entry) -- one query, used by
+/// [`Store::reuse_sessions_batch`] in place of the per-pair `resolve_shard`
+/// lookup plus per-shard counts query [`Store::reuse_session`] used to run.
 ///
 /// # Errors
 ///
@@ -652,13 +736,13 @@ pub(crate) fn resolve_shard(
 fn load_prev_shard_counts(
     tx: &Connection,
     prev_snapshot_sql: i64,
-) -> Result<HashMap<BuildContextId, (i64, ShardCounts)>, StoreError> {
-    let mut prev_shards = HashMap::new();
+) -> Result<HashMap<BuildContextId, Vec<(i64, ShardCounts)>>, StoreError> {
+    let mut prev_shards: HashMap<BuildContextId, Vec<(i64, ShardCounts)>> = HashMap::new();
     let mut stmt = tx.prepare(
         "SELECT ss.build_context_id, sh.id, sh.symbol_count, sh.evidence_count, \
          sh.call_site_count, sh.fact_file_count, sh.fact_type_count \
          FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id \
-         WHERE ss.snapshot_id = ?1",
+         WHERE ss.snapshot_id = ?1 ORDER BY ss.build_context_id, ss.symbol_offset",
     )?;
     let rows = stmt.query_map(params![prev_snapshot_sql], |row| {
         let build_context_id: i64 = row.get(0)?;
@@ -674,10 +758,10 @@ fn load_prev_shard_counts(
     })?;
     for row in rows {
         let (build_context_id, shard_id, counts) = row?;
-        prev_shards.insert(
-            sql_to_build_context_id(build_context_id)?,
-            (shard_id, counts),
-        );
+        prev_shards
+            .entry(sql_to_build_context_id(build_context_id)?)
+            .or_default()
+            .push((shard_id, counts));
     }
     Ok(prev_shards)
 }
@@ -795,6 +879,70 @@ impl RunningOffsets {
     }
 }
 
+/// Folds `second` into `first`, as if both shards had been registered as
+/// one: [`CopyStats`] fields sum ([`merge_copy_stats`]), and the virtual
+/// `FileId` range widens to `[first.file_id_start, second.file_id_end)`.
+/// Valid only because [`Store::reuse_sessions_batch`]'s per-pair loop
+/// registers every shard of one context's ordered list back-to-back, with no
+/// other context's shard interleaved in between (see that method's own doc
+/// comment on offset-assignment order) -- so `first`'s `file_id_end` and
+/// `second`'s `file_id_start` are always the same value, and the merged
+/// range is contiguous rather than a union of disjoint spans.
+///
+/// # Errors
+///
+/// Returns [`StoreError::IdOverflow`] if any summed [`CopyStats`] field does
+/// not fit its storage width.
+fn merge_reuse_stats(first: ReuseStats, second: ReuseStats) -> Result<ReuseStats, StoreError> {
+    Ok(ReuseStats {
+        copy: merge_copy_stats(first.copy, second.copy)?,
+        file_id_start: first.file_id_start,
+        file_id_end: second.file_id_end,
+    })
+}
+
+/// Field-wise checked sum of two [`CopyStats`], used by [`merge_reuse_stats`]
+/// to fold one context's whole ordered shard list into a single aggregate
+/// (plan/codekb.md's per-header-dedup design: a context's shard list can
+/// span more than one shard -- see [`resolve_shard_opt`]'s doc comment).
+///
+/// # Errors
+///
+/// Returns [`StoreError::IdOverflow`] if any summed field does not fit its
+/// storage width.
+fn merge_copy_stats(first: CopyStats, second: CopyStats) -> Result<CopyStats, StoreError> {
+    Ok(CopyStats {
+        files: first
+            .files
+            .checked_add(second.files)
+            .ok_or(StoreError::IdOverflow)?,
+        types: first
+            .types
+            .checked_add(second.types)
+            .ok_or(StoreError::IdOverflow)?,
+        symbols: first
+            .symbols
+            .checked_add(second.symbols)
+            .ok_or(StoreError::IdOverflow)?,
+        relations: first
+            .relations
+            .checked_add(second.relations)
+            .ok_or(StoreError::IdOverflow)?,
+        call_sites: first
+            .call_sites
+            .checked_add(second.call_sites)
+            .ok_or(StoreError::IdOverflow)?,
+        call_targets: first
+            .call_targets
+            .checked_add(second.call_targets)
+            .ok_or(StoreError::IdOverflow)?,
+        evidence: first
+            .evidence
+            .checked_add(second.evidence)
+            .ok_or(StoreError::IdOverflow)?,
+    })
+}
+
 /// Per-shard row counts for `table` (`"relations"` or `"call_targets"`,
 /// neither of which has a dense id or a stored count column -- see this
 /// module's doc comment), scoped to every shard `prev_snapshot` references,
@@ -853,9 +1001,14 @@ fn grouped_shard_counts(
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::Sqlite`] if `build_context` is already registered
-/// in `snapshot` (the `UNIQUE (snapshot_id, build_context_id)` constraint),
-/// or on any other database failure.
+/// Returns [`StoreError::Sqlite`] if `shard_id` is already registered under
+/// `build_context` in `snapshot` (the `PRIMARY KEY (snapshot_id,
+/// build_context_id, shard_id)` constraint, `migrations.rs`'s migration 12
+/// -- registering the SAME shard under a DIFFERENT `build_context` in the
+/// same `snapshot`, or the same `build_context` in a different `snapshot`,
+/// is not a collision: plan/codekb.md's per-header-dedup design shares one
+/// shard across every context whose extraction references it), or on any
+/// other database failure.
 pub(crate) fn register_shard(
     tx: &Connection,
     snapshot: SnapshotId,
@@ -1649,6 +1802,595 @@ mod tests {
         assert_eq!(
             store.fact_counts(dest).expect("fact_counts"),
             crate::facts::FactCounts::default()
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Stage 1 of plan/codekb.md's per-header-dedup design: a build context
+    // can own more than one shard (degenerate this stage -- production
+    // never emits this shape yet, see `resolve_shard_opt`'s doc comment),
+    // and one shard can be registered under more than one build context
+    // within a single snapshot. These tests hand-build both shapes through
+    // the existing public `Store` API -- `ingest_batch` twice into the same
+    // (snapshot, build_context) for the former, `reuse_session` twice into
+    // two different contexts of the same snapshot for the latter -- since
+    // the widened `snapshot_shards` primary key (migration 12) is exactly
+    // what makes both of those calls succeed where the old schema would
+    // have rejected them.
+    // -----------------------------------------------------------------
+
+    /// Registering a second shard for a build context that already has one,
+    /// within the same snapshot, must succeed (the pre-migration-12 `UNIQUE
+    /// (snapshot_id, build_context_id)` would have rejected the second
+    /// `ingest_batch` call outright), and the second shard's offsets must be
+    /// the running sums immediately past the first shard's own counts, in
+    /// call (registration) order.
+    #[test]
+    fn a_build_context_can_own_two_shards_with_running_offsets() {
+        let store = open("two-shards-one-context-offsets");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context, "main"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest main shard (would fail under the old UNIQUE constraint)");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context, "block"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest second shard for the same context");
+
+        let guard = store.lock().expect("lock connection");
+        let snapshot_sql = crate::store::snapshot_id_to_sql(snapshot).expect("snapshot sql");
+        let bc_sql = crate::store::build_context_id_to_sql(context);
+        let mut stmt = guard
+            .prepare(
+                "SELECT symbol_offset, evidence_offset, call_site_offset, \
+                 fact_file_offset, fact_type_offset FROM snapshot_shards \
+                 WHERE snapshot_id = ?1 AND build_context_id = ?2 ORDER BY symbol_offset",
+            )
+            .expect("prepare");
+        let rows: Vec<(i64, i64, i64, i64, i64)> = stmt
+            .query_map(rusqlite::params![snapshot_sql, bc_sql], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .expect("query")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect");
+
+        assert_eq!(
+            rows.len(),
+            2,
+            "both shards must be registered under the same (snapshot, build_context)"
+        );
+        assert_eq!(
+            rows.first().copied(),
+            Some((0, 0, 0, 0, 0)),
+            "the first-registered shard must land at all-zero offsets"
+        );
+        // `one_shard_batch` always contributes exactly 1 symbol, 2 evidence,
+        // 1 call site, 1 file, 1 type -- the second shard's offsets must be
+        // exactly those running sums past the first.
+        assert_eq!(
+            rows.get(1).copied(),
+            Some((1, 2, 1, 1, 1)),
+            "the second-registered shard's offsets must be the running sum past the first"
+        );
+    }
+
+    /// [`crate::facts::locate_symbol`] must resolve virtual symbol ids from
+    /// BOTH of a two-shard context's shards to the right `(shard, local id)`
+    /// pair, and an id past both shards' combined symbol count must not
+    /// resolve at all.
+    #[test]
+    fn locate_symbol_resolves_virtual_ids_from_both_shards_of_a_context() {
+        let store = open("two-shards-locate-symbol");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context, "main"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest main shard");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context, "block"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest second shard");
+
+        let guard = store.lock().expect("lock connection");
+
+        let (first_entry, first_local) = crate::facts::locate_symbol(&guard, snapshot, SymbolId(0))
+            .expect("locate_symbol virtual id 0")
+            .expect("virtual id 0 must resolve");
+        assert_eq!(
+            first_local, 0,
+            "virtual id 0 is the first shard's own local id 0"
+        );
+
+        let (second_entry, second_local) =
+            crate::facts::locate_symbol(&guard, snapshot, SymbolId(1))
+                .expect("locate_symbol virtual id 1")
+                .expect("virtual id 1 must resolve");
+        assert_eq!(
+            second_local, 0,
+            "virtual id 1 is the second shard's own local id 0"
+        );
+
+        assert_ne!(
+            first_entry.shard_id, second_entry.shard_id,
+            "the two virtual symbol ids must resolve to two DIFFERENT physical shards"
+        );
+
+        assert!(
+            crate::facts::locate_symbol(&guard, snapshot, SymbolId(2))
+                .expect("locate_symbol out of range")
+                .is_none(),
+            "a virtual id past both shards' combined symbol count must not resolve"
+        );
+    }
+
+    /// [`resolve_shard_opt`] and [`load_prev_shard_counts`] must both return
+    /// a two-shard context's shards in the SAME (registration) order, and
+    /// [`load_prev_shard_counts`]' own per-shard counts must match what
+    /// `one_shard_batch` actually ingested.
+    #[test]
+    fn resolve_shard_opt_and_load_prev_shard_counts_agree_on_a_two_shard_context() {
+        let store = open("two-shards-ordered-lists");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context, "main"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest main shard");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context, "block"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest second shard");
+
+        let guard = store.lock().expect("lock connection");
+        let shard_ids =
+            super::resolve_shard_opt(&guard, snapshot, context).expect("resolve_shard_opt");
+        assert_eq!(shard_ids.len(), 2, "both shards must be returned, in order");
+
+        let snapshot_sql = crate::store::snapshot_id_to_sql(snapshot).expect("snapshot sql");
+        let prev_shards =
+            super::load_prev_shard_counts(&guard, snapshot_sql).expect("load_prev_shard_counts");
+        let context_shards = prev_shards
+            .get(&context)
+            .expect("the context must be present in load_prev_shard_counts' map");
+        assert_eq!(context_shards.len(), 2);
+        assert_eq!(
+            context_shards.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            shard_ids,
+            "load_prev_shard_counts must agree with resolve_shard_opt on shard order"
+        );
+        for (_, counts) in context_shards {
+            assert_eq!(counts.symbols, 1);
+            assert_eq!(counts.evidence, 2);
+            assert_eq!(counts.call_sites, 1);
+            assert_eq!(counts.fact_files, 1);
+            assert_eq!(counts.fact_types, 1);
+        }
+    }
+
+    /// [`Store::shard_file_paths`] and [`Store::all_shard_file_paths`] must
+    /// both return a two-shard context's `fact_files` as the ORDERED union
+    /// across its shards, in registration order, and must agree with each
+    /// other.
+    #[test]
+    fn shard_file_paths_and_all_shard_file_paths_return_the_ordered_union() {
+        let store = open("two-shards-file-paths");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context, "main"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest main shard");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context, "block"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest second shard");
+
+        let paths = store
+            .shard_file_paths(snapshot, context)
+            .expect("shard_file_paths");
+        assert_eq!(
+            paths,
+            vec!["src/main.cpp".to_owned(), "src/block.cpp".to_owned()],
+            "shard_file_paths must return the ordered union across both shards"
+        );
+
+        let all_paths = store
+            .all_shard_file_paths(snapshot)
+            .expect("all_shard_file_paths");
+        assert_eq!(
+            all_paths.get(&context).cloned().unwrap_or_default(),
+            paths,
+            "all_shard_file_paths must agree with the per-context lookup"
+        );
+    }
+
+    /// [`Store::reuse_session`] on a two-shard context must register BOTH
+    /// shards into the destination snapshot, in order, with a [`ReuseStats`]
+    /// that sums both shards' counts and spans their whole (contiguous)
+    /// virtual file-id range -- compared directly against a "sequential"
+    /// baseline snapshot built by ingesting the very same two batches
+    /// directly (never through reuse) into an equivalent context.
+    #[test]
+    fn reuse_session_re_registers_a_two_shard_context_matching_direct_ingestion() {
+        let store = open("two-shards-reuse-session");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let context = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern source ctx");
+        store
+            .ingest_batch(source, &one_shard_batch(context, "main"), "1.0.0", Some(1))
+            .expect("ingest main shard");
+        store
+            .ingest_batch(source, &one_shard_batch(context, "block"), "1.0.0", Some(1))
+            .expect("ingest second shard");
+
+        let dest = store.create_snapshot(1, "t").expect("create dest");
+        let dest_context = store
+            .intern_build_context(dest, Language::Cxx, "hash-a", "{}")
+            .expect("intern dest ctx");
+        let stats = store
+            .reuse_session(source, context, dest, dest_context)
+            .expect("reuse_session of a two-shard context");
+
+        // Sums across both shards: `one_shard_batch` always contributes 1
+        // symbol, 2 evidence, 1 call site, 1 call target, 1 relation, 1
+        // file, 1 type.
+        assert_eq!(stats.copy.symbols, 2);
+        assert_eq!(stats.copy.evidence, 4);
+        assert_eq!(stats.copy.call_sites, 2);
+        assert_eq!(stats.copy.call_targets, 2);
+        assert_eq!(stats.copy.relations, 2);
+        assert_eq!(stats.copy.files, 2);
+        assert_eq!(stats.copy.types, 2);
+        assert_eq!(
+            stats.file_id_start,
+            FileId(0),
+            "a fresh destination snapshot's first registration starts at offset 0"
+        );
+        assert_eq!(
+            stats.file_id_end,
+            FileId(2),
+            "the reused two-shard context's file range must be contiguous, spanning both shards"
+        );
+
+        // A "sequential" baseline: the SAME two batches, ingested directly
+        // (never through reuse) for an equivalent context.
+        let baseline = store.create_snapshot(1, "t").expect("create baseline");
+        let baseline_context = store
+            .intern_build_context(baseline, Language::Cxx, "hash-a", "{}")
+            .expect("intern baseline ctx");
+        store
+            .ingest_batch(
+                baseline,
+                &one_shard_batch(baseline_context, "main"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest baseline main shard");
+        store
+            .ingest_batch(
+                baseline,
+                &one_shard_batch(baseline_context, "block"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest baseline second shard");
+
+        assert_eq!(
+            store.all_symbols(dest).expect("dest symbols"),
+            store.all_symbols(baseline).expect("baseline symbols"),
+            "reusing a two-shard context must reproduce the same virtual facts as direct \
+             sequential ingestion"
+        );
+        assert_eq!(
+            store.fact_counts(dest).expect("dest fact_counts"),
+            store.fact_counts(baseline).expect("baseline fact_counts"),
+        );
+    }
+
+    /// [`Store::fact_counts`] sums per-REGISTRATION, not per physical row:
+    /// registering the SAME shard under TWO DIFFERENT build contexts within
+    /// ONE snapshot (a shared header-block shard, plan/codekb.md's
+    /// per-header-dedup design) must double every count while the
+    /// underlying `shards`/`symbols`/... rows stay singular. The old
+    /// `PRIMARY KEY (snapshot_id, shard_id)` would have rejected the second
+    /// `reuse_session` call below outright, since both target the SAME
+    /// snapshot.
+    #[test]
+    fn fact_counts_sums_a_shard_shared_by_two_contexts_in_one_snapshot() {
+        let store = open("shared-shard-two-contexts-one-snapshot");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let source_context = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern source ctx");
+        store
+            .ingest_batch(
+                source,
+                &one_shard_batch(source_context, "shared"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest shared shard");
+
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context_a = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern context a");
+        let context_b = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-b", "{}")
+            .expect("intern context b");
+
+        store
+            .reuse_session(source, source_context, snapshot, context_a)
+            .expect("reuse into context a (would fail under the old PRIMARY KEY)");
+        store
+            .reuse_session(source, source_context, snapshot, context_b)
+            .expect("reuse into context b, same snapshot, same shard");
+
+        let counts = store.fact_counts(snapshot).expect("fact_counts");
+        assert_eq!(
+            counts,
+            FactCounts {
+                files: 2,
+                types: 2,
+                symbols: 2,
+                relations: 2,
+                call_sites: 2,
+                call_targets: 2,
+                evidence: 4,
+            },
+            "every family must be counted once per owning context, doubling the shared shard's \
+             own single-shard counts"
+        );
+
+        // The physical rows are NOT duplicated: exactly one `shards` row and
+        // one row per fact family exist, referenced by TWO `snapshot_shards`
+        // rows (one per owning context) within this one snapshot.
+        let guard = store.lock().expect("lock connection");
+        let raw_shards: i64 = guard
+            .query_row("SELECT COUNT(*) FROM shards", [], |row| row.get(0))
+            .expect("count shards");
+        assert_eq!(
+            raw_shards, 1,
+            "sharing must not create a second physical shard row"
+        );
+        let raw_symbols: i64 = guard
+            .query_row("SELECT COUNT(*) FROM symbols", [], |row| row.get(0))
+            .expect("count symbols");
+        assert_eq!(
+            raw_symbols, 1,
+            "sharing must not duplicate the shard's own symbol row"
+        );
+        let snapshot_sql = crate::store::snapshot_id_to_sql(snapshot).expect("snapshot sql");
+        let raw_snapshot_shards: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM snapshot_shards WHERE snapshot_id = ?1",
+                rusqlite::params![snapshot_sql],
+                |row| row.get(0),
+            )
+            .expect("count snapshot_shards");
+        assert_eq!(
+            raw_snapshot_shards, 2,
+            "one snapshot_shards row per owning context, within this one snapshot"
+        );
+    }
+
+    /// A shard referenced by two DIFFERENT build contexts within one
+    /// snapshot must survive garbage-collecting an unrelated (source)
+    /// snapshot, and must be deleted only once every referencing snapshot
+    /// (including both of that one snapshot's own referencing contexts) is
+    /// itself gone.
+    #[test]
+    fn shard_shared_by_two_contexts_in_one_snapshot_survives_gc_until_fully_orphaned() {
+        let store = open("shared-shard-two-contexts-gc");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let source_context = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern source ctx");
+        store
+            .ingest_batch(
+                source,
+                &one_shard_batch(source_context, "shared"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest shared shard");
+
+        let dest = store.create_snapshot(1, "t").expect("create dest");
+        let dest_a = store
+            .intern_build_context(dest, Language::Cxx, "hash-a", "{}")
+            .expect("intern dest a");
+        let dest_b = store
+            .intern_build_context(dest, Language::Cxx, "hash-b", "{}")
+            .expect("intern dest b");
+        store
+            .reuse_session(source, source_context, dest, dest_a)
+            .expect("reuse into dest_a");
+        store
+            .reuse_session(source, source_context, dest, dest_b)
+            .expect("reuse into dest_b");
+
+        // GC `source`: `dest` still references the shard TWICE (via dest_a
+        // and dest_b), so it must survive.
+        store
+            .force_state_for_test(source, SnapshotState::GarbageCollectable)
+            .expect("force gc state source");
+        store.collect_garbage().expect("collect garbage 1");
+        assert_eq!(
+            store
+                .all_symbols(dest)
+                .expect("dest symbols after gc 1")
+                .len(),
+            2,
+            "the shard must survive while dest still references it under both contexts"
+        );
+
+        // Now GC `dest` too: nothing references the shard anymore.
+        store
+            .force_state_for_test(dest, SnapshotState::GarbageCollectable)
+            .expect("force gc state dest");
+        store.collect_garbage().expect("collect garbage 2");
+
+        let survivor = store.create_snapshot(1, "t").expect("create survivor");
+        let survivor_context = store
+            .intern_build_context(survivor, Language::Cxx, "hash-a", "{}")
+            .expect("intern survivor ctx");
+        let err = store
+            .reuse_session(source, source_context, survivor, survivor_context)
+            .expect_err("the shard must be gone once every reference is gc'd");
+        assert!(matches!(err, StoreError::ShardNotFound { .. }));
+    }
+
+    /// The bulk translation readers (`all_symbols`, `all_relations`,
+    /// `all_call_sites`, `all_call_targets`, `all_evidence`, `fact_files`,
+    /// `fact_types`) must return DENSE virtual ids across a two-shard
+    /// context's whole snapshot, and each family's rows in shard
+    /// (registration/offset) order.
+    #[test]
+    fn bulk_readers_return_dense_ids_and_both_shards_facts_in_order() {
+        let store = open("two-shards-bulk-readers-dense");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context, "main"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest main shard");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context, "block"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest second shard");
+
+        let symbols = store.all_symbols(snapshot).expect("all_symbols");
+        assert_eq!(
+            symbols.iter().map(|s| s.id.0).collect::<Vec<u32>>(),
+            vec![0, 1],
+            "symbol virtual ids must be dense across both shards"
+        );
+        assert_eq!(
+            symbols
+                .iter()
+                .map(|s| s.qualified_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["app::main", "app::block"],
+            "symbols must come back in shard-registration order"
+        );
+
+        let relations = store.all_relations(snapshot).expect("all_relations");
+        assert_eq!(
+            relations.iter().map(|r| r.subject.0).collect::<Vec<u32>>(),
+            vec![0, 1]
+        );
+
+        let call_sites = store.all_call_sites(snapshot).expect("all_call_sites");
+        assert_eq!(
+            call_sites.iter().map(|c| c.id.0).collect::<Vec<u32>>(),
+            vec![0, 1],
+            "call site virtual ids must be dense across both shards"
+        );
+        assert_eq!(
+            call_sites.iter().map(|c| c.caller.0).collect::<Vec<u32>>(),
+            vec![0, 1]
+        );
+
+        let call_targets = store.all_call_targets(snapshot).expect("all_call_targets");
+        assert_eq!(
+            call_targets
+                .iter()
+                .map(|c| (c.call_site.0, c.target.0))
+                .collect::<Vec<_>>(),
+            vec![(0, 0), (1, 1)]
+        );
+
+        let evidence = store.all_evidence(snapshot).expect("all_evidence");
+        assert_eq!(
+            evidence.iter().map(|e| e.id.0).collect::<Vec<u64>>(),
+            vec![0, 1, 2, 3],
+            "evidence virtual ids must be dense across both shards (2 rows per shard)"
+        );
+
+        let files = store.fact_files(snapshot).expect("fact_files");
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| (f.id.0, f.relative_path.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, "src/main.cpp".to_owned()),
+                (1, "src/block.cpp".to_owned())
+            ]
+        );
+
+        let types = store.fact_types(snapshot).expect("fact_types");
+        assert_eq!(
+            types
+                .iter()
+                .map(|t| (t.id.0, t.name.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, "app::main::Receiver".to_owned()),
+                (1, "app::block::Receiver".to_owned())
+            ]
         );
     }
 }
