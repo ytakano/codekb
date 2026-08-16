@@ -896,6 +896,155 @@ fn norm_map_complete_is_skipped_when_normalization_never_ran() {
     );
 }
 
+// --- Plan/codekb.md item 43 Stage 5: one physical shard registered under
+// MULTIPLE build contexts within ONE snapshot (a shared header-block shard).
+// `Store::reuse_session`/`reuse_sessions_batch` and `Store::collect_garbage`
+// were already audited as N:M-correct; these tests pin the empirical
+// coverage that audit found missing: that `validate_snapshot` reports a
+// shared shard's own violation once per REGISTRATION (not once, and not
+// duplicated by rule 8), and that a violation-free shared shard still
+// validates cleanly under the doubled virtual-id bookkeeping.
+
+/// Registers the shard `source_context` owns in `source` into a fresh
+/// snapshot under `context_count` distinct, freshly interned build
+/// contexts -- reproducing a header-block shard shared by that many
+/// translation units within ONE snapshot (plan/codekb.md item 43). Returns
+/// the destination snapshot id.
+fn share_shard_across_contexts(
+    store: &Store,
+    source: SnapshotId,
+    source_context: BuildContextId,
+    context_count: usize,
+) -> SnapshotId {
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    for i in 0..context_count {
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, &format!("hash-{i}"), "{}")
+            .expect("intern build context");
+        store
+            .reuse_session(source, source_context, snapshot, context)
+            .expect("reuse_session into shared context");
+    }
+    snapshot
+}
+
+/// A minimal, violation-free one-symbol shard: a file, a symbol defined in
+/// it, and that symbol's evidence.
+fn clean_batch() -> FactBatch {
+    let file0 = FileId(0);
+    FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/shared.cpp".to_owned(),
+        }],
+        symbols: vec![symbol(
+            0,
+            &key("app::shared", SymbolKind::Function, 0x1),
+            BuildContextId(0),
+            0,
+            Some(span(file0, 1)),
+        )],
+        evidence: vec![evidence(0, BuildContextId(0), file0)],
+        ..empty_batch()
+    }
+}
+
+#[test]
+fn evidence_exists_violation_in_a_shard_shared_by_two_contexts_is_reported_twice() {
+    let (store, _path) = temp_store("shared-violation-doubled");
+    let batch = FactBatch {
+        symbols: vec![symbol(
+            0,
+            &key("app::orphan", SymbolKind::Function, 0x1),
+            BuildContextId(0),
+            999, // no evidence row with this id is ingested
+            None,
+        )],
+        ..empty_batch()
+    };
+    let (source, source_context) = snapshot_with_unchecked_batch(&store, &batch);
+
+    let shared = share_shard_across_contexts(&store, source, source_context, 2);
+    let report = validate_snapshot(&store, shared).expect("validate shared snapshot");
+    assert!(only_rule(&report, "evidence_exists"), "{report:#?}");
+    assert_eq!(
+        report.violations.len(),
+        2,
+        "a shard's violation must be reported once per registration when the shard is shared \
+         by two build contexts within one snapshot: {:#?}",
+        report.violations
+    );
+    assert_ne!(
+        report.violations[0].detail, report.violations[1].detail,
+        "each registration's facts carry distinct virtual ids, so the two reports of one \
+         physical violation must not have identical detail strings: {:#?}",
+        report.violations
+    );
+
+    // The identical shard, registered under a single context in its own
+    // snapshot, must report the same violation exactly once -- proving the
+    // doubling above comes from the sharing, not from the rule itself.
+    let solo = share_shard_across_contexts(&store, source, source_context, 1);
+    let solo_report = validate_snapshot(&store, solo).expect("validate solo snapshot");
+    assert!(
+        only_rule(&solo_report, "evidence_exists"),
+        "{solo_report:#?}"
+    );
+    assert_eq!(
+        solo_report.violations.len(),
+        1,
+        "a single-registration shard must report its violation exactly once: {:#?}",
+        solo_report.violations
+    );
+}
+
+#[test]
+fn fact_context_exists_reports_zero_violations_for_a_shard_shared_by_two_contexts() {
+    let (store, _path) = temp_store("shared-clean-fact-context");
+    let (source, source_context) = snapshot_with_batch(&store, &clean_batch());
+    let shared = share_shard_across_contexts(&store, source, source_context, 2);
+
+    let report = validate_snapshot(&store, shared).expect("validate shared snapshot");
+    assert!(
+        report
+            .violations
+            .iter()
+            .all(|v| v.rule != "fact_context_exists"),
+        "sharing a shard across two build contexts within one snapshot must never, by itself, \
+         trigger fact_context_exists (rule 8 collapses to a per-shard check, so it does not \
+         fire once per registration either): {:#?}",
+        report.violations
+    );
+}
+
+#[test]
+fn clean_shard_shared_by_two_contexts_validates_with_zero_violations() {
+    let (store, _path) = temp_store("shared-clean-zero-violations");
+    let (source, source_context) = snapshot_with_batch(&store, &clean_batch());
+    let shared = share_shard_across_contexts(&store, source, source_context, 2);
+
+    // `validate_snapshot` runs `verify_family_total` against
+    // `Store::fact_counts` (the virtual, registration-multiplied totals)
+    // before any rule executes; if the virtual-id bookkeeping were
+    // inconsistent under multiplicity, this call would fail with
+    // `ValidateError::FactFamilyCountMismatch` instead of returning a
+    // report at all, so a successful `expect` here is itself part of what
+    // this test pins.
+    let report = validate_snapshot(&store, shared).expect("validate shared snapshot");
+    assert!(
+        report.violations.is_empty(),
+        "a violation-free shard shared by two contexts must validate cleanly: {:#?}",
+        report.violations
+    );
+    assert_eq!(
+        report.metrics.symbols, 2,
+        "one virtual symbol per registration of the shared shard"
+    );
+}
+
 // --- Part 3: merge-time candidate-set widening overlay rules ---
 
 /// Builds a minimal snapshot with one `candidate_set` call site

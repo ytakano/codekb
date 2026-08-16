@@ -1311,6 +1311,15 @@ mod tests {
         }
     }
 
+    /// The number of PHYSICAL `shards` rows in `store`, independent of how
+    /// many `snapshot_shards` registrations reference them.
+    fn shard_row_count(store: &Store) -> i64 {
+        let guard = store.lock().expect("lock connection");
+        guard
+            .query_row("SELECT COUNT(*) FROM shards", [], |row| row.get(0))
+            .expect("count shards")
+    }
+
     fn open(tag: &str) -> Store {
         let path = std::env::temp_dir().join(format!(
             "codekb-store-reuse-test-{tag}-{}.sqlite3",
@@ -2655,6 +2664,94 @@ mod tests {
             .reuse_session(source, source_context, survivor, survivor_context)
             .expect_err("the shard must be gone once every reference is gc'd");
         assert!(matches!(err, StoreError::ShardNotFound { .. }));
+    }
+
+    /// Plan/codekb.md item 43 Stage 5's remaining GC gap:
+    /// [`shard_shared_by_two_contexts_in_one_snapshot_survives_gc_until_fully_orphaned`]
+    /// above proves a shard survives while ONE snapshot -- holding BOTH its
+    /// contexts -- still references it, and is reclaimed only once that lone
+    /// snapshot is gone. This test exercises the case that one does not: the
+    /// shard's three registrations spread across TWO snapshots (two
+    /// contexts in snapshot A, one context in snapshot B), and the
+    /// multi-context snapshot is collected FIRST, not last -- proving GC
+    /// correctly leaves the shard referenced by whichever snapshot(s)
+    /// survive, rather than (say) an off-by-one in a per-snapshot rather
+    /// than per-registration reference count wrongly reclaiming it once
+    /// "the snapshot with more registrations" is gone.
+    #[test]
+    fn shard_shared_across_two_snapshots_survives_until_both_are_gone() {
+        let store = open("shard-shared-across-two-snapshots-gc");
+
+        // Snapshot B: the shard's genesis, registered under its one context.
+        let snapshot_b = store.create_snapshot(1, "t").expect("create snapshot b");
+        let context_b = store
+            .intern_build_context(snapshot_b, Language::Cxx, "hash-b", "{}")
+            .expect("intern context b");
+        store
+            .ingest_batch(
+                snapshot_b,
+                &one_shard_batch(context_b, "shared"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest shared shard into snapshot b");
+
+        // Snapshot A: the SAME physical shard, registered under TWO
+        // contexts, both reused from snapshot B's registration.
+        let snapshot_a = store.create_snapshot(1, "t").expect("create snapshot a");
+        let context_a1 = store
+            .intern_build_context(snapshot_a, Language::Cxx, "hash-a1", "{}")
+            .expect("intern context a1");
+        let context_a2 = store
+            .intern_build_context(snapshot_a, Language::Cxx, "hash-a2", "{}")
+            .expect("intern context a2");
+        store
+            .reuse_session(snapshot_b, context_b, snapshot_a, context_a1)
+            .expect("reuse into a1");
+        store
+            .reuse_session(snapshot_b, context_b, snapshot_a, context_a2)
+            .expect("reuse into a2, same snapshot a, same shard");
+
+        assert_eq!(
+            shard_row_count(&store),
+            1,
+            "sharing across two contexts and two snapshots must not create a second physical \
+             shard row"
+        );
+
+        // Collect snapshot A FIRST: two of the shard's three registrations
+        // disappear in one cascade (both of A's `snapshot_shards` rows), but
+        // B's own registration still references the shard, so it must
+        // survive.
+        store
+            .force_state_for_test(snapshot_a, SnapshotState::GarbageCollectable)
+            .expect("force gc state a");
+        store.collect_garbage().expect("collect garbage a");
+        assert_eq!(
+            shard_row_count(&store),
+            1,
+            "the shard must survive collecting snapshot a while snapshot b still references it"
+        );
+        assert_eq!(
+            store
+                .all_symbols(snapshot_b)
+                .expect("symbols in b after gc a")
+                .len(),
+            1,
+            "snapshot b's own registration must still resolve after gc a"
+        );
+
+        // Now collect snapshot B too: nothing references the shard anymore.
+        store
+            .force_state_for_test(snapshot_b, SnapshotState::GarbageCollectable)
+            .expect("force gc state b");
+        store.collect_garbage().expect("collect garbage b");
+        assert_eq!(
+            shard_row_count(&store),
+            0,
+            "the shard must be gone once every referencing snapshot (both of a's contexts and \
+             b) is gone"
+        );
     }
 
     /// The bulk translation readers (`all_symbols`, `all_relations`,
