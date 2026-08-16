@@ -42,9 +42,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
-use codekb_extract_cxx::{DRIVER_ENV_VAR, DriverConfig, locate_driver, run_driver};
+use codekb_extract_cxx::{DRIVER_ENV_VAR, DriverConfig, KnownBlocks, locate_driver, run_driver};
 use codekb_schema::{BuildContextId, FactBatch, RelationKind};
 
 static BUILD_ONCE: Once = Once::new();
@@ -221,6 +221,10 @@ fn run_scaffold(
     main_file: &Path,
     repo_root: Option<&Path>,
 ) -> Vec<FactBatch> {
+    // Fresh and never populated: every assertion this helper feeds reads
+    // each group's own batch, so nothing here should ever be
+    // streaming-dropped.
+    let known_blocks = Arc::new(KnownBlocks::default());
     let extraction = run_driver(
         &driver_config(),
         compile_commands,
@@ -228,6 +232,7 @@ fn run_scaffold(
         BuildContextId(0),
         repo_root,
         None,
+        &known_blocks,
     )
     .expect("run_driver completes a protocol session for the symlinked scaffold");
     assert!(
@@ -235,7 +240,14 @@ fn run_scaffold(
         "the symlinked scaffold must parse cleanly: {:?}",
         extraction.diagnostics
     );
-    extraction.groups.into_iter().map(|g| g.batch).collect()
+    extraction
+        .groups
+        .into_iter()
+        .map(|g| {
+            g.batch
+                .expect("a fresh, empty known_blocks never drops a group's batch")
+        })
+        .collect()
 }
 
 /// As [`run_scaffold`], for a scenario where the whole session is expected

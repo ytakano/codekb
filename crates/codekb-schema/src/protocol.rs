@@ -422,6 +422,29 @@ pub fn write_frame(w: &mut impl Write, msg: &ExtractorMessage) -> Result<(), Pro
 /// [`ExtractorMessage`], or [`ProtocolError::Io`] for an underlying I/O
 /// failure.
 pub fn read_frame(r: &mut impl Read) -> Result<Option<ExtractorMessage>, ProtocolError> {
+    Ok(read_frame_with_payload(r)?.map(|(_, msg)| msg))
+}
+
+/// Like [`read_frame`], but also returns the exact raw payload bytes the
+/// message was decoded from.
+///
+/// Per-header-dedup plan Stage 3 (plan/codekb.md item 43): a BLOCK group's
+/// content hash is defined as `sha256` of its
+/// [`ExtractorMessage::FactsGroup`] frame's raw encoded payload — the same
+/// bytes this function hands back alongside the decoded
+/// [`ExtractorMessage`] — so `codekb-extract-cxx`'s reader can hash a group
+/// without a second encode pass, and without needing the payload to be
+/// re-serialized from the decoded value (which would not be guaranteed
+/// byte-identical to the original wire bytes in general). [`read_frame`]
+/// itself stays the plain decode-only entry point every other caller
+/// already uses.
+///
+/// # Errors
+///
+/// Same as [`read_frame`].
+pub fn read_frame_with_payload(
+    r: &mut impl Read,
+) -> Result<Option<(Vec<u8>, ExtractorMessage)>, ProtocolError> {
     let mut len_buf = [0_u8; 4];
     match fill_or_eof(r, &mut len_buf)? {
         Fill::Eof => return Ok(None),
@@ -447,7 +470,7 @@ pub fn read_frame(r: &mut impl Read) -> Result<Option<ExtractorMessage>, Protoco
     let msg = rmp_serde::from_slice(&payload).map_err(|source| ProtocolError::Decode {
         source: Box::new(source),
     })?;
-    Ok(Some(msg))
+    Ok(Some((payload, msg)))
 }
 
 /// The outcome of trying to fill `buf` completely from `r`.
@@ -585,20 +608,39 @@ impl<R: Read> ExtractorSession<R> {
     /// message is received after `Done`, or the header errors documented on
     /// [`ExtractorSession::header`].
     pub fn next_event(&mut self) -> Result<Option<SessionEvent>, ProtocolError> {
+        Ok(self.next_event_with_payload()?.map(|(_, event)| event))
+    }
+
+    /// Like [`Self::next_event`], but also returns the raw bytes of the
+    /// frame's encoded payload (see [`read_frame_with_payload`]'s doc
+    /// comment for why a caller — `codekb-extract-cxx`'s reader, per-header-
+    /// dedup plan Stage 3 — needs these instead of re-encoding the decoded
+    /// event).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::next_event`].
+    pub fn next_event_with_payload(
+        &mut self,
+    ) -> Result<Option<(Vec<u8>, SessionEvent)>, ProtocolError> {
         self.header()?;
-        match read_frame(&mut self.reader)? {
+        match read_frame_with_payload(&mut self.reader)? {
             None if self.done => Ok(None),
             None => Err(ProtocolError::Truncated),
-            Some(ExtractorMessage::Header(_)) => Err(ProtocolError::DuplicateHeader),
-            Some(_) if self.done => Err(ProtocolError::MessageAfterDone),
-            Some(ExtractorMessage::Facts(batch)) => Ok(Some(SessionEvent::Facts(batch))),
-            Some(ExtractorMessage::FactsGroup(group)) => Ok(Some(SessionEvent::FactsGroup(group))),
-            Some(ExtractorMessage::Diagnostic(diagnostic)) => {
-                Ok(Some(SessionEvent::Diagnostic(diagnostic)))
+            Some((_, ExtractorMessage::Header(_))) => Err(ProtocolError::DuplicateHeader),
+            Some((_, _)) if self.done => Err(ProtocolError::MessageAfterDone),
+            Some((payload, ExtractorMessage::Facts(batch))) => {
+                Ok(Some((payload, SessionEvent::Facts(batch))))
             }
-            Some(ExtractorMessage::Done(summary)) => {
+            Some((payload, ExtractorMessage::FactsGroup(group))) => {
+                Ok(Some((payload, SessionEvent::FactsGroup(group))))
+            }
+            Some((payload, ExtractorMessage::Diagnostic(diagnostic))) => {
+                Ok(Some((payload, SessionEvent::Diagnostic(diagnostic))))
+            }
+            Some((payload, ExtractorMessage::Done(summary))) => {
                 self.done = true;
-                Ok(Some(SessionEvent::Done(summary)))
+                Ok(Some((payload, SessionEvent::Done(summary))))
             }
         }
     }
@@ -1074,6 +1116,38 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let err = read_frame(&mut cursor).expect_err("must reject");
         assert!(matches!(err, ProtocolError::Decode { .. }));
+    }
+
+    #[test]
+    fn next_event_with_payload_returns_the_exact_encoded_frame_bytes() {
+        let mut buf = Vec::new();
+        let header = sample_header();
+        let mut writer = ExtractorWriter::new(&mut buf, header).expect("writer header");
+        let group = FactsGroup {
+            anchor_path: Some("include/widget.hpp".to_owned()),
+            batch: sample_fact_batch(),
+        };
+        writer.send_facts_group(group.clone()).expect("send group");
+        let summary = ExtractorSummary {
+            batches_sent: 1,
+            facts_sent: 5,
+            failed: false,
+            failure_reason: None,
+        };
+        writer.finish(summary).expect("finish");
+
+        let mut session = ExtractorSession::new(Cursor::new(buf));
+        session.header().expect("header");
+        let (payload, event) = session
+            .next_event_with_payload()
+            .expect("event")
+            .expect("some");
+        assert_eq!(event, SessionEvent::FactsGroup(group.clone()));
+        // The returned payload independently decodes to the exact same
+        // `FactsGroup` -- proving it is the group's own encoded bytes, not
+        // some other frame's or a re-encoding of the decoded value.
+        let redecoded: ExtractorMessage = rmp_serde::from_slice(&payload).expect("payload decodes");
+        assert_eq!(redecoded, ExtractorMessage::FactsGroup(group));
     }
 
     #[test]

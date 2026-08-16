@@ -46,20 +46,20 @@
 //! which is exactly what a translation test needs to check the *readers* in
 //! `facts.rs` (which do apply the translation) against.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use codekb_schema::{
     BuildContextId, CallSiteId, CallTargetFact, EvidenceId, FactBatch, FileId, Language,
     SnapshotId, SymbolId, TypeFact, TypeId,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::contexts::{ensure_mutable, language_to_text};
 use crate::error::StoreError;
 use crate::facts::{
-    EVIDENCE_JOINS, SYMBOL_JOINS, ShardCounts, call_site_from_row, enum_from_text,
-    evidence_from_row, insert_shard_row, read_call_site_row, read_evidence_row, read_relation_row,
-    read_symbol_row, relation_from_row, symbol_from_row,
+    BLOCK_IDENTITY_PREFIX, EVIDENCE_JOINS, SYMBOL_JOINS, ShardCounts, block_identity_hash,
+    call_site_from_row, enum_from_text, evidence_from_row, insert_shard_row, read_call_site_row,
+    read_evidence_row, read_relation_row, read_symbol_row, relation_from_row, symbol_from_row,
 };
 use crate::store::{
     Store, build_context_id_to_sql, snapshot_id_to_sql, snapshot_state_conn,
@@ -654,6 +654,106 @@ impl Store {
 
         tx.commit()?;
         Ok(())
+    }
+
+    /// Registers the EXISTING BLOCK shard identified by `content_hash`
+    /// (`crate::facts::block_identity_hash`'s marker form) under
+    /// `build_context` in `snapshot`, without re-ingesting any of its facts
+    /// -- the content-hash interning half of the per-header-dedup design
+    /// (plan/codekb.md item 43 Stage 3): [`Store::ingest_block_shard`]
+    /// writes a BLOCK shard's rows exactly once, the first time its content
+    /// hash is seen anywhere; every OTHER build context that includes the
+    /// same header content calls this instead, which is a single
+    /// `snapshot_shards` `INSERT` via this crate's private `register_shard`
+    /// helper, never a copy of any fact row -- mirroring
+    /// [`Store::reuse_session`]'s own "attach, don't copy" contract, but
+    /// keyed by content hash across build contexts within ONE snapshot
+    /// rather than by build context across snapshots.
+    ///
+    /// The `shards` row this resolves to may have been written by an
+    /// earlier build context in this very snapshot (a same-window sibling
+    /// translation unit, or an earlier one entirely), or it may be a shard
+    /// still referenced from a PREVIOUS snapshot that has not yet been
+    /// garbage-collected -- either way, calling this simply adds one more
+    /// reference to it, keeping it alive for as long as `snapshot` (or any
+    /// other referencing snapshot) survives.
+    ///
+    /// Returns the resolved shard id, purely so a caller that wants to log
+    /// or assert against it can (`codekb-cli`'s tests do); production
+    /// callers otherwise only care that this succeeded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, [`StoreError::BlockHashNotFound`] if no `shards` row
+    /// carries `content_hash` (a caller bug: the hash must already be
+    /// recognized -- from [`Store::known_block_hashes`] or an earlier
+    /// [`Store::ingest_block_shard`] call in this same process -- before
+    /// this is ever called), or [`StoreError::Sqlite`] on any other
+    /// database failure (including a `snapshot_shards` primary-key
+    /// collision if `build_context` already registered this exact shard).
+    pub fn register_existing_block(
+        &self,
+        snapshot: SnapshotId,
+        build_context: BuildContextId,
+        content_hash: &str,
+    ) -> Result<i64, StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+
+        let marker = block_identity_hash(content_hash);
+        let shard_id: i64 = tx
+            .query_row(
+                "SELECT id FROM shards WHERE identity_hash = ?1",
+                params![marker],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::BlockHashNotFound {
+                content_hash: content_hash.to_owned(),
+            })?;
+        register_shard(&tx, snapshot, shard_id, build_context)?;
+
+        tx.commit()?;
+        Ok(shard_id)
+    }
+
+    /// Every BLOCK shard content hash currently recorded in the database
+    /// (`crate::facts::block_identity_hash`'s marker form, stripped back to
+    /// the bare hash), across every snapshot -- not scoped to any one
+    /// snapshot, since `shards` rows outlive the snapshot that first wrote
+    /// them for as long as ANY snapshot still references them
+    /// (`reuse.rs`'s own module docs).
+    ///
+    /// `codekb-cli`'s `codekb update` loads this exactly once, at the start
+    /// of C++ extraction, to seed the run's `codekb_extract_cxx::KnownBlocks`
+    /// registry with every block a PREVIOUS update already interned (plan/
+    /// codekb.md item 43 Stage 3) -- distinct from that registry's own
+    /// in-process growth as THIS run's new blocks are ingested and
+    /// committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on database failure.
+    pub fn known_block_hashes(&self) -> Result<HashSet<String>, StoreError> {
+        let guard = self.lock()?;
+        let pattern = format!("{BLOCK_IDENTITY_PREFIX}%");
+        let mut stmt =
+            guard.prepare("SELECT identity_hash FROM shards WHERE identity_hash LIKE ?1")?;
+        let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            let full = row?;
+            let stripped = full.strip_prefix(BLOCK_IDENTITY_PREFIX).ok_or_else(|| {
+                StoreError::Corruption(format!(
+                    "shards.identity_hash {full:?} matched the block-hash LIKE filter but has \
+                     no {BLOCK_IDENTITY_PREFIX:?} prefix"
+                ))
+            })?;
+            out.insert(stripped.to_owned());
+        }
+        Ok(out)
     }
 }
 
@@ -1523,6 +1623,168 @@ mod tests {
             store.fact_counts(snapshot).expect("fact_counts"),
             FactCounts::default(),
             "an empty shard contributes no facts"
+        );
+    }
+
+    /// Per-header-dedup plan Stage 3 (plan/codekb.md item 43):
+    /// [`Store::ingest_block_shard`] writes a BLOCK shard's rows exactly
+    /// once, under an `identity_hash` derived from its content hash rather
+    /// than either context's own identity hash, and
+    /// [`Store::register_existing_block`] shares that SAME shard into a
+    /// SECOND build context in the same snapshot without re-ingesting any
+    /// fact -- the interning mechanism this stage exists to add.
+    #[test]
+    fn register_existing_block_shares_one_shard_across_two_contexts_in_one_snapshot() {
+        let store = open("register-existing-block-shares");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context_a = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu-a", "{}")
+            .expect("intern context_a");
+        let context_b = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu-b", "{}")
+            .expect("intern context_b");
+
+        // `context_a` extracts the header's block for the first time.
+        let batch = one_shard_batch(context_a, "widget_hpp");
+        store
+            .ingest_block_shard(
+                snapshot,
+                context_a,
+                &batch,
+                "content-hash-1",
+                "1.0.0",
+                Some(1),
+                Language::Cxx,
+            )
+            .expect("ingest_block_shard");
+
+        // `context_b` includes the same header: it must share the shard
+        // `ingest_block_shard` already wrote, not write a second copy.
+        let shard_id = store
+            .register_existing_block(snapshot, context_b, "content-hash-1")
+            .expect("register_existing_block");
+
+        let from_a = store
+            .shard_batch(snapshot, context_a)
+            .expect("shard_batch a");
+        let from_b = store
+            .shard_batch(snapshot, context_b)
+            .expect("shard_batch b");
+        // `shard_batch` fills each returned fact's `build_context` field with
+        // whichever context it was asked about (a shard shared by more than
+        // one context has no single "true" one attributed per fact), so
+        // compare `qualified_name`s -- the shard's own stored content,
+        // independent of that attribution -- rather than the whole
+        // `FactBatch`.
+        assert_eq!(from_a.files, from_b.files);
+        assert_eq!(
+            from_a
+                .symbols
+                .iter()
+                .map(|s| &s.qualified_name)
+                .collect::<Vec<_>>(),
+            from_b
+                .symbols
+                .iter()
+                .map(|s| &s.qualified_name)
+                .collect::<Vec<_>>(),
+            "both contexts must read back the same underlying symbols"
+        );
+        assert_eq!(from_a.symbols.len(), from_b.symbols.len());
+        assert_eq!(from_a.relations.len(), from_b.relations.len());
+        assert_eq!(from_a.call_sites.len(), from_b.call_sites.len());
+        assert_eq!(from_a.evidence.len(), from_b.evidence.len());
+
+        // Only ONE `shards` row exists for this content hash: registering it
+        // a second time resolved the SAME id, it did not create a new one.
+        let (min_id, max_id): (i64, i64) = store
+            .lock()
+            .expect("lock")
+            .query_row(
+                "SELECT MIN(id), MAX(id) FROM shards WHERE identity_hash = 'block:content-hash-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query shards");
+        assert_eq!(
+            min_id, max_id,
+            "exactly one shards row for this content hash"
+        );
+        assert_eq!(shard_id, min_id);
+
+        // `known_block_hashes` reports the bare (unprefixed) hash.
+        let known = store.known_block_hashes().expect("known_block_hashes");
+        assert!(known.contains("content-hash-1"));
+
+        // `distinct_shard_count` counts the underlying shard once, unlike
+        // `fact_counts`'s per-registration view.
+        assert_eq!(
+            store
+                .distinct_shard_count(snapshot)
+                .expect("distinct_shard_count"),
+            1,
+            "one physical shard shared by two contexts must still count as one"
+        );
+    }
+
+    /// [`Store::register_existing_block`] on a content hash no `shards` row
+    /// carries is a caller bug, surfaced as a typed error rather than
+    /// silently registering nothing or panicking.
+    #[test]
+    fn register_existing_block_errors_on_an_unknown_hash() {
+        let store = open("register-existing-block-miss");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu", "{}")
+            .expect("intern context");
+
+        let err = store
+            .register_existing_block(snapshot, context, "never-seen-hash")
+            .expect_err("an unknown content hash must be rejected");
+        assert!(matches!(
+            err,
+            StoreError::BlockHashNotFound { content_hash } if content_hash == "never-seen-hash"
+        ));
+    }
+
+    /// An empty BLOCK batch (a block anchor with no facts in any family)
+    /// still registers a bare shard row under its content hash, mirroring
+    /// [`Store::register_empty_shard`]'s reasoning -- otherwise its hash
+    /// would never become recognizable on a later encounter.
+    #[test]
+    fn ingest_block_shard_of_an_empty_batch_still_registers_its_hash() {
+        let store = open("ingest-block-shard-empty");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu", "{}")
+            .expect("intern context");
+
+        let empty = FactBatch {
+            files: Vec::new(),
+            types: Vec::new(),
+            symbols: Vec::new(),
+            relations: Vec::new(),
+            call_sites: Vec::new(),
+            call_targets: Vec::new(),
+            evidence: Vec::new(),
+        };
+        store
+            .ingest_block_shard(
+                snapshot,
+                context,
+                &empty,
+                "empty-hash",
+                "1.0.0",
+                Some(1),
+                Language::Cxx,
+            )
+            .expect("ingest_block_shard of an empty batch");
+
+        let known = store.known_block_hashes().expect("known_block_hashes");
+        assert!(known.contains("empty-hash"));
+        assert_eq!(
+            store.fact_counts(snapshot).expect("fact_counts"),
+            FactCounts::default()
         );
     }
 

@@ -13,23 +13,126 @@
 //! isolation (namespaces, seccomp) is not implemented here; it is
 //! plan/codekb.md Phase 15 future work beyond these resource limits.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 use codekb_schema::{
-    BuildContextId, ExtractorDiagnostic, ExtractorOutputHeader, ExtractorSession, ExtractorSummary,
-    FactsGroup, ProtocolError, SessionEvent,
+    BuildContextId, CallSiteFact, Evidence, ExtractorDiagnostic, ExtractorMessage,
+    ExtractorOutputHeader, ExtractorSession, ExtractorSummary, FactBatch, FactsGroup,
+    ProtocolError, RelationFact, SessionEvent, SymbolFact, write_frame,
 };
+use sha2::{Digest, Sha256};
 
 use crate::config::DriverConfig;
 use crate::error::ExtractCxxError;
+
+/// Shared registry of block content hashes already known to the calling
+/// `codekb update` run, consulted by [`run_driver`]'s reader thread to
+/// decide whether a BLOCK group's decoded batch is worth retaining in
+/// memory (per-header-dedup plan Stage 3, plan/codekb.md item 43).
+///
+/// "Known" means either: recorded by a previous `codekb update` (seeded
+/// once, from `codekb_store::Store::known_block_hashes`, by whichever
+/// caller constructs this registry for a run), or ingested earlier in the
+/// SAME run and already durably committed ([`Self::insert`] is called only
+/// after that commit succeeds — see `codekb-cli`'s `ingest_cxx_extraction`).
+/// A hash NOT in this set when a reader thread checks it is not
+/// necessarily new content: it may simply not have been committed yet (a
+/// sibling translation unit extracting the very same header concurrently,
+/// within the same extraction window). That is an accepted, bounded cost
+/// (this module's "Stage 3" doc note): the decoded batch is kept an extra
+/// time within one window rather than dropped, but ingestion — which
+/// checks this same registry again, strictly after every earlier entry's
+/// ingestion has already committed — always recognizes and shares it,
+/// never writes it twice.
+///
+/// Cheap to check and to update: this is a lookup/insert into a `HashSet`
+/// under a `Mutex`, never a database round trip itself — the run-level
+/// caller is responsible for keeping it in sync with the store.
+#[derive(Debug, Default)]
+pub struct KnownBlocks {
+    hashes: Mutex<HashSet<String>>,
+}
+
+impl KnownBlocks {
+    /// Creates a registry seeded with `initial` (typically every block
+    /// hash already recorded by a previous `codekb update`,
+    /// `codekb_store::Store::known_block_hashes`).
+    #[must_use]
+    pub fn new(initial: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            hashes: Mutex::new(initial.into_iter().collect()),
+        }
+    }
+
+    /// Whether `content_hash` is already known.
+    ///
+    /// A poisoned lock (some other thread panicked while holding it) is
+    /// recovered rather than propagated: every mutation of this registry is
+    /// a single, independent `HashSet` insert (see [`Self::insert`]), so a
+    /// panic mid-insert leaves it merely missing that one entry, never
+    /// internally inconsistent — mirroring `codekb-store`'s
+    /// `lock_intern_cache` recovery for the same reason.
+    #[must_use]
+    pub fn contains(&self, content_hash: &str) -> bool {
+        self.hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(content_hash)
+    }
+
+    /// Records `content_hash` as known. Callers must only call this after
+    /// the transaction that ingested the corresponding block has committed
+    /// (see this type's own doc comment) — publishing any earlier would let
+    /// a concurrent reader treat a not-yet-durable block as already shared.
+    pub fn insert(&self, content_hash: String) {
+        self.hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(content_hash);
+    }
+}
+
+/// One [`codekb_schema::ExtractorMessage::FactsGroup`] as received by
+/// [`run_driver`]'s reader thread, per-header-dedup plan Stage 3
+/// (plan/codekb.md item 43).
+///
+/// `content_hash` is a `sha256`-derived hash of a *canonicalized*
+/// re-encoding of this group (this crate's private `canonical_group_content_hash`
+/// helper) rather than of the group's literal raw wire bytes: a pure
+/// function of the group's own facts (thanks to Stage 2's group-local dense
+/// ids) and its `anchor_path`, independent of which translation unit
+/// produced it -- see that helper's own doc comment for why the
+/// canonicalization is necessary.
+///
+/// `batch` is `None` only for a BLOCK group (`anchor_path.is_some()`) whose
+/// `content_hash` was already present in the `known_blocks` registry
+/// [`run_driver`] was given at the moment this frame was read: the decoded
+/// batch is dropped immediately rather than carried for the rest of this
+/// window, since ingestion will recognize the hash and share the existing
+/// shard instead of needing this copy's facts. **The MAIN group
+/// (`anchor_path.is_none()`) is never dropped this way** — it is per
+/// translation unit by construction, so there is nothing for it to share —
+/// and `batch` is always `Some` for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsGroupReceived {
+    /// `None` for the translation unit's own main-file group; `Some(path)`
+    /// otherwise (see [`codekb_schema::FactsGroup::anchor_path`]).
+    pub anchor_path: Option<String>,
+    /// This group's content hash (see this struct's own doc comment).
+    pub content_hash: String,
+    /// The decoded batch, or `None` if it was dropped (see this struct's
+    /// own doc comment).
+    pub batch: Option<FactBatch>,
+}
 
 /// Maximum number of trailing stderr bytes kept for
 /// [`ExtractCxxError::DriverExit`].
@@ -50,7 +153,7 @@ const STDERR_TAIL_LEN: usize = 4096;
 /// Per-header-dedup plan Stage 2 (plan/codekb.md item 43): `groups` holds
 /// one entry per `FactsGroup` message the driver session sent, in the exact
 /// order received — the driver itself sends the main-file group first, then
-/// every other group sorted ascending by [`FactsGroup::anchor_path`], and
+/// every other group sorted ascending by anchor path, and
 /// [`crate::run_driver`]'s reader preserves that order (`Vec::push`, never
 /// reordered). `codekb-cli`'s `ingest_cxx_extraction` relies on exactly this
 /// order: it ingests each group as its own shard, in sequence, onto the same
@@ -59,6 +162,12 @@ const STDERR_TAIL_LEN: usize = 4096;
 /// so the main group ends up first and the rest ascending, matching Stage
 /// 1's own ordered-shard-list contract, purely from insertion order.
 ///
+/// Stage 3 wraps each entry as a [`FactsGroupReceived`] rather than a plain
+/// `codekb_schema::FactsGroup`: every group now carries its own content
+/// hash, and a BLOCK group already known to `run_driver`'s `known_blocks`
+/// registry carries `batch: None` instead of the decoded facts (see that
+/// struct's doc comment).
+///
 /// A plain, legacy-shaped `codekb_schema::SessionEvent::Facts` message
 /// (never sent by `codekb-clang-driver` itself, but tolerated defensively by
 /// this crate's session reader) is folded in here as a group with
@@ -66,7 +175,7 @@ const STDERR_TAIL_LEN: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CxxExtraction {
     pub header: ExtractorOutputHeader,
-    pub groups: Vec<FactsGroup>,
+    pub groups: Vec<FactsGroupReceived>,
     pub diagnostics: Vec<ExtractorDiagnostic>,
     pub summary: ExtractorSummary,
 }
@@ -77,7 +186,7 @@ enum ReaderMessage {
     /// A complete protocol session was decoded.
     Session {
         header: ExtractorOutputHeader,
-        groups: Vec<FactsGroup>,
+        groups: Vec<FactsGroupReceived>,
         diagnostics: Vec<ExtractorDiagnostic>,
         summary: ExtractorSummary,
     },
@@ -121,6 +230,14 @@ enum ReaderMessage {
 /// fallback itself; `None` omits the flag entirely and is the only option
 /// when no PCH has been built yet.
 ///
+/// `known_blocks` is consulted by the reader thread to decide whether a
+/// BLOCK group's decoded batch is worth keeping (see [`KnownBlocks`]'s and
+/// [`FactsGroupReceived`]'s own doc comments, per-header-dedup plan Stage 3,
+/// plan/codekb.md item 43) -- it never changes which facts this function
+/// reports, only whether a group already known to the caller's run is
+/// carried back as `Some(batch)` or `None`. A caller with no interest in
+/// this at all (tests, `codekb-bench`) can pass `&Arc::new(KnownBlocks::default())`.
+///
 /// # Design: timeout without unsound cross-thread signaling
 ///
 /// The driver's stdout is read on a dedicated reader thread, not the
@@ -157,6 +274,7 @@ pub fn run_driver(
     build_context: BuildContextId,
     repo_root: Option<&Path>,
     pch: Option<&Path>,
+    known_blocks: &Arc<KnownBlocks>,
 ) -> Result<CxxExtraction, ExtractCxxError> {
     let mut command = Command::new(&config.binary);
     command
@@ -191,8 +309,9 @@ pub fn run_driver(
         .ok_or_else(|| ExtractCxxError::Internal("clang driver stderr was not piped".to_owned()))?;
 
     let (reader_tx, reader_rx) = mpsc::channel::<ReaderMessage>();
+    let known_blocks_for_reader = Arc::clone(known_blocks);
     thread::spawn(move || {
-        let message = pump_session(BufReader::new(stdout));
+        let message = pump_session(BufReader::new(stdout), &known_blocks_for_reader);
         if reader_tx.send(message).is_err() {
             // The caller already returned (most likely its timeout fired
             // first); there is no one left to deliver this result to.
@@ -443,8 +562,11 @@ fn set_rlimit(resource: libc::__rlimit_resource_t, value: u64) -> io::Result<()>
 }
 
 /// Reads and decodes one extractor-protocol session from `reader` to
-/// completion (or to its first failure).
-fn pump_session<R: Read>(reader: R) -> ReaderMessage {
+/// completion (or to its first failure), hashing and streaming-dropping
+/// each `FactsGroup` frame against `known_blocks` (per-header-dedup plan
+/// Stage 3, plan/codekb.md item 43 -- see [`FactsGroupReceived`]'s doc
+/// comment).
+fn pump_session<R: Read>(reader: R, known_blocks: &KnownBlocks) -> ReaderMessage {
     let mut session = ExtractorSession::new(reader);
     let header = match session.header() {
         Ok(header) => header.clone(),
@@ -454,19 +576,45 @@ fn pump_session<R: Read>(reader: R) -> ReaderMessage {
     let mut groups = Vec::new();
     let mut diagnostics = Vec::new();
     loop {
-        match session.next_event() {
+        match session.next_event_with_payload() {
             // A plain `Facts` message is folded in as an anchor-less group
             // (`CxxExtraction::groups`'s own doc comment): no production
             // `codekb-clang-driver` build sends this shape any more, but a
             // fake/legacy driver that does is treated exactly like an
-            // explicit main group rather than rejected.
-            Ok(Some(SessionEvent::Facts(batch))) => groups.push(FactsGroup {
+            // explicit main group rather than rejected. It is never
+            // streaming-dropped, mirroring an explicit main group, so its
+            // content hash is never actually looked up -- computed anyway,
+            // over the group's raw wire bytes (its `build_context` is
+            // already unique per session, so canonicalizing it would buy
+            // nothing here), purely for `FactsGroupReceived`'s field to be
+            // uniformly present.
+            Ok(Some((payload, SessionEvent::Facts(batch)))) => groups.push(FactsGroupReceived {
                 anchor_path: None,
-                batch,
+                content_hash: hex_sha256(&payload),
+                batch: Some(batch),
             }),
-            Ok(Some(SessionEvent::FactsGroup(group))) => groups.push(group),
-            Ok(Some(SessionEvent::Diagnostic(diagnostic))) => diagnostics.push(diagnostic),
-            Ok(Some(SessionEvent::Done(summary))) => {
+            Ok(Some((_, SessionEvent::FactsGroup(group)))) => {
+                let content_hash = match canonical_group_content_hash(&group) {
+                    Ok(hash) => hash,
+                    Err(err) => return ReaderMessage::ProtocolFailure(err),
+                };
+                // MAIN groups (`anchor_path: None`) are per translation unit
+                // by construction and never streaming-dropped; only a BLOCK
+                // group already known to this run is (`FactsGroupReceived`'s
+                // own doc comment).
+                let batch = if group.anchor_path.is_some() && known_blocks.contains(&content_hash) {
+                    None
+                } else {
+                    Some(group.batch)
+                };
+                groups.push(FactsGroupReceived {
+                    anchor_path: group.anchor_path,
+                    content_hash,
+                    batch,
+                });
+            }
+            Ok(Some((_, SessionEvent::Diagnostic(diagnostic)))) => diagnostics.push(diagnostic),
+            Ok(Some((_, SessionEvent::Done(summary)))) => {
                 return ReaderMessage::Session {
                     header,
                     groups,
@@ -477,6 +625,119 @@ fn pump_session<R: Read>(reader: R) -> ReaderMessage {
             Ok(None) => return ReaderMessage::ImpossibleCleanEndWithoutDone,
             Err(err) => return ReaderMessage::ProtocolFailure(err),
         }
+    }
+}
+
+/// Lowercase hex-encoded `sha256` of `payload`.
+fn hex_sha256(payload: &[u8]) -> String {
+    hex::encode(Sha256::digest(payload))
+}
+
+/// `group`'s content hash: lowercase hex-encoded `sha256` of a
+/// *canonicalized* re-encoding of `group`, not its literal raw wire bytes.
+///
+/// # Why not simply hash the raw frame bytes (a corrected design note)
+///
+/// The per-header-dedup plan's design record (plan/codekb.md item 43)
+/// states the block hash is "`sha256` of raw group frame bytes (TU-
+/// independent by construction)" -- reasoning that Stage 2's group-local
+/// dense ids already make a header's own group byte-identical regardless of
+/// which translation unit extracted it. That is true for every
+/// session-local id (`SymbolId`, `FileId`, `TypeId`, `CallSiteId`,
+/// `EvidenceId`) Stage 2 renumbers, but it overlooked one field every
+/// [`SymbolFact`]/[`RelationFact`]/[`CallSiteFact`]/[`Evidence`] still
+/// carries verbatim: `build_context`, stamped by `codekb-clang-driver` from
+/// its own `--build-context` argument -- unique per translation unit by
+/// construction, and therefore embedded in the raw wire bytes of every
+/// group a session sends, MAIN or BLOCK alike. Hashing those raw bytes
+/// literally would make two translation units' otherwise-identical BLOCK
+/// group for the same header hash differently (proven empirically: an
+/// early version of this function did exactly that, and the Stage 3
+/// update-level tests in `codekb-cli`'s `update.rs` test module -- the
+/// shared-header-block tests -- caught every registration coming back as
+/// freshly interned, never reused). This function is the fix: it re-encodes
+/// `group` with every fact's
+/// `build_context` field zeroed to a fixed sentinel (`BuildContextId(0)`)
+/// before hashing, restoring the TU-independence the design actually
+/// depends on (`shards.identity_hash`'s own consumers never read
+/// `build_context` back out of a block's facts -- only the shard's own
+/// `snapshot_shards` registration does, and it always uses the caller's real
+/// build context, never a fact's stored one -- so this canonicalization
+/// changes nothing about what gets stored or how it is resolved, only the
+/// hash a repeated encounter of the SAME header content is checked against).
+///
+/// This costs one extra clone-and-re-encode pass per group received --
+/// unavoidable given the fields that must change live scattered across
+/// every symbol/relation/call-site/evidence row, not concentrated in one
+/// place a byte-level patch could target -- but it is the same order of
+/// work [`ExtractorSession::next_event_with_payload`] already paid to
+/// decode the group in the first place, and it is still paid once per
+/// group RECEIVED regardless of hit or miss, not once per group RETAINED:
+/// a BLOCK group recognized as already-known is still hashed here, but its
+/// decoded `batch` is dropped immediately afterward
+/// ([`FactsGroupReceived::batch`]), so this does not defeat Stage 0/3's
+/// bounded-memory goal.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Encode`]/[`ProtocolError::FrameTooLarge`] if the
+/// canonicalized group cannot be re-encoded -- not expected in practice,
+/// since the original group already arrived successfully over the wire at
+/// essentially the same encoded size (zeroing a `BuildContextId` never
+/// widens its `MessagePack` integer encoding).
+fn canonical_group_content_hash(group: &FactsGroup) -> Result<String, ProtocolError> {
+    let canonical = FactsGroup {
+        anchor_path: group.anchor_path.clone(),
+        batch: canonicalize_batch(&group.batch),
+    };
+    let mut buf = Vec::new();
+    write_frame(&mut buf, &ExtractorMessage::FactsGroup(canonical))?;
+    Ok(hex_sha256(&buf))
+}
+
+/// Returns a copy of `batch` with every fact's `build_context` field set to
+/// a fixed sentinel (`BuildContextId(0)`), for
+/// [`canonical_group_content_hash`]'s use -- see that function's doc
+/// comment. `files`/`types`/`call_targets` carry no `build_context` field
+/// and are cloned verbatim.
+fn canonicalize_batch(batch: &FactBatch) -> FactBatch {
+    const SENTINEL: BuildContextId = BuildContextId(0);
+    FactBatch {
+        files: batch.files.clone(),
+        types: batch.types.clone(),
+        symbols: batch
+            .symbols
+            .iter()
+            .map(|symbol| SymbolFact {
+                build_context: SENTINEL,
+                ..symbol.clone()
+            })
+            .collect(),
+        relations: batch
+            .relations
+            .iter()
+            .map(|relation| RelationFact {
+                build_context: SENTINEL,
+                ..*relation
+            })
+            .collect(),
+        call_sites: batch
+            .call_sites
+            .iter()
+            .map(|call_site| CallSiteFact {
+                build_context: SENTINEL,
+                ..call_site.clone()
+            })
+            .collect(),
+        call_targets: batch.call_targets.clone(),
+        evidence: batch
+            .evidence
+            .iter()
+            .map(|evidence| Evidence {
+                build_context: SENTINEL,
+                ..evidence.clone()
+            })
+            .collect(),
     }
 }
 

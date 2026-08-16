@@ -24,7 +24,7 @@ use crate::{ExtractorRunStatus, FactCounts, IngestStats, NormSymbol, Store, Stor
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 12;
+const CURRENT_SCHEMA_VERSION: u32 = 13;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -3451,6 +3451,51 @@ fn database_created_at_version_11_upgrades_to_12_and_discards_snapshots() {
         !snapshot_shards_sql.to_uppercase().contains("UNIQUE"),
         "migration 12 must not leave a redundant UNIQUE constraint alongside the widened \
          primary key, got: {snapshot_shards_sql}"
+    );
+}
+
+/// A schema-12 database (pre-dating migration 13's additive
+/// `idx_shards_identity_hash` index) must migrate cleanly to the current
+/// schema: unlike migrations 7/10/11/12, migration 13 is non-destructive
+/// (plan/codekb.md's per-header-dedup design, Stage 3), so an existing
+/// snapshot must survive the upgrade rather than being discarded.
+#[test]
+fn database_created_at_version_12_upgrades_to_13_without_discarding_snapshots() {
+    let path = temp_db_path("upgrade-12-to-13");
+    {
+        let raw = rusqlite::Connection::open(&path).expect("open raw connection");
+        for sql in crate::migrations::MIGRATIONS_THROUGH_12 {
+            raw.execute_batch(sql).expect("apply migration through 12");
+        }
+        raw.pragma_update(None, "user_version", 12_i64)
+            .expect("set user_version to 12");
+    }
+
+    let store = Store::open(&path).expect("open must upgrade from version 12 cleanly");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    ingest(&store, snapshot, &full_fact_batch(build_context)).expect("ingest batch");
+    assert_eq!(store.all_symbols(snapshot).expect("all symbols").len(), 2);
+    drop(store);
+
+    let raw = rusqlite::Connection::open(&path).expect("reopen raw connection");
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+
+    let index_sql: String = raw
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_shards_identity_hash'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("migration 13 must add idx_shards_identity_hash on shards(identity_hash)");
+    assert!(
+        index_sql.contains("shards") && index_sql.contains("identity_hash"),
+        "expected an index on shards(identity_hash), got: {index_sql}"
     );
 }
 

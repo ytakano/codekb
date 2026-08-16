@@ -28,13 +28,21 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use codekb_extract_cxx::{
-    DRIVER_ENV_VAR, DriverConfig, ExtractCxxError, locate_driver, run_driver, run_emit_pch,
+    DRIVER_ENV_VAR, DriverConfig, ExtractCxxError, KnownBlocks, locate_driver, run_driver,
+    run_emit_pch,
 };
 use codekb_fixtures::{Fixture, FixtureLanguage};
 use codekb_schema::BuildContextId;
+
+/// A fresh, never-populated registry: every test in this file reads every
+/// group's own batch (to compare PCH vs. no-PCH extraction byte-for-byte),
+/// so nothing here should ever be streaming-dropped.
+fn no_known_blocks() -> Arc<KnownBlocks> {
+    Arc::new(KnownBlocks::default())
+}
 
 static BUILD_ONCE: Once = Once::new();
 
@@ -141,6 +149,7 @@ fn pch_extraction_is_byte_identical_to_no_pch_extraction() {
             BuildContextId(0),
             Some(&repo_root),
             None,
+            &no_known_blocks(),
         )
         .unwrap_or_else(|err| panic!("no-pch run_driver for {tu} failed: {err}"))
     });
@@ -173,6 +182,7 @@ fn pch_extraction_is_byte_identical_to_no_pch_extraction() {
             BuildContextId(0),
             Some(&repo_root),
             Some(&pch_out),
+            &no_known_blocks(),
         )
         .unwrap_or_else(|err| panic!("pch-accelerated run_driver for {tu} failed: {err}"));
         assert_eq!(
@@ -202,6 +212,7 @@ fn corrupt_pch_falls_back_transparently_to_a_no_pch_extraction() {
             BuildContextId(0),
             Some(&repo_root),
             None,
+            &no_known_blocks(),
         )
         .unwrap_or_else(|err| panic!("no-pch baseline run_driver for {tu} failed: {err}"));
         let with_garbage_pch = run_driver(
@@ -211,6 +222,7 @@ fn corrupt_pch_falls_back_transparently_to_a_no_pch_extraction() {
             BuildContextId(0),
             Some(&repo_root),
             Some(&garbage_pch),
+            &no_known_blocks(),
         )
         .unwrap_or_else(|err| panic!("garbage-pch run_driver for {tu} failed: {err}"));
 

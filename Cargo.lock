@@ -437,7 +437,9 @@ dependencies = [
  "codekb-build-cxx",
  "codekb-fixtures",
  "codekb-schema",
+ "hex",
  "libc",
+ "sha2 0.10.9",
  "thiserror 2.0.19",
 ]
 

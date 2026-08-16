@@ -31,10 +31,17 @@
 )]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use codekb_extract_cxx::{DriverConfig, ExtractCxxError, run_driver};
+use codekb_extract_cxx::{DriverConfig, ExtractCxxError, KnownBlocks, run_driver};
 use codekb_schema::{BuildContextId, ProtocolError};
+
+/// None of these tests exercise per-header-dedup interning at all; a fresh,
+/// never-populated registry is the neutral choice.
+fn no_known_blocks() -> Arc<KnownBlocks> {
+    Arc::new(KnownBlocks::default())
+}
 
 /// `run_driver` only ever passes these paths through as command-line
 /// arguments to the configured binary; none of the fake drivers in this
@@ -63,6 +70,7 @@ fn truncated_frame_from_a_real_child_process_is_a_clean_protocol_error() {
         BuildContextId(0),
         None,
         None,
+        &no_known_blocks(),
     )
     .expect_err("a truncated frame must not be accepted as a successful extraction");
     match err {
@@ -89,6 +97,7 @@ fn oversized_length_prefix_from_a_real_child_process_is_a_clean_protocol_error()
         BuildContextId(0),
         None,
         None,
+        &no_known_blocks(),
     )
     .expect_err("an oversized declared frame length must be rejected");
     match err {
@@ -114,6 +123,7 @@ fn non_messagepack_bytes_from_a_real_child_process_is_a_clean_protocol_error() {
         BuildContextId(0),
         None,
         None,
+        &no_known_blocks(),
     )
     .expect_err("non-MessagePack bytes must not decode as a header");
     match err {

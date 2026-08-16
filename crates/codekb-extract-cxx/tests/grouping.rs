@@ -29,10 +29,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
-use codekb_extract_cxx::{DRIVER_ENV_VAR, DriverConfig, locate_driver, run_driver};
-use codekb_schema::{BuildContextId, FactBatch, FactsGroup};
+use codekb_extract_cxx::{
+    DRIVER_ENV_VAR, DriverConfig, FactsGroupReceived, KnownBlocks, locate_driver, run_driver,
+};
+use codekb_schema::{BuildContextId, FactBatch};
 
 static BUILD_ONCE: Once = Once::new();
 
@@ -125,7 +127,7 @@ int use_both() {\n\
 /// Scaffolds the two-header project under `scratch` and runs the real
 /// driver over it with `--repo-root` scoped to `scratch`, returning the
 /// ordered group list.
-fn extract_two_header_tu() -> Vec<FactsGroup> {
+fn extract_two_header_tu() -> Vec<FactsGroupReceived> {
     let scratch = scratch_dir();
     let src_dir = scratch.join("src");
     fs::create_dir_all(&src_dir).expect("create src/");
@@ -141,6 +143,9 @@ fn extract_two_header_tu() -> Vec<FactsGroup> {
     )
     .expect("write compile_commands.json");
 
+    // Fresh and never populated: nothing here should ever be streaming-
+    // dropped, since every assertion below reads each group's own batch.
+    let known_blocks = Arc::new(KnownBlocks::default());
     let extraction = run_driver(
         &driver_config(),
         &compile_commands,
@@ -148,6 +153,7 @@ fn extract_two_header_tu() -> Vec<FactsGroup> {
         BuildContextId(0),
         Some(&scratch),
         None,
+        &known_blocks,
     )
     .expect("run_driver completes a protocol session for the two-header scratch TU");
     assert!(
@@ -205,7 +211,7 @@ fn assert_dense_u64(ids: &[u64], group_label: &str, family: &str) {
 /// Asserts the main-first-then-sorted-ascending-by-anchor-path group order
 /// (Stage 1's shard registration order, which the driver's group order feeds
 /// directly) and that every group's own family ids are dense.
-fn assert_group_order_and_density(groups: &[FactsGroup]) {
+fn assert_group_order_and_density(groups: &[FactsGroupReceived]) {
     assert_eq!(
         groups.len(),
         3,
@@ -222,7 +228,11 @@ fn assert_group_order_and_density(groups: &[FactsGroup]) {
 
     for group in groups {
         let label = group.anchor_path.as_deref().unwrap_or("<main>").to_owned();
-        assert_dense_ids(&group.batch, &label);
+        let batch = group
+            .batch
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}'s batch was unexpectedly streaming-dropped"));
+        assert_dense_ids(batch, &label);
     }
 }
 
@@ -329,9 +339,18 @@ fn two_header_translation_unit_produces_three_groups_in_main_first_sorted_order(
     let groups = extract_two_header_tu();
     assert_group_order_and_density(&groups);
 
-    let main_batch = &groups[0].batch;
-    let a_batch = &groups[1].batch;
-    let b_batch = &groups[2].batch;
+    let main_batch = groups[0]
+        .batch
+        .as_ref()
+        .expect("the main group's batch is never dropped");
+    let a_batch = groups[1]
+        .batch
+        .as_ref()
+        .expect("a fresh, empty known_blocks never streaming-drops a.hpp's group");
+    let b_batch = groups[2]
+        .batch
+        .as_ref()
+        .expect("a fresh, empty known_blocks never streaming-drops b.hpp's group");
 
     assert_cross_group_stubs(main_batch, a_batch, b_batch);
     assert_endpoints_stay_intra_shard(&[

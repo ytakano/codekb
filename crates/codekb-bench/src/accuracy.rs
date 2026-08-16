@@ -12,8 +12,9 @@
 //! (pass/total) rather than a hard test failure.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use codekb_extract_cxx::{CxxExtraction, DriverConfig, run_driver};
+use codekb_extract_cxx::{CxxExtraction, DriverConfig, KnownBlocks, run_driver};
 use codekb_fixtures::{Fixture, FixtureLanguage, TRANSLATION_UNIT_PLACEHOLDER};
 use codekb_schema::{BuildContextId, DiagnosticSeverity, FactBatch};
 use serde::Serialize;
@@ -126,6 +127,10 @@ pub fn check_cxx_fixture(config: &DriverConfig, fixture: Fixture) -> Vec<String>
         }
     };
 
+    // Fresh and never populated: this bench pools every group's facts
+    // unconditionally (below), so nothing here should ever be streaming-
+    // dropped -- see the `None` handling in that pooling loop.
+    let known_blocks = Arc::new(KnownBlocks::default());
     let mut extractions: Vec<CxxExtraction> = Vec::new();
     for context in &contexts {
         match run_driver(
@@ -135,6 +140,7 @@ pub fn check_cxx_fixture(config: &DriverConfig, fixture: Fixture) -> Vec<String>
             BuildContextId(0),
             Some(&repo_root),
             None,
+            &known_blocks,
         ) {
             Ok(extraction) => extractions.push(extraction),
             Err(err) => problems.push(format!(
@@ -191,11 +197,17 @@ pub fn check_cxx_fixture(config: &DriverConfig, fixture: Fixture) -> Vec<String>
         }
     }
 
-    let batches: Vec<FactBatch> = extractions
-        .into_iter()
-        .flat_map(|e| e.groups)
-        .map(|group| group.batch)
-        .collect();
+    let mut batches: Vec<FactBatch> = Vec::new();
+    for group in extractions.into_iter().flat_map(|e| e.groups) {
+        match group.batch {
+            Some(batch) => batches.push(batch),
+            None => problems.push(format!(
+                "{}: a group's batch was unexpectedly streaming-dropped (known_blocks was \
+                 fresh and empty for this run)",
+                fixture.name
+            )),
+        }
+    }
     for violation in codekb_fixtures::check(&expected, &batches) {
         problems.push(format!("{}: {violation}", fixture.name));
     }
@@ -243,6 +255,7 @@ fn any_batch_file_matches(extractions: &[CxxExtraction], suffix: &str) -> bool {
     extractions
         .iter()
         .flat_map(|extraction| &extraction.groups)
-        .flat_map(|group| &group.batch.files)
+        .filter_map(|group| group.batch.as_ref())
+        .flat_map(|batch| &batch.files)
         .any(|file| file.relative_path.ends_with(suffix))
 }

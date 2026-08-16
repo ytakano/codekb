@@ -17,10 +17,10 @@
 )]
 
 use std::path::Path;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use codekb_extract_cxx::{
-    DRIVER_ENV_VAR, DriverConfig, ExtractCxxError, locate_driver, run_driver,
+    DRIVER_ENV_VAR, DriverConfig, ExtractCxxError, KnownBlocks, locate_driver, run_driver,
 };
 use codekb_fixtures::{Fixture, FixtureLanguage};
 use codekb_schema::{
@@ -126,6 +126,13 @@ fn find_call_site<'a>(
     candidates[0]
 }
 
+/// A fresh, never-populated registry: nothing in this file exercises
+/// per-header-dedup interning, so this is the neutral choice for every
+/// `run_driver` call.
+fn no_known_blocks() -> Arc<KnownBlocks> {
+    Arc::new(KnownBlocks::default())
+}
+
 /// Runs the driver against fixture `name`'s main file, asserting the
 /// session succeeded and produced exactly one non-empty `Facts` batch.
 /// Returns that batch.
@@ -142,6 +149,7 @@ fn run_driver_expect_one_batch(name: &str, main_file_relative: &str) -> (Fixture
         BuildContextId(0),
         None,
         None,
+        &no_known_blocks(),
     )
     .expect("run_driver completes a protocol session for a clean fixture");
 
@@ -159,7 +167,12 @@ fn run_driver_expect_one_batch(name: &str, main_file_relative: &str) -> (Fixture
         "expected exactly one FactsGroup for {name}, got {:?}",
         extraction.groups
     );
-    (fixture, extraction.groups.remove(0).batch)
+    let batch = extraction
+        .groups
+        .remove(0)
+        .batch
+        .expect("a fresh, empty known_blocks never drops the sole group's batch");
+    (fixture, batch)
 }
 
 #[test]
@@ -333,6 +346,7 @@ fn parse_failure_fixture_reports_a_failed_summary_and_an_error_diagnostic() {
         BuildContextId(0),
         None,
         None,
+        &no_known_blocks(),
     )
     .expect(
         "run_driver is Ok even when the translation unit fails to parse: \
@@ -707,6 +721,7 @@ fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limi
         BuildContextId(0),
         None,
         None,
+        &no_known_blocks(),
     );
     assert!(
         extraction.is_ok(),
@@ -724,6 +739,7 @@ fn default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limi
         BuildContextId(0),
         None,
         None,
+        &no_known_blocks(),
     )
     .expect_err("a 1-byte RLIMIT_AS must prevent the driver from running to completion");
     match err {
@@ -758,6 +774,7 @@ fn run_external_header_filter() -> FactBatch {
         BuildContextId(0),
         Some(&repo_root),
         None,
+        &no_known_blocks(),
     )
     .expect("run_driver completes a protocol session for external_header_filter");
     assert!(
@@ -766,7 +783,11 @@ fn run_external_header_filter() -> FactBatch {
         extraction.diagnostics
     );
     assert_eq!(extraction.groups.len(), 1);
-    extraction.groups.remove(0).batch
+    extraction
+        .groups
+        .remove(0)
+        .batch
+        .expect("a fresh, empty known_blocks never drops the sole group's batch")
 }
 
 /// `--repo-root` (plan/codekb.md item 24, docs/semantic-model.md section

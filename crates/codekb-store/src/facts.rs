@@ -857,6 +857,34 @@ impl Store {
         })
     }
 
+    /// Number of DISTINCT physical `shards` rows `snapshot` references --
+    /// unlike [`Store::fact_counts`] (which sums a shard's own counts once
+    /// per REGISTRATION, i.e. once per build context that includes it, the
+    /// "virtual"/session-level view every query surface reads), this counts
+    /// each underlying `shards` row exactly once regardless of how many
+    /// contexts share it.
+    ///
+    /// Exists primarily to make the per-header-dedup design's actual
+    /// storage saving (plan/codekb.md item 43) directly assertable: N build
+    /// contexts that all include the same header must leave this number at
+    /// `N` (one main shard per context) `+ 1` (one shared block shard), not
+    /// `N * 2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::SnapshotNotFound`] if `snapshot` does not exist.
+    pub fn distinct_shard_count(&self, snapshot: SnapshotId) -> Result<usize, StoreError> {
+        let guard = self.lock()?;
+        snapshot_state_conn(&guard, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let count: i64 = guard.query_row(
+            "SELECT COUNT(DISTINCT shard_id) FROM snapshot_shards WHERE snapshot_id = ?1",
+            params![snapshot_sql],
+            |row| row.get(0),
+        )?;
+        usize_from_i64(count)
+    }
+
     /// The extractor file table of every shard `snapshot` references,
     /// ordered by `(fact_file_offset, id)`.
     ///
@@ -2711,6 +2739,9 @@ pub(crate) fn insert_shard_row(
 /// Writes one already-validated [`PreparedShard`] as a new `shards` row plus
 /// its own fact rows, and registers it into `snapshot`
 /// ([`register_shard`]).
+///
+/// `shards.language`/`identity_hash` are derived from `shard.build_context`
+/// itself: every normal shard's identity is its own build context's.
 fn write_shard(
     tx: &Connection,
     snapshot: SnapshotId,
@@ -2721,6 +2752,43 @@ fn write_shard(
     pending: &mut InternDelta,
 ) -> Result<(), StoreError> {
     let (language, identity_hash) = build_context_identity(tx, snapshot, shard.build_context)?;
+    write_shard_with_identity(
+        tx,
+        snapshot,
+        shard,
+        &language,
+        &identity_hash,
+        extractor_version,
+        protocol_version,
+        intern,
+        pending,
+    )
+}
+
+/// Shared by [`write_shard`] (whose `language`/`identity_hash` are derived
+/// from `shard.build_context`) and [`Store::ingest_block_shard`] (whose
+/// `identity_hash` is a content hash instead, per-header-dedup plan Stage 3,
+/// plan/codekb.md item 43): writes one already-validated [`PreparedShard`]
+/// as a new `shards` row -- under the given `language`/`identity_hash`,
+/// whichever the caller decided them to be -- plus its own fact rows, and
+/// registers it into `snapshot` ([`register_shard`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "every ingestion entry point (batch, session, block) already threads exactly \
+              this argument set through one shard write; a bundling struct would only move the \
+              same fields one level out for no clarity gain"
+)]
+fn write_shard_with_identity(
+    tx: &Connection,
+    snapshot: SnapshotId,
+    shard: &PreparedShard<'_>,
+    language: &str,
+    identity_hash: &str,
+    extractor_version: &str,
+    protocol_version: Option<u32>,
+    intern: &Mutex<InternCache>,
+    pending: &mut InternDelta,
+) -> Result<(), StoreError> {
     let symbol_count = i64_from_len(shard.symbols.len())?;
     let evidence_count = i64_from_len(shard.evidence.len())?;
     let call_site_count = i64_from_len(shard.call_sites.len())?;
@@ -2729,8 +2797,8 @@ fn write_shard(
 
     let shard_id = insert_shard_row(
         tx,
-        &language,
-        &identity_hash,
+        language,
+        identity_hash,
         extractor_version,
         protocol_version,
         &ShardCounts {
@@ -2779,6 +2847,139 @@ fn write_shard(
     }
 
     register_shard(tx, snapshot, shard_id, shard.build_context)
+}
+
+/// Prefix marking a `shards.identity_hash` value as a per-header-dedup plan
+/// BLOCK shard's own content hash (plan/codekb.md item 43 Stage 3) rather
+/// than a build context's identity hash -- every other shard's
+/// `identity_hash` (see [`write_shard`]) is a `codekb_build_cxx`/
+/// `codekb_build_rust` context identity, which never begins with this
+/// prefix (those are themselves `sha256`-derived hex strings of a
+/// different, JSON-payload input, but the prefix is what makes the two
+/// forms unambiguous regardless).
+pub(crate) const BLOCK_IDENTITY_PREFIX: &str = "block:";
+
+/// Marks `content_hash` as a BLOCK shard's `identity_hash` (see
+/// [`BLOCK_IDENTITY_PREFIX`]'s doc comment). Consulted by
+/// [`Store::ingest_block_shard`] (writes it), [`Store::register_existing_block`]
+/// (looks it up), and [`Store::known_block_hashes`] (bulk-loads every one,
+/// stripping the prefix back off).
+pub(crate) fn block_identity_hash(content_hash: &str) -> String {
+    format!("{BLOCK_IDENTITY_PREFIX}{content_hash}")
+}
+
+impl Store {
+    /// Ingests `batch` as a brand-new, content-addressed BLOCK shard
+    /// (per-header-dedup plan Stage 3, plan/codekb.md item 43): unlike
+    /// [`Store::ingest_session`], the resulting `shards` row's
+    /// `identity_hash` is this crate's private `block_identity_hash(content_hash)`
+    /// marker rather than `build_context`'s own identity hash, so a later
+    /// build context that
+    /// references the exact same header content can find and share this
+    /// same row via [`Store::register_existing_block`] instead of writing a
+    /// second copy.
+    ///
+    /// `batch` must name exactly one build context across every fact it
+    /// carries: a BLOCK group's batch is always scoped to the one
+    /// translation unit extracting it for the first time
+    /// (`codekb-cli`'s `ingest_cxx_extraction`). An empty batch (a block
+    /// anchor with no facts in any family) still registers a bare shard row
+    /// under `build_context`, so its hash is recognized on a later
+    /// encounter -- mirroring [`Store::register_empty_shard`]'s reasoning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, [`StoreError::MultiContextBlock`] if `batch` names
+    /// more than one build context, [`StoreError::NonDenseShard`]/
+    /// [`StoreError::OutOfRangeReference`]/[`StoreError::DuplicateFact`]/
+    /// [`StoreError::IdOverflow`] exactly as [`Store::ingest_batch`]
+    /// documents.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ingest_session's own (snapshot, batch, extractor_version, \
+                  protocol_version) plus the two identifiers a BLOCK shard additionally needs \
+                  (build_context to register under, content_hash/language to mark its identity \
+                  with); a bundling struct would only move the same fields one level out for no \
+                  clarity gain"
+    )]
+    pub fn ingest_block_shard(
+        &self,
+        snapshot: SnapshotId,
+        build_context: BuildContextId,
+        batch: &FactBatch,
+        content_hash: &str,
+        extractor_version: &str,
+        protocol_version: Option<u32>,
+        language: Language,
+    ) -> Result<IngestStats, StoreError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+
+        let shards = prepare_shards(snapshot, batch)?;
+        if shards.len() > 1 {
+            return Err(StoreError::MultiContextBlock {
+                snapshot,
+                build_context,
+            });
+        }
+        let marker = block_identity_hash(content_hash);
+        let mut pending = InternDelta::default();
+        if let Some(shard) = shards.first() {
+            // `prepare_shards` derives `shard.build_context` from the
+            // batch's own facts; it must be exactly the context the caller
+            // intended this block for -- a mismatch means the batch was
+            // misattributed before it ever reached this method, which is the
+            // same malformed-extractor-output class
+            // `StoreError::MultiContextBlock` is for.
+            if shard.build_context != build_context {
+                return Err(StoreError::MultiContextBlock {
+                    snapshot,
+                    build_context,
+                });
+            }
+            validate_shard(snapshot, shard)?;
+            write_shard_with_identity(
+                &tx,
+                snapshot,
+                shard,
+                language_to_text(language),
+                &marker,
+                extractor_version,
+                protocol_version,
+                &self.intern,
+                &mut pending,
+            )?;
+        } else {
+            let shard_id = insert_shard_row(
+                &tx,
+                language_to_text(language),
+                &marker,
+                extractor_version,
+                protocol_version,
+                &ShardCounts::ZERO,
+            )?;
+            register_shard(&tx, snapshot, shard_id, build_context)?;
+        }
+        tx.commit()?;
+
+        {
+            let mut cache = lock_intern_cache(&self.intern);
+            cache.stable_keys.extend(pending.stable_keys);
+            cache.strings.extend(pending.strings);
+        }
+
+        Ok(IngestStats {
+            files: batch.files.len(),
+            types: batch.types.len(),
+            symbols: batch.symbols.len(),
+            relations: batch.relations.len(),
+            call_sites: batch.call_sites.len(),
+            call_targets: batch.call_targets.len(),
+            evidence: batch.evidence.len(),
+        })
+    }
 }
 
 fn i64_from_len(len: usize) -> Result<i64, StoreError> {

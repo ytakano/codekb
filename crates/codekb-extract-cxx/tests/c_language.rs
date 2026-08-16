@@ -30,9 +30,9 @@
 )]
 
 use std::path::Path;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
-use codekb_extract_cxx::{DRIVER_ENV_VAR, DriverConfig, locate_driver, run_driver};
+use codekb_extract_cxx::{DRIVER_ENV_VAR, DriverConfig, KnownBlocks, locate_driver, run_driver};
 use codekb_fixtures::{Fixture, FixtureLanguage};
 use codekb_schema::{BuildContextId, FactBatch, Language, SymbolFact};
 
@@ -95,6 +95,7 @@ fn extract_one_tu(fixture: &Fixture, main_file_relative: &str) -> FactBatch {
         BuildContextId(0),
         Some(&fixture.dir),
         None,
+        &Arc::new(KnownBlocks::default()),
     )
     .unwrap_or_else(|err| panic!("driver error extracting {main_file_relative}: {err}"));
     assert!(
@@ -106,7 +107,14 @@ fn extract_one_tu(fixture: &Fixture, main_file_relative: &str) -> FactBatch {
         !extraction.groups.is_empty(),
         "expected at least one FactsGroup for {main_file_relative}, got none"
     );
-    extraction.groups.remove(0).batch
+    // The MAIN group (index 0) is never streaming-dropped -- see
+    // `FactsGroupReceived`'s own doc comment -- so its batch is always
+    // `Some`.
+    extraction
+        .groups
+        .remove(0)
+        .batch
+        .expect("the main group's batch is never dropped")
 }
 
 fn find_shared_add(batch: &FactBatch) -> &SymbolFact {

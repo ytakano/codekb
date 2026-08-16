@@ -25,9 +25,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
-use codekb_extract_cxx::{DRIVER_ENV_VAR, DriverConfig, locate_driver, run_driver};
+use codekb_extract_cxx::{DRIVER_ENV_VAR, DriverConfig, KnownBlocks, locate_driver, run_driver};
 use codekb_schema::{BuildContextId, FactBatch, RelationKind, SymbolFact};
 
 static BUILD_ONCE: Once = Once::new();
@@ -151,6 +151,7 @@ fn effects_scratch_tu_extracts_throws_allocates_and_accesses_global_state() {
         BuildContextId(0),
         None,
         None,
+        &Arc::new(KnownBlocks::default()),
     )
     .expect("run_driver completes a protocol session for a clean scratch TU");
     assert!(
@@ -164,7 +165,12 @@ fn effects_scratch_tu_extracts_throws_allocates_and_accesses_global_state() {
         "expected exactly one FactsGroup, got {:?}",
         extraction.groups
     );
-    let batch = extraction.groups.remove(0).batch;
+    // The MAIN (and here, only) group is never streaming-dropped.
+    let batch = extraction
+        .groups
+        .remove(0)
+        .batch
+        .expect("the main group's batch is never dropped");
 
     let local_error = symbol_by_qualified_name(&batch, "app::LocalError");
     let throw_local = symbol_by_qualified_name(&batch, "app::throw_local");

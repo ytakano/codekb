@@ -952,6 +952,34 @@ CREATE INDEX idx_snapshot_shards_shard ON snapshot_shards(shard_id);
 CREATE INDEX idx_snapshot_shards_snapshot_symbol_offset ON snapshot_shards(snapshot_id, symbol_offset);
 ";
 
+/// Migration 13 (`plan/codekb.md`'s per-header-dedup design, Stage 3:
+/// content-hash interning of block shards): adds an index on
+/// `shards(identity_hash)`.
+///
+/// Stage 3 gives `shards.identity_hash` a second meaning
+/// (`crate::facts::block_identity_hash`'s own doc comment): for a BLOCK
+/// shard it is `"block:" || sha256(...)` -- the shared header content's own
+/// hash -- rather than the build context's identity hash every other shard
+/// still stores there. Two new lookups read this column by exact value
+/// (rather than by the `shard_id`/`snapshot_id` keys every existing query
+/// already indexes): `Store::register_existing_block` resolves a content
+/// hash to its shard id once per block registration (every translation unit
+/// that includes an already-known header), and `Store::known_block_hashes`
+/// loads every block hash once per `codekb update`. Neither had an index to
+/// use before this migration -- `shards` carried no secondary index at all --
+/// so both were a full table scan; harmless at Autoware's few-thousand-shard
+/// scale, but `shards` is projected to reach the ~10^4-10^5 range once
+/// per-header block sharing lands on header-heavy repositories (the Linux
+/// kernel campaign, plan item 43's own motivation), at which point a point
+/// lookup per registered block matters.
+///
+/// Purely additive (a new index, no table rebuild), unlike migrations 7/10/
+/// 11/12: no `DELETE FROM snapshots`/`shards` is needed, and this migration
+/// is not added to [`VACUUM_AFTER_MIGRATIONS`] since it frees no space.
+const MIGRATION_13: &str = r"
+CREATE INDEX idx_shards_identity_hash ON shards(identity_hash);
+";
+
 /// SQL executed by each migration step, in order.
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -966,6 +994,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_10,
     MIGRATION_11,
     MIGRATION_12,
+    MIGRATION_13,
 ];
 
 /// Every migration's SQL for schema versions 1 through 9, in order --
@@ -1024,6 +1053,27 @@ pub(crate) const MIGRATIONS_THROUGH_11: [&str; 11] = [
     MIGRATION_9,
     MIGRATION_10,
     MIGRATION_11,
+];
+
+/// Every migration's SQL for schema versions 1 through 12, in order --
+/// test-only, mirroring [`MIGRATIONS_THROUGH_11`] one migration further so
+/// `tests.rs` can build a schema-12 database (pre-dating migration 13's
+/// additive `idx_shards_identity_hash` index) and exercise that specific
+/// upgrade step in isolation.
+#[cfg(test)]
+pub(crate) const MIGRATIONS_THROUGH_12: [&str; 12] = [
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+    MIGRATION_6,
+    MIGRATION_7,
+    MIGRATION_8,
+    MIGRATION_9,
+    MIGRATION_10,
+    MIGRATION_11,
+    MIGRATION_12,
 ];
 
 /// 1-based migration indices (matching [`MIGRATIONS`]'s numbering) after

@@ -14,6 +14,7 @@ use std::fs;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use codekb_build_rust::{RustBuildContext, SystemRunner, TargetKind};
 use codekb_core::{
     Config, PchMode, RepoRoot, UpdateLock, acquire_update_lock, try_acquire_update_lock,
 };
-use codekb_extract_cxx::DriverConfig;
+use codekb_extract_cxx::{DriverConfig, KnownBlocks};
 use codekb_extract_rust::{RaWorkerConfig, RustTarget};
 use codekb_schema::{
     BuildContextId, DiagnosticSeverity, ExtractorDiagnostic, FactBatch, FileId, Language,
@@ -170,6 +171,16 @@ pub struct UpdateSummary {
     /// every such class's members are simply extracted without a PCH (see
     /// [`materialize_cxx`]'s doc comment on PCH being a pure accelerator).
     pub cxx_pch_failed: usize,
+    /// Number of per-header-dedup plan BLOCK shards (plan/codekb.md item 43
+    /// Stage 3) ingested fresh this update -- a content hash never seen
+    /// before, by any previous update or earlier in this one
+    /// (`codekb_store::Store::ingest_block_shard`).
+    pub cxx_blocks_interned: usize,
+    /// Number of BLOCK shard REGISTRATIONS this update satisfied by sharing
+    /// an already-known content hash (`codekb_store::Store::register_existing_block`)
+    /// instead of re-ingesting its facts -- one per translation unit that
+    /// includes an already-interned header, not one per distinct header.
+    pub cxx_blocks_reused: usize,
     /// Total number of Rust facts ingested from `codekb-ra-worker` output
     /// (symbols, relations, and call sites summed across every batch of
     /// every crate instance; `plan/codekb.md` Phase 4/6).
@@ -762,6 +773,20 @@ fn write_extraction_summary(
         if summary.cxx_pch_failed > 0 {
             writeln!(out, "  C++ PCH build failures: {}", summary.cxx_pch_failed)
                 .map_err(CliError::SummaryRender)?;
+        }
+        if summary.cxx_blocks_interned > 0 || summary.cxx_blocks_reused > 0 {
+            writeln!(
+                out,
+                "  C++ header blocks interned: {}",
+                summary.cxx_blocks_interned
+            )
+            .map_err(CliError::SummaryRender)?;
+            writeln!(
+                out,
+                "  C++ header blocks reused: {}",
+                summary.cxx_blocks_reused
+            )
+            .map_err(CliError::SummaryRender)?;
         }
     }
     if config.rust.enabled && !summary.rust_skipped_no_manifest {
@@ -1442,6 +1467,8 @@ fn new_update_summary(snapshot: SnapshotId) -> UpdateSummary {
         cxx_extraction_jobs: 0,
         cxx_pch_built: 0,
         cxx_pch_failed: 0,
+        cxx_blocks_interned: 0,
+        cxx_blocks_reused: 0,
         rust_facts: 0,
         rust_failed_shards: 0,
         rust_extraction_skipped: false,
@@ -2126,6 +2153,24 @@ fn materialize_cxx(
 
     let mut pch_scheduler = pch::PchScheduler::plan(pch_mode, &contexts, &entries);
 
+    // The run-level registry of already-known BLOCK content hashes
+    // (per-header-dedup plan Stage 3, plan/codekb.md item 43): seeded once,
+    // here, from every hash a PREVIOUS `codekb update` already interned
+    // (`Store::known_block_hashes`), then grown in place as THIS run's own
+    // new blocks are ingested and committed (`ingest_cxx_extraction`'s own
+    // `known_blocks.insert` call, strictly after that commit succeeds -- see
+    // `codekb_extract_cxx::KnownBlocks`'s doc comment for why that ordering
+    // matters). Shared, via `Arc`, with the driver-reader threads
+    // `run_cxx_driver_window` spawns, so a BLOCK group already known when a
+    // reader thread reads it is streaming-dropped instead of retained for
+    // the rest of its window. Only queried when extraction can actually
+    // happen at all (`cxx_driver.is_some()`): with no driver there is
+    // nothing to hash or intern.
+    let known_blocks = Arc::new(match cxx_driver {
+        Some(_) => KnownBlocks::new(store.known_block_hashes()?),
+        None => KnownBlocks::default(),
+    });
+
     // Every `Extract`-decided entry's index, in ascending (decision) order;
     // `pipeline` below pulls one `window_size`-sized chunk of this list at a
     // time (this function's own doc comment, "Extraction and ingestion
@@ -2224,6 +2269,7 @@ fn materialize_cxx(
                     &entries,
                     &mut pch_scheduler,
                     index,
+                    &known_blocks,
                 )?;
                 let extraction = extraction_result?;
                 ingest_cxx_extraction(
@@ -2236,6 +2282,7 @@ fn materialize_cxx(
                         snapshot,
                         summary,
                     },
+                    &known_blocks,
                 )?;
                 pch_scheduler.note_ingested(index);
             }
@@ -2397,6 +2444,13 @@ impl<'a> CxxExtractionPipeline<'a> {
     /// in ascending order, matching `extract_indices`' own order exactly.
     /// Otherwise propagates whatever [`run_cxx_driver_window`] itself
     /// returns (a PCH-scheduler tally overflow).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "threads the same window-execution inputs run_cxx_driver_window already needs \
+                  (repo/driver/contexts/entries/pch_scheduler) plus the requested index and the \
+                  Stage 3 known_blocks registry; a bundling struct would only move the same \
+                  fields one level out for no clarity gain"
+    )]
     fn result_for(
         &mut self,
         repo: &RepoRoot,
@@ -2405,6 +2459,7 @@ impl<'a> CxxExtractionPipeline<'a> {
         entries: &[CxxDecisionEntry],
         pch_scheduler: &mut pch::PchScheduler,
         index: usize,
+        known_blocks: &Arc<KnownBlocks>,
     ) -> Result<Result<codekb_extract_cxx::CxxExtraction, CliError>, CliError> {
         if self.pending.is_empty() {
             let window = self.windows.next().ok_or_else(|| {
@@ -2421,6 +2476,7 @@ impl<'a> CxxExtractionPipeline<'a> {
                 window,
                 self.window_size,
                 pch_scheduler,
+                known_blocks,
             )?;
             self.pending.extend(window_results);
             #[cfg(test)]
@@ -2497,6 +2553,13 @@ impl<'a> CxxExtractionPipeline<'a> {
 /// Every other failure here (a driver-level error, or a PCH build failure)
 /// is captured per-entry/per-class instead of failing this function; see
 /// this doc comment and [`materialize_cxx`]'s.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the window-execution inputs (repo/driver/contexts/entries/window/\
+              window_size/pch_scheduler) plus the Stage 3 known_blocks registry every \
+              run_one_cxx_driver call needs; a bundling struct would only move the same fields \
+              one level out for no clarity gain"
+)]
 fn run_cxx_driver_window(
     repo: &RepoRoot,
     driver: &DriverConfig,
@@ -2505,6 +2568,7 @@ fn run_cxx_driver_window(
     window: &[usize],
     window_size: usize,
     pch_scheduler: &mut pch::PchScheduler,
+    known_blocks: &Arc<KnownBlocks>,
 ) -> Result<Vec<CxxExtractionSlot>, CliError> {
     let to_build = pch_scheduler.classes_needing_build(window);
     if !to_build.is_empty() {
@@ -2518,7 +2582,15 @@ fn run_cxx_driver_window(
             .map(|&index| {
                 let pch_path = pch_scheduler.pch_path_for(index).map(Path::to_path_buf);
                 let handle = scope.spawn(move || {
-                    run_one_cxx_driver(repo, driver, contexts, entries, index, pch_path.as_deref())
+                    run_one_cxx_driver(
+                        repo,
+                        driver,
+                        contexts,
+                        entries,
+                        index,
+                        pch_path.as_deref(),
+                        known_blocks,
+                    )
                 });
                 (index, handle)
             })
@@ -2571,6 +2643,7 @@ fn run_one_cxx_driver(
     entries: &[CxxDecisionEntry],
     index: usize,
     pch: Option<&Path>,
+    known_blocks: &Arc<KnownBlocks>,
 ) -> Result<codekb_extract_cxx::CxxExtraction, CliError> {
     let context = contexts.get(index).ok_or_else(|| {
         CliError::Internal(format!(
@@ -2589,6 +2662,7 @@ fn run_one_cxx_driver(
         entry.build_context,
         Some(repo.path()),
         pch,
+        known_blocks,
     )?)
 }
 
@@ -2841,6 +2915,32 @@ struct IngestSink<'a> {
     summary: &'a mut UpdateSummary,
 }
 
+/// Folds one ingested C++ batch's symbol/relation/call-site counts into
+/// `sink.summary.cxx_facts`, shared by [`ingest_cxx_extraction`]'s MAIN-group
+/// and new-BLOCK-group branches (both call one of `ingest_session`/
+/// `ingest_block_shard`, and both must fold the resulting counts the same
+/// way).
+///
+/// # Errors
+///
+/// Returns [`CliError::CountOverflow`] if the running total would overflow.
+fn add_cxx_batch_facts(
+    sink: &mut IngestSink<'_>,
+    stats: &codekb_store::IngestStats,
+) -> Result<(), CliError> {
+    let batch_facts = stats
+        .symbols
+        .checked_add(stats.relations)
+        .and_then(|total| total.checked_add(stats.call_sites))
+        .ok_or(CliError::CountOverflow)?;
+    sink.summary.cxx_facts = sink
+        .summary
+        .cxx_facts
+        .checked_add(batch_facts)
+        .ok_or(CliError::CountOverflow)?;
+    Ok(())
+}
+
 /// Ingests every anchor-file group one already-completed `codekb-clang-driver`
 /// session (`extraction`, produced by [`run_one_cxx_driver`] as part of
 /// [`run_cxx_driver_window`]'s parallel driver phase) carries, each as its
@@ -2880,38 +2980,103 @@ struct IngestSink<'a> {
 /// permanent one-context flap that also disables the whole update's
 /// no-change short-circuit, since an `Extract` decision anywhere defeats it.
 ///
+/// # Content-hash interning of BLOCK groups (per-header-dedup plan Stage 3,
+/// plan/codekb.md item 43)
+///
+/// The MAIN group (`group.anchor_path.is_none()`) is always ingested fresh,
+/// exactly as before this stage -- it is per translation unit by
+/// construction, so there is nothing for it to share. Every BLOCK group
+/// (`group.anchor_path.is_some()`) is instead routed by its own
+/// `content_hash` through `known_blocks`:
+///
+/// - **known** (already interned, by a previous `codekb update` or earlier
+///   in this one): [`codekb_store::Store::register_existing_block`] attaches
+///   the existing shard to `build_context` -- a single `snapshot_shards`
+///   row, never a re-ingestion of its facts. `group.batch` may be `None`
+///   here (streaming-dropped by the driver's reader thread, per
+///   [`codekb_extract_cxx::FactsGroupReceived`]'s doc comment) or `Some`
+///   (a same-window sibling translation unit extracted it before this run's
+///   own publication caught up) -- either way it is simply not needed.
+/// - **unknown**: [`codekb_store::Store::ingest_block_shard`] writes it as a
+///   brand-new shard, keyed by its content hash rather than `build_context`'s
+///   own identity hash, and `known_blocks` is updated (`KnownBlocks::insert`)
+///   only AFTER that call returns successfully (its own internal transaction
+///   has therefore already committed) -- publishing a hash before its block
+///   is durable would let a concurrent reader thread treat a not-yet-real
+///   shard as already shared. `group.batch` must be `Some` here: an unknown
+///   hash is never streaming-dropped (see `FactsGroupReceived`'s own doc
+///   comment), so its absence is an internal-invariant violation, not a
+///   valid input to recover from.
+///
+/// Both branches still call [`record_shard_files`] on the ingested batch, so
+/// a header's block shard's own files remain part of the union
+/// `decide_shard` hashes for every context that references it (Stage 1's
+/// tracked-file union already covers a context's whole shard list, not just
+/// its main shard).
+///
 /// # Errors
 ///
 /// Propagates [`codekb_store::StoreError`] from `ingest_session`,
-/// `record_shard_files`, `record_extractor_run`, `has_registered_shard`, or
-/// `register_empty_shard`, and [`CliError::CountOverflow`] if a fact tally
-/// would overflow.
+/// `ingest_block_shard`, `register_existing_block`, `record_shard_files`,
+/// `record_extractor_run`, `has_registered_shard`, or `register_empty_shard`,
+/// [`CliError::CountOverflow`] if a fact tally would overflow, and
+/// [`CliError::Internal`] if the MAIN group or an unknown BLOCK group's
+/// batch was unexpectedly absent (both unreachable in practice --
+/// `codekb_extract_cxx`'s reader only ever drops an already-known BLOCK
+/// group's batch).
 fn ingest_cxx_extraction(
     repo: &RepoRoot,
     extraction: &codekb_extract_cxx::CxxExtraction,
     build_context: BuildContextId,
     identity_hash: &str,
     sink: &mut IngestSink<'_>,
+    known_blocks: &Arc<KnownBlocks>,
 ) -> Result<(), CliError> {
     for group in &extraction.groups {
-        let batch = &group.batch;
-        let stats = sink.store.ingest_session(
-            sink.snapshot,
-            batch,
-            &extraction.header.extractor_version,
-            Some(extraction.header.protocol_version),
-        )?;
-        let batch_facts = stats
-            .symbols
-            .checked_add(stats.relations)
-            .and_then(|total| total.checked_add(stats.call_sites))
-            .ok_or(CliError::CountOverflow)?;
-        sink.summary.cxx_facts = sink
-            .summary
-            .cxx_facts
-            .checked_add(batch_facts)
-            .ok_or(CliError::CountOverflow)?;
-        record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
+        if group.anchor_path.is_none() {
+            // MAIN group: always ingested fresh, exactly as before Stage 3.
+            let batch = group.batch.as_ref().ok_or_else(|| {
+                CliError::Internal(
+                    "cxx extraction: the main group carried no batch (it must never be \
+                     streaming-dropped)"
+                        .to_owned(),
+                )
+            })?;
+            let stats = sink.store.ingest_session(
+                sink.snapshot,
+                batch,
+                &extraction.header.extractor_version,
+                Some(extraction.header.protocol_version),
+            )?;
+            add_cxx_batch_facts(sink, &stats)?;
+            record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
+        } else if known_blocks.contains(&group.content_hash) {
+            sink.store.register_existing_block(
+                sink.snapshot,
+                build_context,
+                &group.content_hash,
+            )?;
+            increment(&mut sink.summary.cxx_blocks_reused)?;
+        } else {
+            let batch = group.batch.as_ref().ok_or_else(|| {
+                CliError::Internal(
+                    "cxx extraction: an unknown block group carried no batch".to_owned(),
+                )
+            })?;
+            let stats = sink.store.ingest_block_shard(
+                sink.snapshot,
+                build_context,
+                batch,
+                &group.content_hash,
+                &extraction.header.extractor_version,
+                Some(extraction.header.protocol_version),
+                Language::Cxx,
+            )?;
+            add_cxx_batch_facts(sink, &stats)?;
+            record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
+            known_blocks.insert(group.content_hash.clone());
+            increment(&mut sink.summary.cxx_blocks_interned)?;
+        }
     }
 
     let status = if extraction.summary.failed {
@@ -4108,7 +4273,7 @@ fn increment_by(counter: &mut usize, delta: usize) -> Result<(), CliError> {
     reason = "test code"
 )]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet};
 
     use codekb_core::{
         CONFIG_VERSION, CxxSection, DaemonSection, RepositorySection, RustContextSpec, RustSection,
@@ -6599,5 +6764,294 @@ mod tests {
             "true".to_owned(),
         ];
         assert!(!lacks_target_arch(&healthy));
+    }
+
+    // --- Per-header-dedup plan Stage 3 (plan/codekb.md item 43):
+    // content-hash interning of shared header blocks. ---
+
+    /// Writes `n_headers` in-repo headers under `src/`, each declaring one
+    /// distinct `inline` free function, plus `n_tus` `.cpp` files that each
+    /// `#include` EVERY header and call every header's function once from
+    /// their own `tu_<i>_entry` function. Every translation unit's own
+    /// BLOCK group for a given header is byte-identical (Stage 2's
+    /// group-local dense ids), so a correct Stage 3 must intern each
+    /// header's block exactly once regardless of how many TUs reference it.
+    /// Returns the `.cpp` files' repo-relative paths, in TU order.
+    fn write_shared_header_cxx_sources(
+        repo: &RepoRoot,
+        n_tus: usize,
+        n_headers: usize,
+    ) -> Vec<String> {
+        for header_index in 0..n_headers {
+            let rel = format!("src/header_{header_index}.hpp");
+            let abs = repo.path().join(&rel);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            fs::write(
+                &abs,
+                format!(
+                    "#pragma once\n\
+                     inline int header_{header_index}_value() {{ return {header_index}; }}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let mut sources = Vec::with_capacity(n_tus);
+        for tu_index in 0..n_tus {
+            let rel = format!("src/tu_{tu_index}.cpp");
+            let abs = repo.path().join(&rel);
+            let mut contents = String::new();
+            for header_index in 0..n_headers {
+                writeln!(contents, "#include \"header_{header_index}.hpp\"").unwrap();
+            }
+            writeln!(contents, "int tu_{tu_index}_entry() {{\n    int total = 0;").unwrap();
+            for header_index in 0..n_headers {
+                writeln!(contents, "    total += header_{header_index}_value();").unwrap();
+            }
+            contents.push_str("    return total;\n}\n");
+            fs::write(&abs, contents).unwrap();
+            sources.push(rel);
+        }
+        sources
+    }
+
+    /// [`write_shared_header_cxx_sources`] plus the `compile_commands.json`
+    /// chaining every TU, as a `Config` pointing at it with Rust disabled.
+    fn config_with_shared_header_cxx_sources(
+        repo: &RepoRoot,
+        n_tus: usize,
+        n_headers: usize,
+    ) -> Config {
+        let sources = write_shared_header_cxx_sources(repo, n_tus, n_headers);
+        let source_refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+        write_compile_commands(repo, &source_refs);
+        config_with_cxx_compile_commands()
+    }
+
+    #[test]
+    fn shared_header_blocks_are_interned_once_and_shared_across_translation_units() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-shared-header-blocks");
+        let config = config_with_shared_header_cxx_sources(&repo, 3, 2);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+
+        assert_eq!(summary.cxx_failed_shards, 0);
+        assert_eq!(summary.cxx_contexts, 3);
+        assert_eq!(summary.shards_extracted, 3);
+
+        // (c) new Stage 3 counters: the first TU to be INGESTED (decide
+        // order, not driver-completion order) interns each header fresh;
+        // the other two TUs' registrations of the same 2 headers reuse the
+        // already-known blocks: 3 TUs * 2 headers = 6 registrations total,
+        // 2 of them fresh, 4 shared.
+        assert_eq!(summary.cxx_blocks_interned, 2, "{summary:#?}");
+        assert_eq!(summary.cxx_blocks_reused, 4, "{summary:#?}");
+
+        // (b) physical sharing: 3 main shards (one per TU) + 2 block shards
+        // (one per header) = 5 distinct physical shards -- never
+        // 3 * (1 main + 2 blocks) = 9, which is what re-ingesting every
+        // header per TU would have produced.
+        assert_eq!(
+            store.distinct_shard_count(summary.snapshot).unwrap(),
+            5,
+            "3 TUs sharing 2 headers must leave exactly 5 physical shards, summary: {summary:#?}"
+        );
+
+        // (a) logical correctness, asserted directly through the same
+        // query layer `codekb query callers` uses: normalization must
+        // still unify the shared header's real definition with every
+        // translation unit's own cross-group stub of it (same stable_key,
+        // Stage 2) into ONE norm identity, so every translation unit shows
+        // up as a caller of it despite living in three separate shards.
+        let norm_symbols = store.norm_symbols(summary.snapshot).unwrap();
+        let snapshot = summary.snapshot;
+        let query = codekb_query::QueryService::open(Arc::new(store), snapshot).unwrap();
+        let limits = codekb_query::QueryLimits::default();
+        for header_index in 0..2 {
+            let target_name = format!("header_{header_index}_value");
+            let norm = norm_symbols
+                .iter()
+                .find(|symbol| symbol.qualified_name == target_name)
+                .unwrap_or_else(|| panic!("expected exactly one norm symbol named {target_name}"));
+            let callers = query.find_callers(norm.id, false, &limits).unwrap();
+            let caller_names: BTreeSet<String> = callers
+                .results
+                .iter()
+                .map(|call| call.from.qualified_name.clone())
+                .collect();
+            let expected_callers: BTreeSet<String> = (0..3)
+                .map(|tu_index| format!("tu_{tu_index}_entry"))
+                .collect();
+            assert_eq!(
+                caller_names, expected_callers,
+                "{target_name} must show all 3 translation units as callers"
+            );
+        }
+    }
+
+    /// Same-window duplicate: two TUs extracted concurrently in ONE window
+    /// (`--jobs 2`) both include the same not-yet-known header. Neither
+    /// reader thread can streaming-drop it (nothing has been committed
+    /// yet), so both keep their own decoded copy in memory -- but
+    /// ingestion is always sequential (`materialize_cxx`'s doc comment), so
+    /// by the time the second TU is ingested, the first's block is already
+    /// committed and published to `known_blocks`: the second is recognized
+    /// at ingest time (the store-lookup path, `register_existing_block`)
+    /// and shares it rather than writing a second physical copy.
+    #[test]
+    fn same_window_duplicate_header_is_recognized_at_ingest_time() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-shared-header-same-window");
+        let config = config_with_shared_header_cxx_sources(&repo, 2, 1);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 2).unwrap();
+
+        assert_eq!(summary.cxx_failed_shards, 0);
+        assert_eq!(summary.cxx_extraction_jobs, 2);
+        assert_eq!(
+            summary.cxx_blocks_interned, 1,
+            "both TUs run in the same window, but only one physical block must ever be \
+             interned: {summary:#?}"
+        );
+        assert_eq!(summary.cxx_blocks_reused, 1, "{summary:#?}");
+        assert_eq!(
+            store.distinct_shard_count(summary.snapshot).unwrap(),
+            3,
+            "2 main shards + 1 shared block shard"
+        );
+    }
+
+    /// Parallel extraction must remain byte-for-byte deterministic
+    /// regardless of `--jobs` even when translation units share headers
+    /// (plan/codekb.md item 43 Stage 3): ingestion (and therefore every
+    /// intern-vs-reuse decision) always runs sequentially in decide order,
+    /// so which TU interns a header fresh and which ones reuse it does not
+    /// depend on how many driver processes ran concurrently -- mirroring
+    /// [`cxx_parallel_extraction_matches_serial_byte_for_byte`], extended to
+    /// a fixture with shared headers.
+    #[test]
+    fn shared_header_blocks_parallel_extraction_matches_serial_byte_for_byte() {
+        let driver = real_cxx_driver_config();
+
+        let repo_serial = temp_repo("cxx-shared-header-det-serial");
+        let config_serial = config_with_shared_header_cxx_sources(&repo_serial, 6, 3);
+        let store_serial = Store::open(&repo_serial.db_path()).unwrap();
+        let summary_serial = run_update(
+            &repo_serial,
+            &config_serial,
+            &store_serial,
+            Some(&driver),
+            None,
+            false,
+            1,
+        )
+        .unwrap();
+
+        let repo_parallel = temp_repo("cxx-shared-header-det-parallel");
+        let config_parallel = config_with_shared_header_cxx_sources(&repo_parallel, 6, 3);
+        let store_parallel = Store::open(&repo_parallel.db_path()).unwrap();
+        let summary_parallel = run_update(
+            &repo_parallel,
+            &config_parallel,
+            &store_parallel,
+            Some(&driver),
+            None,
+            false,
+            4,
+        )
+        .unwrap();
+
+        assert_eq!(summary_serial.cxx_failed_shards, 0);
+        assert_eq!(summary_parallel.cxx_failed_shards, 0);
+        assert_eq!(summary_serial.cxx_blocks_interned, 3);
+        assert_eq!(summary_parallel.cxx_blocks_interned, 3);
+        assert_eq!(
+            summary_serial.cxx_blocks_reused,
+            summary_parallel.cxx_blocks_reused
+        );
+        assert_eq!(
+            store_serial
+                .distinct_shard_count(summary_serial.snapshot)
+                .unwrap(),
+            store_parallel
+                .distinct_shard_count(summary_parallel.snapshot)
+                .unwrap()
+        );
+
+        assert_fact_tables_identical(
+            &store_serial,
+            summary_serial.snapshot,
+            &store_parallel,
+            summary_parallel.snapshot,
+        );
+    }
+
+    /// A header content change must intern a brand-new block shard (a new
+    /// content hash), never silently reuse the stale one, and the OLD
+    /// block must become garbage-collectable once no snapshot references
+    /// it any longer (plan/codekb.md item 43 Stage 3).
+    #[test]
+    fn changed_header_content_interns_a_new_block_and_the_old_one_is_garbage_collected() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-shared-header-changed");
+        let config = config_with_shared_header_cxx_sources(&repo, 2, 1);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary_1 = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(summary_1.cxx_blocks_interned, 1);
+        assert_eq!(summary_1.cxx_blocks_reused, 1);
+        let old_hashes = store.known_block_hashes().unwrap();
+        assert_eq!(
+            old_hashes.len(),
+            1,
+            "exactly one header block after the first update"
+        );
+
+        // Change the header's content (a different returned value, so its
+        // byte content -- and therefore its content hash -- genuinely
+        // changes; the file's size also changes, so this is detected
+        // regardless of filesystem mtime resolution).
+        let header_path = repo.path().join("src/header_0.hpp");
+        fs::write(
+            &header_path,
+            "#pragma once\ninline int header_0_value() { return 999; }\n",
+        )
+        .unwrap();
+
+        let summary_2 = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(
+            summary_2.shards_extracted, 2,
+            "both TUs must re-extract: the changed header is part of each one's own \
+             tracked-file union (Stage 1)"
+        );
+        assert_eq!(
+            summary_2.cxx_blocks_interned, 1,
+            "the new header content must intern as a brand-new block"
+        );
+        assert_eq!(summary_2.cxx_blocks_reused, 1);
+        assert_eq!(
+            summary_2.gc_removed, 1,
+            "the first update's now-superseded snapshot must be collected"
+        );
+
+        let new_hashes = store.known_block_hashes().unwrap();
+        assert_eq!(
+            new_hashes.len(),
+            1,
+            "exactly one header block after the second update"
+        );
+        assert_ne!(
+            old_hashes, new_hashes,
+            "the changed header's content hash must differ from the original"
+        );
+        assert_eq!(
+            store.distinct_shard_count(summary_2.snapshot).unwrap(),
+            3,
+            "2 main shards + 1 (new) block shard -- the old block must be gone, not merely \
+             unreferenced"
+        );
     }
 }

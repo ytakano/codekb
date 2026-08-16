@@ -208,4 +208,33 @@ pub enum StoreError {
         /// Build context that has no registered shard.
         build_context: BuildContextId,
     },
+
+    /// [`crate::Store::register_existing_block`] was called for a content
+    /// hash no `shards` row carries (`crate::facts::block_identity_hash`'s
+    /// marker form) -- a caller bug: per-header-dedup plan Stage 3
+    /// (plan/codekb.md item 43) requires the hash to already be recognized
+    /// (from [`crate::Store::known_block_hashes`], or from an earlier
+    /// [`crate::Store::ingest_block_shard`] call in this same process)
+    /// before this is ever called.
+    #[error("no block shard found for content hash {content_hash:?}")]
+    BlockHashNotFound {
+        /// The content hash that matched no `shards` row.
+        content_hash: String,
+    },
+
+    /// [`crate::Store::ingest_block_shard`]'s `batch` named more than one
+    /// build context: a per-header-dedup BLOCK group's batch must always be
+    /// scoped to the single translation unit extracting it for the first
+    /// time (`codekb-cli`'s `ingest_cxx_extraction`), so a batch spanning
+    /// more than one is malformed extractor output.
+    #[error(
+        "block shard batch for build context {build_context:?} in snapshot {snapshot:?} names \
+         more than one build context"
+    )]
+    MultiContextBlock {
+        /// Snapshot the batch was being ingested into.
+        snapshot: SnapshotId,
+        /// The build context the caller intended this block for.
+        build_context: BuildContextId,
+    },
 }

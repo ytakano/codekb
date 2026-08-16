@@ -7,7 +7,9 @@ description = "Clang-driver lifecycle management and C++ fact ingestion."
 
 [dependencies]
 codekb-schema = { version = "0.1.0", path = "../codekb-schema" }
+hex = "0.4"
 libc = "0.2.189"
+sha2 = "0.10.9"
 thiserror = "2.0.19"
 
 [lints]
