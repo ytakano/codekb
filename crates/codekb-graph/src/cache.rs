@@ -26,16 +26,28 @@ use crate::graph::{CallGraph, load_call_graph};
 /// an old cache file decodes into -- [`load_call_graph_cached`] rejects any
 /// cache file whose `format_version` does not match the running build's,
 /// treating it as a cache miss rather than an error.
-pub const GRAPH_CACHE_FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 added `created_at` (plan/codekb.md item 41), so every v1 file
+/// is invalidated once.
+pub const GRAPH_CACHE_FORMAT_VERSION: u32 = 2;
 
 /// The unit written to (and read from) one `graph-<snapshot>.rmp` cache
 /// file: [`CallGraph`] plus the header fields [`load_call_graph_cached`]
 /// validates before trusting the cached graph.
+///
+/// `created_at` is the fingerprint that makes the numeric snapshot id safe
+/// to key on (plan/codekb.md item 41): snapshot ids are plain
+/// `INTEGER PRIMARY KEY`s that SQLite reissues after the highest row is
+/// garbage-collected, so "same id" does not mean "same snapshot". The
+/// snapshot's millisecond-precision `created_at` string does -- a reissued
+/// id would have to be created in the same millisecond as the snapshot it
+/// replaced to collide, which cannot happen across a GC-then-reindex cycle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedGraph {
     format_version: u32,
     schema_version: u32,
     snapshot: u64,
+    created_at: String,
     graph: CallGraph,
 }
 
@@ -45,9 +57,9 @@ struct CachedGraph {
 /// `cache_dir: None` is exactly [`load_call_graph`] -- no cache is
 /// consulted or written. `cache_dir: Some(dir)` looks for
 /// `dir.join("graph-<snapshot>.rmp")`: a decodable file whose
-/// `format_version`, `schema_version`, and `snapshot` all match this build
-/// and `snapshot` is returned directly, without touching `store`; anything
-/// else (the file does not exist, fails to decode, or carries a mismatched
+/// `format_version`, `schema_version`, `snapshot`, AND the snapshot's
+/// `created_at` fingerprint all match is returned directly; anything else
+/// (the file does not exist, fails to decode, or carries a mismatched
 /// header) is treated as a cache miss, not an error. On a miss, this builds
 /// the graph with [`load_call_graph`] and makes a best-effort attempt to
 /// write it back to the cache (creating `cache_dir` if needed, writing a
@@ -55,11 +67,18 @@ struct CachedGraph {
 /// concurrent readers never observe a torn file) before returning it -- a
 /// write failure never fails this call; see this module's doc comment.
 ///
+/// Even a cache hit performs one point read of the snapshot's metadata
+/// (`Store::snapshot_meta`) to obtain the `created_at` fingerprint --
+/// without it, a numeric snapshot id reissued after garbage collection
+/// would silently serve the PREVIOUS snapshot's graph (plan/codekb.md
+/// item 41, observed live: a post-fix `update --full` reused id 4 and
+/// `query callers` answered from the pre-fix snapshot's cached graph).
+///
 /// # Errors
 ///
-/// Returns whatever [`load_call_graph`] returns when the cache is missing,
-/// stale, or unreadable. A cache hit never touches `store` and so never
-/// fails.
+/// Returns [`GraphError`] if the snapshot does not exist (the metadata
+/// read), and whatever [`load_call_graph`] returns when the cache is
+/// missing, stale, or unreadable.
 pub fn load_call_graph_cached(
     store: &Store,
     snapshot: SnapshotId,
@@ -68,12 +87,13 @@ pub fn load_call_graph_cached(
     let Some(dir) = cache_dir else {
         return load_call_graph(store, snapshot);
     };
+    let created_at = store.snapshot_meta(snapshot)?.created_at;
     let cache_path = cache_file_path(dir, snapshot);
-    if let Some(graph) = read_cached_graph(&cache_path, snapshot) {
+    if let Some(graph) = read_cached_graph(&cache_path, snapshot, &created_at) {
         return Ok(graph);
     }
     let graph = load_call_graph(store, snapshot)?;
-    write_cached_graph_best_effort(dir, &cache_path, snapshot, &graph);
+    write_cached_graph_best_effort(dir, &cache_path, snapshot, &created_at, &graph);
     Ok(graph)
 }
 
@@ -92,12 +112,17 @@ fn cache_file_path(dir: &Path, snapshot: SnapshotId) -> PathBuf {
 /// this function's contract (an `Option`, not a `Result`) is precisely
 /// "give me a trustworthy cached graph if one exists", so an I/O or decode
 /// failure here is a normal `None`, not an eroded error.
-fn read_cached_graph(cache_path: &Path, snapshot: SnapshotId) -> Option<CallGraph> {
+fn read_cached_graph(
+    cache_path: &Path,
+    snapshot: SnapshotId,
+    created_at: &str,
+) -> Option<CallGraph> {
     let bytes = std::fs::read(cache_path).ok()?;
     let cached: CachedGraph = rmp_serde::from_slice(&bytes).ok()?;
     if cached.format_version != GRAPH_CACHE_FORMAT_VERSION
         || cached.schema_version != codekb_schema::SCHEMA_VERSION
         || cached.snapshot != snapshot.0
+        || cached.created_at != created_at
     {
         return None;
     }
@@ -126,9 +151,10 @@ fn write_cached_graph_best_effort(
     dir: &Path,
     cache_path: &Path,
     snapshot: SnapshotId,
+    created_at: &str,
     graph: &CallGraph,
 ) {
-    if let Err(_ignored) = try_write_cached_graph(dir, cache_path, snapshot, graph) {
+    if let Err(_ignored) = try_write_cached_graph(dir, cache_path, snapshot, created_at, graph) {
         // Intentionally dropped -- see this function's doc comment.
     }
 }
@@ -140,6 +166,7 @@ fn try_write_cached_graph(
     dir: &Path,
     cache_path: &Path,
     snapshot: SnapshotId,
+    created_at: &str,
     graph: &CallGraph,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -147,6 +174,7 @@ fn try_write_cached_graph(
         format_version: GRAPH_CACHE_FORMAT_VERSION,
         schema_version: codekb_schema::SCHEMA_VERSION,
         snapshot: snapshot.0,
+        created_at: created_at.to_owned(),
         graph: graph.clone(),
     };
     let bytes = rmp_serde::to_vec(&cached).map_err(std::io::Error::other)?;

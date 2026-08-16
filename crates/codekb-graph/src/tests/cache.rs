@@ -210,10 +210,14 @@ fn wrong_snapshot_id_in_cache_file_falls_back_to_a_correct_rebuild() {
     let (store, _db_path, snapshot) = build_snapshot("wrong-snapshot");
     let cache_dir = temp_cache_dir("wrong-snapshot");
 
-    // Populate the cache under a different (nonexistent) snapshot id, then
-    // copy its bytes to the file name the real snapshot expects: the file
-    // decodes fine, but its header's `snapshot` field will not match.
-    let other_snapshot = SnapshotId(snapshot.0.wrapping_add(1));
+    // Populate the cache under a different snapshot (a second, empty one in
+    // the same store -- it must exist, since the cached load reads its
+    // metadata fingerprint first), then copy its bytes to the file name the
+    // real snapshot expects: the file decodes fine, but its header's
+    // `snapshot` field will not match.
+    let other_snapshot = store
+        .create_snapshot(1, "test")
+        .expect("create second snapshot");
     load_call_graph_cached(&store, other_snapshot, Some(&cache_dir))
         .expect("populate cache for a different snapshot id");
     let other_cache_file = cache_dir.join(format!("graph-{}.rmp", other_snapshot.0));
@@ -227,6 +231,95 @@ fn wrong_snapshot_id_in_cache_file_falls_back_to_a_correct_rebuild() {
     assert_eq!(
         loaded, direct,
         "a snapshot-id mismatch must fall back to a correct rebuild"
+    );
+}
+
+/// plan/codekb.md item 41: snapshot ids are plain `INTEGER PRIMARY KEY`s
+/// that SQLite reissues once the highest row is deleted, so "same id" does
+/// not mean "same snapshot". Observed live on the self repo: an
+/// `update --full` whose garbage collection freed the previous snapshot's
+/// id reissued it to the new snapshot, and the cached call graph -- keyed
+/// only by that numeric id -- silently answered `query callers` from the
+/// PREVIOUS snapshot's facts. The `created_at` fingerprint in the cache
+/// header is what breaks the collision; this test reproduces the full
+/// GC-then-reissue cycle and asserts the stale cache is rejected.
+#[test]
+fn a_gc_reissued_snapshot_id_does_not_serve_the_previous_snapshots_graph() {
+    let (store, _db_path, first) = build_snapshot("reissued-id");
+    let cache_dir = temp_cache_dir("reissued-id");
+
+    // Populate the cache for the first snapshot: one edge, main -> helper.
+    let first_graph = load_call_graph_cached(&store, first, Some(&cache_dir))
+        .expect("populate cache for the first snapshot");
+    assert!(
+        first_graph.nodes().next().is_some(),
+        "the first snapshot's graph must have the fixture's call nodes"
+    );
+
+    // Retire and garbage-collect it, freeing its id for reissue.
+    store
+        .advance_snapshot(first, SnapshotState::Validating)
+        .expect("normalizing -> validating");
+    store
+        .advance_snapshot(first, SnapshotState::Ready)
+        .expect("validating -> ready");
+    store
+        .advance_snapshot(first, SnapshotState::GarbageCollectable)
+        .expect("ready -> garbage-collectable");
+    store.collect_garbage().expect("collect garbage");
+
+    // A new snapshot now reuses the freed numeric id (SQLite reissues the
+    // highest deleted INTEGER PRIMARY KEY). The test's whole premise is
+    // that collision, so assert it actually happened.
+    let second = store
+        .create_snapshot(1, "test")
+        .expect("create the reissuing snapshot");
+    assert_eq!(
+        second.0, first.0,
+        "the second snapshot must reuse the garbage-collected id for this \
+         test to exercise the collision at all"
+    );
+
+    // Give it a DIFFERENT shape: one symbol, no calls at all.
+    store
+        .advance_snapshot(second, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc0 = store
+        .intern_build_context(second, Language::Cxx, "hash-b", "{}")
+        .expect("intern build context");
+    let lone_key = key("app::lone", 0x9);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/lone.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![symbol(0, &lone_key, bc0, 0)],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![evidence(0, bc0, FileId(0))],
+    };
+    store
+        .ingest_batch(second, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
+    store
+        .advance_snapshot(second, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    normalize_snapshot(&store, second).expect("normalize snapshot");
+
+    let direct = load_call_graph(&store, second).expect("direct load");
+    assert_ne!(
+        direct, first_graph,
+        "the two snapshots' graphs must differ, or this test cannot tell a \
+         stale cache hit from a correct rebuild"
+    );
+    let loaded = load_call_graph_cached(&store, second, Some(&cache_dir))
+        .expect("cached load with a reissued id");
+    assert_eq!(
+        loaded, direct,
+        "a reissued snapshot id must not serve the previous snapshot's \
+         cached graph"
     );
 }
 
