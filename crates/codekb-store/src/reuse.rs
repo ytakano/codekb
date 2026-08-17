@@ -1201,28 +1201,34 @@ pub(crate) struct RegistrationOffsets {
 /// Computes the offsets the NEXT registration into `snapshot` must receive:
 /// the snapshot's current per-family virtual-id high-water marks.
 ///
-/// Semantically this equals the old formula `COALESCE(MAX(offset + count),
-/// 0)` per family over every registered shard, but it is computed from ONE
-/// index-backed row instead of a full `snapshot_shards x shards` scan.
-/// The equivalence rests on the lockstep-offset invariant
-/// ([`crate::ShardGroup`]'s docs): registrations advance every family's
-/// offset monotonically in registration order, so each row's
-/// `offset + count` vector is exactly the snapshot state AFTER that
-/// registration, states form a non-decreasing chain, and the maximum
-/// (the current state) is the chain's last element. That last element is
-/// the row that is lexicographically greatest by `(offsets..., counts...)`:
-/// rows can tie on every OFFSET only when all but at most one of them
-/// registered an all-zero-count shard (a nonzero count advances the next
-/// offset, ending the tie run), and the trailing `count` sort keys pick
-/// that at-most-one nonzero row, whose `offset + count` is the true high
-/// water. This also holds for any SUBSET of registrations (a subset of a
-/// chain is a chain), so callers that delete registrations mid-snapshot
-/// keep the old formula's behavior bit for bit.
+/// Semantically this equals the original formula `COALESCE(MAX(offset +
+/// count), 0)` per family over every registered shard. The equivalence
+/// rests on the lockstep-offset invariant ([`crate::ShardGroup`]'s docs):
+/// registrations advance every family's offset monotonically in
+/// registration order, so each row's `offset + count` vector is exactly
+/// the snapshot state AFTER that registration, states form a
+/// non-decreasing chain, and the maximum (the current state) is the
+/// chain's last element. The last registration always sits among the rows
+/// with the maximal `symbol_offset` (that column is non-decreasing), and
+/// within that tie set it is the row that is lexicographically greatest by
+/// `(offsets..., counts...)`: rows can tie on every OFFSET only when all
+/// but at most one of them registered an all-zero-count shard (a nonzero
+/// count advances the next offset, ending the tie run), and the trailing
+/// `count` keys pick that at-most-one nonzero row, whose `offset + count`
+/// is the true high water. This also holds for any SUBSET of
+/// registrations (a subset of a chain is a chain), so callers that delete
+/// registrations mid-snapshot keep the old formula's behavior bit for bit.
 ///
-/// This replaced the per-registration full scan after plan/codekb.md item
-/// 43's Stage 7 kernel run exposed it as quadratic: ~520 block
-/// registrations per kernel TU, each rescanning up to ~1.6M registration
-/// rows, throttled ingest to ~4 TUs/minute.
+/// Implemented as two index-backed steps -- `MAX(symbol_offset)` off
+/// `idx_snapshot_shards_snapshot_symbol_offset`, then the (tiny) tie set
+/// at exactly that offset, resolved in Rust. Both the original
+/// `MAX(offset + count)` aggregate and this function's first, single-query
+/// `ORDER BY offsets..., counts... LIMIT 1` form were measured on the
+/// Stage 7 kernel run (plan/codekb.md item 43) building a temp B-tree
+/// over ALL of the snapshot's registrations per call: ~0.4s at 430k
+/// registration rows, ~20 new-block ingests plus flush boundaries per
+/// translation unit, ~16s/TU of pure re-sorting. The two-step form
+/// measured ~70 microseconds on the same live database.
 ///
 /// # Errors
 ///
@@ -1232,34 +1238,87 @@ pub(crate) fn next_registration_offsets(
     snapshot: SnapshotId,
 ) -> Result<RegistrationOffsets, StoreError> {
     let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-    let row = tx
-        .query_row(
-            "SELECT ss.symbol_offset + sh.symbol_count,
-                    ss.evidence_offset + sh.evidence_count,
-                    ss.call_site_offset + sh.call_site_count,
-                    ss.fact_file_offset + sh.fact_file_count,
-                    ss.fact_type_offset + sh.fact_type_count
-             FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
-             WHERE ss.snapshot_id = ?1
-             ORDER BY ss.symbol_offset DESC, ss.evidence_offset DESC,
-                      ss.call_site_offset DESC, ss.fact_file_offset DESC,
-                      ss.fact_type_offset DESC, sh.symbol_count DESC,
-                      sh.evidence_count DESC, sh.call_site_count DESC,
-                      sh.fact_file_count DESC, sh.fact_type_count DESC
-             LIMIT 1",
-            params![snapshot_sql],
-            |row| {
-                Ok(RegistrationOffsets {
-                    symbol: row.get(0)?,
-                    evidence: row.get(1)?,
-                    call_site: row.get(2)?,
-                    fact_file: row.get(3)?,
-                    fact_type: row.get(4)?,
-                })
-            },
-        )
-        .optional()?;
-    Ok(row.unwrap_or_default())
+    let max_symbol_offset: Option<i64> = tx.query_row(
+        "SELECT MAX(symbol_offset) FROM snapshot_shards WHERE snapshot_id = ?1",
+        params![snapshot_sql],
+        |row| row.get(0),
+    )?;
+    let Some(max_symbol_offset) = max_symbol_offset else {
+        return Ok(RegistrationOffsets::default());
+    };
+
+    let mut stmt = tx.prepare_cached(
+        "SELECT ss.symbol_offset, ss.evidence_offset, ss.call_site_offset,
+                ss.fact_file_offset, ss.fact_type_offset,
+                sh.symbol_count, sh.evidence_count, sh.call_site_count,
+                sh.fact_file_count, sh.fact_type_count
+         FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
+         WHERE ss.snapshot_id = ?1 AND ss.symbol_offset = ?2",
+    )?;
+    let rows = stmt.query_map(params![snapshot_sql, max_symbol_offset], |row| {
+        Ok([
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, i64>(9)?,
+        ])
+    })?;
+
+    // Lexicographic max over the (offsets..., counts...) 10-vector -- the
+    // array's element order IS the comparison order the doc comment's
+    // argument requires.
+    let mut best: Option<[i64; 10]> = None;
+    for row in rows {
+        let candidate = row?;
+        if best.as_ref().is_none_or(|current| candidate > *current) {
+            best = Some(candidate);
+        }
+    }
+    let Some(
+        [
+            symbol,
+            evidence,
+            call_site,
+            fact_file,
+            fact_type,
+            symbols,
+            evidence_count,
+            call_sites,
+            fact_files,
+            fact_types,
+        ],
+    ) = best
+    else {
+        // MAX returned a value but the tie query matched nothing: only
+        // possible if the table changed between the two statements, which
+        // cannot happen inside one transaction.
+        return Err(StoreError::Corruption(format!(
+            "snapshot {snapshot_sql}: no snapshot_shards row at its own MAX(symbol_offset) \
+             {max_symbol_offset}"
+        )));
+    };
+    advance_offsets(
+        RegistrationOffsets {
+            symbol,
+            evidence,
+            call_site,
+            fact_file,
+            fact_type,
+        },
+        &ShardCounts {
+            symbols,
+            evidence: evidence_count,
+            call_sites,
+            fact_files,
+            fact_types,
+        },
+    )
 }
 
 /// Registers already-written shard `shard_id` into `snapshot` under
