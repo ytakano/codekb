@@ -6,12 +6,15 @@
 //! to identify *where* a symbol is defined, but not enough to know how many
 //! lines its definition spans, which [`crate::snippet::extract`] needs to
 //! read more than one line. `codekb-query` does not expose that (its
-//! internal `session_placements`/`norm`-to-canonical-symbol maps are
-//! crate-private, see `codekb-query`'s `service.rs`), so this module reads
-//! the same two tables ([`codekb_store::Store::norm_symbols`] and
-//! [`codekb_store::Store::session_placements`] -- the latter's no-join
-//! projection, since only `definition` is read here) directly, the same way
-//! `codekb-query`'s own [`codekb_query::QueryService::open`] does.
+//! internal placement/norm-to-canonical-symbol maps are crate-private, see
+//! `codekb-query`'s `service.rs`), so this module reads
+//! [`codekb_store::Store::norm_symbols`] directly, the same way
+//! `codekb-query`'s own [`codekb_query::QueryService::open`] does, and
+//! batch-fetches only the (far smaller than the snapshot's full session
+//! symbol population) set of canonical symbols via
+//! [`codekb_store::Store::symbols_by_id`] -- plan/codekb.md item 43 Stage
+//! 6d, mirroring `codekb-logic`'s own `public_api` construction -- rather
+//! than [`codekb_store::Store::session_placements`]'s full per-session scan.
 
 use std::collections::HashMap;
 
@@ -27,22 +30,26 @@ pub(crate) struct DefinitionIndex {
 }
 
 impl DefinitionIndex {
-    /// Loads the norm-id-to-canonical-symbol map and every session symbol's
-    /// recorded definition for `snapshot`.
+    /// Loads the norm-id-to-canonical-symbol map for `snapshot`, plus every
+    /// canonical symbol's own recorded definition.
     ///
     /// # Errors
     ///
     /// Returns [`ContextError::Store`] on any store failure.
     pub(crate) fn load(store: &Store, snapshot: SnapshotId) -> Result<Self, ContextError> {
-        let canonical_symbol = store
-            .norm_symbols(snapshot)?
-            .into_iter()
+        let norm_symbols = store.norm_symbols(snapshot)?;
+        let canonical_symbol: HashMap<u32, SymbolId> = norm_symbols
+            .iter()
             .map(|norm| (norm.id, norm.canonical_symbol_id))
             .collect();
+        let canonical_ids: Vec<SymbolId> = norm_symbols
+            .iter()
+            .map(|norm| norm.canonical_symbol_id)
+            .collect();
         let definitions = store
-            .session_placements(snapshot)?
+            .symbols_by_id(snapshot, &canonical_ids)?
             .into_iter()
-            .filter_map(|placement| placement.definition.map(|span| (placement.id, span)))
+            .filter_map(|symbol| symbol.definition.map(|span| (symbol.id, span)))
             .collect();
         Ok(Self {
             canonical_symbol,

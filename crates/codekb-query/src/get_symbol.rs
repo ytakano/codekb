@@ -22,7 +22,7 @@ impl QueryService {
         let stable_key = norm.stable_key.clone();
 
         let mut sessions = Vec::new();
-        for &session_id in self.norm_to_sessions.get(&norm_id).into_iter().flatten() {
+        for session_id in self.session_ids_for_norm(norm_id)? {
             let placement = self.session_placement(session_id).map_err(|_| {
                 QueryError::Internal(format!(
                     "session symbol {session_id:?} of norm id {norm_id} is missing from the symbol table"

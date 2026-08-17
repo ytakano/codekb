@@ -366,15 +366,17 @@ impl QueryService {
         user_norm: u32,
         target_norm: u32,
     ) -> Result<Option<(String, BuildContextId, SourceSpan)>, QueryError> {
-        let Some(user_symbols) = self.norm_to_sessions.get(&user_norm) else {
+        let user_symbols = self.session_ids_for_norm(user_norm)?;
+        if user_symbols.is_empty() {
             return Ok(None);
-        };
-        let Some(target_symbols) = self.norm_to_sessions.get(&target_norm) else {
+        }
+        let target_symbols = self.session_ids_for_norm(target_norm)?;
+        if target_symbols.is_empty() {
             return Ok(None);
-        };
+        }
 
         let mut target_by_context: HashMap<BuildContextId, SymbolId> = HashMap::new();
-        for &target_symbol in target_symbols {
+        for &target_symbol in &target_symbols {
             if let Ok(placement) = self.session_placement(target_symbol) {
                 target_by_context
                     .entry(placement.build_context)
@@ -383,7 +385,7 @@ impl QueryService {
         }
 
         let mut best: Option<(String, BuildContextId, SourceSpan)> = None;
-        for &user_symbol in user_symbols {
+        for &user_symbol in &user_symbols {
             let Ok(user_placement) = self.session_placement(user_symbol) else {
                 continue;
             };

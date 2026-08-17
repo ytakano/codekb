@@ -14,10 +14,10 @@
     reason = "test code"
 )]
 
-mod dense_ids;
 mod effects;
 mod fixture;
 mod impact;
 mod queries;
 mod resolve;
+mod shared_shard;
 mod snapshot_json;

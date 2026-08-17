@@ -456,13 +456,20 @@ fn collect_candidates(
     snapshot: SnapshotId,
 ) -> Result<Vec<SampleTarget>, BenchError> {
     let norm_symbols = store.norm_symbols(snapshot)?;
-    // Only `definition` is ever read below, so this reads
-    // `Store::session_placements`'s no-join projection instead of
-    // `Store::all_symbols`'s full (name/stable-key-carrying) rows.
+    // Only the canonical representative's `definition` is ever read below
+    // (via `canonical_symbol_id`), so this batch-fetches just that (far
+    // smaller than the snapshot's full session symbol population) id set
+    // via `Store::symbols_by_id` (plan/codekb.md item 43 Stage 6d, mirrors
+    // `codekb-logic`'s own `public_api` construction) instead of
+    // `Store::session_placements`'s full per-session scan.
+    let canonical_ids: Vec<SymbolId> = norm_symbols
+        .iter()
+        .map(|norm| norm.canonical_symbol_id)
+        .collect();
     let definitions_by_id: BTreeMap<SymbolId, SourceSpan> = store
-        .session_placements(snapshot)?
+        .symbols_by_id(snapshot, &canonical_ids)?
         .into_iter()
-        .filter_map(|placement| placement.definition.map(|span| (placement.id, span)))
+        .filter_map(|symbol| symbol.definition.map(|span| (symbol.id, span)))
         .collect();
     let fact_files: BTreeMap<FileId, String> = store
         .fact_files(snapshot)?

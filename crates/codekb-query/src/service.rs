@@ -17,10 +17,12 @@ use std::sync::Arc;
 use codekb_graph::{CallEdge, CallGraph, load_call_graph_cached};
 use codekb_logic::{LogicInputs, load_inputs};
 use codekb_schema::{
-    BuildContextId, CallSiteFact, CallSiteId, CandidateCompleteness, FileId, RelationKind,
-    Resolution, SnapshotId, SourceSpan, SymbolId, Visibility,
+    BuildContextId, CallSiteFact, CallSiteId, CandidateCompleteness, EvidenceId, FileId,
+    RelationKind, Resolution, SnapshotId, SourceSpan, SymbolId, TypeId, Visibility,
 };
-use codekb_store::{ExtractorRunStatus, NormSymbol, Store};
+use codekb_store::{
+    ExtractorRunStatus, NormSymbol, ShardGroup, ShardRegistration, Store, SymbolNormResolver,
+};
 use once_cell::sync::OnceCell;
 
 use crate::calls::CallRef;
@@ -44,20 +46,18 @@ pub struct QueryService {
     pub(crate) coverage: Coverage,
     pub(crate) norm_symbols: Vec<NormSymbol>,
     norm_by_id: HashMap<u32, usize>,
-    /// Every session symbol's norm id, indexed by its virtual [`SymbolId`]
-    /// (dense, `0..session_placements.len()` -- see
-    /// [`QueryService::session_placement`]'s doc comment for the verified
-    /// precondition this relies on). A plain `Vec<u32>` rather than a
-    /// `HashMap<SymbolId, u32>` cuts this from ~24 bytes/entry to 4.
-    pub(crate) symbol_to_norm: Vec<u32>,
-    pub(crate) norm_to_sessions: HashMap<u32, Vec<SymbolId>>,
-    /// Every session symbol's placement, indexed by its virtual
-    /// [`SymbolId`] the same way [`QueryService::symbol_to_norm`] is (see
-    /// [`QueryService::session_placement`]). Replaces a
-    /// `HashMap<SymbolId, SymbolFact>` that held one full [`SymbolFact`]
-    /// (name strings, stable key, ...) per session symbol: an exhaustive
-    /// audit of every reader of a session symbol in this workspace (this
-    /// module's own [`QueryService::symbol_ref`],
+    /// Resolves a session symbol's virtual id to its norm id in `O(log
+    /// registrations)` time and `O(physical symbols + registrations)`
+    /// memory (plan/codekb.md item 43 Stage 6d), replacing a dense `Vec<u32>`
+    /// this crate used to index by virtual symbol id -- see
+    /// [`SymbolNormResolver`]'s own doc comment.
+    resolver: SymbolNormResolver,
+    /// Two-tier replacement for a dense `Vec<SessionPlacement>` indexed by
+    /// virtual [`SymbolId`] -- see [`PlacementIndex`]'s own doc comment.
+    /// Replaces a `HashMap<SymbolId, SymbolFact>` that held one full
+    /// `SymbolFact` (name strings, stable key, ...) per session symbol: an
+    /// exhaustive audit of every reader of a session symbol in this
+    /// workspace (this module's own [`QueryService::symbol_ref`],
     /// [`crate::get_symbol`], and [`crate::explain`]'s
     /// `use_edge_evidence`, plus `codekb-bench` and `codekb-context`) found
     /// only `build_context`/`visibility`/`definition` ever read --
@@ -65,10 +65,19 @@ pub struct QueryService {
     /// every name-bearing query surface gets names from the much smaller
     /// `norm_symbols` table instead. [`SessionPlacement`] projects exactly
     /// those three (all `Copy`, ~32 bytes) instead of a full `SymbolFact`.
-    pub(crate) session_placements: Vec<SessionPlacement>,
+    placements: PlacementIndex,
+    /// Every norm id's PHYSICAL session symbols, as `(shard slot, local
+    /// symbol id)` pairs -- `O(physical symbols)`, not `O(synthesized
+    /// sessions)` (plan/codekb.md item 43 Stage 6d). Replaces a dense
+    /// `norm_to_sessions: HashMap<u32, Vec<SymbolId>>` that was built
+    /// eagerly for every norm id at [`QueryService::open`] time;
+    /// [`QueryService::session_ids_for_norm`] expands one norm id's entry
+    /// into its full list of virtual ids only when a query actually asks
+    /// for it.
+    norm_sessions: HashMap<u32, Vec<(usize, SymbolId)>>,
     pub(crate) call_sites_by_id: HashMap<CallSiteId, CallSiteFact>,
-    unresolved_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
-    empty_candidates_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
+    pub(crate) unresolved_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
+    pub(crate) empty_candidates_by_caller_norm: HashMap<u32, Vec<CallSiteId>>,
     /// The merge-time candidate-set widening overlay's effective
     /// completeness, keyed by call site (docs/semantic-model.md section
     /// 3.2): present only for a call site whose effective completeness
@@ -101,8 +110,8 @@ pub struct QueryService {
 
 /// One session symbol's placement: the subset of a
 /// [`codekb_schema::SymbolFact`] actually read by any query surface in this
-/// crate (see `QueryService::session_placements`'s doc comment for the
-/// audit that justifies dropping the rest).
+/// crate (see `QueryService::placements`'s doc comment for the audit that
+/// justifies dropping the rest).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SessionPlacement {
     /// Build context this session symbol was extracted in.
@@ -116,6 +125,17 @@ pub(crate) struct SessionPlacement {
 impl QueryService {
     /// Opens a query service over `snapshot` in `store`.
     ///
+    /// Every structure built here scans `snapshot`'s DISTINCT physical
+    /// shards at most once each (plan/codekb.md item 43 Stage 6d), not
+    /// once per build-context registration: a header BLOCK shard shared by
+    /// many registrations in one snapshot contributes its facts to this
+    /// service in time and memory proportional to its own physical size
+    /// plus its registration count, never to the (potentially far larger)
+    /// number of synthesized sessions those registrations imply. See this
+    /// module's private `PlacementIndex`, `physical_norm_sessions`,
+    /// `scan_relations`, and `scan_call_sites` for the four per-shard scans
+    /// this performs.
+    ///
     /// # Errors
     ///
     /// Returns [`QueryError::Store`] on any store failure,
@@ -123,14 +143,11 @@ impl QueryService {
     /// a session symbol with no norm-id mapping -- `codekb-validate`
     /// guarantees a validated snapshot has none, so this indicates
     /// normalization has not (yet, or successfully) run for `snapshot` --
-    /// and [`QueryError::Internal`] if `snapshot`'s session-symbol virtual
-    /// ids are not exactly dense (`0..count`, no gaps or duplicates): every
-    /// real snapshot satisfies this (`snapshot_shards` offsets are running
-    /// sums, and a zero-count shard never advances one), but this crate
-    /// indexes session symbols by virtual id as a plain `Vec` rather than a
-    /// `HashMap` (see `QueryService::session_placements`), so a corrupt or
-    /// unexpected snapshot must be rejected here rather than silently
-    /// misindexed.
+    /// and [`QueryError::Internal`] on an internal consistency failure (a
+    /// shard group with no registrations, or a virtual id computed from a
+    /// shard offset that does not fit its storage width): every real
+    /// snapshot satisfies both, so either indicates snapshot corruption
+    /// rather than a normal runtime condition.
     pub fn open(store: Arc<Store>, snapshot: SnapshotId) -> Result<Self, QueryError> {
         let norm_symbols = store.norm_symbols(snapshot)?;
         let mut norm_by_id = HashMap::with_capacity(norm_symbols.len());
@@ -138,13 +155,11 @@ impl QueryService {
             norm_by_id.insert(norm.id, index);
         }
 
-        let session_placements = dense_session_placements(&store, snapshot)?;
-
-        let symbol_norm_pairs = store.all_norm_symbol_map(snapshot)?;
-        let (symbol_to_norm, norm_to_sessions) =
-            dense_symbol_to_norm(symbol_norm_pairs, session_placements.len())?;
-        let norm_of =
-            |symbol: SymbolId| -> Result<u32, QueryError> { norm_of_in(&symbol_to_norm, symbol) };
+        let groups = store.distinct_shard_groups(snapshot)?;
+        let stable_key_to_norm = store.stable_key_norm_map(snapshot)?;
+        let resolver = store.build_symbol_norm_resolver(&groups, &stable_key_to_norm)?;
+        let placements = PlacementIndex::build(&store, &groups)?;
+        let norm_sessions = physical_norm_sessions(&store, &groups, &stable_key_to_norm)?;
 
         let widened_sites: HashSet<CallSiteId> = store
             .all_widened_call_targets(snapshot)?
@@ -157,7 +172,7 @@ impl QueryService {
             .collect();
 
         let (call_sites_by_id, unresolved_by_caller_norm, empty_candidates_by_caller_norm) =
-            scan_call_sites(&store, snapshot, &widened_sites, norm_of)?;
+            scan_call_sites(&store, &groups, &resolver, &widened_sites)?;
 
         let fact_files: HashMap<FileId, String> = store
             .fact_files(snapshot)?
@@ -165,43 +180,12 @@ impl QueryService {
             .map(|file| (file.id, file.relative_path))
             .collect();
 
-        let mut references_by_object: HashMap<u32, BTreeSet<u32>> = HashMap::new();
-        let mut implements_by_object: HashMap<u32, BTreeSet<u32>> = HashMap::new();
-        let mut overriders_by_object: HashMap<u32, BTreeSet<u32>> = HashMap::new();
-        let mut overridden_by_subject: HashMap<u32, BTreeSet<u32>> = HashMap::new();
-        for relation in store.all_relations(snapshot)? {
-            match relation.kind {
-                RelationKind::References | RelationKind::Constructs => {
-                    let subject = norm_of(relation.subject)?;
-                    let object = norm_of(relation.object)?;
-                    references_by_object
-                        .entry(object)
-                        .or_default()
-                        .insert(subject);
-                }
-                RelationKind::Implements => {
-                    let subject = norm_of(relation.subject)?;
-                    let object = norm_of(relation.object)?;
-                    implements_by_object
-                        .entry(object)
-                        .or_default()
-                        .insert(subject);
-                }
-                RelationKind::Overrides => {
-                    let subject = norm_of(relation.subject)?;
-                    let object = norm_of(relation.object)?;
-                    overriders_by_object
-                        .entry(object)
-                        .or_default()
-                        .insert(subject);
-                    overridden_by_subject
-                        .entry(subject)
-                        .or_default()
-                        .insert(object);
-                }
-                _ => {}
-            }
-        }
+        let (
+            references_by_object,
+            implements_by_object,
+            overriders_by_object,
+            overridden_by_subject,
+        ) = scan_relations(&store, &groups, &resolver)?;
 
         let coverage = compute_coverage(&store, snapshot)?;
 
@@ -211,9 +195,9 @@ impl QueryService {
             coverage,
             norm_symbols,
             norm_by_id,
-            symbol_to_norm,
-            norm_to_sessions,
-            session_placements,
+            resolver,
+            placements,
+            norm_sessions,
             call_sites_by_id,
             unresolved_by_caller_norm,
             empty_candidates_by_caller_norm,
@@ -267,31 +251,58 @@ impl QueryService {
         self.norm(norm_id).map(|_| ())
     }
 
-    /// Looks up `symbol`'s [`SessionPlacement`] by its virtual id.
+    /// Looks up `symbol`'s [`SessionPlacement`] by its virtual id, via
+    /// [`PlacementIndex::get`].
     ///
     /// # Errors
     ///
-    /// Returns [`QueryError::UnmappedSymbol`] if `symbol`'s virtual id is
-    /// out of range for this snapshot's dense session-symbol id space
-    /// established by [`QueryService::open`].
+    /// Returns [`QueryError::UnmappedSymbol`] if `symbol`'s virtual id names
+    /// no registration in this snapshot, or its physical row is missing.
     pub(crate) fn session_placement(
         &self,
         symbol: SymbolId,
-    ) -> Result<&SessionPlacement, QueryError> {
-        let index = usize::try_from(symbol.0).map_err(|_| QueryError::UnmappedSymbol { symbol })?;
-        self.session_placements
-            .get(index)
-            .ok_or(QueryError::UnmappedSymbol { symbol })
+    ) -> Result<SessionPlacement, QueryError> {
+        self.placements.get(symbol)
     }
 
-    /// Looks up `symbol`'s norm id.
+    /// Looks up `symbol`'s norm id, via [`SymbolNormResolver::resolve`].
     ///
     /// # Errors
     ///
-    /// Returns [`QueryError::UnmappedSymbol`] if `symbol`'s virtual id is
-    /// out of range for this snapshot's dense session-symbol id space.
+    /// Returns [`QueryError::UnmappedSymbol`] if `symbol` names no
+    /// registration this snapshot's resolver was built from, or its
+    /// physical row's stable key has no norm-id mapping.
     pub(crate) fn norm_of(&self, symbol: SymbolId) -> Result<u32, QueryError> {
-        norm_of_in(&self.symbol_to_norm, symbol)
+        self.resolver
+            .resolve(symbol)
+            .ok_or(QueryError::UnmappedSymbol { symbol })
+    }
+
+    /// Every session symbol's virtual id backing `norm_id`, ascending by
+    /// virtual id -- replaces the old dense `norm_to_sessions` map's
+    /// per-norm-id `Vec<SymbolId>` with an on-demand expansion of the (much
+    /// smaller) physical `(shard slot, local id)` map built at
+    /// [`QueryService::open`] (plan/codekb.md item 43 Stage 6d): a norm id
+    /// backed by a header-BLOCK symbol shared across many registrations can
+    /// still produce a large result here, but nothing is synthesized for
+    /// every OTHER norm id in the snapshot to answer this one lookup.
+    /// Ascending-virtual-id order reproduces the old map's own order exactly
+    /// (`all_norm_symbol_map`'s registration-then-local-id iteration is
+    /// itself ascending by virtual id -- see that method's doc comment), so
+    /// every consumer that relied on the old order (`explain.rs`'s
+    /// `use_edge_evidence`, `get_symbol`'s per-context sort) is unaffected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::Internal`] if a virtual id computed from a
+    /// shard offset does not fit its storage width.
+    pub(crate) fn session_ids_for_norm(&self, norm_id: u32) -> Result<Vec<SymbolId>, QueryError> {
+        let mut ids = Vec::new();
+        for &(slot, local) in self.norm_sessions.get(&norm_id).into_iter().flatten() {
+            ids.extend(self.placements.expand(slot, local)?);
+        }
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     /// Renders `file` as its repository-relative path, or the
@@ -623,132 +634,438 @@ impl QueryService {
     }
 }
 
-/// Reads `snapshot`'s [`codekb_store::SessionPlacement`]s and verifies/
-/// projects them via [`verify_dense_session_placements`].
-///
-/// # Errors
-///
-/// Returns [`QueryError::Store`] on any store failure; see
-/// [`verify_dense_session_placements`] for the rest.
-fn dense_session_placements(
-    store: &Store,
-    snapshot: SnapshotId,
-) -> Result<Vec<SessionPlacement>, QueryError> {
-    verify_dense_session_placements(store.session_placements(snapshot)?)
+/// One physical shard's session placement, with a LOCAL definition file id
+/// and no `build_context` field at all (plan/codekb.md item 43 Stage 6d):
+/// the real build context can only ever come from whichever registration a
+/// [`PlacementIndex::get`] lookup resolves to, so this type structurally
+/// cannot carry the placeholder `build_context` [`Store::shard_placements`]
+/// stamps onto its raw rows (that parameter exists only to satisfy the
+/// store's per-shard call signature -- see [`Store::shard_symbols`]'s doc
+/// comment -- and is discarded immediately when a
+/// [`codekb_store::SessionPlacement`] row is converted into this type by
+/// [`PlacementIndex::build`]). This closes the "reused placeholder context"
+/// misuse risk by construction: there is no field left to misuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PhysicalPlacement {
+    visibility: Visibility,
+    /// LOCAL file id; still needs a registration's own `fact_file_offset`.
+    definition: Option<SourceSpan>,
 }
 
-/// Verifies that `raw` (ordered by virtual id, exactly as
-/// [`codekb_store::Store::session_placements`] returns it) satisfies the
-/// precondition that makes indexing session symbols by a plain `Vec` sound:
-/// virtual ids are dense (`0..raw.len()`, no gaps or duplicates) -- true for
-/// every real snapshot (`snapshot_shards` offsets are running sums that a
-/// zero-count shard never advances), but checked here rather than assumed,
-/// since a bare `Vec` would otherwise silently misindex a corrupt or
-/// unexpected snapshot instead of failing loudly. Split out from
-/// [`dense_session_placements`] (which only adds the store read) so this
-/// precondition check has a unit test that needs no real database.
+/// Two-tier replacement for a dense `Vec<SessionPlacement>` indexed by
+/// virtual symbol id (plan/codekb.md item 43 Stage 6d): (i) every
+/// registration in the snapshot, paired with the physical shard slot its
+/// rows live in, sorted ascending by `symbol_offset` (mirrors
+/// [`SymbolNormResolver`]'s own `registrations` field and binary-search
+/// strategy -- see [`ShardRegistration`]'s doc comment for why any one
+/// family's offset order works for every family); (ii) each distinct
+/// physical shard's session placements, read via [`Store::shard_placements`]
+/// exactly once regardless of how many build contexts registered it,
+/// local-id indexed.
 ///
-/// # Errors
-///
-/// Returns [`QueryError::Internal`] if a placement's id is out of order with
-/// respect to its position (which catches an out-of-range, duplicated, or
-/// missing id in one check: any of the three breaks the expected
-/// `0, 1, 2, ...` sequence).
-pub(crate) fn verify_dense_session_placements(
-    raw: Vec<codekb_store::SessionPlacement>,
-) -> Result<Vec<SessionPlacement>, QueryError> {
-    let mut placements = Vec::with_capacity(raw.len());
-    for placement in raw {
-        let expected = u32::try_from(placements.len()).map_err(|_| {
-            QueryError::Internal(
-                "snapshot has more session symbols than fit a u32 virtual id space".to_owned(),
-            )
-        })?;
-        if placement.id.0 != expected {
-            return Err(QueryError::Internal(format!(
-                "session symbol virtual ids are not dense: expected id {expected} at position \
-                 {}, found {:?}",
-                placements.len(),
-                placement.id
-            )));
-        }
-        placements.push(SessionPlacement {
-            build_context: placement.build_context,
-            visibility: placement.visibility,
-            definition: placement.definition,
-        });
-    }
-    Ok(placements)
+/// [`PlacementIndex::get`] returns exactly what the old dense
+/// `Vec<SessionPlacement>` returned for every virtual id -- proven by
+/// `crate::tests::shared_shard`'s equivalence test against the old
+/// [`Store::session_placements`] oracle.
+struct PlacementIndex {
+    /// (registration, shard slot), globally sorted ascending by
+    /// `symbol_offset`.
+    registrations: Vec<(ShardRegistration, usize)>,
+    /// Each shard's own registrations, in the same (ascending-offset) order
+    /// as [`ShardGroup::registrations`] -- used by [`PlacementIndex::expand`]
+    /// to enumerate every virtual id backing one physical (shard slot, local
+    /// id) pair.
+    shard_registrations: Vec<Vec<ShardRegistration>>,
+    /// Each shard's local placements, indexed by local id (`None` at a gap
+    /// -- only reachable via `Store::ingest_batch_unchecked`, test fixtures
+    /// only, mirrors [`SymbolNormResolver`]'s own local vectors).
+    shards: Vec<Vec<Option<PhysicalPlacement>>>,
 }
 
-/// [`dense_symbol_to_norm`]'s return value: the dense `symbol_to_norm` table
-/// plus the norm-id-to-session-symbols map every relation/call-site lookup
-/// needs.
-type DenseSymbolToNorm = (Vec<u32>, HashMap<u32, Vec<SymbolId>>);
-
-/// Projects `symbol_norm_pairs` (raw `(SymbolId, norm_id)` pairs from
-/// [`codekb_store::Store::all_norm_symbol_map`]) into a `Vec<u32>` indexed by
-/// virtual [`SymbolId`] (`session_symbol_count` long -- the same dense id
-/// space [`dense_session_placements`] verified), plus the norm-id-to-session-
-/// symbols map every relation/call-site lookup needs.
-///
-/// # Errors
-///
-/// Returns [`QueryError::UnmappedSymbol`] if a pair's symbol id is out of
-/// `session_symbol_count`'s range, and [`QueryError::Internal`] if two pairs
-/// name the same symbol, or if some symbol in range never receives a
-/// mapping -- `codekb-validate`'s `norm_map_complete` rule guarantees a
-/// validated snapshot has neither, so either indicates `snapshot` was
-/// queried before normalization ran to completion.
-pub(crate) fn dense_symbol_to_norm(
-    symbol_norm_pairs: Vec<(SymbolId, u32)>,
-    session_symbol_count: usize,
-) -> Result<DenseSymbolToNorm, QueryError> {
-    let mut slots: Vec<Option<u32>> = vec![None; session_symbol_count];
-    let mut norm_to_sessions: HashMap<u32, Vec<SymbolId>> = HashMap::new();
-    for (symbol, norm_id) in symbol_norm_pairs {
-        let index = usize::try_from(symbol.0).map_err(|_| QueryError::UnmappedSymbol { symbol })?;
-        let slot = slots
-            .get_mut(index)
-            .ok_or(QueryError::UnmappedSymbol { symbol })?;
-        if slot.replace(norm_id).is_some() {
-            return Err(QueryError::Internal(format!(
-                "duplicate norm-id mapping for symbol {symbol:?}"
-            )));
+impl PlacementIndex {
+    /// Reads each of `groups`' distinct physical shards' placements exactly
+    /// once (via [`Store::shard_placements`]), regardless of how many build
+    /// contexts registered it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::Store`] on any store failure, and
+    /// [`QueryError::Internal`] if a shard group has no registrations, or a
+    /// local id/count does not fit its storage width.
+    fn build(store: &Store, groups: &[ShardGroup]) -> Result<Self, QueryError> {
+        let mut shards = Vec::with_capacity(groups.len());
+        let mut shard_registrations = Vec::with_capacity(groups.len());
+        let mut registrations = Vec::new();
+        for (slot, group) in groups.iter().enumerate() {
+            let first = first_registration(group)?;
+            let raw = store.shard_placements(group.shard_id, first.build_context_id)?;
+            let mut local: Vec<Option<PhysicalPlacement>> = Vec::new();
+            for placement in raw {
+                let index = usize::try_from(placement.id.0).map_err(|_| {
+                    QueryError::Internal(format!(
+                        "shard {}: session placement local id {:?} does not fit a usize",
+                        group.shard_id, placement.id
+                    ))
+                })?;
+                if local.len() <= index {
+                    let new_len = index.checked_add(1).ok_or_else(|| {
+                        QueryError::Internal(format!(
+                            "shard {}: session placement local id overflow",
+                            group.shard_id
+                        ))
+                    })?;
+                    local.resize(new_len, None);
+                }
+                if let Some(slot_ref) = local.get_mut(index) {
+                    *slot_ref = Some(PhysicalPlacement {
+                        visibility: placement.visibility,
+                        definition: placement.definition,
+                    });
+                }
+            }
+            shards.push(local);
+            shard_registrations.push(group.registrations.clone());
+            for registration in &group.registrations {
+                registrations.push((*registration, slot));
+            }
         }
-        // `all_norm_symbol_map` orders by `symbol_id`, so each group is
-        // already built in ascending order.
-        norm_to_sessions.entry(norm_id).or_default().push(symbol);
-    }
-    let symbol_to_norm = slots
-        .into_iter()
-        .enumerate()
-        .map(|(index, slot)| {
-            slot.ok_or_else(|| {
-                QueryError::Internal(format!(
-                    "session symbol at virtual id {index} has no norm-id mapping"
-                ))
-            })
+        registrations.sort_by_key(|(registration, _)| registration.symbol_offset);
+        Ok(Self {
+            registrations,
+            shard_registrations,
+            shards,
         })
-        .collect::<Result<Vec<u32>, QueryError>>()?;
-    Ok((symbol_to_norm, norm_to_sessions))
+    }
+
+    /// Looks up `symbol`'s [`SessionPlacement`]: binary-searches
+    /// `registrations` for the registration owning `symbol`'s virtual id
+    /// (exactly like [`SymbolNormResolver::resolve`]), then looks up that
+    /// registration's shard's physical row at the resulting local id, and
+    /// stamps the registration's own `build_context`/`fact_file_offset` onto
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::UnmappedSymbol`] if `symbol`'s virtual id names
+    /// no registration, or its physical row is missing.
+    fn get(&self, symbol: SymbolId) -> Result<SessionPlacement, QueryError> {
+        let virtual_id = i64::from(symbol.0);
+        let candidate = self
+            .registrations
+            .partition_point(|(registration, _)| registration.symbol_offset <= virtual_id);
+        let index = candidate
+            .checked_sub(1)
+            .ok_or(QueryError::UnmappedSymbol { symbol })?;
+        let &(registration, slot) = self
+            .registrations
+            .get(index)
+            .ok_or(QueryError::UnmappedSymbol { symbol })?;
+        let local = virtual_id
+            .checked_sub(registration.symbol_offset)
+            .ok_or(QueryError::UnmappedSymbol { symbol })?;
+        let local_index =
+            usize::try_from(local).map_err(|_| QueryError::UnmappedSymbol { symbol })?;
+        let physical = self
+            .shards
+            .get(slot)
+            .and_then(|shard| shard.get(local_index))
+            .and_then(Option::as_ref)
+            .ok_or(QueryError::UnmappedSymbol { symbol })?;
+        let definition = physical
+            .definition
+            .map(|span| to_virtual_span(span, registration.fact_file_offset))
+            .transpose()?;
+        Ok(SessionPlacement {
+            build_context: registration.build_context_id,
+            visibility: physical.visibility,
+            definition,
+        })
+    }
+
+    /// Every virtual [`SymbolId`] for the physical symbol at `(slot,
+    /// local)`, one per registration of that shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::Internal`] if `slot` is unknown, or a virtual id
+    /// overflows.
+    fn expand(&self, slot: usize, local: SymbolId) -> Result<Vec<SymbolId>, QueryError> {
+        let registrations = self.shard_registrations.get(slot).ok_or_else(|| {
+            QueryError::Internal(format!("placement index: unknown shard slot {slot}"))
+        })?;
+        registrations
+            .iter()
+            .map(|registration| to_virtual_symbol(registration.symbol_offset, local))
+            .collect()
+    }
 }
 
-/// Looks up `symbol`'s norm id in a dense `symbol_to_norm` table (see
-/// [`dense_symbol_to_norm`]): shared by [`QueryService::open`]'s own
-/// `norm_of` closure (built before `Self` exists) and
-/// [`QueryService::norm_of`].
+/// Every norm id's PHYSICAL session symbols, as `(shard slot, local symbol
+/// id)` pairs -- `O(physical symbols)` total, built from one
+/// [`Store::shard_symbol_stable_keys`] read per distinct shard (the same
+/// physical read [`Store::build_symbol_norm_resolver`] uses), translating
+/// each row's `stable_key_id` through `stable_key_to_norm` exactly like that
+/// resolver does. Feeds [`QueryService::session_ids_for_norm`]'s lazy,
+/// per-query expansion into virtual ids (plan/codekb.md item 43 Stage 6d).
 ///
 /// # Errors
 ///
-/// Returns [`QueryError::UnmappedSymbol`] if `symbol`'s virtual id is out of
-/// `symbol_to_norm`'s range.
-fn norm_of_in(symbol_to_norm: &[u32], symbol: SymbolId) -> Result<u32, QueryError> {
-    let index = usize::try_from(symbol.0).map_err(|_| QueryError::UnmappedSymbol { symbol })?;
-    symbol_to_norm
-        .get(index)
-        .copied()
-        .ok_or(QueryError::UnmappedSymbol { symbol })
+/// Returns [`QueryError::Store`] on any store failure, and
+/// [`QueryError::Internal`] if a stored id does not fit its storage width.
+fn physical_norm_sessions(
+    store: &Store,
+    groups: &[ShardGroup],
+    stable_key_to_norm: &HashMap<u32, u32>,
+) -> Result<HashMap<u32, Vec<(usize, SymbolId)>>, QueryError> {
+    let mut map: HashMap<u32, Vec<(usize, SymbolId)>> = HashMap::new();
+    for (slot, group) in groups.iter().enumerate() {
+        for (local_id, stable_key_id) in store.shard_symbol_stable_keys(group.shard_id)? {
+            let stable_key_id = u32::try_from(stable_key_id).map_err(|_| {
+                QueryError::Internal(format!(
+                    "shard {}: stable key id {stable_key_id} does not fit a u32",
+                    group.shard_id
+                ))
+            })?;
+            let Some(&norm_id) = stable_key_to_norm.get(&stable_key_id) else {
+                continue;
+            };
+            let local = u32::try_from(local_id).map_err(|_| {
+                QueryError::Internal(format!(
+                    "shard {}: local symbol id {local_id} does not fit a u32",
+                    group.shard_id
+                ))
+            })?;
+            map.entry(norm_id)
+                .or_default()
+                .push((slot, SymbolId(local)));
+        }
+    }
+    Ok(map)
+}
+
+/// The four norm-id-keyed relation indexes [`QueryService::open`] builds:
+/// `references_by_object`, `implements_by_object`, `overriders_by_object`,
+/// `overridden_by_subject`.
+type RelationIndexes = (
+    HashMap<u32, BTreeSet<u32>>,
+    HashMap<u32, BTreeSet<u32>>,
+    HashMap<u32, BTreeSet<u32>>,
+    HashMap<u32, BTreeSet<u32>>,
+);
+
+/// Scans `groups`' relations once per DISTINCT physical shard (plan/codekb.md
+/// item 43 Stage 6d, mirrors `codekb-logic`'s own `load_inputs`, Stage 6c):
+/// every index built here is a set of norm-id pairs, which is
+/// registration-invariant (a physical relation row's endpoints resolve to
+/// the SAME norm ids under every registration that shares its shard), so a
+/// once-per-shard scan reproduces exactly what the old once-per-registration
+/// [`Store::all_relations`] scan produced.
+///
+/// # Errors
+///
+/// Returns [`QueryError::Store`] on any store failure, [`QueryError::Internal`]
+/// if a shard group has no registrations or a virtual id overflows, and
+/// [`QueryError::UnmappedSymbol`] if a relation endpoint has no norm-id
+/// mapping.
+fn scan_relations(
+    store: &Store,
+    groups: &[ShardGroup],
+    resolver: &SymbolNormResolver,
+) -> Result<RelationIndexes, QueryError> {
+    let mut references_by_object: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+    let mut implements_by_object: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+    let mut overriders_by_object: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+    let mut overridden_by_subject: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+
+    for group in groups {
+        let first = first_registration(group)?;
+        for relation in store.shard_relations(group.shard_id, first.build_context_id)? {
+            let resolve = |local: SymbolId| resolve_norm(resolver, first.symbol_offset, local);
+            match relation.kind {
+                RelationKind::References | RelationKind::Constructs => {
+                    let subject = resolve(relation.subject)?;
+                    let object = resolve(relation.object)?;
+                    references_by_object
+                        .entry(object)
+                        .or_default()
+                        .insert(subject);
+                }
+                RelationKind::Implements => {
+                    let subject = resolve(relation.subject)?;
+                    let object = resolve(relation.object)?;
+                    implements_by_object
+                        .entry(object)
+                        .or_default()
+                        .insert(subject);
+                }
+                RelationKind::Overrides => {
+                    let subject = resolve(relation.subject)?;
+                    let object = resolve(relation.object)?;
+                    overriders_by_object
+                        .entry(object)
+                        .or_default()
+                        .insert(subject);
+                    overridden_by_subject
+                        .entry(subject)
+                        .or_default()
+                        .insert(object);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok((
+        references_by_object,
+        implements_by_object,
+        overriders_by_object,
+        overridden_by_subject,
+    ))
+}
+
+/// The first registration a [`ShardGroup`] holds, or
+/// [`QueryError::Internal`] if `group.registrations` is empty --
+/// [`Store::distinct_shard_groups`]'s own contract guarantees every group it
+/// returns has at least one registration (a group is only ever created
+/// alongside its first registration), so an empty group here is an internal
+/// invariant violation, not something this snapshot's own fact content could
+/// cause (mirrors `codekb-graph`/`codekb-logic`'s own `first_registration`).
+fn first_registration(group: &ShardGroup) -> Result<&ShardRegistration, QueryError> {
+    group.registrations.first().ok_or_else(|| {
+        QueryError::Internal(format!(
+            "shard group {} (physical shard id) has no registrations",
+            group.shard_id
+        ))
+    })
+}
+
+/// Translates a shard-local symbol id to a virtual id by adding
+/// `symbol_offset` (mirrors `codekb-graph`/`codekb-logic`'s own
+/// `to_virtual_symbol`; duplicated here for the same reason they duplicate it
+/// from each other -- each Phase 5/7/8/10 crate builds its own copy of this
+/// arithmetic rather than share one across the pipeline's layering boundary).
+fn to_virtual_symbol(symbol_offset: i64, local: SymbolId) -> Result<SymbolId, QueryError> {
+    let virtual_id = symbol_offset
+        .checked_add(i64::from(local.0))
+        .ok_or_else(|| QueryError::Internal("symbol id overflow".to_owned()))?;
+    let virtual_id = u32::try_from(virtual_id)
+        .map_err(|_| QueryError::Internal("symbol id overflow".to_owned()))?;
+    Ok(SymbolId(virtual_id))
+}
+
+/// Translates a shard-local call-site id to a virtual id by adding a
+/// registration's own `call_site_offset` -- genuinely per-registration,
+/// unlike [`to_virtual_symbol`] (mirrors `codekb-graph`'s own
+/// `to_virtual_call_site`).
+fn to_virtual_call_site(
+    call_site_offset: i64,
+    local: CallSiteId,
+) -> Result<CallSiteId, QueryError> {
+    let virtual_id = call_site_offset
+        .checked_add(i64::from(local.0))
+        .ok_or_else(|| QueryError::Internal("call site id overflow".to_owned()))?;
+    let virtual_id = u32::try_from(virtual_id)
+        .map_err(|_| QueryError::Internal("call site id overflow".to_owned()))?;
+    Ok(CallSiteId(virtual_id))
+}
+
+/// Translates a shard-local evidence id to a virtual id by adding a
+/// registration's own `evidence_offset` -- genuinely per-registration, like
+/// [`to_virtual_call_site`] (mirrors `codekb-graph`'s own
+/// `to_virtual_evidence`).
+fn to_virtual_evidence(evidence_offset: i64, local: EvidenceId) -> Result<EvidenceId, QueryError> {
+    let local_id = i64::try_from(local.0)
+        .map_err(|_| QueryError::Internal("evidence id overflow".to_owned()))?;
+    let virtual_id = evidence_offset
+        .checked_add(local_id)
+        .ok_or_else(|| QueryError::Internal("evidence id overflow".to_owned()))?;
+    let virtual_id = u64::try_from(virtual_id)
+        .map_err(|_| QueryError::Internal("evidence id overflow".to_owned()))?;
+    Ok(EvidenceId(virtual_id))
+}
+
+/// Translates a shard-local type id to a virtual id by adding a
+/// registration's own `fact_type_offset` -- genuinely per-registration, like
+/// [`to_virtual_call_site`].
+fn to_virtual_type(fact_type_offset: i64, local: TypeId) -> Result<TypeId, QueryError> {
+    let virtual_id = fact_type_offset
+        .checked_add(i64::from(local.0))
+        .ok_or_else(|| QueryError::Internal("type id overflow".to_owned()))?;
+    let virtual_id = u32::try_from(virtual_id)
+        .map_err(|_| QueryError::Internal("type id overflow".to_owned()))?;
+    Ok(TypeId(virtual_id))
+}
+
+/// Translates a shard-local source span's file id to a virtual one by adding
+/// a registration's own `fact_file_offset` -- genuinely per-registration,
+/// like [`to_virtual_call_site`] (mirrors `codekb-graph`'s own
+/// `to_virtual_span`).
+fn to_virtual_span(span: SourceSpan, fact_file_offset: i64) -> Result<SourceSpan, QueryError> {
+    let virtual_file = fact_file_offset
+        .checked_add(i64::from(span.file.0))
+        .ok_or_else(|| QueryError::Internal("fact file id overflow".to_owned()))?;
+    let virtual_file = u32::try_from(virtual_file)
+        .map_err(|_| QueryError::Internal("fact file id overflow".to_owned()))?;
+    Ok(SourceSpan {
+        file: FileId(virtual_file),
+        ..span
+    })
+}
+
+/// Resolves a shard-local symbol id to its norm id, via [`to_virtual_symbol`]
+/// and `resolver` (mirrors `codekb-logic`'s own `resolve_norm`).
+///
+/// # Errors
+///
+/// Returns [`QueryError::Internal`] if the virtual id computed from
+/// `symbol_offset` overflows, and [`QueryError::UnmappedSymbol`] if the
+/// resulting virtual id has no norm-id mapping.
+fn resolve_norm(
+    resolver: &SymbolNormResolver,
+    symbol_offset: i64,
+    local: SymbolId,
+) -> Result<u32, QueryError> {
+    let virtual_id = to_virtual_symbol(symbol_offset, local)?;
+    resolver
+        .resolve(virtual_id)
+        .ok_or(QueryError::UnmappedSymbol { symbol: virtual_id })
+}
+
+/// Translates a shard-local [`CallSiteFact`] to `registration`'s virtual-id
+/// space: `id` (call-site family), `caller`/`declared_target` (symbol
+/// family), `span`'s file (fact-file family), `receiver_type` (fact-type
+/// family), and `evidence` (evidence family). `resolution` carries no id of
+/// its own, so it is copied verbatim (mirrors `codekb-store`'s own private
+/// `offset_call_site_fact`, duplicated here since that helper takes the
+/// store's private `ShardEntry` rather than the public [`ShardRegistration`]
+/// this crate reads).
+///
+/// # Errors
+///
+/// Returns [`QueryError::Internal`] if a virtual id computed from
+/// `registration`'s offsets overflows.
+fn offset_call_site_fact(
+    local: &CallSiteFact,
+    registration: &ShardRegistration,
+) -> Result<CallSiteFact, QueryError> {
+    let declared_target = local
+        .declared_target
+        .map(|id| to_virtual_symbol(registration.symbol_offset, id))
+        .transpose()?;
+    let receiver_type = local
+        .receiver_type
+        .map(|id| to_virtual_type(registration.fact_type_offset, id))
+        .transpose()?;
+    Ok(CallSiteFact {
+        id: to_virtual_call_site(registration.call_site_offset, local.id)?,
+        caller: to_virtual_symbol(registration.symbol_offset, local.caller)?,
+        span: to_virtual_span(local.span, registration.fact_file_offset)?,
+        declared_target,
+        receiver_type,
+        evidence: to_virtual_evidence(registration.evidence_offset, local.evidence)?,
+        build_context: registration.build_context_id,
+        ..local.clone()
+    })
 }
 
 /// The three call-site-keyed structures [`QueryService::open`] builds in one
@@ -762,58 +1079,74 @@ type CallSiteIndexes = (
     HashMap<u32, Vec<CallSiteId>>,
 );
 
-/// Scans `snapshot`'s call sites once, building [`CallSiteIndexes`]:
-/// resolution `Unresolved` sites go to the unresolved index, and
-/// `CandidateSet` sites with no matching `call_target` row *and* no
-/// `widened_call_targets` row (a legitimate empty candidate set,
-/// docs/semantic-model.md section 3.1 -- a call site the merge-time
-/// widening overlay backfilled with a cross-context target is, by
-/// construction, no longer empty, exactly like
-/// [`codekb_graph::load_call_graph`] resolves it) go to the empty-candidate
-/// index. `widened_sites` is the set of call sites with at least one
-/// `widened_call_targets` row. `norm_of` resolves a call site's caller
-/// [`SymbolId`] to its norm id.
+/// Scans `groups`' call sites once per DISTINCT physical shard (plan/codekb.md
+/// item 43 Stage 6d, mirrors `codekb-graph`'s own `load_shard_group`):
+/// whether a physical call site "has a base target" is a shard-local
+/// physical fact ([`Store::shard_call_targets`] carries no build context and
+/// is read once per shard), so it is decided once per physical call site and
+/// reused for every one of its registrations. Each physical call site still
+/// expands into one [`CallSiteFact`] per registration (own virtual
+/// `id`/`caller`/`span`/`evidence`/`build_context` -- genuinely
+/// per-registration data, unlike a relation), filed into the
+/// unresolved/empty-candidate side indexes keyed by that registration's
+/// caller norm id and this registration's own virtual call-site id.
+/// `widened_sites` is virtual-id-keyed already: Part 3's merge-time widening
+/// overlay materializes one row per registration at normalization time, so
+/// it is not itself a per-shard read (see `codekb-graph`'s own
+/// `WidenedBySite` doc comment).
 ///
 /// # Errors
 ///
-/// Returns [`QueryError::Store`] on any store failure, and propagates
-/// `norm_of`'s error if a call site's caller has no norm-id mapping.
+/// Returns [`QueryError::Store`] on any store failure, [`QueryError::Internal`]
+/// if a shard group has no registrations or a virtual id overflows, and
+/// [`QueryError::UnmappedSymbol`] if a call site's caller has no norm-id
+/// mapping.
 fn scan_call_sites(
     store: &Store,
-    snapshot: SnapshotId,
+    groups: &[ShardGroup],
+    resolver: &SymbolNormResolver,
     widened_sites: &HashSet<CallSiteId>,
-    norm_of: impl Fn(SymbolId) -> Result<u32, QueryError>,
 ) -> Result<CallSiteIndexes, QueryError> {
-    let sites_with_targets: HashSet<CallSiteId> = store
-        .all_call_targets(snapshot)?
-        .into_iter()
-        .map(|target| target.call_site)
-        .collect();
-
     let mut call_sites_by_id: HashMap<CallSiteId, CallSiteFact> = HashMap::new();
     let mut unresolved_by_caller_norm: HashMap<u32, Vec<CallSiteId>> = HashMap::new();
     let mut empty_candidates_by_caller_norm: HashMap<u32, Vec<CallSiteId>> = HashMap::new();
-    for site in store.all_call_sites(snapshot)? {
-        match &site.resolution {
-            Resolution::Unresolved(_) => {
-                let caller_norm = norm_of(site.caller)?;
-                unresolved_by_caller_norm
-                    .entry(caller_norm)
-                    .or_default()
-                    .push(site.id);
+
+    for group in groups {
+        let first = first_registration(group)?;
+        let call_sites = store.shard_call_sites(group.shard_id, first.build_context_id)?;
+        let call_targets = store.shard_call_targets(group.shard_id)?;
+        let sites_with_targets: HashSet<CallSiteId> = call_targets
+            .into_iter()
+            .map(|target| target.call_site)
+            .collect();
+
+        for site in &call_sites {
+            let caller_norm = resolve_norm(resolver, first.symbol_offset, site.caller)?;
+            let has_local_target = sites_with_targets.contains(&site.id);
+
+            for registration in &group.registrations {
+                let virtual_id = to_virtual_call_site(registration.call_site_offset, site.id)?;
+                match &site.resolution {
+                    Resolution::Unresolved(_) => {
+                        unresolved_by_caller_norm
+                            .entry(caller_norm)
+                            .or_default()
+                            .push(virtual_id);
+                    }
+                    Resolution::CandidateSet(_)
+                        if !has_local_target && !widened_sites.contains(&virtual_id) =>
+                    {
+                        empty_candidates_by_caller_norm
+                            .entry(caller_norm)
+                            .or_default()
+                            .push(virtual_id);
+                    }
+                    Resolution::CandidateSet(_) | Resolution::Exact => {}
+                }
+                let virtual_site = offset_call_site_fact(site, registration)?;
+                call_sites_by_id.insert(virtual_id, virtual_site);
             }
-            Resolution::CandidateSet(_)
-                if !sites_with_targets.contains(&site.id) && !widened_sites.contains(&site.id) =>
-            {
-                let caller_norm = norm_of(site.caller)?;
-                empty_candidates_by_caller_norm
-                    .entry(caller_norm)
-                    .or_default()
-                    .push(site.id);
-            }
-            Resolution::CandidateSet(_) | Resolution::Exact => {}
         }
-        call_sites_by_id.insert(site.id, site);
     }
 
     Ok((
