@@ -63,4 +63,12 @@ pub enum ValidateError {
         /// family.
         authoritative: usize,
     },
+
+    /// An internal invariant `codekb-validate` itself is responsible for
+    /// maintaining was violated -- never caused by a snapshot's own fact
+    /// content, always a bug in this crate's own per-shard bookkeeping
+    /// (plan/codekb.md item 43 Stage 6e; mirrors `codekb-query`'s own
+    /// `QueryError::Internal`).
+    #[error("codekb-validate internal error: {0}")]
+    Internal(String),
 }

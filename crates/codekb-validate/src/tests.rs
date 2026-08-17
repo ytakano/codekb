@@ -1446,3 +1446,126 @@ fn check_fact_context_exists_accepts_every_registered_shard_when_all_contexts_ar
     check_fact_context_exists(&registered_shards, &declared, &mut violations);
     assert!(violations.is_empty());
 }
+
+// --- Plan/codekb.md item 43 Stage 6e: equivalence test for the per-shard/
+// per-registration rewrite of `validate_snapshot`, against a fixture
+// exercising several DIFFERENT rules at once (`evidence_exists`,
+// `exact_has_one_must_target`, `span_files_declared`) on a shard shared by
+// two build contexts within one snapshot -- so the report must show each
+// violation TWICE, with each registration's own virtual ids, interleaved in
+// the same family-major order the pre-Stage-6e flat-`Vec` reads produced.
+//
+// The expected `violations`/metrics below were captured by running this
+// exact fixture through the pre-Stage-6e implementation (the version of
+// `validate_snapshot`/`check_evidence_exists`/`check_resolution_target_shapes`/
+// `check_span_files_declared` at commit 7464acf, before this stage's
+// rewrite) via a throwaway probe test that printed `report.violations` and
+// every `Metrics` field, then pasted verbatim here. That probe test (and
+// the temporary revert used to run it) was not committed; only this
+// encoded expectation was kept, so the pre-Stage-6e code no longer needs to
+// exist anywhere for this test to keep proving equivalence.
+#[test]
+fn stage_6e_equivalence_multi_rule_shared_shard_matches_pre_stage_6e_report() {
+    let (store, _path) = temp_store("stage-6e-equivalence");
+    let caller_key = key("app::probe", SymbolKind::Function, 0x1);
+    let batch = FactBatch {
+        symbols: vec![symbol(
+            0,
+            &caller_key,
+            BuildContextId(0),
+            999,                       // dangling evidence: rule `evidence_exists`
+            Some(span(FileId(42), 1)), // undeclared file: rule `span_files_declared`
+        )],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(FileId(0), 1), // undeclared file (no files declared at all)
+            dispatch: DispatchKind::Direct,
+            declared_target: None,
+            receiver_type: None,
+            // zero targets on an `Exact` call site: rule `exact_has_one_must_target`
+            resolution: Resolution::Exact,
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(999), // dangling evidence: rule `evidence_exists`
+        }],
+        ..empty_batch()
+    };
+    let (source, source_context) = snapshot_with_unchecked_batch(&store, &batch);
+    let shared = share_shard_across_contexts(&store, source, source_context, 2);
+
+    let report = validate_snapshot(&store, shared).expect("validate shared snapshot");
+
+    let expected_violations: Vec<(&str, &str)> = vec![
+        (
+            "evidence_exists",
+            "symbol 0 references missing evidence 999",
+        ),
+        (
+            "evidence_exists",
+            "symbol 1 references missing evidence 999",
+        ),
+        (
+            "evidence_exists",
+            "call site 0 references missing evidence 999",
+        ),
+        (
+            "evidence_exists",
+            "call site 1 references missing evidence 999",
+        ),
+        (
+            "exact_has_one_must_target",
+            "call site 0 is exact but has 0 target(s), expected exactly one",
+        ),
+        (
+            "exact_has_one_must_target",
+            "call site 1 is exact but has 0 target(s), expected exactly one",
+        ),
+        (
+            "span_files_declared",
+            "symbol 0 definition references undeclared file 42",
+        ),
+        (
+            "span_files_declared",
+            "symbol 1 definition references undeclared file 42",
+        ),
+        (
+            "span_files_declared",
+            "call site 0 span references undeclared file 0",
+        ),
+        (
+            "span_files_declared",
+            "call site 1 span references undeclared file 0",
+        ),
+    ];
+    let actual_violations: Vec<(&str, &str)> = report
+        .violations
+        .iter()
+        .map(|v| (v.rule, v.detail.as_str()))
+        .collect();
+    assert_eq!(
+        actual_violations, expected_violations,
+        "violations (including order) must match the pre-Stage-6e report exactly: {:#?}",
+        report.violations
+    );
+
+    let metrics = &report.metrics;
+    assert_eq!(metrics.symbols, 2, "one virtual symbol per registration");
+    assert_eq!(metrics.relations, 0);
+    assert_eq!(
+        metrics.call_sites.exact, 2,
+        "one virtual call site per registration"
+    );
+    assert_eq!(metrics.call_sites.candidate_set, 0);
+    assert_eq!(metrics.call_sites.unresolved, 0);
+    assert!((metrics.unresolved_rate - 0.0).abs() < 1e-9);
+    assert!((metrics.facts_with_source_span - 1.0).abs() < 1e-9);
+    assert_eq!(metrics.contexts.discovered, 2);
+    assert_eq!(metrics.contexts.indexed, 0);
+    assert_eq!(metrics.contexts.failed, 0);
+    assert_eq!(metrics.norm.session_symbols, 2);
+    assert_eq!(metrics.norm.norm_symbols, 0);
+    assert_eq!(metrics.norm.cross_context_groups, 0);
+    assert_eq!(metrics.symbols_by_language.cxx, 2);
+    assert_eq!(metrics.symbols_by_language.rust, 0);
+    assert_eq!(metrics.symbols_by_language.c, 0);
+}

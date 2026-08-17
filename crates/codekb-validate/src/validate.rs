@@ -66,15 +66,56 @@
 //! 11. `widened_targets_reference_valid_norm_symbols` -- every
 //!     `widened_call_targets` row names an existing call site and an
 //!     existing norm symbol.
+//!
+//! # Reading a snapshot's facts: per physical shard, not per synthesized session
+//!
+//! (plan/codekb.md item 43 Stage 6e.) A snapshot's virtual (session-level)
+//! fact count can be orders of magnitude larger than its physical fact
+//! count, when a header-BLOCK shard is registered under many build contexts
+//! within one snapshot: every registration synthesizes its own full set of
+//! virtual symbols/evidence/call sites/call targets from the SAME physical
+//! rows. [`validate_snapshot`] therefore never materializes a
+//! snapshot-wide, virtual-id `Vec` of any of these families: it reads each
+//! DISTINCT physical shard's rows exactly once (via [`Store::distinct_shard_groups`]
+//! and the `shard_*` physical readers Stage 6a added), then re-derives every
+//! registration's own virtual ids from that one physical read plus the
+//! registration's own offsets. Two passes over `groups` do this:
+//!
+//! * **Pass 1** (shard-major): reads each shard's physical rows once,
+//!   builds a small in-memory cache ([`ShardPhysical`]), and accumulates
+//!   [`Metrics`] by multiplying each shard's own per-physical-row counts by
+//!   its registration count (registration-invariant quantities -- a
+//!   physical row's language/resolution/span-presence does not change
+//!   across registrations, so this is exact, not an approximation).
+//! * **Pass 2** (registration-major): flattens `groups` into every
+//!   registration, sorted ascending by `symbol_offset` -- exactly the order
+//!   `Store`'s own bulk readers used to produce, before this stage, since
+//!   every one of a shard's five family offsets advances in lock-step per
+//!   registration (see [`codekb_store::ShardRegistration`]'s doc comment).
+//!   Each rule below walks this same registration list once per family it
+//!   reads (mirroring the family-by-family loop nesting the pre-Stage-6e
+//!   rule functions had), translating a cached physical row's shard-local
+//!   ids to that registration's own virtual ids via checked offset
+//!   arithmetic ([`to_virtual`]/[`to_virtual_u64`]) -- so a violation in a
+//!   shard shared by N registrations is still reported N times, once per
+//!   registration, each with that registration's own virtual ids, exactly
+//!   as it was before this stage.
 
 use std::collections::{HashMap, HashSet};
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, EdgeModality,
-    EdgeProvenance, Language, RelationFact, Resolution, SnapshotId, SymbolId,
+    EdgeProvenance, Language, RelationFact, Resolution, SnapshotId,
 };
+// `SymbolId` is only named by the `#[cfg(test)]`-only
+// `dense_symbol_to_norm_map`/`lookup_norm_id` signatures (see their doc
+// comments) -- gated the same way so a non-test build does not warn on an
+// otherwise-unused import.
+#[cfg(test)]
+use codekb_schema::SymbolId;
 use codekb_store::{
-    ExtractorRun, ExtractorRunStatus, NormSymbol, Store, ValidationEvidence, ValidationSymbol,
+    ExtractorRun, ExtractorRunStatus, NormSymbol, ShardGroup, ShardRegistration, Store,
+    SymbolNormResolver, ValidationEvidence, ValidationSymbol,
 };
 
 use crate::error::ValidateError;
@@ -193,6 +234,29 @@ pub struct ValidationReport {
     pub metrics: Metrics,
 }
 
+/// One physical shard's cached fact rows, with shard-LOCAL ids (as if this
+/// shard's own registration offsets were all `0`) -- built exactly once per
+/// distinct physical shard in [`validate_snapshot`]'s Pass 1, then read many
+/// times (once per registration) in Pass 2, so a shard shared by N build
+/// contexts within one snapshot is read from the store exactly once instead
+/// of N times (plan/codekb.md item 43 Stage 6e).
+struct ShardPhysical {
+    symbols: Vec<ValidationSymbol>,
+    evidence: Vec<ValidationEvidence>,
+    relations: Vec<RelationFact>,
+    call_sites: Vec<CallSiteFact>,
+    call_targets: Vec<CallTargetFact>,
+    /// `call_targets` grouped by (shard-local) [`CallSiteId`] -- built once
+    /// here instead of once per registration, since a call site's own set of
+    /// targets is a physical, registration-invariant fact.
+    targets_by_site: HashMap<CallSiteId, Vec<CallTargetFact>>,
+    /// `(local_symbol_id, stable_key_id)` pairs, only populated when
+    /// normalization has run (empty otherwise, mirroring rule 9's own
+    /// "skipped entirely" gate) -- rule 9's forward direction reads this
+    /// instead of `Store::shard_symbol_stable_keys` once per registration.
+    stable_keys: Vec<(i64, i64)>,
+}
+
 /// Validates every base-fact invariant docs/semantic-model.md promises for
 /// `snapshot`, and computes the metrics subset in [`Metrics`].
 ///
@@ -204,30 +268,33 @@ pub struct ValidationReport {
 /// Returns [`ValidateError::Store`] if reading any of `snapshot`'s fact
 /// tables fails, and [`ValidateError::CountOverflow`] if a metric counter
 /// does not fit its storage width.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one function tying together Pass 1 (physical reads + metrics accumulation) and \
+              Pass 2 (registration-major rule checks); splitting the two passes apart would \
+              scatter the single place that proves they agree on the same `groups`"
+)]
 pub fn validate_snapshot(
     store: &Store,
     snapshot: SnapshotId,
 ) -> Result<ValidationReport, ValidateError> {
-    // `validation_symbols`/`validation_evidence` are `codekb-validate`'s own
-    // projections of `SymbolFact`/`Evidence` (see their doc comments in
-    // `codekb-store`): every rule and metric below reads only the fields
-    // they carry, so this is a straight memory/join win over
-    // `all_symbols`/`all_evidence` with no behavior change.
-    let symbols = store.validation_symbols(snapshot)?;
-    let relations = store.all_relations(snapshot)?;
-    let call_sites = store.all_call_sites(snapshot)?;
-    let call_targets = store.all_call_targets(snapshot)?;
-    let evidence = store.validation_evidence(snapshot)?;
+    // One `ShardGroup` per DISTINCT physical shard `snapshot` references,
+    // each carrying every registration (build context) that shares it --
+    // the whole conversion below hangs off this single call instead of the
+    // old per-family bulk reads (`all_symbols`/`all_relations`/`all_call_sites`/
+    // `all_call_targets`/`validation_symbols`/`validation_evidence`/
+    // `all_norm_symbol_map`), each of which used to run once PER REGISTRATION.
+    let groups = store.distinct_shard_groups(snapshot)?;
+    // `fact_files`/`fact_types` stay bulk-loaded: unlike the five families
+    // above, nothing in this crate reads their CONTENT (only their `.len()`,
+    // to cross-check `Store::fact_counts`), and their own size is bounded by
+    // the number of distinct files/types rather than the synthesized session
+    // count, so converting them is not this stage's concern.
     let fact_files = store.fact_files(snapshot)?;
     let fact_types = store.fact_types(snapshot)?;
     let build_contexts = store.build_contexts(snapshot)?;
     let extractor_runs = store.extractor_runs(snapshot)?;
     let norm_symbols = store.norm_symbols(snapshot)?;
-    // Loaded once, whole-map, for `check_norm_map_complete` to resolve
-    // in-memory instead of one `Store::norm_id_of` round trip per session
-    // symbol plus one per norm symbol's canonical representative (rule 9's
-    // doc comment has the detail).
-    let norm_symbol_map = store.all_norm_symbol_map(snapshot)?;
     let widened_call_targets = store.all_widened_call_targets(snapshot)?;
     let effective_completeness = store.all_effective_completeness(snapshot)?;
 
@@ -235,15 +302,8 @@ pub fn validate_snapshot(
     // (`Store::fact_counts`, an aggregate over `snapshot_shards`/`shards` --
     // never a scan of the fact rows this function itself loaded above) --
     // see this module's doc comment and `verify_family_total`'s for why a
-    // range check against this total is sound. `fact_counts` also names
-    // `symbols`/`evidence`/`call_sites`/`files`(`fact_files`)/`types`
-    // (`fact_types`) as one query, replacing what used to be five
-    // materialized `HashSet<Id>`s (up to 6.78M entries for `evidence` alone
-    // on the Autoware index) built and probed by every rule below.
+    // range check against this total is sound.
     let fact_counts = store.fact_counts(snapshot)?;
-    verify_family_total("symbols", symbols.len(), fact_counts.symbols)?;
-    verify_family_total("evidence", evidence.len(), fact_counts.evidence)?;
-    verify_family_total("call_sites", call_sites.len(), fact_counts.call_sites)?;
     verify_family_total("fact_files", fact_files.len(), fact_counts.files)?;
     verify_family_total("fact_types", fact_types.len(), fact_counts.types)?;
 
@@ -271,33 +331,172 @@ pub fn validate_snapshot(
     // range-checking it would not meaningfully change performance.
     let build_context_ids: HashSet<BuildContextId> =
         build_contexts.iter().map(|(id, _, _)| *id).collect();
+    // Bounded by the number of distinct norm symbols, not the synthesized
+    // session count -- used by rule 9 (only when normalization ran) and rule
+    // 11 (always: an empty set correctly fails every `widened_call_targets`
+    // row when normalization never ran).
+    let norm_ids: HashSet<u32> = norm_symbols.iter().map(|row| row.id).collect();
+    let normalizing = !norm_symbols.is_empty();
+    let stable_key_to_norm = if normalizing {
+        store.stable_key_norm_map(snapshot)?
+    } else {
+        HashMap::new()
+    };
+
+    // --- Pass 1 (shard-major): read each distinct physical shard's rows
+    // exactly once, cache them, and accumulate every metric that depends on
+    // a registration-invariant per-physical-row property (language,
+    // resolution state, source-span presence) by multiplying that shard's
+    // own count by its registration count.
+    let mut shard_cache: HashMap<i64, ShardPhysical> = HashMap::with_capacity(groups.len());
+    let mut symbols_loaded = 0usize;
+    let mut evidence_loaded = 0usize;
+    let mut call_sites_loaded = 0usize;
+    let mut relations_loaded = 0usize;
+    let mut resolution_counts = ResolutionCounts::default();
+    let mut with_span = 0usize;
+    let mut symbols_by_language = LanguageCounts::default();
+
+    for group in &groups {
+        let first = first_registration(group)?;
+        let multiplicity = group.registrations.len();
+
+        let symbols = store.shard_validation_symbols(group.shard_id, first.build_context_id)?;
+        let evidence = store.shard_validation_evidence(group.shard_id, first.build_context_id)?;
+        let relations = store.shard_relations(group.shard_id, first.build_context_id)?;
+        let call_sites = store.shard_call_sites(group.shard_id, first.build_context_id)?;
+        let call_targets = store.shard_call_targets(group.shard_id)?;
+        let stable_keys = if normalizing {
+            store.shard_symbol_stable_keys(group.shard_id)?
+        } else {
+            Vec::new()
+        };
+
+        symbols_loaded = checked_add_mul(symbols_loaded, symbols.len(), multiplicity)?;
+        evidence_loaded = checked_add_mul(evidence_loaded, evidence.len(), multiplicity)?;
+        call_sites_loaded = checked_add_mul(call_sites_loaded, call_sites.len(), multiplicity)?;
+        relations_loaded = checked_add_mul(relations_loaded, relations.len(), multiplicity)?;
+
+        let mut shard_with_span = 0usize;
+        for record in &evidence {
+            if record.source_span.is_some() {
+                shard_with_span = shard_with_span
+                    .checked_add(1)
+                    .ok_or(ValidateError::CountOverflow)?;
+            }
+        }
+        with_span = checked_add_mul(with_span, shard_with_span, multiplicity)?;
+
+        let mut shard_lang = LanguageCounts::default();
+        for symbol in &symbols {
+            let counter = match symbol.language {
+                Language::Cxx => &mut shard_lang.cxx,
+                Language::Rust => &mut shard_lang.rust,
+                Language::C => &mut shard_lang.c,
+            };
+            *counter = counter.checked_add(1).ok_or(ValidateError::CountOverflow)?;
+        }
+        symbols_by_language.cxx =
+            checked_add_mul(symbols_by_language.cxx, shard_lang.cxx, multiplicity)?;
+        symbols_by_language.rust =
+            checked_add_mul(symbols_by_language.rust, shard_lang.rust, multiplicity)?;
+        symbols_by_language.c = checked_add_mul(symbols_by_language.c, shard_lang.c, multiplicity)?;
+
+        let mut shard_resolution = ResolutionCounts::default();
+        for site in &call_sites {
+            let counter = match &site.resolution {
+                Resolution::Exact => &mut shard_resolution.exact,
+                Resolution::CandidateSet(_) => &mut shard_resolution.candidate_set,
+                Resolution::Unresolved(_) => &mut shard_resolution.unresolved,
+            };
+            *counter = counter.checked_add(1).ok_or(ValidateError::CountOverflow)?;
+        }
+        resolution_counts.exact = checked_add_mul(
+            resolution_counts.exact,
+            shard_resolution.exact,
+            multiplicity,
+        )?;
+        resolution_counts.candidate_set = checked_add_mul(
+            resolution_counts.candidate_set,
+            shard_resolution.candidate_set,
+            multiplicity,
+        )?;
+        resolution_counts.unresolved = checked_add_mul(
+            resolution_counts.unresolved,
+            shard_resolution.unresolved,
+            multiplicity,
+        )?;
+
+        let mut targets_by_site: HashMap<CallSiteId, Vec<CallTargetFact>> = HashMap::new();
+        for target in &call_targets {
+            targets_by_site
+                .entry(target.call_site)
+                .or_default()
+                .push(*target);
+        }
+
+        shard_cache.insert(
+            group.shard_id,
+            ShardPhysical {
+                symbols,
+                evidence,
+                relations,
+                call_sites,
+                call_targets,
+                targets_by_site,
+                stable_keys,
+            },
+        );
+    }
+
+    verify_family_total("symbols", symbols_loaded, fact_counts.symbols)?;
+    verify_family_total("evidence", evidence_loaded, fact_counts.evidence)?;
+    verify_family_total("call_sites", call_sites_loaded, fact_counts.call_sites)?;
+
+    // --- Pass 2 (registration-major): every registration in `snapshot`,
+    // sorted ascending by `symbol_offset` -- the same order
+    // `snapshot_shard_entries` (and therefore every pre-Stage-6e bulk
+    // reader) produced, since a shard's five family offsets advance in
+    // lock-step per registration (`ShardRegistration`'s own doc comment).
+    let mut registrations: Vec<(i64, ShardRegistration)> = Vec::new();
+    for group in &groups {
+        for registration in &group.registrations {
+            registrations.push((group.shard_id, *registration));
+        }
+    }
+    registrations.sort_by_key(|(_, registration)| registration.symbol_offset);
 
     let mut violations = Vec::new();
     check_evidence_exists(
-        &symbols,
-        &relations,
-        &call_sites,
-        &call_targets,
+        &registrations,
+        &shard_cache,
         evidence_total,
         &mut violations,
-    );
-    check_relation_endpoints_exist(&relations, symbol_total, &mut violations);
-    check_call_site_caller_exists(&call_sites, symbol_total, fact_type_total, &mut violations);
+    )?;
+    check_relation_endpoints_exist(&registrations, &shard_cache, symbol_total, &mut violations)?;
+    check_call_site_caller_exists(
+        &registrations,
+        &shard_cache,
+        symbol_total,
+        fact_type_total,
+        &mut violations,
+    )?;
     check_call_target_refs_exist(
-        &call_targets,
+        &registrations,
+        &shard_cache,
         call_site_total,
         symbol_total,
         &mut violations,
-    );
-    check_resolution_target_shapes(&call_sites, &call_targets, &mut violations);
+    )?;
+    check_resolution_target_shapes(&registrations, &shard_cache, &mut violations)?;
     check_span_files_declared(
-        &symbols,
-        &call_sites,
-        &evidence,
+        &registrations,
+        &shard_cache,
         known_file_total,
         &mut violations,
-    );
-    // Rule 8 (`fact_context_exists`): collapsed to a per-shard check -- see
+    )?;
+
+    // Rule 8 (`fact_context_exists`): already a per-shard check -- see
     // `check_fact_context_exists`'s own doc comment for why a per-fact loop
     // can never find anything this cannot.
     let registered_shard_contexts = store.registered_shard_build_contexts(snapshot)?;
@@ -306,13 +505,26 @@ pub fn validate_snapshot(
         &build_context_ids,
         &mut violations,
     );
-    check_norm_map_complete(&symbols, &norm_symbols, &norm_symbol_map, &mut violations)?;
+
+    if normalizing {
+        check_norm_map_complete_forward(
+            &registrations,
+            &shard_cache,
+            &stable_key_to_norm,
+            &norm_ids,
+            &mut violations,
+        )?;
+        let resolver = store.build_symbol_norm_resolver(&groups, &stable_key_to_norm)?;
+        check_norm_map_complete_backward(&norm_symbols, &resolver, symbol_total, &mut violations);
+    }
+
+    let call_site_resolver = CallSiteResolver::build(&groups);
     check_effective_completeness_never_stronger(
-        &call_sites,
+        &call_site_resolver,
+        &shard_cache,
         &effective_completeness,
         &mut violations,
-    );
-    let norm_ids: HashSet<u32> = norm_symbols.iter().map(|row| row.id).collect();
+    )?;
     check_widened_targets_reference_valid_norm_symbols(
         call_site_total,
         &norm_ids,
@@ -321,10 +533,13 @@ pub fn validate_snapshot(
     );
 
     let metrics = compute_metrics(
-        &symbols,
-        &relations,
-        &call_sites,
-        &evidence,
+        symbols_loaded,
+        relations_loaded,
+        resolution_counts,
+        call_sites_loaded,
+        evidence_loaded,
+        with_span,
+        symbols_by_language,
         &build_contexts,
         &extractor_runs,
         &norm_symbols,
@@ -353,7 +568,11 @@ pub fn validate_snapshot(
 /// a range against its own -- equally truncated -- length and never notice,
 /// exactly the failure mode this crate exists to catch. `total` is derived
 /// from the store's aggregate (`fact_counts`), not from `loaded` itself,
-/// so the two can only agree when the read really is complete.
+/// so the two can only agree when the read really is complete. Since plan/
+/// codekb.md item 43 Stage 6e, `loaded` for the symbol/evidence/call-site
+/// families is `Σ (physical row count × registration count)` accumulated
+/// per distinct shard, not the length of one flat `Vec` -- but the
+/// arithmetic identity this guard proves is unchanged either way.
 ///
 /// # Errors
 ///
@@ -386,211 +605,338 @@ pub(crate) fn id_in_range(id: u64, total: u64) -> bool {
     id < total
 }
 
-/// Rule 1: `evidence_exists`.
+/// Adds `per_shard_count * multiplicity` to `total`, both steps checked --
+/// the accumulation every Pass 1 metric/family-total counter above uses to
+/// fold one physical shard's own count into a snapshot-wide total without
+/// ever iterating that shard's rows once per registration.
+fn checked_add_mul(
+    total: usize,
+    per_shard_count: usize,
+    multiplicity: usize,
+) -> Result<usize, ValidateError> {
+    let product = per_shard_count
+        .checked_mul(multiplicity)
+        .ok_or(ValidateError::CountOverflow)?;
+    total
+        .checked_add(product)
+        .ok_or(ValidateError::CountOverflow)
+}
+
+/// Translates a shard-local `i64` id to its virtual id by adding
+/// `offset` -- the shared arithmetic every `to_virtual`/`to_virtual_u64`
+/// call below funnels through (mirrors `codekb-store`'s own private
+/// `offset_i64`/`codekb-query`'s own `to_virtual_symbol` and friends;
+/// duplicated here for the same reason those crates duplicate it from each
+/// other -- each phase crate keeps its own copy rather than share one across
+/// the pipeline's layering boundary).
+fn to_virtual_i64(local: i64, offset: i64) -> Result<u64, ValidateError> {
+    let virtual_id = local
+        .checked_add(offset)
+        .ok_or(ValidateError::CountOverflow)?;
+    u64::try_from(virtual_id).map_err(|_| ValidateError::CountOverflow)
+}
+
+/// [`to_virtual_i64`] for a `u32`-backed shard-local id (every family except
+/// evidence).
+fn to_virtual(local: u32, offset: i64) -> Result<u64, ValidateError> {
+    to_virtual_i64(i64::from(local), offset)
+}
+
+/// [`to_virtual_i64`] for a `u64`-backed shard-local id (evidence only).
+fn to_virtual_u64(local: u64, offset: i64) -> Result<u64, ValidateError> {
+    let local = i64::try_from(local).map_err(|_| ValidateError::CountOverflow)?;
+    to_virtual_i64(local, offset)
+}
+
+/// The first registration a [`ShardGroup`] holds, or
+/// [`ValidateError::Internal`] if `group.registrations` is empty --
+/// [`Store::distinct_shard_groups`]'s own contract guarantees every group it
+/// returns has at least one registration (a group is only ever created
+/// alongside its first registration), so an empty group here is an internal
+/// invariant violation, not something this snapshot's own fact content could
+/// cause (mirrors `codekb-query`/`codekb-graph`/`codekb-logic`'s own
+/// `first_registration`).
+fn first_registration(group: &ShardGroup) -> Result<&ShardRegistration, ValidateError> {
+    group.registrations.first().ok_or_else(|| {
+        ValidateError::Internal(format!(
+            "shard group {} (physical shard id) has no registrations",
+            group.shard_id
+        ))
+    })
+}
+
+/// Looks up `shard_id`'s cached [`ShardPhysical`], or
+/// [`ValidateError::Internal`] if it is missing -- every `shard_id` a
+/// caller passes here comes from the same `groups` Pass 1 populated
+/// `shard_cache` from, so a miss is an internal bookkeeping bug, never
+/// something a snapshot's own fact content could cause.
+fn shard_for(
+    shard_cache: &HashMap<i64, ShardPhysical>,
+    shard_id: i64,
+) -> Result<&ShardPhysical, ValidateError> {
+    shard_cache.get(&shard_id).ok_or_else(|| {
+        ValidateError::Internal(format!(
+            "validate_snapshot: shard {shard_id} missing from its own physical cache"
+        ))
+    })
+}
+
+/// Rule 1: `evidence_exists`, converted to a per-registration pass (plan/
+/// codekb.md item 43 Stage 6e): each of the four sub-loops below walks
+/// `registrations` once (ascending offset order), reading that
+/// registration's shard's CACHED physical rows (never re-read from the
+/// store) and translating shard-local ids to this registration's own
+/// virtual ids -- reproducing the exact family-major, then
+/// registration-major, then local-id-ascending order the old flat
+/// `Vec<ValidationSymbol>`/`Vec<RelationFact>`/`Vec<CallSiteFact>`/
+/// `Vec<CallTargetFact>` reads produced.
 fn check_evidence_exists(
-    symbols: &[ValidationSymbol],
-    relations: &[RelationFact],
-    call_sites: &[CallSiteFact],
-    call_targets: &[CallTargetFact],
+    registrations: &[(i64, ShardRegistration)],
+    shard_cache: &HashMap<i64, ShardPhysical>,
     evidence_total: u64,
     violations: &mut Vec<Violation>,
-) {
+) -> Result<(), ValidateError> {
     const RULE: &str = "evidence_exists";
-    for symbol in symbols {
-        if !id_in_range(symbol.evidence.0, evidence_total) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "symbol {} references missing evidence {}",
-                    symbol.id.0, symbol.evidence.0
-                ),
-            ));
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for symbol in &shard.symbols {
+            let v_evidence = to_virtual_u64(symbol.evidence.0, registration.evidence_offset)?;
+            if !id_in_range(v_evidence, evidence_total) {
+                let v_symbol = to_virtual(symbol.id.0, registration.symbol_offset)?;
+                violations.push(Violation::new(
+                    RULE,
+                    format!("symbol {v_symbol} references missing evidence {v_evidence}"),
+                ));
+            }
         }
     }
-    for relation in relations {
-        if !id_in_range(relation.evidence.0, evidence_total) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "relation {:?}({} -> {}) references missing evidence {}",
-                    relation.kind, relation.subject.0, relation.object.0, relation.evidence.0
-                ),
-            ));
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for relation in &shard.relations {
+            let v_evidence = to_virtual_u64(relation.evidence.0, registration.evidence_offset)?;
+            if !id_in_range(v_evidence, evidence_total) {
+                let v_subject = to_virtual(relation.subject.0, registration.symbol_offset)?;
+                let v_object = to_virtual(relation.object.0, registration.symbol_offset)?;
+                violations.push(Violation::new(
+                    RULE,
+                    format!(
+                        "relation {:?}({v_subject} -> {v_object}) references missing evidence \
+                         {v_evidence}",
+                        relation.kind
+                    ),
+                ));
+            }
         }
     }
-    for call_site in call_sites {
-        if !id_in_range(call_site.evidence.0, evidence_total) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call site {} references missing evidence {}",
-                    call_site.id.0, call_site.evidence.0
-                ),
-            ));
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for call_site in &shard.call_sites {
+            let v_evidence = to_virtual_u64(call_site.evidence.0, registration.evidence_offset)?;
+            if !id_in_range(v_evidence, evidence_total) {
+                let v_call_site = to_virtual(call_site.id.0, registration.call_site_offset)?;
+                violations.push(Violation::new(
+                    RULE,
+                    format!("call site {v_call_site} references missing evidence {v_evidence}"),
+                ));
+            }
         }
     }
-    for call_target in call_targets {
-        if !id_in_range(call_target.evidence.0, evidence_total) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call target (call site {}, target {}) references missing evidence {}",
-                    call_target.call_site.0, call_target.target.0, call_target.evidence.0
-                ),
-            ));
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for call_target in &shard.call_targets {
+            let v_evidence = to_virtual_u64(call_target.evidence.0, registration.evidence_offset)?;
+            if !id_in_range(v_evidence, evidence_total) {
+                let v_call_site =
+                    to_virtual(call_target.call_site.0, registration.call_site_offset)?;
+                let v_target = to_virtual(call_target.target.0, registration.symbol_offset)?;
+                violations.push(Violation::new(
+                    RULE,
+                    format!(
+                        "call target (call site {v_call_site}, target {v_target}) references \
+                         missing evidence {v_evidence}"
+                    ),
+                ));
+            }
         }
     }
+    Ok(())
 }
 
-/// Rule 2: `relation_endpoints_exist`.
+/// Rule 2: `relation_endpoints_exist`, per-registration (see
+/// [`check_evidence_exists`]'s doc comment for the conversion this mirrors).
 fn check_relation_endpoints_exist(
-    relations: &[RelationFact],
+    registrations: &[(i64, ShardRegistration)],
+    shard_cache: &HashMap<i64, ShardPhysical>,
     symbol_total: u64,
     violations: &mut Vec<Violation>,
-) {
+) -> Result<(), ValidateError> {
     const RULE: &str = "relation_endpoints_exist";
-    for relation in relations {
-        if !id_in_range(u64::from(relation.subject.0), symbol_total) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "relation {:?} subject {} does not exist",
-                    relation.kind, relation.subject.0
-                ),
-            ));
-        }
-        if !id_in_range(u64::from(relation.object.0), symbol_total) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "relation {:?} object {} does not exist",
-                    relation.kind, relation.object.0
-                ),
-            ));
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for relation in &shard.relations {
+            let v_subject = to_virtual(relation.subject.0, registration.symbol_offset)?;
+            if !id_in_range(v_subject, symbol_total) {
+                violations.push(Violation::new(
+                    RULE,
+                    format!(
+                        "relation {:?} subject {v_subject} does not exist",
+                        relation.kind
+                    ),
+                ));
+            }
+            let v_object = to_virtual(relation.object.0, registration.symbol_offset)?;
+            if !id_in_range(v_object, symbol_total) {
+                violations.push(Violation::new(
+                    RULE,
+                    format!(
+                        "relation {:?} object {v_object} does not exist",
+                        relation.kind
+                    ),
+                ));
+            }
         }
     }
+    Ok(())
 }
 
-/// Rule 3 (call-site half): `call_site_caller_exists`.
+/// Rule 3 (call-site half): `call_site_caller_exists`, per-registration.
 fn check_call_site_caller_exists(
-    call_sites: &[CallSiteFact],
+    registrations: &[(i64, ShardRegistration)],
+    shard_cache: &HashMap<i64, ShardPhysical>,
     symbol_total: u64,
     fact_type_total: u64,
     violations: &mut Vec<Violation>,
-) {
+) -> Result<(), ValidateError> {
     const RULE: &str = "call_site_caller_exists";
-    for call_site in call_sites {
-        if !id_in_range(u64::from(call_site.caller.0), symbol_total) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call site {} caller {} does not exist",
-                    call_site.id.0, call_site.caller.0
-                ),
-            ));
-        }
-        if let Some(declared_target) = call_site.declared_target
-            && !id_in_range(u64::from(declared_target.0), symbol_total)
-        {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call site {} declared_target {} does not exist",
-                    call_site.id.0, declared_target.0
-                ),
-            ));
-        }
-        if let Some(receiver_type) = call_site.receiver_type
-            && !id_in_range(u64::from(receiver_type.0), fact_type_total)
-        {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call site {} receiver_type {} does not exist in the extractor type table",
-                    call_site.id.0, receiver_type.0
-                ),
-            ));
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for call_site in &shard.call_sites {
+            let v_call_site = to_virtual(call_site.id.0, registration.call_site_offset)?;
+            let v_caller = to_virtual(call_site.caller.0, registration.symbol_offset)?;
+            if !id_in_range(v_caller, symbol_total) {
+                violations.push(Violation::new(
+                    RULE,
+                    format!("call site {v_call_site} caller {v_caller} does not exist"),
+                ));
+            }
+            if let Some(declared_target) = call_site.declared_target {
+                let v_declared = to_virtual(declared_target.0, registration.symbol_offset)?;
+                if !id_in_range(v_declared, symbol_total) {
+                    violations.push(Violation::new(
+                        RULE,
+                        format!(
+                            "call site {v_call_site} declared_target {v_declared} does not exist"
+                        ),
+                    ));
+                }
+            }
+            if let Some(receiver_type) = call_site.receiver_type {
+                let v_receiver = to_virtual(receiver_type.0, registration.fact_type_offset)?;
+                if !id_in_range(v_receiver, fact_type_total) {
+                    violations.push(Violation::new(
+                        RULE,
+                        format!(
+                            "call site {v_call_site} receiver_type {v_receiver} does not exist \
+                             in the extractor type table"
+                        ),
+                    ));
+                }
+            }
         }
     }
+    Ok(())
 }
 
-/// Rule 3 (call-target half): `call_target_refs_exist`.
+/// Rule 3 (call-target half): `call_target_refs_exist`, per-registration.
 fn check_call_target_refs_exist(
-    call_targets: &[CallTargetFact],
+    registrations: &[(i64, ShardRegistration)],
+    shard_cache: &HashMap<i64, ShardPhysical>,
     call_site_total: u64,
     symbol_total: u64,
     violations: &mut Vec<Violation>,
-) {
+) -> Result<(), ValidateError> {
     const RULE: &str = "call_target_refs_exist";
-    for call_target in call_targets {
-        if !id_in_range(u64::from(call_target.call_site.0), call_site_total) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call target references missing call site {}",
-                    call_target.call_site.0
-                ),
-            ));
-        }
-        if !id_in_range(u64::from(call_target.target.0), symbol_total) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call target of call site {} references missing target symbol {}",
-                    call_target.call_site.0, call_target.target.0
-                ),
-            ));
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for call_target in &shard.call_targets {
+            let v_call_site = to_virtual(call_target.call_site.0, registration.call_site_offset)?;
+            if !id_in_range(v_call_site, call_site_total) {
+                violations.push(Violation::new(
+                    RULE,
+                    format!("call target references missing call site {v_call_site}"),
+                ));
+            }
+            let v_target = to_virtual(call_target.target.0, registration.symbol_offset)?;
+            if !id_in_range(v_target, symbol_total) {
+                violations.push(Violation::new(
+                    RULE,
+                    format!(
+                        "call target of call site {v_call_site} references missing target \
+                         symbol {v_target}"
+                    ),
+                ));
+            }
         }
     }
+    Ok(())
 }
 
 /// Rules 4-6: the resolution/target-count/modality shape every call site's
-/// resolution state fixes (docs/semantic-model.md section 3.1/3.4).
+/// resolution state fixes (docs/semantic-model.md section 3.1/3.4),
+/// per-registration.
 fn check_resolution_target_shapes(
-    call_sites: &[CallSiteFact],
-    call_targets: &[CallTargetFact],
+    registrations: &[(i64, ShardRegistration)],
+    shard_cache: &HashMap<i64, ShardPhysical>,
     violations: &mut Vec<Violation>,
-) {
-    let mut targets_by_site: HashMap<CallSiteId, Vec<&CallTargetFact>> = HashMap::new();
-    for target in call_targets {
-        targets_by_site
-            .entry(target.call_site)
-            .or_default()
-            .push(target);
-    }
-    let empty: Vec<&CallTargetFact> = Vec::new();
-
-    for call_site in call_sites {
-        let targets = targets_by_site
-            .get(&call_site.id)
-            .map_or(empty.as_slice(), Vec::as_slice);
-        match &call_site.resolution {
-            Resolution::Exact => check_exact_target_shape(call_site, targets, violations),
-            Resolution::CandidateSet(_) => {
-                check_candidate_set_target_shape(call_site, targets, violations);
-            }
-            Resolution::Unresolved(_) => {
-                check_unresolved_target_shape(call_site, targets, violations);
+) -> Result<(), ValidateError> {
+    let empty: Vec<CallTargetFact> = Vec::new();
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for call_site in &shard.call_sites {
+            let targets = shard
+                .targets_by_site
+                .get(&call_site.id)
+                .map_or(empty.as_slice(), Vec::as_slice);
+            let v_call_site = to_virtual(call_site.id.0, registration.call_site_offset)?;
+            match &call_site.resolution {
+                Resolution::Exact => {
+                    check_exact_target_shape(v_call_site, targets, registration, violations)?;
+                }
+                Resolution::CandidateSet(_) => {
+                    check_candidate_set_target_shape(
+                        v_call_site,
+                        targets,
+                        registration,
+                        violations,
+                    )?;
+                }
+                Resolution::Unresolved(_) => {
+                    check_unresolved_target_shape(v_call_site, targets, violations);
+                }
             }
         }
     }
+    Ok(())
 }
 
 /// Rule 4: `exact_has_one_must_target`.
 fn check_exact_target_shape(
-    call_site: &CallSiteFact,
-    targets: &[&CallTargetFact],
+    v_call_site: u64,
+    targets: &[CallTargetFact],
+    registration: &ShardRegistration,
     violations: &mut Vec<Violation>,
-) {
+) -> Result<(), ValidateError> {
     const RULE: &str = "exact_has_one_must_target";
     match targets {
         [target] => {
             if target.modality != EdgeModality::Must {
+                let v_target = to_virtual(target.target.0, registration.symbol_offset)?;
                 violations.push(Violation::new(
                     RULE,
                     format!(
-                        "call site {}'s exact target {} has modality {:?}, expected must",
-                        call_site.id.0, target.target.0, target.modality
+                        "call site {v_call_site}'s exact target {v_target} has modality {:?}, \
+                         expected must",
+                        target.modality
                     ),
                 ));
             }
@@ -598,12 +944,12 @@ fn check_exact_target_shape(
         other => violations.push(Violation::new(
             RULE,
             format!(
-                "call site {} is exact but has {} target(s), expected exactly one",
-                call_site.id.0,
+                "call site {v_call_site} is exact but has {} target(s), expected exactly one",
                 other.len()
             ),
         )),
     }
+    Ok(())
 }
 
 /// Rule 5: `candidate_set_targets_are_may`.
@@ -620,103 +966,366 @@ fn check_exact_target_shape(
 /// `Resolution::Unresolved`, which carries an explicit `ResolutionFailure`
 /// reason instead of an empty set (rule 6).
 fn check_candidate_set_target_shape(
-    call_site: &CallSiteFact,
-    targets: &[&CallTargetFact],
+    v_call_site: u64,
+    targets: &[CallTargetFact],
+    registration: &ShardRegistration,
     violations: &mut Vec<Violation>,
-) {
+) -> Result<(), ValidateError> {
     const RULE: &str = "candidate_set_targets_are_may";
     for target in targets {
         if target.modality != EdgeModality::May {
+            let v_target = to_virtual(target.target.0, registration.symbol_offset)?;
             violations.push(Violation::new(
                 RULE,
                 format!(
-                    "call site {}'s candidate target {} has modality {:?}, expected may",
-                    call_site.id.0, target.target.0, target.modality
+                    "call site {v_call_site}'s candidate target {v_target} has modality {:?}, \
+                     expected may",
+                    target.modality
                 ),
             ));
         }
     }
+    Ok(())
 }
 
 /// Rule 6: `unresolved_has_no_targets`.
 fn check_unresolved_target_shape(
-    call_site: &CallSiteFact,
-    targets: &[&CallTargetFact],
+    v_call_site: u64,
+    targets: &[CallTargetFact],
     violations: &mut Vec<Violation>,
 ) {
     if !targets.is_empty() {
         violations.push(Violation::new(
             "unresolved_has_no_targets",
             format!(
-                "call site {} is unresolved but has {} target(s)",
-                call_site.id.0,
+                "call site {v_call_site} is unresolved but has {} target(s)",
                 targets.len()
             ),
         ));
     }
 }
 
-/// Rule 7: `span_files_declared`.
+/// Rule 7: `span_files_declared`, per-registration (three sub-loops:
+/// symbol definitions, call-site spans, then evidence source/expansion
+/// spans -- see [`check_evidence_exists`]'s doc comment for why this
+/// nesting reproduces the old flat-`Vec` order).
 fn check_span_files_declared(
-    symbols: &[ValidationSymbol],
-    call_sites: &[CallSiteFact],
-    evidence: &[ValidationEvidence],
+    registrations: &[(i64, ShardRegistration)],
+    shard_cache: &HashMap<i64, ShardPhysical>,
     known_file_total: u64,
     violations: &mut Vec<Violation>,
-) {
+) -> Result<(), ValidateError> {
     const RULE: &str = "span_files_declared";
-    for symbol in symbols {
-        if let Some(span) = &symbol.definition
-            && !id_in_range(u64::from(span.file.0), known_file_total)
-        {
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for symbol in &shard.symbols {
+            if let Some(span) = &symbol.definition {
+                let v_file = to_virtual(span.file.0, registration.fact_file_offset)?;
+                if !id_in_range(v_file, known_file_total) {
+                    let v_symbol = to_virtual(symbol.id.0, registration.symbol_offset)?;
+                    violations.push(Violation::new(
+                        RULE,
+                        format!("symbol {v_symbol} definition references undeclared file {v_file}"),
+                    ));
+                }
+            }
+        }
+    }
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for call_site in &shard.call_sites {
+            let v_file = to_virtual(call_site.span.file.0, registration.fact_file_offset)?;
+            if !id_in_range(v_file, known_file_total) {
+                let v_call_site = to_virtual(call_site.id.0, registration.call_site_offset)?;
+                violations.push(Violation::new(
+                    RULE,
+                    format!("call site {v_call_site} span references undeclared file {v_file}"),
+                ));
+            }
+        }
+    }
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for record in &shard.evidence {
+            if let Some(span) = &record.source_span {
+                let v_file = to_virtual(span.file.0, registration.fact_file_offset)?;
+                if !id_in_range(v_file, known_file_total) {
+                    let v_evidence = to_virtual_u64(record.id.0, registration.evidence_offset)?;
+                    violations.push(Violation::new(
+                        RULE,
+                        format!(
+                            "evidence {v_evidence} source span references undeclared file \
+                             {v_file}"
+                        ),
+                    ));
+                }
+            }
+            if let Some(span) = &record.expansion_span {
+                let v_file = to_virtual(span.file.0, registration.fact_file_offset)?;
+                if !id_in_range(v_file, known_file_total) {
+                    let v_evidence = to_virtual_u64(record.id.0, registration.evidence_offset)?;
+                    violations.push(Violation::new(
+                        RULE,
+                        format!(
+                            "evidence {v_evidence} expansion span references undeclared file \
+                             {v_file}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rule 9 (`norm_map_complete`), forward direction: every session symbol
+/// appears in the norm map, and every map entry names an existing norm row.
+/// Per-registration, reading each shard's cached `stable_keys` (populated
+/// only when normalization has run; the caller does not invoke this
+/// function otherwise, mirroring rule 9's own "skipped entirely" gate).
+fn check_norm_map_complete_forward(
+    registrations: &[(i64, ShardRegistration)],
+    shard_cache: &HashMap<i64, ShardPhysical>,
+    stable_key_to_norm: &HashMap<u32, u32>,
+    norm_ids: &HashSet<u32>,
+    violations: &mut Vec<Violation>,
+) -> Result<(), ValidateError> {
+    const RULE: &str = "norm_map_complete";
+    for (shard_id, registration) in registrations {
+        let shard = shard_for(shard_cache, *shard_id)?;
+        for (local_symbol_id, stable_key_id) in &shard.stable_keys {
+            let v_symbol = to_virtual_i64(*local_symbol_id, registration.symbol_offset)?;
+            let stable_key_id =
+                u32::try_from(*stable_key_id).map_err(|_| ValidateError::CountOverflow)?;
+            match stable_key_to_norm.get(&stable_key_id) {
+                None => violations.push(Violation::new(
+                    RULE,
+                    format!("symbol {v_symbol} is not mapped to any norm id"),
+                )),
+                Some(norm_id) if !norm_ids.contains(norm_id) => violations.push(Violation::new(
+                    RULE,
+                    format!("symbol {v_symbol} maps to norm id {norm_id}, which does not exist"),
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rule 9 (`norm_map_complete`), backward direction: every norm row's
+/// canonical symbol exists and maps back to that same norm id. Unlike the
+/// forward direction, this walks `norm_symbols` directly (small, bounded by
+/// the number of distinct stable keys, unaffected by shard sharing) and
+/// resolves an arbitrary VIRTUAL canonical symbol id back to its norm id via
+/// [`SymbolNormResolver`] (plan/codekb.md item 43 Stage 6b) instead of a
+/// dense `Vec` indexed by virtual id.
+fn check_norm_map_complete_backward(
+    norm_symbols: &[NormSymbol],
+    resolver: &SymbolNormResolver,
+    symbol_total: u64,
+    violations: &mut Vec<Violation>,
+) {
+    const RULE: &str = "norm_map_complete";
+    for row in norm_symbols {
+        if !id_in_range(u64::from(row.canonical_symbol_id.0), symbol_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
-                    "symbol {} definition references undeclared file {}",
-                    symbol.id.0, span.file.0
+                    "norm symbol {} canonical symbol {} does not exist",
+                    row.id, row.canonical_symbol_id.0
+                ),
+            ));
+            continue;
+        }
+        match resolver.resolve(row.canonical_symbol_id) {
+            Some(mapped) if mapped == row.id => {}
+            Some(mapped) => violations.push(Violation::new(
+                RULE,
+                format!(
+                    "norm symbol {}'s canonical symbol {} maps back to norm id {mapped} instead",
+                    row.id, row.canonical_symbol_id.0
+                ),
+            )),
+            None => violations.push(Violation::new(
+                RULE,
+                format!(
+                    "norm symbol {}'s canonical symbol {} is not mapped to any norm id",
+                    row.id, row.canonical_symbol_id.0
+                ),
+            )),
+        }
+    }
+}
+
+/// Ranks [`CandidateCompleteness`] from least to most complete -- a local
+/// copy of `codekb-graph`'s `CandidateCompletenessExt::rank` ordering
+/// (docs/semantic-model.md section 3.2: `Unknown` (0) < `Partial` (1) <
+/// `RepositoryLocal` (2) < `CompleteWithinRepository` (3) <
+/// `CompleteWithinBuildContext` (4), higher is a stronger guarantee).
+///
+/// Reimplemented here rather than depending on `codekb-graph`:
+/// `codekb-validate` (Phase 6) runs earlier in the pipeline than
+/// `codekb-graph` (Phase 7), and validation must never depend on a
+/// later-phase crate (plan/codekb.md's one-way pipeline). Keep this in sync
+/// with `codekb_graph::CandidateCompletenessExt::rank` if the ordering ever
+/// changes.
+fn completeness_rank(completeness: CandidateCompleteness) -> u8 {
+    match completeness {
+        CandidateCompleteness::Unknown => 0,
+        CandidateCompleteness::Partial => 1,
+        CandidateCompleteness::RepositoryLocal => 2,
+        CandidateCompleteness::CompleteWithinRepository => 3,
+        CandidateCompleteness::CompleteWithinBuildContext => 4,
+    }
+}
+
+/// This crate's own copy of the "resolve an arbitrary virtual id back to its
+/// physical shard and local id" trick `codekb_store::SymbolNormResolver`
+/// already provides for symbols (plan/codekb.md item 43 Stage 6b) -- built
+/// directly from `groups`, no store round trip. Only rule 10
+/// (`effective_completeness_never_stronger`) ever needs to resolve an
+/// ARBITRARY virtual call-site id (from the sparse `effective_completeness`
+/// overlay, bounded by the number of call sites Part 3's widening pass
+/// actually degraded) back to a physical row; every other rule works
+/// forward (shard-then-registration) and never needs this direction.
+struct CallSiteResolver {
+    /// `(call_site_offset, shard_id)`, ascending by offset.
+    registrations: Vec<(i64, i64)>,
+}
+
+impl CallSiteResolver {
+    fn build(groups: &[ShardGroup]) -> Self {
+        let mut registrations = Vec::new();
+        for group in groups {
+            for registration in &group.registrations {
+                registrations.push((registration.call_site_offset, group.shard_id));
+            }
+        }
+        registrations.sort_by_key(|&(offset, _)| offset);
+        Self { registrations }
+    }
+
+    /// The physical `(shard_id, local call-site id)` `call_site`'s virtual
+    /// id resolves to, or `None` if `call_site` names no registration this
+    /// resolver was built from.
+    fn locate(&self, call_site: CallSiteId) -> Option<(i64, CallSiteId)> {
+        let virtual_id = i64::from(call_site.0);
+        let candidate = self
+            .registrations
+            .partition_point(|&(offset, _)| offset <= virtual_id);
+        let index = candidate.checked_sub(1)?;
+        let &(offset, shard_id) = self.registrations.get(index)?;
+        let local = virtual_id.checked_sub(offset)?;
+        let local = u32::try_from(local).ok()?;
+        Some((shard_id, CallSiteId(local)))
+    }
+}
+
+/// Rule 10: `effective_completeness_never_stronger`. Part 3's merge-time
+/// widening overlay may only ever *weaken* a candidate set's completeness
+/// (docs/semantic-model.md section 3.2's coarse, snapshot-wide degradation
+/// rule); an effective value ranked above the base completeness would mean
+/// the overlay invented certainty the base extraction never found.
+///
+/// `effective_completeness` is sparse (bounded by the number of call sites
+/// Part 3 actually degraded), so this resolves each entry's virtual call
+/// site id on demand via [`CallSiteResolver`] instead of materializing a
+/// snapshot-wide `HashMap<CallSiteId, CallSiteFact>` the way the
+/// pre-Stage-6e version did.
+fn check_effective_completeness_never_stronger(
+    resolver: &CallSiteResolver,
+    shard_cache: &HashMap<i64, ShardPhysical>,
+    effective_completeness: &[(CallSiteId, CandidateCompleteness)],
+    violations: &mut Vec<Violation>,
+) -> Result<(), ValidateError> {
+    const RULE: &str = "effective_completeness_never_stronger";
+    for (call_site_id, effective) in effective_completeness {
+        let Some((shard_id, local_id)) = resolver.locate(*call_site_id) else {
+            violations.push(Violation::new(
+                RULE,
+                format!(
+                    "effective completeness references missing call site {}",
+                    call_site_id.0
+                ),
+            ));
+            continue;
+        };
+        let shard = shard_for(shard_cache, shard_id)?;
+        let Some(site) = shard.call_sites.iter().find(|cs| cs.id == local_id) else {
+            violations.push(Violation::new(
+                RULE,
+                format!(
+                    "effective completeness references missing call site {}",
+                    call_site_id.0
+                ),
+            ));
+            continue;
+        };
+        let Resolution::CandidateSet(base) = &site.resolution else {
+            violations.push(Violation::new(
+                RULE,
+                format!(
+                    "call site {} has an effective completeness but is not a candidate_set \
+                     resolution",
+                    call_site_id.0
+                ),
+            ));
+            continue;
+        };
+        if completeness_rank(*effective) > completeness_rank(*base) {
+            violations.push(Violation::new(
+                RULE,
+                format!(
+                    "call site {}'s effective completeness {effective:?} is stronger than its \
+                     base completeness {base:?}",
+                    call_site_id.0
                 ),
             ));
         }
     }
-    for call_site in call_sites {
-        if !id_in_range(u64::from(call_site.span.file.0), known_file_total) {
+    Ok(())
+}
+
+/// Rule 11: `widened_targets_reference_valid_norm_symbols`. Unchanged by
+/// plan/codekb.md item 43 Stage 6e: `widened_call_targets` is already
+/// sparse (bounded by the number of cross-context widened targets Part 3
+/// actually recorded, materialized once per registration at normalization
+/// time -- see `codekb-store`'s `widen` module docs), and this rule only
+/// ever needed a plain `id < total` range check against the already-cheap
+/// `call_site_total`, never a per-fact scan.
+fn check_widened_targets_reference_valid_norm_symbols(
+    call_site_total: u64,
+    norm_ids: &HashSet<u32>,
+    widened_call_targets: &[(CallSiteId, u32, EdgeProvenance)],
+    violations: &mut Vec<Violation>,
+) {
+    const RULE: &str = "widened_targets_reference_valid_norm_symbols";
+    for (call_site_id, target_norm_id, _provenance) in widened_call_targets {
+        if !id_in_range(u64::from(call_site_id.0), call_site_total) {
             violations.push(Violation::new(
                 RULE,
                 format!(
-                    "call site {} span references undeclared file {}",
-                    call_site.id.0, call_site.span.file.0
+                    "widened call target references missing call site {}",
+                    call_site_id.0
                 ),
             ));
         }
-    }
-    for record in evidence {
-        if let Some(span) = &record.source_span
-            && !id_in_range(u64::from(span.file.0), known_file_total)
-        {
+        if !norm_ids.contains(target_norm_id) {
             violations.push(Violation::new(
                 RULE,
                 format!(
-                    "evidence {} source span references undeclared file {}",
-                    record.id.0, span.file.0
-                ),
-            ));
-        }
-        if let Some(span) = &record.expansion_span
-            && !id_in_range(u64::from(span.file.0), known_file_total)
-        {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "evidence {} expansion span references undeclared file {}",
-                    record.id.0, span.file.0
+                    "widened call target of call site {} references missing norm symbol \
+                     {target_norm_id}",
+                    call_site_id.0
                 ),
             ));
         }
     }
 }
 
-/// Rule 8: `fact_context_exists`, collapsed to a per-SHARD check (plan/
-/// codekb.md's incremental-update performance work, Part B).
+/// Rule 8: `fact_context_exists`, a per-SHARD check (plan/codekb.md's
+/// incremental-update performance work, Part B).
 ///
 /// # Why a per-fact loop can never find anything this cannot
 ///
@@ -769,11 +1378,29 @@ pub(crate) fn check_fact_context_exists(
 /// gap, duplicate, or out-of-range id would otherwise misindex silently
 /// instead of failing loudly.
 ///
+/// `#[cfg(test)]`-only: pinned by its own unit tests below, but
+/// `validate_snapshot` itself no longer calls it. Plan/codekb.md item 43
+/// Stage 6e replaced the dense-`Vec`-indexed lookup it used to guard
+/// (`dense_symbol_to_norm_map`/`lookup_norm_id`, called from a full
+/// `symbols: Vec<ValidationSymbol>`) with a per-shard, per-registration scan
+/// (`check_norm_map_complete_forward`) and [`codekb_store::SymbolNormResolver`]
+/// (`check_norm_map_complete_backward`), neither of which indexes a `Vec` by
+/// virtual id and so neither of which needs this proof to be sound: a gap
+/// in a shard's local ids (only reachable via
+/// [`codekb_store::Store::ingest_batch_unchecked`]) simply resolves to
+/// `None` in both replacements, which is the correct "unmapped" verdict
+/// either way. Kept (rather than deleted) because it is still the
+/// documented precondition of [`dense_symbol_to_norm_map`], and deleting the
+/// proof alongside code that no longer needs it would leave that function's
+/// own doc comment referring to a check that no longer exists anywhere in
+/// this crate.
+///
 /// # Errors
 ///
 /// Returns [`ValidateError::NonDenseSymbolIds`] if `symbols` are not dense,
 /// or [`ValidateError::CountOverflow`] if `symbols.len()` does not fit a
 /// `u32`.
+#[cfg(test)]
 pub(crate) fn verify_dense_symbol_ids(symbols: &[ValidationSymbol]) -> Result<(), ValidateError> {
     for (index, symbol) in symbols.iter().enumerate() {
         let expected = u32::try_from(index).map_err(|_| ValidateError::CountOverflow)?;
@@ -788,23 +1415,13 @@ pub(crate) fn verify_dense_symbol_ids(symbols: &[ValidationSymbol]) -> Result<()
 }
 
 /// Builds a dense `Vec<Option<u32>>`, indexed by session-symbol virtual id,
-/// from `norm_symbol_map` pairs (`Store::all_norm_symbol_map`'s whole-map
-/// read -- derived from `symbols.stable_key_id` joined against
-/// `norm_symbols`, not a separate materialized table since `codekb-store`'s
-/// migration 11) -- the in-memory replacement for the one-`Store::norm_id_of`-round-
-/// trip-per-symbol loop `check_norm_map_complete` used to run (one call per
-/// session symbol, plus one per norm symbol's canonical representative: 4.56
-/// million round trips on the Autoware index). `symbol_count` must be
-/// `symbols.len()` after [`verify_dense_symbol_ids`] has proved that list's
-/// ids are dense, so it is sound to index by [`SymbolId`] directly.
+/// from `norm_symbol_map` pairs -- `#[cfg(test)]`-only (see
+/// [`verify_dense_symbol_ids`]'s doc comment for why `validate_snapshot`
+/// itself no longer calls this).
 ///
 /// A pair whose symbol id falls outside `0..symbol_count` is silently
-/// dropped, not rejected: [`check_norm_map_complete`]'s two passes only ever
-/// look up ids that are themselves elements of the (already verified dense)
-/// `symbols` list or of `norm_symbols`' canonical-symbol column (checked
-/// against `symbols` first), so such a pair could never be observed by
-/// either pass -- exactly as with the old per-symbol `Store::norm_id_of`
-/// calls, which never queried it either.
+/// dropped, not rejected: no real caller ever looks up such an id.
+#[cfg(test)]
 pub(crate) fn dense_symbol_to_norm_map(
     symbol_count: usize,
     pairs: &[(SymbolId, u32)],
@@ -823,186 +1440,12 @@ pub(crate) fn dense_symbol_to_norm_map(
 /// Looks up `symbol`'s norm id in a dense `symbol_to_norm` table built by
 /// [`dense_symbol_to_norm_map`]. Returns `None` both when `symbol`'s id is
 /// out of range and when its slot was never filled -- both mean the same
-/// thing to [`check_norm_map_complete`]'s callers: "not mapped to any norm
-/// id".
+/// thing: "not mapped to any norm id". `#[cfg(test)]`-only, like
+/// [`dense_symbol_to_norm_map`].
+#[cfg(test)]
 pub(crate) fn lookup_norm_id(symbol_to_norm: &[Option<u32>], symbol: SymbolId) -> Option<u32> {
     let index = usize::try_from(symbol.0).ok()?;
     symbol_to_norm.get(index).copied().flatten()
-}
-
-/// Rule 9: `norm_map_complete`. Skipped entirely (reports nothing) when
-/// `norm_symbols` is empty: normalization has not populated the norm tables
-/// yet (either this snapshot has not reached the `Normalizing` stage, or a
-/// test is deliberately exercising a different rule against a snapshot that
-/// never ran normalization), so treating every symbol as "unmapped" here
-/// would be a false positive rather than a real invariant violation.
-///
-/// Resolves every symbol-to-norm-id lookup against `norm_symbol_map` (loaded
-/// once, whole-map, via `Store::all_norm_symbol_map`) instead of issuing one
-/// `Store::norm_id_of` round trip per symbol -- see
-/// [`dense_symbol_to_norm_map`]'s doc comment for the round-trip count this
-/// replaces.
-fn check_norm_map_complete(
-    symbols: &[ValidationSymbol],
-    norm_symbols: &[NormSymbol],
-    norm_symbol_map: &[(SymbolId, u32)],
-    violations: &mut Vec<Violation>,
-) -> Result<(), ValidateError> {
-    const RULE: &str = "norm_map_complete";
-    if norm_symbols.is_empty() {
-        return Ok(());
-    }
-    verify_dense_symbol_ids(symbols)?;
-    let norm_ids: HashSet<u32> = norm_symbols.iter().map(|row| row.id).collect();
-    let symbol_ids: HashSet<SymbolId> = symbols.iter().map(|symbol| symbol.id).collect();
-    let symbol_to_norm = dense_symbol_to_norm_map(symbols.len(), norm_symbol_map);
-
-    for symbol in symbols {
-        match lookup_norm_id(&symbol_to_norm, symbol.id) {
-            None => violations.push(Violation::new(
-                RULE,
-                format!("symbol {} is not mapped to any norm id", symbol.id.0),
-            )),
-            Some(norm_id) if !norm_ids.contains(&norm_id) => violations.push(Violation::new(
-                RULE,
-                format!(
-                    "symbol {} maps to norm id {norm_id}, which does not exist",
-                    symbol.id.0
-                ),
-            )),
-            Some(_) => {}
-        }
-    }
-
-    for row in norm_symbols {
-        if !symbol_ids.contains(&row.canonical_symbol_id) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "norm symbol {} canonical symbol {} does not exist",
-                    row.id, row.canonical_symbol_id.0
-                ),
-            ));
-            continue;
-        }
-        match lookup_norm_id(&symbol_to_norm, row.canonical_symbol_id) {
-            Some(mapped) if mapped == row.id => {}
-            Some(mapped) => violations.push(Violation::new(
-                RULE,
-                format!(
-                    "norm symbol {}'s canonical symbol {} maps back to norm id {mapped} instead",
-                    row.id, row.canonical_symbol_id.0
-                ),
-            )),
-            None => violations.push(Violation::new(
-                RULE,
-                format!(
-                    "norm symbol {}'s canonical symbol {} is not mapped to any norm id",
-                    row.id, row.canonical_symbol_id.0
-                ),
-            )),
-        }
-    }
-    Ok(())
-}
-
-/// Ranks [`CandidateCompleteness`] from least to most complete -- a local
-/// copy of `codekb-graph`'s `CandidateCompletenessExt::rank` ordering
-/// (docs/semantic-model.md section 3.2: `Unknown` (0) < `Partial` (1) <
-/// `RepositoryLocal` (2) < `CompleteWithinRepository` (3) <
-/// `CompleteWithinBuildContext` (4), higher is a stronger guarantee).
-///
-/// Reimplemented here rather than depending on `codekb-graph`:
-/// `codekb-validate` (Phase 6) runs earlier in the pipeline than
-/// `codekb-graph` (Phase 7), and validation must never depend on a
-/// later-phase crate (plan/codekb.md's one-way pipeline). Keep this in sync
-/// with `codekb_graph::CandidateCompletenessExt::rank` if the ordering ever
-/// changes.
-fn completeness_rank(completeness: CandidateCompleteness) -> u8 {
-    match completeness {
-        CandidateCompleteness::Unknown => 0,
-        CandidateCompleteness::Partial => 1,
-        CandidateCompleteness::RepositoryLocal => 2,
-        CandidateCompleteness::CompleteWithinRepository => 3,
-        CandidateCompleteness::CompleteWithinBuildContext => 4,
-    }
-}
-
-/// Rule 10: `effective_completeness_never_stronger`. Part 3's merge-time
-/// widening overlay may only ever *weaken* a candidate set's completeness
-/// (docs/semantic-model.md section 3.2's coarse, snapshot-wide degradation
-/// rule); an effective value ranked above the base completeness would mean
-/// the overlay invented certainty the base extraction never found.
-fn check_effective_completeness_never_stronger(
-    call_sites: &[CallSiteFact],
-    effective_completeness: &[(CallSiteId, CandidateCompleteness)],
-    violations: &mut Vec<Violation>,
-) {
-    const RULE: &str = "effective_completeness_never_stronger";
-    let call_sites_by_id: HashMap<CallSiteId, &CallSiteFact> =
-        call_sites.iter().map(|site| (site.id, site)).collect();
-
-    for (call_site_id, effective) in effective_completeness {
-        let Some(site) = call_sites_by_id.get(call_site_id) else {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "effective completeness references missing call site {}",
-                    call_site_id.0
-                ),
-            ));
-            continue;
-        };
-        let Resolution::CandidateSet(base) = &site.resolution else {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call site {} has an effective completeness but is not a candidate_set resolution",
-                    call_site_id.0
-                ),
-            ));
-            continue;
-        };
-        if completeness_rank(*effective) > completeness_rank(*base) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call site {}'s effective completeness {effective:?} is stronger than its base completeness {base:?}",
-                    call_site_id.0
-                ),
-            ));
-        }
-    }
-}
-
-/// Rule 11: `widened_targets_reference_valid_norm_symbols`.
-fn check_widened_targets_reference_valid_norm_symbols(
-    call_site_total: u64,
-    norm_ids: &HashSet<u32>,
-    widened_call_targets: &[(CallSiteId, u32, EdgeProvenance)],
-    violations: &mut Vec<Violation>,
-) {
-    const RULE: &str = "widened_targets_reference_valid_norm_symbols";
-    for (call_site_id, target_norm_id, _provenance) in widened_call_targets {
-        if !id_in_range(u64::from(call_site_id.0), call_site_total) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "widened call target references missing call site {}",
-                    call_site_id.0
-                ),
-            ));
-        }
-        if !norm_ids.contains(target_norm_id) {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "widened call target of call site {} references missing norm symbol {target_norm_id}",
-                    call_site_id.0
-                ),
-            ));
-        }
-    }
 }
 
 /// Converts a ratio `numerator / denominator` to `f64` without a lossy `as`
@@ -1017,46 +1460,29 @@ fn ratio(numerator: usize, denominator: usize, when_zero: f64) -> Result<f64, Va
     Ok(f64::from(numerator) / f64::from(denominator))
 }
 
-/// Computes [`Metrics`] over an already-read snapshot.
+/// Assembles [`Metrics`] from Pass 1's accumulated, already-registration-
+/// multiplied counters (plan/codekb.md item 43 Stage 6e), plus the small,
+/// unchanged `build_contexts`/`extractor_runs`/`norm_symbols` vectors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site (validate_snapshot), passing every Pass 1 accumulator explicitly \
+              keeps this a pure function of already-computed values rather than reaching back \
+              into validate_snapshot's own locals"
+)]
 fn compute_metrics(
-    symbols: &[ValidationSymbol],
-    relations: &[RelationFact],
-    call_sites: &[CallSiteFact],
-    evidence: &[ValidationEvidence],
+    symbols_loaded: usize,
+    relations_loaded: usize,
+    resolution_counts: ResolutionCounts,
+    call_sites_loaded: usize,
+    evidence_loaded: usize,
+    with_span: usize,
+    symbols_by_language: LanguageCounts,
     build_contexts: &[(BuildContextId, Language, String)],
     extractor_runs: &[ExtractorRun],
     norm_symbols: &[NormSymbol],
 ) -> Result<Metrics, ValidateError> {
-    let mut resolution_counts = ResolutionCounts::default();
-    for call_site in call_sites {
-        let counter = match &call_site.resolution {
-            Resolution::Exact => &mut resolution_counts.exact,
-            Resolution::CandidateSet(_) => &mut resolution_counts.candidate_set,
-            Resolution::Unresolved(_) => &mut resolution_counts.unresolved,
-        };
-        *counter = counter.checked_add(1).ok_or(ValidateError::CountOverflow)?;
-    }
-    let unresolved_rate = ratio(resolution_counts.unresolved, call_sites.len(), 0.0)?;
-
-    let mut with_span = 0usize;
-    for record in evidence {
-        if record.source_span.is_some() {
-            with_span = with_span
-                .checked_add(1)
-                .ok_or(ValidateError::CountOverflow)?;
-        }
-    }
-    let facts_with_source_span = ratio(with_span, evidence.len(), 1.0)?;
-
-    let mut symbols_by_language = LanguageCounts::default();
-    for symbol in symbols {
-        let counter = match symbol.language {
-            Language::Cxx => &mut symbols_by_language.cxx,
-            Language::Rust => &mut symbols_by_language.rust,
-            Language::C => &mut symbols_by_language.c,
-        };
-        *counter = counter.checked_add(1).ok_or(ValidateError::CountOverflow)?;
-    }
+    let unresolved_rate = ratio(resolution_counts.unresolved, call_sites_loaded, 0.0)?;
+    let facts_with_source_span = ratio(with_span, evidence_loaded, 1.0)?;
 
     let mut indexed: HashSet<BuildContextId> = HashSet::new();
     let mut failed: HashSet<BuildContextId> = HashSet::new();
@@ -1088,14 +1514,14 @@ fn compute_metrics(
         }
     }
     let norm = NormCoverage {
-        session_symbols: symbols.len(),
+        session_symbols: symbols_loaded,
         norm_symbols: norm_symbols.len(),
         cross_context_groups,
     };
 
     Ok(Metrics {
-        symbols: symbols.len(),
-        relations: relations.len(),
+        symbols: symbols_loaded,
+        relations: relations_loaded,
         call_sites: resolution_counts,
         unresolved_rate,
         facts_with_source_span,
