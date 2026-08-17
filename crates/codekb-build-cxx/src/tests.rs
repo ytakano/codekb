@@ -570,8 +570,9 @@ fn relative_directory_is_anchored_at_database_location() {
         "file": "src/a.cpp",
         "arguments": ["clang++", "-c", "src/a.cpp"]
     }]"#;
-    let contexts =
-        parse_compilation_database(json, Path::new("/repo/compile_commands.json")).unwrap();
+    let contexts = parse_compilation_database(json, Path::new("/repo/compile_commands.json"))
+        .unwrap()
+        .contexts;
     assert_eq!(contexts[0].working_directory, PathBuf::from("/repo/."));
     assert_eq!(contexts[0].main_file, PathBuf::from("/repo/./src/a.cpp"));
 }
@@ -598,7 +599,9 @@ fn multi_config_database_keeps_both_contexts() {
         {"directory": "/repo", "file": "src/a.cpp", "arguments": ["clang++", "-std=c++17", "-c", "src/a.cpp"]},
         {"directory": "/repo", "file": "src/a.cpp", "arguments": ["clang++", "-std=c++20", "-c", "src/a.cpp"]}
     ]"#;
-    let contexts = parse_compilation_database(json, Path::new("compile_commands.json")).unwrap();
+    let contexts = parse_compilation_database(json, Path::new("compile_commands.json"))
+        .unwrap()
+        .contexts;
     assert_eq!(contexts.len(), 2);
     assert_ne!(contexts[0].identity_hash(), contexts[1].identity_hash());
 }
@@ -609,7 +612,9 @@ fn exact_duplicate_entries_deduplicate() {
         {"directory": "/repo", "file": "src/a.cpp", "arguments": ["clang++", "-std=c++17", "-c", "src/a.cpp"]},
         {"directory": "/repo", "file": "src/a.cpp", "arguments": ["clang++", "-std=c++17", "-c", "src/a.cpp"]}
     ]"#;
-    let contexts = parse_compilation_database(json, Path::new("compile_commands.json")).unwrap();
+    let contexts = parse_compilation_database(json, Path::new("compile_commands.json"))
+        .unwrap()
+        .contexts;
     assert_eq!(contexts.len(), 1);
 }
 
@@ -618,9 +623,67 @@ fn command_form_is_supported_end_to_end() {
     let json = r#"[
         {"directory": "/repo", "file": "src/a.cpp", "command": "clang++ -std=c++17 -c src/a.cpp"}
     ]"#;
-    let contexts = parse_compilation_database(json, Path::new("compile_commands.json")).unwrap();
+    let contexts = parse_compilation_database(json, Path::new("compile_commands.json"))
+        .unwrap()
+        .contexts;
     assert_eq!(contexts.len(), 1);
     assert_eq!(contexts[0].language_standard.as_deref(), Some("c++17"));
+}
+
+// ---------------------------------------------------------------------
+// assembly source exclusion (plan/codekb.md item 43 DEFECT-A)
+// ---------------------------------------------------------------------
+
+/// A `compile_commands.json` with one ordinary `.c`-style entry and one
+/// `.S` (uppercase, preprocessed-assembly) entry -- the Linux kernel's
+/// `gen_compile_commands.py` shape (`arch/x86/boot/bioscall.S` alongside
+/// its C translation units) -- must intern exactly the `.c` entry as a
+/// build context and report the `.S` entry as excluded, never as a build
+/// context Clang could only ever fail to parse.
+#[test]
+fn assembly_entry_is_excluded_not_interned() {
+    let json = r#"[
+        {"directory": "/repo", "file": "src/good.c", "arguments": ["gcc", "-c", "src/good.c"]},
+        {"directory": "/repo", "file": "src/bad.S", "arguments": ["gcc", "-c", "src/bad.S"]}
+    ]"#;
+    let loaded = parse_compilation_database(json, Path::new("compile_commands.json")).unwrap();
+    assert_eq!(loaded.contexts.len(), 1);
+    assert_eq!(
+        loaded.contexts[0].main_file,
+        PathBuf::from("/repo/src/good.c")
+    );
+    assert_eq!(loaded.excluded_assembly, 1);
+}
+
+/// Every documented assembler extension (`.S`, `.s`, `.sx`, `.asm`) is
+/// excluded, case-sensitively: `.S` (preprocessed) and `.s` (plain) are
+/// genuinely distinct GNU conventions and both must be caught.
+#[test]
+fn every_documented_assembly_extension_is_excluded() {
+    let json = r#"[
+        {"directory": "/repo", "file": "src/a.S", "arguments": ["gcc", "-c", "src/a.S"]},
+        {"directory": "/repo", "file": "src/b.s", "arguments": ["gcc", "-c", "src/b.s"]},
+        {"directory": "/repo", "file": "src/c.sx", "arguments": ["gcc", "-c", "src/c.sx"]},
+        {"directory": "/repo", "file": "src/d.asm", "arguments": ["gcc", "-c", "src/d.asm"]}
+    ]"#;
+    let loaded = parse_compilation_database(json, Path::new("compile_commands.json")).unwrap();
+    assert!(loaded.contexts.is_empty());
+    assert_eq!(loaded.excluded_assembly, 4);
+}
+
+/// A capitalized `.ASM`/`.SX`/etc. extension is not one of the exact,
+/// case-sensitive spellings this crate recognizes (matching GCC/Clang's own
+/// convention, where `.S` vs `.s` is itself case-sensitive) -- documented
+/// behavior, not an oversight: `is_assembly_source` never guesses at
+/// case-insensitive matching.
+#[test]
+fn uppercase_asm_extension_is_not_recognized() {
+    let json = r#"[
+        {"directory": "/repo", "file": "src/weird.ASM", "arguments": ["gcc", "-c", "src/weird.ASM"]}
+    ]"#;
+    let loaded = parse_compilation_database(json, Path::new("compile_commands.json")).unwrap();
+    assert_eq!(loaded.contexts.len(), 1);
+    assert_eq!(loaded.excluded_assembly, 0);
 }
 
 // ---------------------------------------------------------------------
@@ -630,7 +693,9 @@ fn command_form_is_supported_end_to_end() {
 #[test]
 fn loads_virtual_override_fixture() {
     let fixture_dir = repo_root().join("fixtures/cxx/virtual_override");
-    let contexts = load_compilation_database(&fixture_dir.join("compile_commands.json")).unwrap();
+    let contexts = load_compilation_database(&fixture_dir.join("compile_commands.json"))
+        .unwrap()
+        .contexts;
     assert_eq!(contexts.len(), 1);
     // The fixture's relative `directory: "."` is anchored at the database's
     // own location, so the main file is absolute under the fixture dir.
@@ -644,7 +709,9 @@ fn loads_virtual_override_fixture() {
 #[test]
 fn loads_partial_candidates_fixture() {
     let fixture_dir = repo_root().join("fixtures/cxx/partial_candidates");
-    let contexts = load_compilation_database(&fixture_dir.join("compile_commands.json")).unwrap();
+    let contexts = load_compilation_database(&fixture_dir.join("compile_commands.json"))
+        .unwrap()
+        .contexts;
     assert_eq!(contexts.len(), 2);
     assert_eq!(contexts[0].main_file, fixture_dir.join("./src/good.cpp"));
     assert_eq!(contexts[1].main_file, fixture_dir.join("./src/broken.cpp"));
@@ -712,7 +779,9 @@ fn extra_unknown_fields_are_ignored() {
         "arguments": ["clang++", "-c", "src/a.cpp"],
         "vendor_extra_field": {"nested": true}
     }]"#;
-    let contexts = parse_compilation_database(json, Path::new("compile_commands.json")).unwrap();
+    let contexts = parse_compilation_database(json, Path::new("compile_commands.json"))
+        .unwrap()
+        .contexts;
     assert_eq!(contexts.len(), 1);
 }
 
@@ -724,6 +793,8 @@ fn output_field_is_recorded() {
         "arguments": ["clang++", "-c", "src/a.cpp", "-o", "build/a.o"],
         "output": "build/a.o"
     }]"#;
-    let contexts = parse_compilation_database(json, Path::new("compile_commands.json")).unwrap();
+    let contexts = parse_compilation_database(json, Path::new("compile_commands.json"))
+        .unwrap()
+        .contexts;
     assert_eq!(contexts[0].output, Some(PathBuf::from("build/a.o")));
 }

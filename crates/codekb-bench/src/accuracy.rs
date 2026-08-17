@@ -116,7 +116,7 @@ pub fn check_cxx_fixture(config: &DriverConfig, fixture: Fixture) -> Vec<String>
     let repo_root = repo_root_for(&fixture);
 
     let contexts = match codekb_build_cxx::load_compilation_database(&compile_commands) {
-        Ok(contexts) => contexts,
+        Ok(loaded) => loaded.contexts,
         Err(err) => {
             problems.push(format!(
                 "{}: failed to load {}: {err}",

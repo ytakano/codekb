@@ -51,4 +51,12 @@ pub enum CompileCommandsError {
         /// Human-readable explanation of why the entry is unsupported.
         reason: String,
     },
+
+    /// The excluded-assembly-source count
+    /// [`crate::load_compilation_database`] computes (`plan/codekb.md` item
+    /// 43 DEFECT-A) would not fit a `u32`: not expected in practice, since
+    /// it would require more than [`u32::MAX`] assembler entries in a single
+    /// compilation database.
+    #[error("excluded assembly source count overflowed u32")]
+    ExcludedAssemblyCountOverflow,
 }

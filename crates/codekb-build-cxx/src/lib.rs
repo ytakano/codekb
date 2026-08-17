@@ -26,6 +26,6 @@ mod shell;
 mod tests;
 
 pub use context::{CxxBuildContext, Define, DriverMode, IncludeDir, IncludeKind};
-pub use database::load_compilation_database;
+pub use database::{LoadedCompilationDatabase, load_compilation_database};
 pub use error::CompileCommandsError;
 pub use normalize::REMOVED_GCC_ONLY;

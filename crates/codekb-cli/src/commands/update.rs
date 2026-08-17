@@ -149,6 +149,31 @@ pub struct UpdateSummary {
     /// `gtest_main.cc`): nothing in such a TU survives the `--repo-root`
     /// external-fact policy, so no build context is interned for it.
     pub cxx_external_tus_skipped: usize,
+    /// Number of C++ compilation-database entries excluded because their
+    /// source is assembler, not C/C++ (`plan/codekb.md` item 43 DEFECT-A --
+    /// `gen_compile_commands.py`-style tooling, notably the Linux kernel's,
+    /// emits `compile_commands.json` entries for `.S`/`.s`/`.sx`/`.asm`
+    /// sources alongside C/C++ ones). Never interned as a build context
+    /// (`codekb_build_cxx::load_compilation_database` excludes them at
+    /// discovery), and also recorded under the coverage-visible kind
+    /// `"assembly"` via [`codekb_store::Store::record_excluded_target_kinds`]
+    /// -- mirroring `docs/semantic-model.md` section 2.3's Rust
+    /// `test`/`bench`/`example`/`custom-build` exclusion -- so this
+    /// structural blind spot stays visible rather than silently vanishing.
+    pub cxx_excluded_assembly: usize,
+    /// Number of `Extract`-decided C++ build contexts
+    /// [`ensure_cxx_extraction_visibility`]'s defense-in-depth pass found
+    /// with no recorded extractor run at all after the main extraction loop
+    /// finished, and for which it synthesized a `Failed` run itself
+    /// (`plan/codekb.md` item 43 DEFECT-A's visibility invariant: "every
+    /// build context an update's plan marks for extraction must end the
+    /// update with a recorded extractor run"). Always `0` in normal
+    /// operation -- every currently-known code path already records a run
+    /// for each `Extract`-decided entry inline
+    /// (`ingest_cxx_extraction::record_extractor_run`) -- so a non-zero
+    /// value here means the primary mechanism regressed and this safety net
+    /// caught it; report it as a codekb defect.
+    pub cxx_missing_extraction_jobs: usize,
     /// The effective `--jobs` value C++ extraction ran with (plan/codekb.md
     /// item 5's "parallel extraction" lever): how many
     /// `codekb-clang-driver` processes [`materialize_cxx`] ran at once.
@@ -722,6 +747,89 @@ fn acquire_run_lock(repo: &RepoRoot) -> Result<UpdateLock, CliError> {
     Ok(acquire_update_lock(repo)?)
 }
 
+/// Renders [`write_extraction_summary`]'s C++ sub-section: fact/failed-shard
+/// counts, whether extraction was skipped for lack of a driver binary, the
+/// external-TU/assembly exclusion counts, the visibility-invariant fallback
+/// warning, PCH tallies, and header-block interning/reuse counts. Factored
+/// out of `write_extraction_summary` to keep it under the workspace's
+/// function-length lint.
+///
+/// # Errors
+///
+/// Returns [`CliError::SummaryRender`] if writing to `out` fails (see
+/// [`render_summary`]'s doc comment).
+fn write_cxx_extraction_summary(out: &mut String, summary: &UpdateSummary) -> Result<(), CliError> {
+    writeln!(out, "  C++ facts ingested: {}", summary.cxx_facts)
+        .map_err(CliError::SummaryRender)?;
+    writeln!(out, "  C++ failed shards: {}", summary.cxx_failed_shards)
+        .map_err(CliError::SummaryRender)?;
+    if summary.cxx_extraction_skipped {
+        writeln!(
+            out,
+            "  C++ semantic extraction skipped: codekb-clang-driver not found \
+             (extraction is optional until the driver is packaged)"
+        )
+        .map_err(CliError::SummaryRender)?;
+    }
+    if summary.cxx_extraction_jobs > 0 {
+        writeln!(
+            out,
+            "  C++ extraction jobs: {}",
+            summary.cxx_extraction_jobs
+        )
+        .map_err(CliError::SummaryRender)?;
+    }
+    if summary.cxx_external_tus_skipped > 0 {
+        writeln!(
+            out,
+            "  C++ external-main-file TUs skipped: {}",
+            summary.cxx_external_tus_skipped
+        )
+        .map_err(CliError::SummaryRender)?;
+    }
+    if summary.cxx_excluded_assembly > 0 {
+        writeln!(
+            out,
+            "  C++ assembly sources excluded: {}",
+            summary.cxx_excluded_assembly
+        )
+        .map_err(CliError::SummaryRender)?;
+    }
+    if summary.cxx_missing_extraction_jobs > 0 {
+        writeln!(
+            out,
+            "  WARNING: {} planned C++ extraction job(s) could not be constructed and were \
+             recorded as failed by the visibility-invariant fallback -- this is a codekb \
+             defect, please report it",
+            summary.cxx_missing_extraction_jobs
+        )
+        .map_err(CliError::SummaryRender)?;
+    }
+    if summary.cxx_pch_built > 0 {
+        writeln!(out, "  C++ PCH built: {}", summary.cxx_pch_built)
+            .map_err(CliError::SummaryRender)?;
+    }
+    if summary.cxx_pch_failed > 0 {
+        writeln!(out, "  C++ PCH build failures: {}", summary.cxx_pch_failed)
+            .map_err(CliError::SummaryRender)?;
+    }
+    if summary.cxx_blocks_interned > 0 || summary.cxx_blocks_reused > 0 {
+        writeln!(
+            out,
+            "  C++ header blocks interned: {}",
+            summary.cxx_blocks_interned
+        )
+        .map_err(CliError::SummaryRender)?;
+        writeln!(
+            out,
+            "  C++ header blocks reused: {}",
+            summary.cxx_blocks_reused
+        )
+        .map_err(CliError::SummaryRender)?;
+    }
+    Ok(())
+}
+
 /// Renders [`render_summary`]'s C++/Rust extraction sub-sections:
 /// fact/failed-shard counts, whether extraction was skipped for lack of a
 /// driver/worker binary, and (Rust only) how many shards reported
@@ -738,56 +846,7 @@ fn write_extraction_summary(
     summary: &UpdateSummary,
 ) -> Result<(), CliError> {
     if !config.cxx.compile_commands.is_empty() {
-        writeln!(out, "  C++ facts ingested: {}", summary.cxx_facts)
-            .map_err(CliError::SummaryRender)?;
-        writeln!(out, "  C++ failed shards: {}", summary.cxx_failed_shards)
-            .map_err(CliError::SummaryRender)?;
-        if summary.cxx_extraction_skipped {
-            writeln!(
-                out,
-                "  C++ semantic extraction skipped: codekb-clang-driver not found \
-                 (extraction is optional until the driver is packaged)"
-            )
-            .map_err(CliError::SummaryRender)?;
-        }
-        if summary.cxx_extraction_jobs > 0 {
-            writeln!(
-                out,
-                "  C++ extraction jobs: {}",
-                summary.cxx_extraction_jobs
-            )
-            .map_err(CliError::SummaryRender)?;
-        }
-        if summary.cxx_external_tus_skipped > 0 {
-            writeln!(
-                out,
-                "  C++ external-main-file TUs skipped: {}",
-                summary.cxx_external_tus_skipped
-            )
-            .map_err(CliError::SummaryRender)?;
-        }
-        if summary.cxx_pch_built > 0 {
-            writeln!(out, "  C++ PCH built: {}", summary.cxx_pch_built)
-                .map_err(CliError::SummaryRender)?;
-        }
-        if summary.cxx_pch_failed > 0 {
-            writeln!(out, "  C++ PCH build failures: {}", summary.cxx_pch_failed)
-                .map_err(CliError::SummaryRender)?;
-        }
-        if summary.cxx_blocks_interned > 0 || summary.cxx_blocks_reused > 0 {
-            writeln!(
-                out,
-                "  C++ header blocks interned: {}",
-                summary.cxx_blocks_interned
-            )
-            .map_err(CliError::SummaryRender)?;
-            writeln!(
-                out,
-                "  C++ header blocks reused: {}",
-                summary.cxx_blocks_reused
-            )
-            .map_err(CliError::SummaryRender)?;
-        }
+        write_cxx_extraction_summary(out, summary)?;
     }
     if config.rust.enabled && !summary.rust_skipped_no_manifest {
         writeln!(out, "  Rust facts ingested: {}", summary.rust_facts)
@@ -1464,6 +1523,8 @@ fn new_update_summary(snapshot: SnapshotId) -> UpdateSummary {
         cxx_failed_shards: 0,
         cxx_extraction_skipped: false,
         cxx_external_tus_skipped: 0,
+        cxx_excluded_assembly: 0,
+        cxx_missing_extraction_jobs: 0,
         cxx_extraction_jobs: 0,
         cxx_pch_built: 0,
         cxx_pch_failed: 0,
@@ -1867,9 +1928,11 @@ struct CxxDecisionSet {
 ///
 /// # Errors
 ///
-/// Propagates [`CliError`] from loading a `compile_commands` database,
-/// interning a build context, computing a context's identity/payload,
-/// [`prehash_input_files`]'s worker threads, or
+/// Propagates [`CliError`] from loading a `compile_commands` database
+/// (including [`codekb_build_cxx::CompileCommandsError::ExcludedAssemblyCountOverflow`]),
+/// interning a build context, recording the assembly exclusion count
+/// ([`codekb_store::Store::record_excluded_target_kinds`]), computing a
+/// context's identity/payload, [`prehash_input_files`]'s worker threads, or
 /// [`incremental::decide_shard`]'s own store reads.
 /// [`incremental::collect_hashable_paths`] itself cannot fail: it only reads
 /// the already-loaded [`incremental::PrevSnapshotIndex`] the caller passes
@@ -1903,8 +1966,11 @@ fn decide_cxx(
     // follows) -- see this function's doc comment.
     let mut discovered: Vec<(PathBuf, codekb_build_cxx::CxxBuildContext, String)> = Vec::new();
     for resolved in compile_commands {
-        let db_contexts = codekb_build_cxx::load_compilation_database(resolved)?;
-        for context in db_contexts {
+        let loaded = codekb_build_cxx::load_compilation_database(resolved)?;
+        let excluded_assembly =
+            usize::try_from(loaded.excluded_assembly).map_err(|_| CliError::CountOverflow)?;
+        increment_by(&mut summary.cxx_excluded_assembly, excluded_assembly)?;
+        for context in loaded.contexts {
             // A translation unit whose MAIN FILE lives outside the
             // repository (ament bakes the vendored
             // /opt/ros/.../gtest_main.cc into every test target) has
@@ -1920,6 +1986,21 @@ fn decide_cxx(
             let identity_hash = context.identity_hash();
             discovered.push((resolved.clone(), context, identity_hash));
         }
+    }
+
+    // plan/codekb.md item 43 DEFECT-A: persist the assembly-source blind
+    // spot this discovery pass found (a C/C++ compilation database entry
+    // whose source is assembler structurally never turns into a build
+    // context) so `codekb query`'s coverage block can surface it later,
+    // instead of leaving it invisible -- mirroring `decide_rust`'s own
+    // `record_excluded_target_kinds` call for its
+    // `test`/`bench`/`example`/`custom-build` exclusions. A no-op (via
+    // `Store::record_excluded_target_kinds`'s own documented empty-slice
+    // behavior) when nothing was excluded.
+    if summary.cxx_excluded_assembly > 0 {
+        let count =
+            u32::try_from(summary.cxx_excluded_assembly).map_err(|_| CliError::CountOverflow)?;
+        store.record_excluded_target_kinds(snapshot, &[("assembly".to_owned(), count)])?;
     }
 
     if let Some((_, prev_index)) = prev {
@@ -2290,6 +2371,10 @@ fn materialize_cxx(
         }
     }
 
+    if cxx_driver.is_some() {
+        ensure_cxx_extraction_visibility(store, snapshot, &entries, summary)?;
+    }
+
     increment_by(&mut summary.cxx_pch_built, pch_scheduler.built_count())?;
     increment_by(&mut summary.cxx_pch_failed, pch_scheduler.failed_count())?;
     summary
@@ -2307,6 +2392,75 @@ fn materialize_cxx(
     // `incremental::reuse_shards_batch`'s doc comment).
     summary.cxx_facts = store.language_fact_total(snapshot, Language::Cxx)?;
 
+    Ok(())
+}
+
+/// Plan/codekb.md item 43 DEFECT-A's visibility invariant, as defense in
+/// depth: every `Extract`-decided context [`materialize_cxx`]'s driver
+/// phase was asked to process must end this update with a recorded
+/// extractor run, even if some future extraction-job construction step
+/// (a missing command, an unclassifiable source, or any other mechanism)
+/// somehow failed to produce one for it without returning an error. Called
+/// once, after `materialize_cxx`'s main per-entry loop, only when
+/// `cxx_driver` was configured -- `cxx_driver.is_none()` is a documented,
+/// whole-run skip that [`UpdateSummary::cxx_extraction_skipped`] already
+/// makes visible, and no per-context run is expected in that mode.
+///
+/// Cross-checks every `Extract`-decided entry's [`BuildContextId`] against
+/// [`Store::extractor_runs`]; any with no run recorded for it gets a
+/// synthetic [`ExtractorRunStatus::Failed`] run here, with a diagnostic
+/// naming the gap, instead of silently vanishing from coverage (`plan/
+/// codekb.md`'s "unknowns stay visible" contract -- absence of a relation
+/// must be distinguishable from incomplete analysis, and a snapshot missing
+/// a run for a build context it interned is exactly that kind of hidden
+/// incompleteness).
+///
+/// This is a safety net, not the primary mechanism: every currently-known
+/// code path already records a run for each `Extract`-decided entry inline
+/// (`ingest_cxx_extraction`'s own `record_extractor_run` call). A non-zero
+/// [`UpdateSummary::cxx_missing_extraction_jobs`] after this runs means that
+/// primary guarantee regressed somewhere and this fallback caught it, not
+/// that the fallback is expected to fire.
+///
+/// # Errors
+///
+/// Propagates [`CliError`] from [`Store::extractor_runs`] or
+/// [`Store::record_extractor_run`].
+fn ensure_cxx_extraction_visibility(
+    store: &Store,
+    snapshot: SnapshotId,
+    entries: &[CxxDecisionEntry],
+    summary: &mut UpdateSummary,
+) -> Result<(), CliError> {
+    let recorded: HashSet<BuildContextId> = store
+        .extractor_runs(snapshot)?
+        .into_iter()
+        .filter_map(|run| run.build_context)
+        .collect();
+
+    for entry in entries {
+        if !matches!(entry.decision, incremental::ShardDecision::Extract { .. }) {
+            continue;
+        }
+        if recorded.contains(&entry.build_context) {
+            continue;
+        }
+        store.record_extractor_run(
+            snapshot,
+            Some(entry.build_context),
+            "codekb-cli",
+            env!("CARGO_PKG_VERSION"),
+            None,
+            ExtractorRunStatus::Failed,
+            Some(
+                "codekb internal: this build context was planned for extraction but the \
+                 extraction-job construction step produced no job and no run for it \
+                 (visibility-invariant fallback, plan/codekb.md item 43 DEFECT-A) -- this is a \
+                 codekb defect, please report it",
+            ),
+        )?;
+        increment(&mut summary.cxx_missing_extraction_jobs)?;
+    }
     Ok(())
 }
 
@@ -3310,8 +3464,9 @@ fn decide_rust(
     // discovery pass found (`test`/`bench`/`example`/`custom-build`
     // targets discovery structurally never turns into build contexts) so
     // `codekb query`'s coverage block can surface it later, instead of
-    // leaving it invisible. C++ discovery has no equivalent exclusion
-    // today, so nothing analogous is ever recorded for it.
+    // leaving it invisible. `decide_cxx` records its own analogous
+    // exclusion (assembler sources, kind `"assembly"`, plan/codekb.md item
+    // 43 DEFECT-A) via the same mechanism.
     store.record_excluded_target_kinds(snapshot, &discovery.excluded_targets)?;
     summary
         .phase_timings
@@ -4824,6 +4979,111 @@ mod tests {
         }
     }
 
+    /// A repo with one valid `.c`-style C++ TU (`src/good.cpp`) and one
+    /// `.S` assembler entry (`src/bad.S`) in the same `compile_commands.json`
+    /// -- the Linux kernel's `gen_compile_commands.py` shape (plan/codekb.md
+    /// item 43 DEFECT-A). The `.S` entry's own compile command is
+    /// deliberately never a valid Clang invocation (`gcc -c src/bad.S`, no
+    /// `-x`/language override): `codekb_build_cxx::load_compilation_
+    /// database` must exclude it at discovery, before it is ever normalized
+    /// or handed to the driver, so this fixture would fail loudly (a
+    /// `CompileCommandsError`, or a permanently-failing shard) if that
+    /// exclusion regressed.
+    fn config_with_cxx_and_assembly_fixture(repo: &RepoRoot) -> Config {
+        let good_rel = "src/good.cpp";
+        let good_abs = repo.path().join(good_rel);
+        fs::create_dir_all(good_abs.parent().unwrap()).unwrap();
+        fs::write(&good_abs, "int add(int a, int b) { return a + b; }\n").unwrap();
+
+        let asm_rel = "src/bad.S";
+        let asm_abs = repo.path().join(asm_rel);
+        fs::write(&asm_abs, ".globl bioscall\nbioscall:\n\tret\n").unwrap();
+
+        let compile_commands = json!([
+            {
+                "directory": repo.path().to_string_lossy(),
+                "file": good_rel,
+                "arguments": ["clang++", "-std=c++17", "-c", good_rel],
+            },
+            {
+                "directory": repo.path().to_string_lossy(),
+                "file": asm_rel,
+                "arguments": ["gcc", "-c", asm_rel],
+            }
+        ]);
+        fs::write(
+            repo.path().join("compile_commands.json"),
+            serde_json::to_string_pretty(&compile_commands).unwrap(),
+        )
+        .unwrap();
+
+        Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection {
+                compile_commands: vec![PathBuf::from("compile_commands.json")],
+                ..CxxSection::default()
+            },
+            rust: RustSection {
+                enabled: false,
+                ..RustSection::default()
+            },
+            scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
+        }
+    }
+
+    /// Fix 1 regression test (plan/codekb.md item 43 DEFECT-A): the `.S`
+    /// entry must never be interned as a build context, so the first update
+    /// records exactly one succeeded run, zero failed runs, and the
+    /// exclusion is coverage-visible via `Store::excluded_target_kinds`
+    /// under the `"assembly"` kind. A second, no-change update must
+    /// SHORT-CIRCUIT: unlike the pre-fix behavior (where the `.S` entry was
+    /// interned and perpetually retried/failed, permanently defeating the
+    /// O-1 short-circuit -- DEFECT-C), excluding it at discovery leaves
+    /// nothing to force an `Extract` decision on the second, unchanged
+    /// update.
+    #[test]
+    fn cxx_assembly_source_is_excluded_and_the_second_update_short_circuits() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-assembly-excluded");
+        let config = config_with_cxx_and_assembly_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+
+        assert_eq!(
+            first.cxx_contexts, 1,
+            "the .S entry must not be interned as a build context"
+        );
+        assert_eq!(first.cxx_excluded_assembly, 1);
+        assert_eq!(first.cxx_failed_shards, 0);
+        assert_eq!(first.cxx_missing_extraction_jobs, 0);
+
+        let first_runs = store.extractor_runs(first.snapshot).unwrap();
+        assert_eq!(
+            first_runs.len(),
+            1,
+            "only the .c entry gets a run: {first_runs:#?}"
+        );
+        assert_eq!(first_runs[0].status, ExtractorRunStatus::Succeeded);
+
+        let excluded = store.excluded_target_kinds(first.snapshot).unwrap();
+        assert_eq!(excluded, vec![("assembly".to_owned(), 1)]);
+
+        // Second update: no files changed at all. With the assembly entry
+        // excluded rather than perpetually re-extracted and re-failing,
+        // this must reach the O-1 no-change short-circuit (DEFECT-C's
+        // payoff).
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert!(
+            second.unchanged,
+            "with the assembly entry excluded at discovery, a no-change update must \
+             short-circuit -- DEFECT-C"
+        );
+        assert_eq!(second.snapshot, first.snapshot);
+    }
+
     #[test]
     fn cxx_extraction_happy_path_ingests_facts_and_records_a_succeeded_run() {
         let driver = real_cxx_driver_config();
@@ -4987,6 +5247,68 @@ mod tests {
             1,
             "the failed context's retry must record a Failed run in the new snapshot -- DEFECT-A"
         );
+    }
+
+    /// Fix 2 regression test (plan/codekb.md item 43 DEFECT-A's visibility
+    /// invariant, defense in depth): construct a build context that was
+    /// planned for extraction (`ShardDecision::Extract`) but for which no
+    /// run was ever recorded -- simulating an extraction-job construction
+    /// step that produced no job for it, the mechanism Fix 1's discovery
+    /// exclusion prevents for assembly sources specifically, but which this
+    /// invariant must catch regardless of cause. Directly exercises
+    /// [`ensure_cxx_extraction_visibility`] at unit level (bypassing
+    /// `decide_cxx`/`materialize_cxx`'s driver plumbing entirely, since
+    /// Fix 1 makes the assembly case itself unreachable through the normal
+    /// update path): the missing run must be synthesized as `Failed` with a
+    /// non-empty diagnostic, not silently left absent.
+    #[test]
+    fn ensure_cxx_extraction_visibility_records_a_failed_run_for_a_planned_context_with_no_job() {
+        let repo = temp_repo("cxx-visibility-invariant");
+        let store = Store::open(&repo.db_path()).unwrap();
+        let snapshot = store
+            .create_snapshot(codekb_schema::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"))
+            .unwrap();
+        store
+            .advance_snapshot(snapshot, SnapshotState::Extracting)
+            .unwrap();
+
+        let build_context = store
+            .intern_build_context(snapshot, Language::Cxx, "fake-identity-hash", "{}")
+            .unwrap();
+        let entries = vec![CxxDecisionEntry {
+            build_context,
+            decision: incremental::ShardDecision::Extract {
+                reason: "new context".to_owned(),
+            },
+            source: PathBuf::from("compile_commands.json"),
+        }];
+
+        // Deliberately never call `store.record_extractor_run` for
+        // `build_context` here: this is exactly the gap the invariant must
+        // catch -- a planned-for-extraction context with no run of any
+        // kind.
+        let mut summary = new_update_summary(snapshot);
+        ensure_cxx_extraction_visibility(&store, snapshot, &entries, &mut summary).unwrap();
+
+        assert_eq!(summary.cxx_missing_extraction_jobs, 1);
+        let runs = store.extractor_runs(snapshot).unwrap();
+        assert_eq!(runs.len(), 1, "a synthetic run must be recorded: {runs:#?}");
+        assert_eq!(runs[0].build_context, Some(build_context));
+        assert_eq!(runs[0].status, ExtractorRunStatus::Failed);
+        assert!(
+            runs[0]
+                .diagnostics
+                .as_deref()
+                .is_some_and(|text| !text.is_empty()),
+            "the synthesized run must carry a non-empty diagnostic explaining the gap"
+        );
+
+        // A second pass over the same entries must not double-record: the
+        // gap is now visible, so it is a no-op from here on.
+        let mut summary_again = new_update_summary(snapshot);
+        ensure_cxx_extraction_visibility(&store, snapshot, &entries, &mut summary_again).unwrap();
+        assert_eq!(summary_again.cxx_missing_extraction_jobs, 0);
+        assert_eq!(store.extractor_runs(snapshot).unwrap().len(), 1);
     }
 
     /// plan/codekb.md's "register empty shards" fix, end to end through the

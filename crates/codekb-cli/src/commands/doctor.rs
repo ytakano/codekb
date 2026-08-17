@@ -346,9 +346,10 @@ fn check_single_compile_commands_file(name: &str, resolved: &Path) -> CheckResul
     }
 
     match codekb_build_cxx::load_compilation_database(resolved) {
-        Ok(contexts) => {
-            let entry_count = contexts.len();
-            let missing = contexts
+        Ok(loaded) => {
+            let entry_count = loaded.contexts.len();
+            let missing = loaded
+                .contexts
                 .iter()
                 .filter(|context| !context.main_file.exists())
                 .count();
@@ -380,12 +381,13 @@ fn summarize_compile_commands_matches(name: &str, matches: &[PathBuf]) -> CheckR
     let mut parse_failures = Vec::new();
     for path in matches {
         match codekb_build_cxx::load_compilation_database(path) {
-            Ok(contexts) => {
-                let missing = contexts
+            Ok(loaded) => {
+                let missing = loaded
+                    .contexts
                     .iter()
                     .filter(|context| !context.main_file.exists())
                     .count();
-                let Some(entries_sum) = total_entries.checked_add(contexts.len()) else {
+                let Some(entries_sum) = total_entries.checked_add(loaded.contexts.len()) else {
                     return CheckResult::new(
                         name,
                         CheckStatus::Fail,
