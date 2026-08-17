@@ -719,6 +719,86 @@ impl Store {
         Ok(shard_id)
     }
 
+    /// Registers a RUN of already-interned BLOCK shards under
+    /// `build_context` in `snapshot`, in `content_hashes` order, inside ONE
+    /// transaction -- the batched form of [`Store::register_existing_block`]
+    /// with identical per-hash semantics and identical resulting
+    /// `snapshot_shards` rows.
+    ///
+    /// This exists because plan/codekb.md item 43's Stage 7 kernel run
+    /// exposed the one-transaction-per-block shape as the ingest
+    /// bottleneck: a kernel translation unit registers ~520 header blocks,
+    /// almost all already known, and paying a transaction plus a
+    /// registration-offset read per block throttled ingest to ~4 TUs per
+    /// minute. Here the batch reads the registration high-water marks (this
+    /// module's private `next_registration_offsets`) ONCE and
+    /// advances a running copy in Rust (checked arithmetic) for every
+    /// subsequent hash, so a whole run of known blocks costs one
+    /// transaction, one offset read, and one indexed lookup + insert per
+    /// hash.
+    ///
+    /// Callers MUST pass hashes in the same order the per-block calls
+    /// would have been made in (`codekb-cli` passes each translation
+    /// unit's known-block run in group order): registration order is
+    /// virtual-id assignment order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::FrozenSnapshot`] if `snapshot` is not in a
+    /// mutable state, or [`StoreError::BlockHashNotFound`] if any hash has
+    /// no interned `shards` row -- in which case the transaction rolls
+    /// back and NO hash from this batch is registered -- or
+    /// [`StoreError::IdOverflow`] if a running offset would overflow, or
+    /// [`StoreError::Sqlite`] on any other database failure (including the
+    /// primary-key collision described on [`Store::register_existing_block`]).
+    pub fn register_existing_blocks(
+        &self,
+        snapshot: SnapshotId,
+        build_context: BuildContextId,
+        content_hashes: &[String],
+    ) -> Result<(), StoreError> {
+        if content_hashes.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.lock()?;
+        let tx = guard.transaction()?;
+        ensure_mutable(&tx, snapshot)?;
+
+        let mut next = next_registration_offsets(&tx, snapshot)?;
+        {
+            let mut lookup = tx.prepare_cached(
+                "SELECT id, symbol_count, evidence_count, call_site_count, \
+                        fact_file_count, fact_type_count \
+                 FROM shards WHERE identity_hash = ?1",
+            )?;
+            for content_hash in content_hashes {
+                let marker = block_identity_hash(content_hash);
+                let (shard_id, counts): (i64, ShardCounts) = lookup
+                    .query_row(params![marker], |row| {
+                        Ok((
+                            row.get(0)?,
+                            ShardCounts {
+                                symbols: row.get(1)?,
+                                evidence: row.get(2)?,
+                                call_sites: row.get(3)?,
+                                fact_files: row.get(4)?,
+                                fact_types: row.get(5)?,
+                            },
+                        ))
+                    })
+                    .optional()?
+                    .ok_or_else(|| StoreError::BlockHashNotFound {
+                        content_hash: content_hash.to_owned(),
+                    })?;
+                insert_registration_row(&tx, snapshot, shard_id, build_context, next)?;
+                next = advance_offsets(next, &counts)?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Every BLOCK shard content hash currently recorded in the database
     /// (`crate::facts::block_identity_hash`'s marker form, stripped back to
     /// the bare hash), across every snapshot -- not scoped to any one
@@ -1107,11 +1187,86 @@ fn grouped_shard_counts(
     Ok(out)
 }
 
+/// The five per-family virtual-id offsets the NEXT shard registered into a
+/// snapshot must receive (see [`next_registration_offsets`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RegistrationOffsets {
+    pub(crate) symbol: i64,
+    pub(crate) evidence: i64,
+    pub(crate) call_site: i64,
+    pub(crate) fact_file: i64,
+    pub(crate) fact_type: i64,
+}
+
+/// Computes the offsets the NEXT registration into `snapshot` must receive:
+/// the snapshot's current per-family virtual-id high-water marks.
+///
+/// Semantically this equals the old formula `COALESCE(MAX(offset + count),
+/// 0)` per family over every registered shard, but it is computed from ONE
+/// index-backed row instead of a full `snapshot_shards x shards` scan.
+/// The equivalence rests on the lockstep-offset invariant
+/// ([`crate::ShardGroup`]'s docs): registrations advance every family's
+/// offset monotonically in registration order, so each row's
+/// `offset + count` vector is exactly the snapshot state AFTER that
+/// registration, states form a non-decreasing chain, and the maximum
+/// (the current state) is the chain's last element. That last element is
+/// the row that is lexicographically greatest by `(offsets..., counts...)`:
+/// rows can tie on every OFFSET only when all but at most one of them
+/// registered an all-zero-count shard (a nonzero count advances the next
+/// offset, ending the tie run), and the trailing `count` sort keys pick
+/// that at-most-one nonzero row, whose `offset + count` is the true high
+/// water. This also holds for any SUBSET of registrations (a subset of a
+/// chain is a chain), so callers that delete registrations mid-snapshot
+/// keep the old formula's behavior bit for bit.
+///
+/// This replaced the per-registration full scan after plan/codekb.md item
+/// 43's Stage 7 kernel run exposed it as quadratic: ~520 block
+/// registrations per kernel TU, each rescanning up to ~1.6M registration
+/// rows, throttled ingest to ~4 TUs/minute.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on database failure.
+pub(crate) fn next_registration_offsets(
+    tx: &Connection,
+    snapshot: SnapshotId,
+) -> Result<RegistrationOffsets, StoreError> {
+    let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+    let row = tx
+        .query_row(
+            "SELECT ss.symbol_offset + sh.symbol_count,
+                    ss.evidence_offset + sh.evidence_count,
+                    ss.call_site_offset + sh.call_site_count,
+                    ss.fact_file_offset + sh.fact_file_count,
+                    ss.fact_type_offset + sh.fact_type_count
+             FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
+             WHERE ss.snapshot_id = ?1
+             ORDER BY ss.symbol_offset DESC, ss.evidence_offset DESC,
+                      ss.call_site_offset DESC, ss.fact_file_offset DESC,
+                      ss.fact_type_offset DESC, sh.symbol_count DESC,
+                      sh.evidence_count DESC, sh.call_site_count DESC,
+                      sh.fact_file_count DESC, sh.fact_type_count DESC
+             LIMIT 1",
+            params![snapshot_sql],
+            |row| {
+                Ok(RegistrationOffsets {
+                    symbol: row.get(0)?,
+                    evidence: row.get(1)?,
+                    call_site: row.get(2)?,
+                    fact_file: row.get(3)?,
+                    fact_type: row.get(4)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row.unwrap_or_default())
+}
+
 /// Registers already-written shard `shard_id` into `snapshot` under
-/// `build_context`: computes each fact family's offset as `COALESCE(MAX(
-/// offset + count), 0)` over `snapshot`'s already-registered shards (`0` for
-/// the first shard registered into a fresh snapshot), then inserts the
-/// `snapshot_shards` row.
+/// `build_context`: reads the snapshot's per-family high-water marks via
+/// [`next_registration_offsets`] (semantically `COALESCE(MAX(offset +
+/// count), 0)` per family; `0` for the first shard registered into a fresh
+/// snapshot), then inserts the `snapshot_shards` row.
 ///
 /// This is the *only* place a snapshot's virtual-id offsets are decided;
 /// every reader in `facts.rs` treats them as already-fixed, opaque
@@ -1142,36 +1297,64 @@ pub(crate) fn register_shard(
     shard_id: i64,
     build_context: BuildContextId,
 ) -> Result<(), StoreError> {
+    let offsets = next_registration_offsets(tx, snapshot)?;
+    insert_registration_row(tx, snapshot, shard_id, build_context, offsets)
+}
+
+/// Advances a [`RegistrationOffsets`] high-water copy past one registered
+/// shard's counts, with checked arithmetic -- the Rust-side equivalent of
+/// what the next [`next_registration_offsets`] read would observe.
+///
+/// # Errors
+///
+/// Returns [`StoreError::IdOverflow`] if any family's offset would
+/// overflow `i64`.
+fn advance_offsets(
+    offsets: RegistrationOffsets,
+    counts: &ShardCounts,
+) -> Result<RegistrationOffsets, StoreError> {
+    Ok(RegistrationOffsets {
+        symbol: offsets
+            .symbol
+            .checked_add(counts.symbols)
+            .ok_or(StoreError::IdOverflow)?,
+        evidence: offsets
+            .evidence
+            .checked_add(counts.evidence)
+            .ok_or(StoreError::IdOverflow)?,
+        call_site: offsets
+            .call_site
+            .checked_add(counts.call_sites)
+            .ok_or(StoreError::IdOverflow)?,
+        fact_file: offsets
+            .fact_file
+            .checked_add(counts.fact_files)
+            .ok_or(StoreError::IdOverflow)?,
+        fact_type: offsets
+            .fact_type
+            .checked_add(counts.fact_types)
+            .ok_or(StoreError::IdOverflow)?,
+    })
+}
+
+/// Inserts one `snapshot_shards` row with caller-supplied offsets. Shared
+/// by [`register_shard`] (which reads the offsets fresh) and
+/// [`Store::register_existing_blocks`] (which reads them once and advances
+/// a running copy in Rust across its whole batch).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on the primary-key collision described
+/// on [`register_shard`] or any other database failure.
+fn insert_registration_row(
+    tx: &Connection,
+    snapshot: SnapshotId,
+    shard_id: i64,
+    build_context: BuildContextId,
+    offsets: RegistrationOffsets,
+) -> Result<(), StoreError> {
     let snapshot_sql = snapshot_id_to_sql(snapshot)?;
     let bc_sql = build_context_id_to_sql(build_context);
-
-    let (symbol_offset, evidence_offset, call_site_offset, fact_file_offset, fact_type_offset): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = tx.query_row(
-        "SELECT
-            COALESCE(MAX(ss.symbol_offset + sh.symbol_count), 0),
-            COALESCE(MAX(ss.evidence_offset + sh.evidence_count), 0),
-            COALESCE(MAX(ss.call_site_offset + sh.call_site_count), 0),
-            COALESCE(MAX(ss.fact_file_offset + sh.fact_file_count), 0),
-            COALESCE(MAX(ss.fact_type_offset + sh.fact_type_count), 0)
-         FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
-         WHERE ss.snapshot_id = ?1",
-        params![snapshot_sql],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        },
-    )?;
-
     tx.execute(
         "INSERT INTO snapshot_shards (
             snapshot_id, shard_id, build_context_id,
@@ -1181,11 +1364,11 @@ pub(crate) fn register_shard(
             snapshot_sql,
             shard_id,
             bc_sql,
-            symbol_offset,
-            evidence_offset,
-            call_site_offset,
-            fact_file_offset,
-            fact_type_offset,
+            offsets.symbol,
+            offsets.evidence,
+            offsets.call_site,
+            offsets.fact_file,
+            offsets.fact_type,
         ],
     )?;
     Ok(())
@@ -1781,6 +1964,253 @@ mod tests {
             err,
             StoreError::BlockHashNotFound { content_hash } if content_hash == "never-seen-hash"
         ));
+    }
+
+    /// [`Store::register_existing_blocks`] (the one-transaction batch form,
+    /// added when item 43 Stage 7's kernel run exposed per-block
+    /// transactions as the ingest bottleneck) must assign exactly the same
+    /// relative offset structure as the same hashes registered one
+    /// [`Store::register_existing_block`] call at a time.
+    #[test]
+    fn register_existing_blocks_batch_matches_sequential_registration() {
+        let store = open("register-existing-blocks-batch-eq");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context_a = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu-a", "{}")
+            .expect("intern context_a");
+        let context_batch = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu-batch", "{}")
+            .expect("intern context_batch");
+        let context_seq = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu-seq", "{}")
+            .expect("intern context_seq");
+
+        for (hash, tag) in [("hash-h1", "header_one"), ("hash-h2", "header_two")] {
+            let batch = one_shard_batch(context_a, tag);
+            store
+                .ingest_block_shard(
+                    snapshot,
+                    context_a,
+                    &batch,
+                    hash,
+                    "1.0.0",
+                    Some(1),
+                    Language::Cxx,
+                )
+                .expect("ingest block");
+        }
+
+        store
+            .register_existing_blocks(
+                snapshot,
+                context_batch,
+                &["hash-h1".to_owned(), "hash-h2".to_owned()],
+            )
+            .expect("batch registration");
+        store
+            .register_existing_block(snapshot, context_seq, "hash-h1")
+            .expect("sequential registration 1");
+        store
+            .register_existing_block(snapshot, context_seq, "hash-h2")
+            .expect("sequential registration 2");
+
+        let rows = |context: codekb_schema::BuildContextId| -> Vec<(i64, i64, i64, i64, i64, i64)> {
+            let guard = store.lock().expect("lock");
+            let mut stmt = guard
+                .prepare(
+                    "SELECT shard_id, symbol_offset, evidence_offset, call_site_offset, \
+                            fact_file_offset, fact_type_offset \
+                     FROM snapshot_shards WHERE snapshot_id = 1 AND build_context_id = ?1 \
+                     ORDER BY symbol_offset",
+                )
+                .expect("prepare");
+            stmt.query_map([i64::from(context.0)], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows")
+        };
+
+        let batch_rows = rows(context_batch);
+        let seq_rows = rows(context_seq);
+        assert_eq!(batch_rows.len(), 2);
+        assert_eq!(seq_rows.len(), 2);
+        // Same shards in the same order, and the same RELATIVE offset
+        // deltas (absolute bases differ because the two registration runs
+        // append at different points in the snapshot).
+        for family in 1..=5 {
+            let pick = |r: &(i64, i64, i64, i64, i64, i64)| match family {
+                1 => r.1,
+                2 => r.2,
+                3 => r.3,
+                4 => r.4,
+                _ => r.5,
+            };
+            assert_eq!(
+                pick(&batch_rows[1]) - pick(&batch_rows[0]),
+                pick(&seq_rows[1]) - pick(&seq_rows[0]),
+                "family {family}: batch and sequential registration must advance offsets \
+                 identically"
+            );
+        }
+        assert_eq!(batch_rows[0].0, seq_rows[0].0, "same first shard");
+        assert_eq!(batch_rows[1].0, seq_rows[1].0, "same second shard");
+    }
+
+    /// [`Store::register_existing_blocks`] is atomic: an unknown hash
+    /// anywhere in the batch rolls back the WHOLE batch, registering
+    /// nothing.
+    #[test]
+    fn register_existing_blocks_rolls_back_the_whole_batch_on_an_unknown_hash() {
+        let store = open("register-existing-blocks-atomic");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context_a = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu-a", "{}")
+            .expect("intern context_a");
+        let context_b = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu-b", "{}")
+            .expect("intern context_b");
+        let batch = one_shard_batch(context_a, "header_one");
+        store
+            .ingest_block_shard(
+                snapshot,
+                context_a,
+                &batch,
+                "hash-h1",
+                "1.0.0",
+                Some(1),
+                Language::Cxx,
+            )
+            .expect("ingest block");
+
+        let err = store
+            .register_existing_blocks(
+                snapshot,
+                context_b,
+                &["hash-h1".to_owned(), "never-seen".to_owned()],
+            )
+            .expect_err("unknown hash mid-batch must fail");
+        assert!(matches!(
+            err,
+            StoreError::BlockHashNotFound { content_hash } if content_hash == "never-seen"
+        ));
+
+        let count: i64 = store
+            .lock()
+            .expect("lock")
+            .query_row(
+                "SELECT COUNT(*) FROM snapshot_shards WHERE snapshot_id = 1 \
+                 AND build_context_id = ?1",
+                [i64::from(context_b.0)],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(
+            count, 0,
+            "the known hash before the unknown one must also roll back"
+        );
+    }
+
+    /// The high-water read behind every registration
+    /// (`next_registration_offsets`, which replaced the per-registration
+    /// `MAX(offset + count)` full scan) must pick the true last
+    /// registration even when rows TIE on every offset column: an
+    /// all-zero-count shard registered first leaves the next nonzero shard
+    /// at the same offsets, and only the trailing count sort keys separate
+    /// them. Getting this wrong would hand out overlapping virtual-id
+    /// ranges.
+    #[test]
+    fn registration_offsets_survive_an_offset_tie_between_an_empty_and_a_nonzero_shard() {
+        let store = open("registration-offset-tie");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context_a = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu-a", "{}")
+            .expect("intern context_a");
+        let context_b = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu-b", "{}")
+            .expect("intern context_b");
+        let context_c = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-tu-c", "{}")
+            .expect("intern context_c");
+
+        // First registration: an EMPTY block shard -- offsets (0,0,0,0,0),
+        // all counts zero.
+        let empty = FactBatch {
+            files: Vec::new(),
+            types: Vec::new(),
+            symbols: Vec::new(),
+            relations: Vec::new(),
+            call_sites: Vec::new(),
+            call_targets: Vec::new(),
+            evidence: Vec::new(),
+        };
+        store
+            .ingest_block_shard(
+                snapshot,
+                context_a,
+                &empty,
+                "hash-empty",
+                "1.0.0",
+                Some(1),
+                Language::Cxx,
+            )
+            .expect("ingest empty block");
+
+        // Second registration: a NONZERO shard, which also lands at
+        // offsets (0,0,0,0,0) -- tying with the empty row on every offset.
+        let nonzero = one_shard_batch(context_b, "header_one");
+        store
+            .ingest_block_shard(
+                snapshot,
+                context_b,
+                &nonzero,
+                "hash-nonzero",
+                "1.0.0",
+                Some(1),
+                Language::Cxx,
+            )
+            .expect("ingest nonzero block");
+
+        // Third registration must start PAST the nonzero shard's counts,
+        // not at the tied offsets.
+        store
+            .register_existing_block(snapshot, context_c, "hash-nonzero")
+            .expect("register third");
+        let (symbol_offset, evidence_offset): (i64, i64) = store
+            .lock()
+            .expect("lock")
+            .query_row(
+                "SELECT symbol_offset, evidence_offset FROM snapshot_shards \
+                 WHERE snapshot_id = 1 AND build_context_id = ?1",
+                [i64::from(context_c.0)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("offsets");
+        let (symbols, evidence): (i64, i64) = store
+            .lock()
+            .expect("lock")
+            .query_row(
+                "SELECT symbol_count, evidence_count FROM shards \
+                 WHERE identity_hash = 'block:hash-nonzero'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("counts");
+        assert!(symbols > 0, "fixture must have nonzero symbols");
+        assert_eq!(
+            (symbol_offset, evidence_offset),
+            (symbols, evidence),
+            "the third registration must start at the nonzero shard's end, proving the \
+             offset-tie between the empty and nonzero rows resolved to the nonzero one"
+        );
     }
 
     /// An empty BLOCK batch (a block anchor with no facts in any family)

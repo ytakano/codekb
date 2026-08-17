@@ -3024,6 +3024,27 @@ fn add_cxx_batch_facts(
 /// batch was unexpectedly absent (both unreachable in practice --
 /// `codekb_extract_cxx`'s reader only ever drops an already-known BLOCK
 /// group's batch).
+/// Registers `pending`'s accumulated run of already-known block hashes as
+/// ONE batched store call (see `ingest_cxx_extraction`'s accumulation
+/// comment) and counts them as reused, leaving `pending` empty. A no-op on
+/// an empty run, so callers flush unconditionally at every boundary.
+fn flush_known_blocks(
+    sink: &mut IngestSink<'_>,
+    build_context: BuildContextId,
+    pending: &mut Vec<String>,
+) -> Result<(), CliError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    sink.store
+        .register_existing_blocks(sink.snapshot, build_context, pending)?;
+    for _ in pending.iter() {
+        increment(&mut sink.summary.cxx_blocks_reused)?;
+    }
+    pending.clear();
+    Ok(())
+}
+
 fn ingest_cxx_extraction(
     repo: &RepoRoot,
     extraction: &codekb_extract_cxx::CxxExtraction,
@@ -3032,8 +3053,17 @@ fn ingest_cxx_extraction(
     sink: &mut IngestSink<'_>,
     known_blocks: &Arc<KnownBlocks>,
 ) -> Result<(), CliError> {
+    // Consecutive KNOWN blocks are accumulated and registered as one batch
+    // (one transaction, one offset read) instead of one store call each:
+    // plan/codekb.md item 43 Stage 7's kernel run measured ~520 known-block
+    // registrations per translation unit, and the per-block-call shape
+    // throttled ingest to ~4 TUs/minute. Flushing at every non-known group
+    // boundary preserves the exact registration (= virtual-id assignment)
+    // order the per-block calls produced.
+    let mut pending_known: Vec<String> = Vec::new();
     for group in &extraction.groups {
         if group.anchor_path.is_none() {
+            flush_known_blocks(sink, build_context, &mut pending_known)?;
             // MAIN group: always ingested fresh, exactly as before Stage 3.
             let batch = group.batch.as_ref().ok_or_else(|| {
                 CliError::Internal(
@@ -3051,13 +3081,9 @@ fn ingest_cxx_extraction(
             add_cxx_batch_facts(sink, &stats)?;
             record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
         } else if known_blocks.contains(&group.content_hash) {
-            sink.store.register_existing_block(
-                sink.snapshot,
-                build_context,
-                &group.content_hash,
-            )?;
-            increment(&mut sink.summary.cxx_blocks_reused)?;
+            pending_known.push(group.content_hash.clone());
         } else {
+            flush_known_blocks(sink, build_context, &mut pending_known)?;
             let batch = group.batch.as_ref().ok_or_else(|| {
                 CliError::Internal(
                     "cxx extraction: an unknown block group carried no batch".to_owned(),
@@ -3078,6 +3104,7 @@ fn ingest_cxx_extraction(
             increment(&mut sink.summary.cxx_blocks_interned)?;
         }
     }
+    flush_known_blocks(sink, build_context, &mut pending_known)?;
 
     let status = if extraction.summary.failed {
         increment(&mut sink.summary.cxx_failed_shards)?;
