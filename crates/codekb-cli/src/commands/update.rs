@@ -238,9 +238,42 @@ pub struct UpdateSummary {
     /// True when Rust build contexts were discovered but
     /// `codekb-ra-worker` could not be located, so no Rust semantic
     /// extraction ran at all (facts limited to whatever
-    /// `[scip]`/build-context discovery itself produced). Extraction is
-    /// optional until the worker is packaged with the `codekb` binary.
+    /// `[scip]`/build-context discovery itself produced). Harmless when
+    /// nothing needed extraction (a pure-reuse or pure-C++ repository, see
+    /// [`Self::rust_extraction_unavailable_contexts`]), but when at least
+    /// one `Extract`-decided context existed, that field is nonzero and each
+    /// such context now gets a synthesized [`ExtractorRunStatus::Failed`]
+    /// run (mirroring `plan/codekb.md` item 43's C++ defect-resolution
+    /// record) instead of silently vanishing from coverage.
     pub rust_extraction_skipped: bool,
+    /// Number of `Extract`-decided Rust build contexts
+    /// [`ensure_rust_extraction_visibility`]'s defense-in-depth pass found
+    /// with no recorded extractor run at all after the main extraction loop
+    /// finished, and for which it synthesized a `Failed` run itself
+    /// (mirroring [`Self::cxx_missing_extraction_jobs`]'s visibility
+    /// invariant: "every build context an update's plan marks for
+    /// extraction must end the update with a recorded extractor run").
+    /// Always `0` in normal operation -- every currently-known code path
+    /// already records a run for each `Extract`-decided entry inline
+    /// (`ingest_rust_extraction`'s own `record_extractor_run` call) -- so a
+    /// non-zero value here means the primary mechanism regressed and this
+    /// safety net caught it; report it as a codekb defect.
+    pub rust_missing_extraction_jobs: usize,
+    /// Number of `Extract`-decided Rust build contexts for which
+    /// [`ensure_rust_extraction_visibility`] synthesized a `Failed` run
+    /// because `codekb-ra-worker` itself could not be located
+    /// ([`Self::rust_extraction_skipped`]), not because of an internal
+    /// codekb defect. Distinct from [`Self::rust_missing_extraction_jobs`],
+    /// which flags a regression in the primary extraction-job mechanism:
+    /// this field is the *expected* count when the worker genuinely isn't
+    /// installed and the repository has Rust code waiting to be extracted
+    /// (mirroring `plan/codekb.md` item 43's C++ defect-resolution record --
+    /// previously such a context got no extractor run at all and stayed
+    /// invisible in coverage across every subsequent update). `0` whenever
+    /// no `Extract`-decided Rust context existed while the worker was
+    /// missing, which keeps the quiet [`Self::rust_extraction_skipped`]
+    /// message unchanged for pure-reuse and pure-C++ repositories.
+    pub rust_extraction_unavailable_contexts: usize,
     /// The effective concurrency [`run_rust_batch_groups`]'s windowed
     /// execution ran `codekb-ra-worker` batch groups with (plan/codekb.md
     /// item O-C's "parallelize Rust extraction across batch groups" lever):
@@ -863,9 +896,13 @@ fn write_cxx_extraction_summary(out: &mut String, summary: &UpdateSummary) -> Re
 
 /// Renders [`render_summary`]'s C++/Rust extraction sub-sections:
 /// fact/failed-shard counts, whether extraction was skipped for lack of a
-/// driver/worker binary, and (Rust only) how many shards reported
-/// [`UpdateSummary::degraded_cfg_shards`]. Factored out of `render_summary`
-/// to keep it under the workspace's function-length lint.
+/// driver/worker binary (escalating to a WARNING naming how many build
+/// contexts needed extraction when [`ensure_rust_extraction_visibility`]'s
+/// worker-unavailable count is nonzero, mirroring
+/// [`write_cxx_extraction_summary`]'s C++ treatment), the
+/// visibility-invariant fallback warning, and (Rust only) how many shards
+/// reported [`UpdateSummary::degraded_cfg_shards`]. Factored out of
+/// `render_summary` to keep it under the workspace's function-length lint.
 ///
 /// # Errors
 ///
@@ -885,10 +922,31 @@ fn write_extraction_summary(
         writeln!(out, "  Rust failed shards: {}", summary.rust_failed_shards)
             .map_err(CliError::SummaryRender)?;
         if summary.rust_extraction_skipped {
+            if summary.rust_extraction_unavailable_contexts > 0 {
+                writeln!(
+                    out,
+                    "  WARNING: {} Rust build context(s) needed extraction but \
+                     codekb-ra-worker was not found -- recorded as failed runs (visible in \
+                     `codekb query`'s coverage, and re-attempted on the next update)",
+                    summary.rust_extraction_unavailable_contexts
+                )
+                .map_err(CliError::SummaryRender)?;
+            } else {
+                writeln!(
+                    out,
+                    "  Rust semantic extraction skipped: codekb-ra-worker not found \
+                     (extraction is optional until the worker is packaged)"
+                )
+                .map_err(CliError::SummaryRender)?;
+            }
+        }
+        if summary.rust_missing_extraction_jobs > 0 {
             writeln!(
                 out,
-                "  Rust semantic extraction skipped: codekb-ra-worker not found \
-                 (extraction is optional until the worker is packaged)"
+                "  WARNING: {} planned Rust extraction job(s) could not be constructed and \
+                 were recorded as failed by the visibility-invariant fallback -- this is a \
+                 codekb defect, please report it",
+                summary.rust_missing_extraction_jobs
             )
             .map_err(CliError::SummaryRender)?;
         }
@@ -1565,6 +1623,8 @@ fn new_update_summary(snapshot: SnapshotId) -> UpdateSummary {
         rust_facts: 0,
         rust_failed_shards: 0,
         rust_extraction_skipped: false,
+        rust_missing_extraction_jobs: 0,
+        rust_extraction_unavailable_contexts: 0,
         rust_extraction_jobs: 0,
         degraded_cfg_shards: 0,
         norm_session_symbols: 0,
@@ -3733,11 +3793,98 @@ fn materialize_rust(
         )?;
     }
 
+    ensure_rust_extraction_visibility(store, snapshot, &entries, ra_worker.is_some(), summary)?;
+
     // Computed once, from the finished snapshot, deduped by physical shard
     // id -- see `materialize_cxx`'s matching `cxx_facts` computation and
     // `incremental::reuse_shards_batch`'s doc comment (DEFECT-B).
     summary.rust_facts = store.language_fact_total(snapshot, Language::Rust)?;
 
+    Ok(())
+}
+
+/// Mirrors [`ensure_cxx_extraction_visibility`]'s visibility invariant
+/// (plan/codekb.md item 43) for the Rust side: every `Extract`-decided
+/// context [`materialize_rust`]'s extraction phase was asked to process must
+/// end this update with a recorded extractor run. Called unconditionally,
+/// once, after `materialize_rust`'s worker-batch phase -- for two distinct
+/// gaps, distinguished by `worker_available`:
+///
+/// - `worker_available: true` (the internal-defect half, mirroring C++'s
+///   DEFECT-A): some future extraction-job construction step somehow failed
+///   to produce a run for a planned context without returning an error.
+///   This is always a codekb defect -- every currently-known code path
+///   already records a run for each `Extract`-decided entry inline
+///   (`ingest_rust_extraction`'s own `record_extractor_run` call) -- and is
+///   counted in [`UpdateSummary::rust_missing_extraction_jobs`], which stays
+///   `0` in normal operation.
+/// - `worker_available: false`: `ra_worker` was `None`
+///   ([`UpdateSummary::rust_extraction_skipped`]), so `materialize_rust`'s
+///   loop never even queued these contexts into a batch group. This is
+///   expected whenever `codekb-ra-worker` genuinely is not installed, not a
+///   codekb defect, and is counted separately in
+///   [`UpdateSummary::rust_extraction_unavailable_contexts`] -- previously
+///   this case recorded no run at all, so such a context stayed invisible in
+///   coverage and silently retried "previous shard failed" forever with no
+///   trace, exactly the C++-side defect plan/codekb.md item 43 resolved.
+///
+/// Cross-checks every `Extract`-decided entry's [`BuildContextId`] against
+/// [`Store::extractor_runs`]; any with no run recorded for it gets a
+/// synthetic [`ExtractorRunStatus::Failed`] run here, with a diagnostic
+/// naming the gap, instead of silently vanishing from coverage (`plan/
+/// codekb.md`'s "unknowns stay visible" contract -- absence of a relation
+/// must be distinguishable from incomplete analysis, and a snapshot missing
+/// a run for a build context it interned is exactly that kind of hidden
+/// incompleteness).
+///
+/// # Errors
+///
+/// Propagates [`CliError`] from [`Store::extractor_runs`] or
+/// [`Store::record_extractor_run`].
+fn ensure_rust_extraction_visibility(
+    store: &Store,
+    snapshot: SnapshotId,
+    entries: &[RustDecisionEntry],
+    worker_available: bool,
+    summary: &mut UpdateSummary,
+) -> Result<(), CliError> {
+    let recorded: HashSet<BuildContextId> = store
+        .extractor_runs(snapshot)?
+        .into_iter()
+        .filter_map(|run| run.build_context)
+        .collect();
+
+    let diagnostic = if worker_available {
+        "codekb internal: this build context was planned for extraction but the \
+         extraction-job construction step produced no job and no run for it \
+         (visibility-invariant fallback, mirroring plan/codekb.md item 43 DEFECT-A) -- this is \
+         a codekb defect, please report it"
+    } else {
+        "codekb-ra-worker not found; extraction required but unavailable"
+    };
+
+    for entry in entries {
+        if !matches!(entry.decision, incremental::ShardDecision::Extract { .. }) {
+            continue;
+        }
+        if recorded.contains(&entry.build_context) {
+            continue;
+        }
+        store.record_extractor_run(
+            snapshot,
+            Some(entry.build_context),
+            "codekb-cli",
+            env!("CARGO_PKG_VERSION"),
+            None,
+            ExtractorRunStatus::Failed,
+            Some(diagnostic),
+        )?;
+        if worker_available {
+            increment(&mut summary.rust_missing_extraction_jobs)?;
+        } else {
+            increment(&mut summary.rust_extraction_unavailable_contexts)?;
+        }
+    }
     Ok(())
 }
 
@@ -5359,6 +5506,66 @@ mod tests {
         assert_eq!(store.extractor_runs(snapshot).unwrap().len(), 1);
     }
 
+    /// Rust mirror of
+    /// `ensure_cxx_extraction_visibility_records_a_failed_run_for_a_planned_context_with_no_job`:
+    /// construct a Rust build context that was planned for extraction
+    /// (`ShardDecision::Extract`) but for which no run was ever recorded --
+    /// simulating an extraction-job construction step that produced no job
+    /// for it. Directly exercises [`ensure_rust_extraction_visibility`] at
+    /// unit level (bypassing `decide_rust`/`materialize_rust`'s worker
+    /// plumbing entirely): the missing run must be synthesized as `Failed`
+    /// with a non-empty diagnostic, not silently left absent.
+    #[test]
+    fn ensure_rust_extraction_visibility_records_a_failed_run_for_a_planned_context_with_no_job() {
+        let repo = temp_repo("rust-visibility-invariant");
+        let store = Store::open(&repo.db_path()).unwrap();
+        let snapshot = store
+            .create_snapshot(codekb_schema::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"))
+            .unwrap();
+        store
+            .advance_snapshot(snapshot, SnapshotState::Extracting)
+            .unwrap();
+
+        let build_context = store
+            .intern_build_context(snapshot, Language::Rust, "fake-identity-hash", "{}")
+            .unwrap();
+        let entries = vec![RustDecisionEntry {
+            build_context,
+            decision: incremental::ShardDecision::Extract {
+                reason: "new context".to_owned(),
+            },
+        }];
+
+        // Deliberately never call `store.record_extractor_run` for
+        // `build_context` here: this is exactly the gap the invariant must
+        // catch -- a planned-for-extraction context with no run of any
+        // kind.
+        let mut summary = new_update_summary(snapshot);
+        ensure_rust_extraction_visibility(&store, snapshot, &entries, true, &mut summary).unwrap();
+
+        assert_eq!(summary.rust_missing_extraction_jobs, 1);
+        assert_eq!(summary.rust_extraction_unavailable_contexts, 0);
+        let runs = store.extractor_runs(snapshot).unwrap();
+        assert_eq!(runs.len(), 1, "a synthetic run must be recorded: {runs:#?}");
+        assert_eq!(runs[0].build_context, Some(build_context));
+        assert_eq!(runs[0].status, ExtractorRunStatus::Failed);
+        assert!(
+            runs[0]
+                .diagnostics
+                .as_deref()
+                .is_some_and(|text| !text.is_empty()),
+            "the synthesized run must carry a non-empty diagnostic explaining the gap"
+        );
+
+        // A second pass over the same entries must not double-record: the
+        // gap is now visible, so it is a no-op from here on.
+        let mut summary_again = new_update_summary(snapshot);
+        ensure_rust_extraction_visibility(&store, snapshot, &entries, true, &mut summary_again)
+            .unwrap();
+        assert_eq!(summary_again.rust_missing_extraction_jobs, 0);
+        assert_eq!(store.extractor_runs(snapshot).unwrap().len(), 1);
+    }
+
     /// plan/codekb.md's "register empty shards" fix, end to end through the
     /// real driver: a `Succeeded` extraction of a literally empty `.cpp`
     /// registers an empty shard, so a second, unmodified `codekb update`
@@ -6057,16 +6264,36 @@ mod tests {
         );
     }
 
+    /// Rust mirror of plan/codekb.md item 43's C++ defect-resolution record:
+    /// an `Extract`-decided Rust build context whose worker is unavailable
+    /// must no longer vanish from the update with no trace. Renamed and
+    /// updated from the prior contract
+    /// (`rust_extraction_absent_worker_is_skipped_not_fatal`), which
+    /// asserted `runs.is_empty()` here -- that quiet-skip behavior was
+    /// exactly the defect, unaddressed on the Rust side while
+    /// `ensure_cxx_extraction_visibility` closed it for C++: this repository
+    /// has one `Extract`-decided Rust context, so the update must now still
+    /// complete, but must record a synthetic `Failed` run for it
+    /// (coverage-visible, and retried on the next update) instead of leaving
+    /// it with no run at all.
+    ///
+    /// Before this fix, this test's old body asserted
+    /// `assert!(runs.is_empty(), ...)`, which is exactly what a pre-fix
+    /// `materialize_rust` (calling no `ensure_rust_extraction_visibility`)
+    /// still produces -- this new body would fail against that old code with
+    /// `assertion failed: runs.is_empty()` (the run is now non-empty) and
+    /// then, after fixing that assertion, with
+    /// `assertion `left == right` failed` on
+    /// `summary.rust_extraction_unavailable_contexts` (old code never
+    /// populates that field, so it stays `0`).
     #[test]
-    fn rust_extraction_absent_worker_is_skipped_not_fatal() {
+    fn rust_extraction_absent_worker_records_a_failed_run_for_each_planned_context() {
         // No `RaWorkerConfig` is even constructed here: `run_update` takes
         // `ra_worker: Option<&RaWorkerConfig>` directly, so the
         // worker-absent path is exercised simply by passing `None` -- no
         // process environment to fight with (mirrors
         // `cxx_extraction_absent_driver_records_a_failed_run_for_each_planned_context`
-        // above; plan/codekb.md item 43's visibility-invariant fix is scoped
-        // to C++ only, so this test's quiet-skip assertions below are
-        // unchanged).
+        // above).
         let repo = temp_repo("rust-worker-absent");
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
@@ -6079,10 +6306,93 @@ mod tests {
         assert_eq!(summary.rust_contexts, 1);
         assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
 
+        assert_eq!(
+            summary.rust_extraction_unavailable_contexts, 1,
+            "the one Extract-decided context must be counted as unavailable, not silently \
+             dropped"
+        );
         let runs = store.extractor_runs(summary.snapshot).unwrap();
+        assert_eq!(
+            runs.len(),
+            1,
+            "a Failed run must be recorded for the context needing extraction: {runs:#?}"
+        );
+        assert_eq!(runs[0].status, ExtractorRunStatus::Failed);
+        assert_eq!(
+            runs[0].diagnostics.as_deref(),
+            Some("codekb-ra-worker not found; extraction required but unavailable")
+        );
+
+        // The summary line escalates from a soft skip notice to a WARNING
+        // naming how many contexts could not be extracted.
+        let rendered = render_summary(&config, &summary).unwrap();
         assert!(
-            runs.is_empty(),
-            "no extractor run should be recorded when the worker is unavailable"
+            rendered.contains("WARNING: 1 Rust build context(s) needed extraction"),
+            "rendered summary: {rendered}"
+        );
+    }
+
+    /// Rust mirror of
+    /// `cxx_driver_missing_on_second_update_after_edit_records_failed_run_with_warning`,
+    /// end to end across two real updates: a context successfully extracted
+    /// once, then edited while the worker becomes unavailable, must not
+    /// silently fall back to reuse-only with no trace. Before the fix, the
+    /// second update recorded no extractor run at all for this context, so
+    /// it stayed in a "previous shard failed"-style limbo across every
+    /// subsequent update with nothing in `codekb query`'s coverage or the
+    /// update summary pointing at it.
+    #[test]
+    fn rust_worker_missing_on_second_update_after_edit_records_failed_run_with_warning() {
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-worker-missing-after-edit");
+        let config = config_with_rust_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        // First update, with the worker present: succeeds normally.
+        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        assert!(!first.rust_extraction_skipped);
+        assert_eq!(first.rust_extraction_unavailable_contexts, 0);
+        let first_runs = store.extractor_runs(first.snapshot).unwrap();
+        assert_eq!(first_runs.len(), 1);
+        assert_eq!(first_runs[0].status, ExtractorRunStatus::Succeeded);
+
+        // Touch the source so the second update's incremental decision needs
+        // `Extract`, not `Reuse` -- then run it with no worker configured at
+        // all (mirrors the C++-side test above: `run_update` takes
+        // `ra_worker: Option<&RaWorkerConfig>` directly, so passing `None`
+        // exercises the worker-absent path with no process environment to
+        // fight with).
+        fs::write(
+            repo.path().join("rustproj").join("src").join("lib.rs"),
+            "pub fn f() -> i32 { g() }\npub fn g() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let second = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+
+        assert!(second.rust_extraction_skipped);
+        assert_eq!(
+            second.rust_extraction_unavailable_contexts, 1,
+            "the edited context needed extraction and must be counted, not silently skipped"
+        );
+        assert_eq!(store.active_snapshot().unwrap(), Some(second.snapshot));
+
+        let runs = store.extractor_runs(second.snapshot).unwrap();
+        assert_eq!(
+            runs.len(),
+            1,
+            "a Failed run must be recorded for the context needing extraction: {runs:#?}"
+        );
+        assert_eq!(runs[0].status, ExtractorRunStatus::Failed);
+        assert_eq!(
+            runs[0].diagnostics.as_deref(),
+            Some("codekb-ra-worker not found; extraction required but unavailable")
+        );
+
+        let rendered = render_summary(&config, &second).unwrap();
+        assert!(
+            rendered.contains("WARNING: 1 Rust build context(s) needed extraction"),
+            "rendered summary: {rendered}"
         );
     }
 
