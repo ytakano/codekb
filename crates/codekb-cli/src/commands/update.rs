@@ -140,9 +140,14 @@ pub struct UpdateSummary {
     pub cxx_failed_shards: usize,
     /// True when C++ build contexts were discovered but
     /// `codekb-clang-driver` could not be located, so no C++ semantic
-    /// extraction ran at all (facts limited to whatever
-    /// `[scip]`/build-context discovery itself produced). Extraction is
-    /// optional until the driver is packaged with the `codekb` binary.
+    /// extraction ran at all this update (facts limited to whatever
+    /// `[scip]`/build-context discovery itself produced). Harmless when
+    /// nothing needed extraction (a pure-reuse or pure-Rust repository, see
+    /// [`Self::cxx_extraction_unavailable_contexts`]), but when at least one
+    /// `Extract`-decided context existed, that field is nonzero and each
+    /// such context now gets a synthesized [`ExtractorRunStatus::Failed`]
+    /// run (`plan/codekb.md` item 43's defect-resolution record) instead of
+    /// silently vanishing from coverage.
     pub cxx_extraction_skipped: bool,
     /// Number of C++ compilation-database entries skipped because their
     /// main file lies outside the repository root (e.g. ament's vendored
@@ -174,6 +179,21 @@ pub struct UpdateSummary {
     /// value here means the primary mechanism regressed and this safety net
     /// caught it; report it as a codekb defect.
     pub cxx_missing_extraction_jobs: usize,
+    /// Number of `Extract`-decided C++ build contexts for which
+    /// [`ensure_cxx_extraction_visibility`] synthesized a `Failed` run
+    /// because `codekb-clang-driver` itself could not be located
+    /// ([`Self::cxx_extraction_skipped`]), not because of an internal
+    /// codekb defect. Distinct from [`Self::cxx_missing_extraction_jobs`],
+    /// which flags a regression in the primary extraction-job mechanism:
+    /// this field is the *expected* count when the driver genuinely isn't
+    /// installed and the repository has C++ code waiting to be extracted
+    /// (`plan/codekb.md` item 43's defect-resolution record -- previously
+    /// such a context got no extractor run at all and stayed invisible in
+    /// coverage across every subsequent update). `0` whenever no
+    /// `Extract`-decided C++ context existed while the driver was missing,
+    /// which keeps the quiet [`Self::cxx_extraction_skipped`] message
+    /// unchanged for pure-reuse and pure-Rust repositories.
+    pub cxx_extraction_unavailable_contexts: usize,
     /// The effective `--jobs` value C++ extraction ran with (plan/codekb.md
     /// item 5's "parallel extraction" lever): how many
     /// `codekb-clang-driver` processes [`materialize_cxx`] ran at once.
@@ -764,12 +784,23 @@ fn write_cxx_extraction_summary(out: &mut String, summary: &UpdateSummary) -> Re
     writeln!(out, "  C++ failed shards: {}", summary.cxx_failed_shards)
         .map_err(CliError::SummaryRender)?;
     if summary.cxx_extraction_skipped {
-        writeln!(
-            out,
-            "  C++ semantic extraction skipped: codekb-clang-driver not found \
-             (extraction is optional until the driver is packaged)"
-        )
-        .map_err(CliError::SummaryRender)?;
+        if summary.cxx_extraction_unavailable_contexts > 0 {
+            writeln!(
+                out,
+                "  WARNING: {} C++ build context(s) needed extraction but codekb-clang-driver \
+                 was not found -- recorded as failed runs (visible in `codekb query`'s \
+                 coverage, and re-attempted on the next update)",
+                summary.cxx_extraction_unavailable_contexts
+            )
+            .map_err(CliError::SummaryRender)?;
+        } else {
+            writeln!(
+                out,
+                "  C++ semantic extraction skipped: codekb-clang-driver not found \
+                 (no build context needed extraction)"
+            )
+            .map_err(CliError::SummaryRender)?;
+        }
     }
     if summary.cxx_extraction_jobs > 0 {
         writeln!(
@@ -1525,6 +1556,7 @@ fn new_update_summary(snapshot: SnapshotId) -> UpdateSummary {
         cxx_external_tus_skipped: 0,
         cxx_excluded_assembly: 0,
         cxx_missing_extraction_jobs: 0,
+        cxx_extraction_unavailable_contexts: 0,
         cxx_extraction_jobs: 0,
         cxx_pch_built: 0,
         cxx_pch_failed: 0,
@@ -2371,9 +2403,7 @@ fn materialize_cxx(
         }
     }
 
-    if cxx_driver.is_some() {
-        ensure_cxx_extraction_visibility(store, snapshot, &entries, summary)?;
-    }
+    ensure_cxx_extraction_visibility(store, snapshot, &entries, cxx_driver.is_some(), summary)?;
 
     increment_by(&mut summary.cxx_pch_built, pch_scheduler.built_count())?;
     increment_by(&mut summary.cxx_pch_failed, pch_scheduler.failed_count())?;
@@ -2395,16 +2425,30 @@ fn materialize_cxx(
     Ok(())
 }
 
-/// Plan/codekb.md item 43 DEFECT-A's visibility invariant, as defense in
-/// depth: every `Extract`-decided context [`materialize_cxx`]'s driver
-/// phase was asked to process must end this update with a recorded
-/// extractor run, even if some future extraction-job construction step
-/// (a missing command, an unclassifiable source, or any other mechanism)
-/// somehow failed to produce one for it without returning an error. Called
-/// once, after `materialize_cxx`'s main per-entry loop, only when
-/// `cxx_driver` was configured -- `cxx_driver.is_none()` is a documented,
-/// whole-run skip that [`UpdateSummary::cxx_extraction_skipped`] already
-/// makes visible, and no per-context run is expected in that mode.
+/// Plan/codekb.md item 43's visibility invariant: every `Extract`-decided
+/// context [`materialize_cxx`]'s driver phase was asked to process must end
+/// this update with a recorded extractor run. Called unconditionally, once,
+/// after `materialize_cxx`'s main per-entry loop -- for two distinct gaps,
+/// distinguished by `driver_available`:
+///
+/// - `driver_available: true` (DEFECT-A, the original safety net): some
+///   future extraction-job construction step (a missing command, an
+///   unclassifiable source, or any other mechanism) somehow failed to
+///   produce a run for a planned context without returning an error. This is
+///   always a codekb defect -- every currently-known code path already
+///   records a run for each `Extract`-decided entry inline
+///   (`ingest_cxx_extraction`'s own `record_extractor_run` call) -- and is
+///   counted in [`UpdateSummary::cxx_missing_extraction_jobs`], which stays
+///   `0` in normal operation.
+/// - `driver_available: false`: `cxx_driver` was `None`
+///   ([`UpdateSummary::cxx_extraction_skipped`]), so `materialize_cxx`'s loop
+///   never even attempted these contexts. This is expected whenever
+///   `codekb-clang-driver` genuinely is not installed, not a codekb defect,
+///   and is counted separately in
+///   [`UpdateSummary::cxx_extraction_unavailable_contexts`] -- previously
+///   this case recorded no run at all, so such a context stayed invisible in
+///   coverage and silently retried "previous shard failed" forever with no
+///   trace (`plan/codekb.md` item 43's defect-resolution record).
 ///
 /// Cross-checks every `Extract`-decided entry's [`BuildContextId`] against
 /// [`Store::extractor_runs`]; any with no run recorded for it gets a
@@ -2415,13 +2459,6 @@ fn materialize_cxx(
 /// a run for a build context it interned is exactly that kind of hidden
 /// incompleteness).
 ///
-/// This is a safety net, not the primary mechanism: every currently-known
-/// code path already records a run for each `Extract`-decided entry inline
-/// (`ingest_cxx_extraction`'s own `record_extractor_run` call). A non-zero
-/// [`UpdateSummary::cxx_missing_extraction_jobs`] after this runs means that
-/// primary guarantee regressed somewhere and this fallback caught it, not
-/// that the fallback is expected to fire.
-///
 /// # Errors
 ///
 /// Propagates [`CliError`] from [`Store::extractor_runs`] or
@@ -2430,6 +2467,7 @@ fn ensure_cxx_extraction_visibility(
     store: &Store,
     snapshot: SnapshotId,
     entries: &[CxxDecisionEntry],
+    driver_available: bool,
     summary: &mut UpdateSummary,
 ) -> Result<(), CliError> {
     let recorded: HashSet<BuildContextId> = store
@@ -2437,6 +2475,15 @@ fn ensure_cxx_extraction_visibility(
         .into_iter()
         .filter_map(|run| run.build_context)
         .collect();
+
+    let diagnostic = if driver_available {
+        "codekb internal: this build context was planned for extraction but the \
+         extraction-job construction step produced no job and no run for it \
+         (visibility-invariant fallback, plan/codekb.md item 43 DEFECT-A) -- this is a \
+         codekb defect, please report it"
+    } else {
+        "codekb-clang-driver not found; extraction required but unavailable"
+    };
 
     for entry in entries {
         if !matches!(entry.decision, incremental::ShardDecision::Extract { .. }) {
@@ -2452,14 +2499,13 @@ fn ensure_cxx_extraction_visibility(
             env!("CARGO_PKG_VERSION"),
             None,
             ExtractorRunStatus::Failed,
-            Some(
-                "codekb internal: this build context was planned for extraction but the \
-                 extraction-job construction step produced no job and no run for it \
-                 (visibility-invariant fallback, plan/codekb.md item 43 DEFECT-A) -- this is a \
-                 codekb defect, please report it",
-            ),
+            Some(diagnostic),
         )?;
-        increment(&mut summary.cxx_missing_extraction_jobs)?;
+        if driver_available {
+            increment(&mut summary.cxx_missing_extraction_jobs)?;
+        } else {
+            increment(&mut summary.cxx_extraction_unavailable_contexts)?;
+        }
     }
     Ok(())
 }
@@ -5288,9 +5334,10 @@ mod tests {
         // catch -- a planned-for-extraction context with no run of any
         // kind.
         let mut summary = new_update_summary(snapshot);
-        ensure_cxx_extraction_visibility(&store, snapshot, &entries, &mut summary).unwrap();
+        ensure_cxx_extraction_visibility(&store, snapshot, &entries, true, &mut summary).unwrap();
 
         assert_eq!(summary.cxx_missing_extraction_jobs, 1);
+        assert_eq!(summary.cxx_extraction_unavailable_contexts, 0);
         let runs = store.extractor_runs(snapshot).unwrap();
         assert_eq!(runs.len(), 1, "a synthetic run must be recorded: {runs:#?}");
         assert_eq!(runs[0].build_context, Some(build_context));
@@ -5306,7 +5353,8 @@ mod tests {
         // A second pass over the same entries must not double-record: the
         // gap is now visible, so it is a no-op from here on.
         let mut summary_again = new_update_summary(snapshot);
-        ensure_cxx_extraction_visibility(&store, snapshot, &entries, &mut summary_again).unwrap();
+        ensure_cxx_extraction_visibility(&store, snapshot, &entries, true, &mut summary_again)
+            .unwrap();
         assert_eq!(summary_again.cxx_missing_extraction_jobs, 0);
         assert_eq!(store.extractor_runs(snapshot).unwrap().len(), 1);
     }
@@ -5352,8 +5400,17 @@ mod tests {
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
     }
 
+    /// plan/codekb.md item 43's defect-resolution record: an `Extract`-
+    /// decided C++ build context whose driver is unavailable must no longer
+    /// vanish from the update with no trace. Renamed and updated from the
+    /// prior contract (`cxx_extraction_absent_driver_is_skipped_not_fatal`),
+    /// which asserted `runs.is_empty()` here -- that quiet-skip behavior
+    /// was exactly the defect: this repository has one `Extract`-decided
+    /// C++ context, so the update must now still complete, but must record
+    /// a synthetic `Failed` run for it (coverage-visible, and retried on the
+    /// next update) instead of leaving it with no run at all.
     #[test]
-    fn cxx_extraction_absent_driver_is_skipped_not_fatal() {
+    fn cxx_extraction_absent_driver_records_a_failed_run_for_each_planned_context() {
         // No `DriverConfig` is even constructed here: `run_update` takes
         // `cxx_driver: Option<&DriverConfig>` directly (rather than
         // resolving it from `$CODEKB_CLANG_DRIVER`/the default build
@@ -5370,10 +5427,113 @@ mod tests {
         assert_eq!(summary.cxx_failed_shards, 0);
         assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
 
+        assert_eq!(
+            summary.cxx_extraction_unavailable_contexts, 1,
+            "the one Extract-decided context must be counted as unavailable, not silently \
+             dropped"
+        );
         let runs = store.extractor_runs(summary.snapshot).unwrap();
+        assert_eq!(
+            runs.len(),
+            1,
+            "a Failed run must be recorded for the context needing extraction: {runs:#?}"
+        );
+        assert_eq!(runs[0].status, ExtractorRunStatus::Failed);
+        assert_eq!(
+            runs[0].diagnostics.as_deref(),
+            Some("codekb-clang-driver not found; extraction required but unavailable")
+        );
+
+        // The summary line escalates from a soft skip notice to a WARNING
+        // naming how many contexts could not be extracted.
+        let rendered = render_summary(&config, &summary).unwrap();
         assert!(
-            runs.is_empty(),
-            "no extractor run should be recorded when the driver is unavailable"
+            rendered.contains("WARNING: 1 C++ build context(s) needed extraction"),
+            "rendered summary: {rendered}"
+        );
+    }
+
+    /// plan/codekb.md item 43's defect-resolution record, end to end across
+    /// two real updates: a context successfully extracted once, then edited
+    /// while the driver becomes unavailable, must not silently fall back to
+    /// reuse-only with no trace. Before the fix, the second update recorded
+    /// no extractor run at all for this context, so it stayed in a
+    /// "previous shard failed"-style limbo across every subsequent update
+    /// with nothing in `codekb query`'s coverage or the update summary
+    /// pointing at it -- exactly the live Linux-kernel-repo symptom the
+    /// defect-resolution record describes.
+    #[test]
+    fn cxx_driver_missing_on_second_update_after_edit_records_failed_run_with_warning() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-driver-missing-after-edit");
+        let config = config_with_cxx_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        // First update, with the driver present: succeeds normally.
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert!(!first.cxx_extraction_skipped);
+        assert_eq!(first.cxx_extraction_unavailable_contexts, 0);
+        let first_runs = store.extractor_runs(first.snapshot).unwrap();
+        assert_eq!(first_runs.len(), 1);
+        assert_eq!(first_runs[0].status, ExtractorRunStatus::Succeeded);
+
+        // Touch the source so the second update's incremental decision
+        // needs `Extract`, not `Reuse` -- then run it with no driver
+        // configured at all (unlike `$CODEKB_CLANG_DRIVER` pointing at a
+        // nonexistent path, `run_update` takes `cxx_driver: Option<&
+        // DriverConfig>` directly, so passing `None` exercises the
+        // driver-absent path with no process environment to fight with,
+        // exactly as `cxx_extraction_absent_driver_records_a_failed_run_for_each_planned_context`
+        // does for a first update).
+        fs::write(
+            repo.path().join("src/dummy.cpp"),
+            "int main() { return 1; }\n",
+        )
+        .unwrap();
+
+        let second = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+
+        assert!(second.cxx_extraction_skipped);
+        assert_eq!(
+            second.cxx_extraction_unavailable_contexts, 1,
+            "the edited context needed extraction and must be counted, not silently skipped"
+        );
+        assert_eq!(store.active_snapshot().unwrap(), Some(second.snapshot));
+
+        let runs = store.extractor_runs(second.snapshot).unwrap();
+        assert_eq!(
+            runs.len(),
+            1,
+            "a Failed run must be recorded for the context needing extraction: {runs:#?}"
+        );
+        assert_eq!(runs[0].status, ExtractorRunStatus::Failed);
+        assert_eq!(
+            runs[0].diagnostics.as_deref(),
+            Some("codekb-clang-driver not found; extraction required but unavailable")
+        );
+
+        // Coverage-style failed accounting sees it: `codekb_query::service`'s
+        // `compute_coverage` counts exactly this shape (a build context with
+        // a `Failed` run and no `Succeeded` run) as `failed_contexts`, the
+        // same condition asserted here directly against the store.
+        let contexts = store.build_contexts(second.snapshot).unwrap();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(
+            runs[0].build_context,
+            Some(contexts[0].0),
+            "the failed run must be recorded against the one build context this snapshot has"
+        );
+
+        // The summary carries the WARNING, not the old soft "skipped ...
+        // optional" wording.
+        let rendered = render_summary(&config, &second).unwrap();
+        assert!(
+            rendered.contains("WARNING: 1 C++ build context(s) needed extraction"),
+            "rendered summary: {rendered}"
+        );
+        assert!(
+            !rendered.contains("optional until the driver is packaged"),
+            "rendered summary: {rendered}"
         );
     }
 
@@ -5903,7 +6063,10 @@ mod tests {
         // `ra_worker: Option<&RaWorkerConfig>` directly, so the
         // worker-absent path is exercised simply by passing `None` -- no
         // process environment to fight with (mirrors
-        // `cxx_extraction_absent_driver_is_skipped_not_fatal` above).
+        // `cxx_extraction_absent_driver_records_a_failed_run_for_each_planned_context`
+        // above; plan/codekb.md item 43's visibility-invariant fix is scoped
+        // to C++ only, so this test's quiet-skip assertions below are
+        // unchanged).
         let repo = temp_repo("rust-worker-absent");
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
