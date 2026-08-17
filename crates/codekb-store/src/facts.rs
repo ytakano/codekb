@@ -886,6 +886,78 @@ impl Store {
         usize_from_i64(count)
     }
 
+    /// Sum of `symbols + relations + call_sites` across every DISTINCT
+    /// physical `shards` row of `language` that `snapshot` references --
+    /// counting each physical shard exactly ONCE regardless of how many
+    /// build contexts register it.
+    ///
+    /// This is the semantics `codekb-cli`'s `UpdateSummary::cxx_facts`/
+    /// `rust_facts` ("`C++`/Rust facts ingested") need (plan/codekb.md item
+    /// 43's incremental/reuse accounting record, DEFECT-B): a from-scratch
+    /// extraction already counts a physical shard once -- a header BLOCK
+    /// shared by many translation units (plan item 43's per-header-dedup
+    /// design) contributes to the tally only the first time it is ingested,
+    /// since every later translation unit that references the same
+    /// already-KNOWN block registers it without re-ingesting anything (see
+    /// `codekb-cli`'s `ingest_cxx_extraction`). An incremental update that
+    /// REUSES such a shard into N build contexts must report that same
+    /// physical-shard-once total, not `N` times it -- which is exactly what
+    /// summing [`crate::ReuseStats`] once per reused registration used to do
+    /// (correct for that type's own per-pair contract -- see
+    /// [`Store::reuse_sessions_batch`]'s doc comment -- but wrong once summed
+    /// across a batch that reuses a shared shard into more than one new
+    /// context). Querying the resulting snapshot directly, deduped by shard
+    /// id, gives the same answer regardless of how many registrations
+    /// (fresh or reused) produced it, so a full reindex and an all-reuse
+    /// incremental update over identical content always agree.
+    ///
+    /// Unlike [`Store::fact_counts`] (deliberately per-REGISTRATION, for a
+    /// per-context virtual-view total -- see its own doc comment) and like
+    /// [`Store::distinct_shard_count`], this is per-PHYSICAL-SHARD, scoped
+    /// to `language` since `UpdateSummary` tracks C++ and Rust totals
+    /// separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::SnapshotNotFound`] if `snapshot` does not exist,
+    /// or [`StoreError::IdOverflow`] if the summed total does not fit
+    /// `usize`.
+    pub fn language_fact_total(
+        &self,
+        snapshot: SnapshotId,
+        language: Language,
+    ) -> Result<usize, StoreError> {
+        let guard = self.lock()?;
+        snapshot_state_conn(&guard, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let language_sql = language_to_text(language);
+
+        let (symbols, call_sites): (i64, i64) = guard.query_row(
+            "SELECT COALESCE(SUM(sh.symbol_count), 0), COALESCE(SUM(sh.call_site_count), 0)
+             FROM (SELECT DISTINCT ss.shard_id FROM snapshot_shards ss
+                   JOIN shards s ON s.id = ss.shard_id
+                   WHERE ss.snapshot_id = ?1 AND s.language = ?2) dshard
+             JOIN shards sh ON sh.id = dshard.shard_id",
+            params![snapshot_sql, language_sql],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let relations: i64 = guard.query_row(
+            "SELECT COUNT(*) FROM relations f
+             JOIN (SELECT DISTINCT ss.shard_id FROM snapshot_shards ss
+                   JOIN shards s ON s.id = ss.shard_id
+                   WHERE ss.snapshot_id = ?1 AND s.language = ?2) dshard
+             ON dshard.shard_id = f.shard_id",
+            params![snapshot_sql, language_sql],
+            |row| row.get(0),
+        )?;
+
+        let total = symbols
+            .checked_add(relations)
+            .and_then(|subtotal| subtotal.checked_add(call_sites))
+            .ok_or(StoreError::IdOverflow)?;
+        usize_from_i64(total)
+    }
+
     /// The extractor file table of every shard `snapshot` references,
     /// ordered by `(fact_file_offset, id)`.
     ///

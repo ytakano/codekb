@@ -587,9 +587,32 @@ pub(super) struct ReuseBatchEntry {
 /// into `sink.snapshot` in one [`codekb_store::Store::reuse_sessions_batch`]
 /// transaction, records every referenced file's hash from the preloaded
 /// `file_hashes` map, and records one batched `"shard-reuse"` extractor run
-/// per entry. Returns each entry's fact count (symbols + relations + call
-/// sites), in the same order as `entries` (for
-/// [`super::UpdateSummary::cxx_facts`]/[`super::UpdateSummary::rust_facts`]).
+/// per entry.
+///
+/// # `UpdateSummary::cxx_facts`/`rust_facts` are computed elsewhere (DEFECT-B)
+///
+/// This used to return each entry's [`codekb_store::ReuseStats::copy`] fact
+/// count (symbols + relations + call sites) for the caller to fold into
+/// [`super::UpdateSummary::cxx_facts`]/[`super::UpdateSummary::rust_facts`]
+/// directly. That summed once PER REUSED REGISTRATION -- correct for
+/// [`codekb_store::Store::reuse_sessions_batch`]'s own per-pair contract
+/// (each pair's `ReuseStats` reports exactly what an independent
+/// `reuse_session` call would have), but wrong once accumulated across a
+/// batch that reuses one shared BLOCK shard (plan/codekb.md item 43's
+/// per-header-dedup design) into more than one new build context: the
+/// shard's own facts got counted once per context sharing it, inflating the
+/// summary by that shard's registration multiplicity (measured on the Linux
+/// kernel, 22x fan-out: "C++ facts ingested: 296,801,418" against a true
+/// total of roughly 52,897,361). A from-scratch extraction never has this
+/// problem -- it counts a physical shard once, when first ingested (see
+/// `ingest_cxx_extraction`'s known-BLOCK fast path) -- so the reuse path must
+/// match that same physical-shard-once semantics rather than its own
+/// per-pair one. `super::materialize_cxx`/`super::materialize_rust` now each
+/// compute their own language's total once, after all extraction/reuse work
+/// finishes, via [`codekb_store::Store::language_fact_total`] (deduped by
+/// physical shard id directly against the finished snapshot), so the
+/// extract and reuse paths always agree for identical content regardless of
+/// how many contexts share a shard.
 ///
 /// # Why batched (plan/codekb.md's incremental-update performance work, Part A)
 ///
@@ -634,29 +657,21 @@ pub(super) fn reuse_shards_batch(
     entries: &[ReuseBatchEntry],
     sink: &mut IngestSink<'_>,
     file_hashes: &HashMap<String, String>,
-) -> Result<Vec<usize>, CliError> {
+) -> Result<(), CliError> {
     if entries.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     let pairs: Vec<(BuildContextId, BuildContextId)> = entries
         .iter()
         .map(|entry| (entry.prev_context, entry.new_context))
         .collect();
-    let stats = sink
-        .store
+    // `ReuseStats` (one per pair) is not consulted here for fact counts any
+    // more -- see this function's doc comment (DEFECT-B) -- but the call
+    // itself still does the real work: registering every reused shard into
+    // `sink.snapshot`.
+    sink.store
         .reuse_sessions_batch(prev_snapshot, sink.snapshot, &pairs)?;
-
-    let mut facts = Vec::with_capacity(entries.len());
-    for stat in &stats {
-        let total = stat
-            .copy
-            .symbols
-            .checked_add(stat.copy.relations)
-            .and_then(|total| total.checked_add(stat.copy.call_sites))
-            .ok_or(CliError::CountOverflow)?;
-        facts.push(total);
-    }
 
     // Every reused context's tracked file list, in one whole-snapshot query
     // -- `shard_file_paths` per shard would be `entries.len()` point
@@ -703,7 +718,7 @@ pub(super) fn reuse_shards_batch(
     sink.store
         .record_extractor_runs_batch(sink.snapshot, &runs)?;
 
-    Ok(facts)
+    Ok(())
 }
 
 #[cfg(test)]

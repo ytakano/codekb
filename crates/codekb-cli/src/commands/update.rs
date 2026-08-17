@@ -2299,16 +2299,26 @@ fn materialize_cxx(
         .phase_timings
         .push(("cxx shard reuse (registration)".into(), reuse_total));
 
+    // Computed once, from the finished snapshot, deduped by physical shard
+    // id -- not accumulated incrementally per registration -- so a header
+    // BLOCK shard shared by many contexts (fresh or reused) is counted
+    // exactly once, matching what a from-scratch extraction of the same
+    // content would report (DEFECT-B; see
+    // `incremental::reuse_shards_batch`'s doc comment).
+    summary.cxx_facts = store.language_fact_total(snapshot, Language::Cxx)?;
+
     Ok(())
 }
 
 /// Processes one maximal contiguous run of `Reuse`-decided entries in
 /// `entries`, starting at `run_start` ([`materialize_cxx`]'s doc comment):
 /// finds the run's end, batches the whole run into one
-/// [`incremental::reuse_shards_batch`] call, folds its fact counts into
-/// `summary`, and returns the index just past the run (where
-/// [`materialize_cxx`]'s own loop should resume) plus how long the batch
-/// call took.
+/// [`incremental::reuse_shards_batch`] call, and returns the index just past
+/// the run (where [`materialize_cxx`]'s own loop should resume) plus how
+/// long the batch call took. `summary.cxx_facts` is NOT folded here any more
+/// (DEFECT-B) -- see [`incremental::reuse_shards_batch`]'s doc comment; it is
+/// computed once, from the finished snapshot, after [`materialize_cxx`]
+/// returns.
 ///
 /// # Errors
 ///
@@ -2361,7 +2371,7 @@ fn materialize_cxx_reuse_run(
     }
 
     let reuse_started = std::time::Instant::now();
-    let facts_list = incremental::reuse_shards_batch(
+    incremental::reuse_shards_batch(
         prev_snapshot,
         &batch_entries,
         &mut IngestSink {
@@ -2372,12 +2382,6 @@ fn materialize_cxx_reuse_run(
         file_hashes,
     )?;
     let elapsed = reuse_started.elapsed();
-    for facts in facts_list {
-        summary.cxx_facts = summary
-            .cxx_facts
-            .checked_add(facts)
-            .ok_or(CliError::CountOverflow)?;
-    }
 
     Ok((run_end, elapsed))
 }
@@ -2915,32 +2919,6 @@ struct IngestSink<'a> {
     summary: &'a mut UpdateSummary,
 }
 
-/// Folds one ingested C++ batch's symbol/relation/call-site counts into
-/// `sink.summary.cxx_facts`, shared by [`ingest_cxx_extraction`]'s MAIN-group
-/// and new-BLOCK-group branches (both call one of `ingest_session`/
-/// `ingest_block_shard`, and both must fold the resulting counts the same
-/// way).
-///
-/// # Errors
-///
-/// Returns [`CliError::CountOverflow`] if the running total would overflow.
-fn add_cxx_batch_facts(
-    sink: &mut IngestSink<'_>,
-    stats: &codekb_store::IngestStats,
-) -> Result<(), CliError> {
-    let batch_facts = stats
-        .symbols
-        .checked_add(stats.relations)
-        .and_then(|total| total.checked_add(stats.call_sites))
-        .ok_or(CliError::CountOverflow)?;
-    sink.summary.cxx_facts = sink
-        .summary
-        .cxx_facts
-        .checked_add(batch_facts)
-        .ok_or(CliError::CountOverflow)?;
-    Ok(())
-}
-
 /// Ingests every anchor-file group one already-completed `codekb-clang-driver`
 /// session (`extraction`, produced by [`run_one_cxx_driver`] as part of
 /// [`run_cxx_driver_window`]'s parallel driver phase) carries, each as its
@@ -3072,13 +3050,16 @@ fn ingest_cxx_extraction(
                         .to_owned(),
                 )
             })?;
-            let stats = sink.store.ingest_session(
+            // The resulting `IngestStats` is not consulted for fact counts
+            // here any more -- `summary.cxx_facts` is computed once, from
+            // the finished snapshot, deduped by physical shard id (DEFECT-B;
+            // see `incremental::reuse_shards_batch`'s doc comment).
+            sink.store.ingest_session(
                 sink.snapshot,
                 batch,
                 &extraction.header.extractor_version,
                 Some(extraction.header.protocol_version),
             )?;
-            add_cxx_batch_facts(sink, &stats)?;
             record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
         } else if known_blocks.contains(&group.content_hash) {
             pending_known.push(group.content_hash.clone());
@@ -3089,7 +3070,7 @@ fn ingest_cxx_extraction(
                     "cxx extraction: an unknown block group carried no batch".to_owned(),
                 )
             })?;
-            let stats = sink.store.ingest_block_shard(
+            sink.store.ingest_block_shard(
                 sink.snapshot,
                 build_context,
                 batch,
@@ -3098,7 +3079,6 @@ fn ingest_cxx_extraction(
                 Some(extraction.header.protocol_version),
                 Language::Cxx,
             )?;
-            add_cxx_batch_facts(sink, &stats)?;
             record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
             known_blocks.insert(group.content_hash.clone());
             increment(&mut sink.summary.cxx_blocks_interned)?;
@@ -3516,7 +3496,7 @@ fn materialize_rust(
     let mut reuse_total = std::time::Duration::ZERO;
     if let Some(prev_snapshot) = reuse_prev_snapshot {
         let file_hashes = store.file_hashes(prev_snapshot)?;
-        let facts_list = incremental::reuse_shards_batch(
+        incremental::reuse_shards_batch(
             prev_snapshot,
             &reuse_batch_entries,
             &mut IngestSink {
@@ -3526,12 +3506,6 @@ fn materialize_rust(
             },
             &file_hashes,
         )?;
-        for facts in facts_list {
-            summary.rust_facts = summary
-                .rust_facts
-                .checked_add(facts)
-                .ok_or(CliError::CountOverflow)?;
-        }
         reuse_total = reuse_started.elapsed();
     }
 
@@ -3557,6 +3531,12 @@ fn materialize_rust(
             jobs,
         )?;
     }
+
+    // Computed once, from the finished snapshot, deduped by physical shard
+    // id -- see `materialize_cxx`'s matching `cxx_facts` computation and
+    // `incremental::reuse_shards_batch`'s doc comment (DEFECT-B).
+    summary.rust_facts = store.language_fact_total(snapshot, Language::Rust)?;
+
     Ok(())
 }
 
@@ -3859,22 +3839,16 @@ fn ingest_rust_extraction(
     let protocol_version = extraction.header.protocol_version;
     for batch in &mut extraction.batches {
         rebase_rust_file_paths(repo, workspace_root, batch);
-        let stats = sink.store.ingest_session(
+        // The resulting `IngestStats` is not consulted for fact counts here
+        // any more -- `summary.rust_facts` is computed once, from the
+        // finished snapshot, deduped by physical shard id (DEFECT-B; see
+        // `incremental::reuse_shards_batch`'s doc comment).
+        sink.store.ingest_session(
             sink.snapshot,
             batch,
             &extractor_version,
             Some(protocol_version),
         )?;
-        let batch_facts = stats
-            .symbols
-            .checked_add(stats.relations)
-            .and_then(|total| total.checked_add(stats.call_sites))
-            .ok_or(CliError::CountOverflow)?;
-        sink.summary.rust_facts = sink
-            .summary
-            .rust_facts
-            .checked_add(batch_facts)
-            .ok_or(CliError::CountOverflow)?;
         record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
     }
 
@@ -4936,6 +4910,82 @@ mod tests {
                 .as_deref()
                 .is_some_and(|text| !text.is_empty()),
             "a failed shard must record a non-empty diagnostics summary"
+        );
+    }
+
+    /// DEFECT-A reproduction (plan/codekb.md item 43's incremental/reuse
+    /// accounting record): a repository with ONE valid and ONE permanently
+    /// broken C++ context. The first update must record one succeeded and
+    /// one failed extractor run, both coverage-visible. A second,
+    /// no-change update must retry the failed context (`decide_shard`'s
+    /// "previous shard failed" `Extract` decision) and -- since it fails
+    /// the same way again -- record its `Failed` run in the NEW snapshot
+    /// too, so `store.extractor_runs(new_snapshot)` still contains both the
+    /// carried-forward succeeded run and the freshly-recorded failed one.
+    #[test]
+    fn cxx_second_update_retries_and_still_records_a_failed_shard() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-retry-failed-shard");
+        let config = config_with_many_cxx_sources(&repo, 6, Some(3));
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 3).unwrap();
+
+        assert_eq!(first.cxx_failed_shards, 1);
+        let first_runs = store.extractor_runs(first.snapshot).unwrap();
+        assert_eq!(
+            first_runs.len(),
+            6,
+            "first update: five succeeded + one failed run"
+        );
+        assert_eq!(
+            first_runs
+                .iter()
+                .filter(|run| run.status == ExtractorRunStatus::Succeeded)
+                .count(),
+            5
+        );
+        assert_eq!(
+            first_runs
+                .iter()
+                .filter(|run| run.status == ExtractorRunStatus::Failed)
+                .count(),
+            1
+        );
+
+        // Second update: no files changed at all.
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 3).unwrap();
+
+        assert!(
+            !second.unchanged,
+            "a repo with a permanently-failing shard must never short-circuit as unchanged"
+        );
+        assert_eq!(
+            second.cxx_failed_shards, 1,
+            "the failed context must be retried and fail again on the second update"
+        );
+
+        let second_runs = store.extractor_runs(second.snapshot).unwrap();
+        assert_eq!(
+            second_runs.len(),
+            6,
+            "the NEW snapshot must carry both the reused succeeded runs and a freshly \
+             recorded failed run for the retried context -- DEFECT-A; got: {second_runs:#?}"
+        );
+        assert_eq!(
+            second_runs
+                .iter()
+                .filter(|run| run.status == ExtractorRunStatus::Succeeded)
+                .count(),
+            5
+        );
+        assert_eq!(
+            second_runs
+                .iter()
+                .filter(|run| run.status == ExtractorRunStatus::Failed)
+                .count(),
+            1,
+            "the failed context's retry must record a Failed run in the new snapshot -- DEFECT-A"
         );
     }
 
@@ -7207,6 +7257,72 @@ mod tests {
             store.list_snapshots().unwrap(),
             vec![(first.snapshot, SnapshotState::Active)],
             "the short-circuited snapshot must be gc'd away immediately"
+        );
+    }
+
+    /// DEFECT-B reproduction (plan/codekb.md item 43's incremental/reuse
+    /// accounting record): one header shared by 3 translation units, plus a
+    /// fourth, unrelated standalone TU that is edited between updates -- just
+    /// enough to force the second update to actually materialize (an
+    /// all-unchanged repo would short-circuit before ever calling
+    /// `incremental::reuse_shards_batch`, per the O-1 no-change
+    /// short-circuit, so it can never exercise this accounting path) while
+    /// the 3 header-sharing TUs (and the shared header's own BLOCK shard)
+    /// are all `Reuse`-decided. `summary.cxx_facts` must report the SAME
+    /// total both times: a from-scratch extraction counts the shared block's
+    /// facts once (`ingest_cxx_extraction`'s known-BLOCK fast path never
+    /// adds to the tally for anything but the first context to see a given
+    /// block), so an all-reuse incremental update over the same content must
+    /// too, not once per REUSING context.
+    #[test]
+    fn cxx_facts_do_not_inflate_when_a_shared_shard_is_reused_by_several_contexts() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-shared-shard-facts-no-inflation");
+
+        let mut sources = write_shared_header_cxx_sources(&repo, 3, 1);
+        let standalone_rel = "src/standalone.cpp";
+        fs::write(
+            repo.path().join(standalone_rel),
+            "int standalone_value() { return 1; }\n",
+        )
+        .unwrap();
+        sources.push(standalone_rel.to_owned());
+        let source_refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+        write_compile_commands(&repo, &source_refs);
+        let config = config_with_cxx_compile_commands();
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert!(!first.unchanged);
+        assert_eq!(first.cxx_failed_shards, 0);
+        assert_eq!(first.shards_extracted, 4);
+        assert!(first.cxx_facts > 0, "{first:#?}");
+
+        // Edit ONLY the standalone TU (same fact SHAPE, different literal),
+        // leaving the shared header and its 3 including TUs byte-identical:
+        // the standalone context decides `Extract` (its own tracked file
+        // changed), every header-sharing context decides `Reuse` and
+        // re-registers its full shard list -- main shard plus the shared
+        // header's BLOCK shard -- three separate times in ONE
+        // `reuse_shards_batch` call.
+        fs::write(
+            repo.path().join(standalone_rel),
+            "int standalone_value() { return 2; }\n",
+        )
+        .unwrap();
+
+        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert!(
+            !second.unchanged,
+            "editing the standalone TU must prevent the no-change short-circuit"
+        );
+        assert_eq!(second.shards_extracted, 1, "only the standalone TU");
+        assert_eq!(second.shards_reused, 3, "the 3 header-sharing TUs");
+
+        assert_eq!(
+            second.cxx_facts, first.cxx_facts,
+            "an all-reuse-plus-one-edit update must report the SAME total fact count as the \
+             original full extraction over equivalent content -- DEFECT-B"
         );
     }
 
