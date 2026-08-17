@@ -352,6 +352,19 @@ impl Store {
     /// not run yet, or does not cover this snapshot) is simply omitted, not
     /// an error -- exactly like the old table's absence of a row for it.
     ///
+    /// **Memory warning**: the per-shard scan above iterates
+    /// `snapshot_shard_entries` -- one entry per REGISTRATION, not one per
+    /// physical shard -- so this materializes one `(symbol_id, norm_id)`
+    /// pair per SYNTHESIZED session (the 4.56-million-row Autoware
+    /// measurement above predates plan/codekb.md item 43's shard sharing,
+    /// where the physical-to-synthesized ratio can be much larger).
+    /// Superseded for production use by `codekb-query`'s `SymbolNormResolver`
+    /// (per-shard norm vectors plus registration binary search, O(physical
+    /// symbols + registrations) memory, plan/codekb.md item 43 Stage 6d) and
+    /// `codekb-logic`/`-graph`'s norm-keyed physical scans (Stage 6c); kept
+    /// only as a cross-crate equivalence oracle for tests, never called from
+    /// production code (verified by grep at Stage 6f).
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on database failure, or

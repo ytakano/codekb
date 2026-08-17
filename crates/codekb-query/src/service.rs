@@ -125,16 +125,32 @@ pub(crate) struct SessionPlacement {
 impl QueryService {
     /// Opens a query service over `snapshot` in `store`.
     ///
-    /// Every structure built here scans `snapshot`'s DISTINCT physical
-    /// shards at most once each (plan/codekb.md item 43 Stage 6d), not
-    /// once per build-context registration: a header BLOCK shard shared by
-    /// many registrations in one snapshot contributes its facts to this
-    /// service in time and memory proportional to its own physical size
-    /// plus its registration count, never to the (potentially far larger)
-    /// number of synthesized sessions those registrations imply. See this
-    /// module's private `PlacementIndex`, `physical_norm_sessions`,
-    /// `scan_relations`, and `scan_call_sites` for the four per-shard scans
-    /// this performs.
+    /// Every structure built here SCANS `snapshot`'s DISTINCT physical
+    /// shards at most once each (plan/codekb.md item 43 Stage 6d), not once
+    /// per build-context registration: a header BLOCK shard shared by many
+    /// registrations in one snapshot is read from `store` in time and
+    /// memory proportional to its own physical size plus its registration
+    /// count, never to the (potentially far larger) number of synthesized
+    /// sessions those registrations imply. See this module's private
+    /// `PlacementIndex`, `physical_norm_sessions`, `scan_relations`, and
+    /// `scan_call_sites` for the four per-shard scans this performs.
+    ///
+    /// One family is a deliberate, documented exception to "proportional to
+    /// physical size plus registration count": call sites carry genuinely
+    /// per-registration data (their own virtual `id`/span/evidence/
+    /// `build_context`, exactly like `codekb-graph`'s `CallEdge` --
+    /// `scan_call_sites`'s own doc comment), so `call_sites_by_id` and the
+    /// unresolved/empty-candidate side indexes it builds hold one entry per
+    /// REGISTRATION of a physical call site, not one per physical call
+    /// site -- i.e. proportional to physical call sites TIMES registration
+    /// count (item 35's record measured 1,028,492 such entries on the
+    /// Autoware index; plan/codekb.md item 43 Stage 6f's scale test
+    /// measures the same shape at synthetic scale). Symbols and relations
+    /// do not share this cost: a relation's or a session placement's
+    /// virtual identity is either irrelevant (relations resolve straight to
+    /// registration-invariant norm ids) or reconstructed lazily at lookup
+    /// time from a physical row plus the queried registration
+    /// (`PlacementIndex`), never materialized per registration up front.
     ///
     /// # Errors
     ///

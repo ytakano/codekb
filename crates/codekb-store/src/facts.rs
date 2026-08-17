@@ -1238,6 +1238,18 @@ impl Store {
     /// facts (for example, a golden-fixture harness checking store
     /// read-back), not for interactive symbol lookup.
     ///
+    /// **Memory warning**: this materializes one row per SYNTHESIZED session
+    /// (physical row x registration count), not once per physical shard --
+    /// on a snapshot with a shard shared across many build contexts (plan/
+    /// codekb.md item 43's header-BLOCK shards), that can be orders of
+    /// magnitude larger than the snapshot's physical fact volume. Superseded
+    /// for production use by the physical shard-local readers plus
+    /// registration-offset arithmetic (plan/codekb.md item 43 Stage 6 --
+    /// `codekb-normalize`/`-validate`/`-logic`/`-graph`/`-query` all read
+    /// this way now); kept only as a cross-crate equivalence oracle for
+    /// tests, never called from production code (verified by grep at Stage
+    /// 6f).
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on database failure, or
@@ -1263,6 +1275,14 @@ impl Store {
     /// at all (see [`SessionPlacement`]'s doc comment), so this cuts both the
     /// memory and the I/O/CPU `all_symbols` spends materializing the names
     /// and stable key nobody here reads.
+    ///
+    /// **Memory warning**: still one row per SYNTHESIZED session (physical
+    /// row x registration count), not once per physical shard -- superseded
+    /// for production use by the physical shard-local placement reader plus
+    /// registration-offset arithmetic (`codekb-query`'s `PlacementIndex`,
+    /// plan/codekb.md item 43 Stage 6d); kept only as a cross-crate
+    /// equivalence oracle for tests, never called from production code
+    /// (verified by grep at Stage 6f).
     ///
     /// # Errors
     ///
@@ -1292,6 +1312,14 @@ impl Store {
     /// two projections are separate types rather than one union). Reads with
     /// no join at all, exactly like [`Store::session_placements`].
     ///
+    /// **Memory warning**: still one row per SYNTHESIZED session (physical
+    /// row x registration count), not once per physical shard -- superseded
+    /// for production use by `codekb-validate`'s physical shard-local pass 1
+    /// scan plus registration-multiplicity arithmetic (plan/codekb.md item
+    /// 43 Stage 6e); kept only as a cross-crate equivalence oracle for
+    /// tests, never called from production code (verified by grep at Stage
+    /// 6f).
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on database failure, or
@@ -1317,6 +1345,14 @@ impl Store {
     /// by virtual id -- see [`ValidationEvidence`]'s doc comment for why this
     /// reads with no join into `strings` at all, unlike [`Store::all_evidence`].
     ///
+    /// **Memory warning**: still one row per SYNTHESIZED session (physical
+    /// row x registration count), not once per physical shard -- superseded
+    /// for production use by `codekb-validate`'s physical shard-local pass 1
+    /// scan plus registration-multiplicity arithmetic (plan/codekb.md item
+    /// 43 Stage 6e); kept only as a cross-crate equivalence oracle for
+    /// tests, never called from production code (verified by grep at Stage
+    /// 6f).
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on database failure, or
@@ -1341,6 +1377,15 @@ impl Store {
     /// Every relation stored in `snapshot`, ordered by
     /// `(symbol_offset, subject, kind, object)`.
     ///
+    /// **Memory warning**: still one row per SYNTHESIZED session (physical
+    /// row x registration count), not once per physical shard -- superseded
+    /// for production use by `codekb-normalize`/`-logic`/`-query`'s physical
+    /// shard-local relation scans (a relation's endpoints resolve to
+    /// registration-invariant norm ids, so a once-per-shard scan suffices;
+    /// plan/codekb.md item 43 Stages 6b/6c/6d); kept only as a cross-crate
+    /// equivalence oracle for tests, never called from production code
+    /// (verified by grep at Stage 6f).
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on database failure, or
@@ -1361,6 +1406,18 @@ impl Store {
 
     /// Every call site stored in `snapshot`, ordered by virtual id,
     /// regardless of caller.
+    ///
+    /// **Memory warning**: still one row per SYNTHESIZED session (physical
+    /// row x registration count), not once per physical shard -- superseded
+    /// for production use by `codekb-graph`/`-query`'s physical shard-local
+    /// call-site scans (plan/codekb.md item 43 Stages 6c/6d; note that a
+    /// call site's own virtual id/span/evidence/`build_context` are
+    /// genuinely per-registration, so those scans still expand one
+    /// [`CallSiteFact`] per registration -- the win over this reader is
+    /// reading each physical shard's rows only once, not re-reading them
+    /// from the store once per registration); kept only as a cross-crate
+    /// equivalence oracle for tests, never called from production code
+    /// (verified by grep at Stage 6f).
     ///
     /// # Errors
     ///
@@ -1384,6 +1441,13 @@ impl Store {
     /// Every call target stored in `snapshot`, ordered by
     /// `(call_site_offset, call_site, target)`, regardless of which call
     /// site it belongs to.
+    ///
+    /// **Memory warning**: still one row per SYNTHESIZED session (physical
+    /// row x registration count), not once per physical shard -- superseded
+    /// for production use by `codekb-graph`/`-query`'s physical shard-local
+    /// call-target scans (plan/codekb.md item 43 Stages 6c/6d); kept only as
+    /// a cross-crate equivalence oracle for tests, never called from
+    /// production code (verified by grep at Stage 6f).
     ///
     /// # Errors
     ///
@@ -1467,6 +1531,21 @@ impl Store {
     /// acceptable divergence since a partially-NULL span group is possible
     /// only via direct database corruption, never via this crate's own
     /// write path.
+    ///
+    /// **Memory warning**: despite the narrower per-row projection above,
+    /// this still iterates `snapshot`'s REGISTRATIONS (one
+    /// `snapshot_shard_entries` entry per build context that registered a
+    /// shard), so it materializes one row per SYNTHESIZED session, not once
+    /// per physical shard -- on a snapshot with a shard shared across many
+    /// build contexts (plan/codekb.md item 43's header-BLOCK shards), that
+    /// can be orders of magnitude larger than the snapshot's physical fact
+    /// volume (the 4.56-million-row Autoware measurement above predates
+    /// that sharing). Superseded for production use by
+    /// `codekb-normalize`'s physical-shard-scoped grouping pass, which folds
+    /// each physical row once via `GroupAggregate::observe_n(multiplicity)`
+    /// (plan/codekb.md item 43 Stage 6b); kept only as a cross-crate
+    /// equivalence oracle for tests, never called from production code
+    /// (verified by grep at Stage 6f).
     ///
     /// # Errors
     ///
