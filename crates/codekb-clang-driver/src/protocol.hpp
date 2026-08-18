@@ -30,7 +30,19 @@ constexpr uint32_t kSchemaVersion = 1;
 // (`extractor_version`) and on every `Evidence` record this driver emits
 // (`Evidence::extractor_version`) -- one constant so the two can never
 // drift apart.
-constexpr std::string_view kExtractorVersion = "0.1.0";
+//
+// BUMP THIS whenever the driver's EMISSION SEMANTICS change (new fact
+// kinds, changed classification, new fields populated): `codekb update`'s
+// incremental decide loop reuses a context's shards unless its inputs OR
+// this version changed, so a semantics change without a bump silently
+// leaves stale facts in every already-indexed repository. Found live:
+// the function-pointer-binding emission (plan item 42 follow-up, FP-1)
+// shipped without a bump and a kernel-tree update said "no changes
+// detected", reusing pre-FP facts wholesale.
+//
+// 0.2.0: BindsFunctionPointer relations from initializers/assignments and
+//        declared field targets on unresolved function-pointer call sites.
+constexpr std::string_view kExtractorVersion = "0.2.0";
 
 // The severity of one diagnostic (`codekb_schema::protocol::
 // DiagnosticSeverity`).
