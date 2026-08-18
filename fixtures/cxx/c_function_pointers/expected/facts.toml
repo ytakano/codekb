@@ -1,7 +1,7 @@
 schema = 1
 language = "cxx"
 feature = "c_function_pointers"
-note = "C's only dynamic-dispatch idiom: an ops-struct of function pointers. `invoke`'s call through `o->read(x)` is Unresolved (unknown_function_pointer_target), NOT a candidate set: the driver's resolve_pointer_callee heuristic (extractor.cpp) only resolves a callee that is itself a DeclRefExpr to a local VarDecl with a directly-visible initializer, and never tracks value flow through a struct field assigned in one function (configure) and read in another (invoke) -- `o->read` is a MemberExpr, not a DeclRefExpr, so it falls straight to unknown-target. This is a documented, accepted limitation for this pass; no new resolution machinery was added to change it."
+note = "C's only dynamic-dispatch idiom: an ops-struct of function pointers. `invoke`'s call through `o->read(x)` is Unresolved (unknown_function_pointer_target), NOT a candidate set: the driver's resolve_pointer_callee heuristic (extractor.cpp) only resolves a callee that is itself a DeclRefExpr to a local VarDecl with a directly-visible initializer, and never tracks value flow through a struct field assigned in one function (configure) and read in another (invoke) -- `o->read` is a MemberExpr, not a DeclRefExpr, so it falls straight to unknown-target. plan/codekb.md item 43 Stage FP-1: bindings plus the declared target are now emitted (binds_function_pointer relations from configure's assignments and default_ops's designated initializer, and invoke's call site now carries declared_target = ops::read) -- candidate derivation across those bindings happens at merge time (a later stage), so the call itself stays Unresolved."
 
 [[symbol]]
 path = "ops"
@@ -37,6 +37,22 @@ language = "c"
 kind = "contains"
 from = "ops"
 to = "ops::read"
+
+[[relation]]
+kind = "binds_function_pointer"
+from = "ops::read"
+to = "read_fast"
+
+[[relation]]
+kind = "binds_function_pointer"
+from = "ops::read"
+to = "read_slow"
+
+[[call]]
+caller = "invoke"
+dispatch = "function_pointer"
+resolution = "unresolved"
+declared_target = "ops::read"
 
 [[unresolved]]
 within = "invoke"

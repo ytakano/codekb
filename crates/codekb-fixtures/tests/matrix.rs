@@ -56,6 +56,10 @@ const CXX_FEATURES: &[&str] = &[
     // First-class C support: C's only dynamic-dispatch idiom (an
     // ops-struct of function pointers).
     "c_function_pointers",
+    // plan/codekb.md item 43 Stage FP-1: cross-TU seed for C ops-struct
+    // function-pointer binding relations and the call site's declared
+    // target, unified by the shared header's field StableSymbolKey.
+    "c_ops_struct_cross_tu",
 ];
 
 const RUST_FEATURES: &[&str] = &[
@@ -141,6 +145,7 @@ const RELATION_KINDS: &[&str] = &[
     "declares_test",
     "references_test_target",
     "test_gated",
+    "binds_function_pointer",
 ];
 
 const DISPATCH_KINDS: &[&str] = &[

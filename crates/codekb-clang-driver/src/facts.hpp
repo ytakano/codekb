@@ -101,6 +101,11 @@ enum class RelationKind {
   Throws,
   Allocates,
   AccessesGlobalState,
+  // plan/codekb.md item 43 Stage FP-1: subject = a function-pointer-typed
+  // struct/union field symbol, object = a concrete function bound into it
+  // (designated/positional initializer or explicit assignment). Mirrors
+  // `codekb_schema::enums::RelationKind::BindsFunctionPointer`.
+  BindsFunctionPointer,
 };
 
 std::string_view relation_kind_name(RelationKind kind);

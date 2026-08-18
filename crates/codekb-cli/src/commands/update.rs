@@ -5226,6 +5226,201 @@ mod tests {
         }
     }
 
+    /// Writes the two-TU shape of `fixtures/cxx/c_ops_struct_cross_tu`
+    /// inline under `repo` (plan/codekb.md item 43 Stage FP-1's cross-TU
+    /// seed for C ops-struct function-pointer resolution): a shared
+    /// `ops.h` declaring `struct ops { int (*read)(int); int
+    /// (*write)(int); }`, `provider.c` binding both fields to concrete
+    /// functions via a designated-initializer table (the Linux kernel's
+    /// `struct file_operations` shape), and `caller.c` calling through one
+    /// field via a parameter without ever seeing `provider.c`'s table.
+    /// Returns a `Config` pointing at both translation units with Rust
+    /// disabled.
+    fn config_with_ops_struct_cross_tu_fixture(repo: &RepoRoot) -> Config {
+        fs::create_dir_all(repo.path().join("src")).unwrap();
+        fs::write(
+            repo.path().join("src/ops.h"),
+            "struct ops {\n    int (*read)(int);\n    int (*write)(int);\n};\n",
+        )
+        .unwrap();
+
+        let provider_rel = "src/provider.c";
+        fs::write(
+            repo.path().join(provider_rel),
+            "#include \"ops.h\"\n\
+             int read_impl(int x) { return x + 1; }\n\
+             int write_impl(int x) { return x - 1; }\n\
+             const struct ops table = {\n    .read = read_impl,\n    .write = write_impl,\n};\n",
+        )
+        .unwrap();
+
+        let caller_rel = "src/caller.c";
+        fs::write(
+            repo.path().join(caller_rel),
+            "#include \"ops.h\"\n\
+             int call_read(struct ops *o, int x) { return o->read(x); }\n",
+        )
+        .unwrap();
+
+        let compile_commands = json!([
+            {
+                "directory": repo.path().to_string_lossy(),
+                "file": provider_rel,
+                "arguments": ["cc", "-x", "c", "-std=c11", "-c", provider_rel],
+            },
+            {
+                "directory": repo.path().to_string_lossy(),
+                "file": caller_rel,
+                "arguments": ["cc", "-x", "c", "-std=c11", "-c", caller_rel],
+            }
+        ]);
+        fs::write(
+            repo.path().join("compile_commands.json"),
+            serde_json::to_string_pretty(&compile_commands).unwrap(),
+        )
+        .unwrap();
+
+        Config {
+            version: CONFIG_VERSION,
+            repository: RepositorySection::default(),
+            cxx: CxxSection {
+                compile_commands: vec![PathBuf::from("compile_commands.json")],
+                ..CxxSection::default()
+            },
+            rust: RustSection {
+                enabled: false,
+                ..RustSection::default()
+            },
+            scip: ScipSection::default(),
+            daemon: DaemonSection::default(),
+        }
+    }
+
+    /// plan/codekb.md item 43 Stage FP-1: the C ops-struct cross-TU seed.
+    /// `ops::read`/`ops::write` are declared once, in a header shared by
+    /// `provider.c` (which binds both fields to concrete functions via a
+    /// designated-initializer table) and `caller.c` (which calls through
+    /// one field via a parameter, never seeing `provider.c`'s table at
+    /// all). Their two per-TU session symbols must normalize to ONE norm
+    /// id each, so that `provider.c`'s `binds_function_pointer` relations
+    /// and `caller.c`'s call-site `declared_target` -- reached from
+    /// different shards -- name the SAME identity once pooled into one
+    /// snapshot: exactly the fact shape a later widening stage will derive
+    /// `may` candidates from. Resolution itself stays `Unresolved` in this
+    /// stage (checked at the driver level by
+    /// `crates/codekb-extract-cxx/tests/golden.rs`'s
+    /// `c_ops_struct_cross_tu` fixture); this test's own job is the
+    /// store-level, post-normalize identity claim the driver-level fixture
+    /// cannot make on its own.
+    #[test]
+    fn c_ops_struct_cross_tu_field_norm_id_unifies_bindings_and_declared_target() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-ops-struct-cross-tu");
+        let config = config_with_ops_struct_cross_tu_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(summary.cxx_failed_shards, 0);
+        let snapshot = summary.snapshot;
+
+        let symbols_by_id: HashMap<SymbolId, _> = store
+            .all_symbols(snapshot)
+            .unwrap()
+            .into_iter()
+            .map(|symbol| (symbol.id, symbol))
+            .collect();
+
+        // The field's norm id: several per-TU session symbols (the FIELD's
+        // own home copy in ops.h's group, PLUS a declaration-only stub in
+        // each TU's own main-file group -- one per group that references
+        // the field from a fact anchored in that TU itself, per
+        // `grouping.cpp`'s endpoint rule: `binds_function_pointer`'s
+        // evidence anchors to the initializer/assignment in provider.c, and
+        // the call site's declared_target anchors to caller.c, so each TU
+        // contributes both a home-group copy and a stub) all unifying to
+        // ONE identity.
+        let field_norm_id = |qualified_name: &str| -> u32 {
+            let sessions = store
+                .symbol_by_qualified_name(snapshot, qualified_name)
+                .unwrap();
+            assert!(
+                sessions.len() >= 2,
+                "{qualified_name} should have at least one session symbol per TU: {sessions:?}"
+            );
+            let norm_ids: HashSet<u32> = sessions
+                .iter()
+                .map(|symbol| {
+                    store
+                        .norm_id_of(snapshot, symbol.id)
+                        .unwrap()
+                        .expect("every session symbol must be mapped to a norm id")
+                })
+                .collect();
+            assert_eq!(
+                norm_ids.len(),
+                1,
+                "{qualified_name}'s per-TU session symbols must unify to one norm id: \
+                 {norm_ids:?}"
+            );
+            let norm_id = *norm_ids.iter().next().unwrap();
+            let members = store.session_symbols_of(snapshot, norm_id).unwrap();
+            for symbol in &sessions {
+                assert!(
+                    members.contains(&symbol.id),
+                    "session_symbols_of must include every session symbol it was derived from"
+                );
+            }
+            norm_id
+        };
+        let read_norm_id = field_norm_id("ops::read");
+        let write_norm_id = field_norm_id("ops::write");
+
+        // provider.c's binding relations: subject normalizes to the
+        // field's norm id, object is the concrete function.
+        let has_binding = |field_norm_id: u32, function_name: &str| -> bool {
+            store
+                .all_relations(snapshot)
+                .unwrap()
+                .into_iter()
+                .filter(|relation| relation.kind == RelationKind::BindsFunctionPointer)
+                .any(|relation| {
+                    let subject_norm_id = store.norm_id_of(snapshot, relation.subject).unwrap();
+                    let object_name = symbols_by_id
+                        .get(&relation.object)
+                        .map(|symbol| symbol.qualified_name.as_str());
+                    subject_norm_id == Some(field_norm_id) && object_name == Some(function_name)
+                })
+        };
+        assert!(
+            has_binding(read_norm_id, "read_impl"),
+            "expected a binds_function_pointer relation from ops::read's norm id to read_impl"
+        );
+        assert!(
+            has_binding(write_norm_id, "write_impl"),
+            "expected a binds_function_pointer relation from ops::write's norm id to write_impl"
+        );
+
+        // caller.c's call site: declared_target must resolve to the SAME
+        // norm id as ops::read, even though it comes from a different
+        // shard (caller.c) than the binding relation above (provider.c).
+        let call_read_declared_target_norm_id = store
+            .all_call_sites(snapshot)
+            .unwrap()
+            .into_iter()
+            .find(|site| {
+                symbols_by_id
+                    .get(&site.caller)
+                    .is_some_and(|caller| caller.qualified_name == "call_read")
+            })
+            .and_then(|site| site.declared_target)
+            .and_then(|target| store.norm_id_of(snapshot, target).unwrap());
+        assert_eq!(
+            call_read_declared_target_norm_id,
+            Some(read_norm_id),
+            "call_read's call site declared_target must resolve to ops::read's norm id"
+        );
+    }
+
     /// Fix 1 regression test (plan/codekb.md item 43 DEFECT-A): the `.S`
     /// entry must never be interned as a build context, so the first update
     /// records exactly one succeeded run, zero failed runs, and the

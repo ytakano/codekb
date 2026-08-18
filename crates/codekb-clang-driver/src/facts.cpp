@@ -7,6 +7,7 @@
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MD5.h>
 #include <llvm/Support/Path.h>
@@ -102,8 +103,16 @@ std::string_view relation_kind_name(RelationKind kind) {
     return "allocates";
   case RelationKind::AccessesGlobalState:
     return "accesses_global_state";
+  case RelationKind::BindsFunctionPointer:
+    return "binds_function_pointer";
   }
-  return "contains";
+  // Every `RelationKind` enumerator is handled above, so reaching this point
+  // means `kind` holds a value outside the enum's declared range (a corrupt
+  // or out-of-range value, e.g. from memory corruption or an enum grown on
+  // one side without updating this switch) -- silently mapping it to
+  // `"contains"` would misclassify the emitted fact rather than surface the
+  // bug, a fact-integrity hazard. Fail loudly instead.
+  llvm::report_fatal_error("relation_kind_name: RelationKind value has no known name");
 }
 
 std::string_view dispatch_kind_name(DispatchKind kind) {

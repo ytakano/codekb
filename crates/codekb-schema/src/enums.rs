@@ -84,7 +84,12 @@ pub enum SymbolKind {
 ///   13b's transitive derivation), `Allocates` (`CXXNewExpr`), and
 ///   `AccessesGlobalState` (a reference to a non-`const`/`constexpr`
 ///   namespace-scope global; function-local statics and class-scope static
-///   data members are excluded).
+///   data members are excluded). Plan item 43 Stage FP-1 adds
+///   `BindsFunctionPointer` (a concrete function bound into a function-
+///   pointer struct/union field, via a designated/positional initializer or
+///   an explicit assignment); no widening happens yet, so the call site
+///   through such a field stays `Unresolved` even once its binding edges
+///   exist.
 /// * Emitted by the Rust worker (`codekb-ra-worker`): `Awaits`,
 ///   `CrossesFfiBoundary` (pre-existing), plus `ContainsUnsafeOperation` (an
 ///   `unsafe fn` or an `unsafe` block, syntactic -- it does not classify
@@ -163,6 +168,13 @@ pub enum RelationKind {
     /// dyn-dispatch candidate to a call site reachable from a non-test
     /// binary.
     TestGated,
+    /// Subject = a function-pointer-typed struct/union field symbol; object =
+    /// a concrete function assigned/initialized into that field somewhere in
+    /// the corpus. Emitted by extractors at every designated/positional
+    /// initializer and explicit assignment binding a function to the field.
+    /// Merge-time widening (later stage) derives May candidate sets for calls
+    /// through the field from these edges.
+    BindsFunctionPointer,
 }
 
 /// The dispatch mechanism at a call site and its expected resolution contract

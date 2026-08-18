@@ -1,0 +1,12 @@
+[
+  {
+    "directory": ".",
+    "file": "src/provider.c",
+    "arguments": ["cc", "-x", "c", "-std=c11", "-c", "src/provider.c"]
+  },
+  {
+    "directory": ".",
+    "file": "src/caller.c",
+    "arguments": ["cc", "-x", "c", "-std=c11", "-c", "src/caller.c"]
+  }
+]

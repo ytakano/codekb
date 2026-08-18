@@ -1,0 +1,53 @@
+schema = 1
+language = "cxx"
+feature = "c_ops_struct_cross_tu"
+note = "Cross-TU seed for plan/codekb.md item 43 Stage FP-1 (C ops-struct function-pointer resolution). ops.h declares a shared `struct ops` with two function-pointer fields; provider.c binds both fields to concrete functions via a designated-initializer table (the Linux kernel's `struct file_operations` shape); caller.c calls through one field via a parameter, never seeing provider.c's table. The field symbol's StableSymbolKey unifies across both translation units (declared once in the shared header), so provider.c's `binds_function_pointer` bindings and caller.c's call-site `declared_target` name the SAME field once pooled -- exactly the fact shape a later widening stage will derive `may` candidates from. Resolution stays Unresolved in this stage; no candidate derivation happens here."
+
+[[symbol]]
+path = "ops"
+kind = "class"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "read_impl"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "write_impl"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[symbol]]
+path = "call_read"
+kind = "function"
+has_definition = true
+language = "c"
+
+[[relation]]
+kind = "contains"
+from = "ops"
+to = "ops::read"
+
+[[relation]]
+kind = "binds_function_pointer"
+from = "ops::read"
+to = "read_impl"
+
+[[relation]]
+kind = "binds_function_pointer"
+from = "ops::write"
+to = "write_impl"
+
+[[call]]
+caller = "call_read"
+dispatch = "function_pointer"
+resolution = "unresolved"
+declared_target = "ops::read"
+
+[[unresolved]]
+within = "call_read"
+reason = "unknown_function_pointer_target"

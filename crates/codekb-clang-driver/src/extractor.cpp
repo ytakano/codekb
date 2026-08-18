@@ -769,6 +769,60 @@ public:
     return true;
   }
 
+  // `binds_function_pointer`, initializer half (plan/codekb.md item 43
+  // Stage FP-1; docs/semantic-model.md's C language-coverage discussion):
+  // a struct/union initializer list binding a concrete function into a
+  // function-pointer field, e.g. a designated `{ .read = read_slow }` or
+  // the Linux kernel's `static const struct file_operations x = { .read_iter
+  // = f, ... }` shape. `current_caller()` is deliberately NOT consulted --
+  // unlike a call site or a `throws`/`allocates` effect, this edge is a
+  // structural property of the initializer itself, not of whichever
+  // function's body happens to contain it (mirroring `VisitCXXBaseSpecifier`
+  // recording `inherits` regardless of caller context). See
+  // `collect_function_pointer_bindings` for why only the SEMANTIC form is
+  // walked.
+  bool VisitInitListExpr(clang::InitListExpr *list) {
+    // The node `RecursiveASTVisitor`'s default traversal actually reaches
+    // here is NOT reliably the semantic form: a plain (non-designated,
+    // non-reordered) list has no separate dual at all, so IT is already
+    // semantic (`isSemanticForm()` true, `getSemanticForm()` null); a
+    // designated or reordering list, in contrast, is reached in its
+    // SYNTACTIC form (`isSemanticForm()` false), and its semantic dual --
+    // the one with inits reordered/padded to declaration order, which
+    // `collect_function_pointer_bindings` needs -- is only reachable via
+    // `getSemanticForm()`. Redirecting here, rather than filtering on
+    // `isSemanticForm()` and skipping the rest, is what makes both a
+    // designated (`{ .read = f }`) and a positional (`{ f, g }`) top-level
+    // initializer work uniformly.
+    clang::InitListExpr *semantic = list->isSemanticForm() ? list : list->getSemanticForm();
+    if (semantic != nullptr) {
+      collect_function_pointer_bindings(semantic);
+    }
+    return true;
+  }
+
+  // `binds_function_pointer`, assignment half: `o->read = read_fast;`. Only
+  // a direct function reference on the RHS counts (matching the
+  // initializer half's rule) -- a null, another pointer value, or a call
+  // result is never a binding this pass tracks.
+  bool VisitBinaryOperator(clang::BinaryOperator *binop) {
+    if (binop->getOpcode() != clang::BO_Assign) {
+      return true;
+    }
+    auto *member = llvm::dyn_cast<clang::MemberExpr>(binop->getLHS()->IgnoreParenCasts());
+    if (member == nullptr) {
+      return true;
+    }
+    auto *field = llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
+    if (field == nullptr || !is_function_pointer_field(field)) {
+      return true;
+    }
+    if (clang::FunctionDecl *function = strip_to_function_ref(binop->getRHS())) {
+      emit_binds_function_pointer(field, function, binop->getSourceRange());
+    }
+    return true;
+  }
+
   // `throws` (docs/semantic-model.md Phase 13a): extraction method is the
   // syntactic presence of a `throw` expression, so a rethrow (`throw;`,
   // `getSubExpr() == nullptr`) counts as a throw site here; propagation of
@@ -1289,9 +1343,15 @@ private:
     return site->evidence;
   }
 
+  // `declared_target` defaults to `std::nullopt` for the pointer-to-member
+  // call site (still unresolved with no field/member to name); the plain
+  // function-pointer call site (`handle_function_pointer_call`) passes the
+  // callee's own field symbol when the callee is a `MemberExpr` (plan/
+  // codekb.md item 43 Stage FP-1).
   void emit_unresolved_call(uint32_t caller, clang::SourceRange range, DispatchKind dispatch,
-                            ResolutionFailure failure) {
-    emit_call_site(caller, range, dispatch, Resolution::unresolved(failure), std::nullopt,
+                            ResolutionFailure failure,
+                            std::optional<uint32_t> declared_target = std::nullopt) {
+    emit_call_site(caller, range, dispatch, Resolution::unresolved(failure), declared_target,
                    std::nullopt);
   }
 
@@ -1525,6 +1585,25 @@ private:
     clang::FunctionDecl *function = nullptr; // valid iff kind == Function.
   };
 
+  // A plain function reference stripped of parens/implicit casts and an
+  // optional leading `&`: `&f` or `f`. Shared by `resolve_pointer_callee`
+  // (a function-pointer VARIABLE's initializer) and the function-pointer
+  // FIELD binding collectors below (an initializer/assignment RHS) -- both
+  // need exactly the same "does this expression name a function directly"
+  // check (plan/codekb.md item 43 Stage FP-1: "do NOT emit for non-function
+  // RHS -- only direct function references").
+  static clang::FunctionDecl *strip_to_function_ref(clang::Expr *expr) {
+    clang::Expr *target_expr = expr->IgnoreParenCasts();
+    if (auto *unary = llvm::dyn_cast<clang::UnaryOperator>(target_expr);
+        unary != nullptr && unary->getOpcode() == clang::UO_AddrOf) {
+      target_expr = unary->getSubExpr()->IgnoreParenCasts();
+    }
+    if (auto *fn_ref = llvm::dyn_cast<clang::DeclRefExpr>(target_expr)) {
+      return llvm::dyn_cast<clang::FunctionDecl>(fn_ref->getDecl());
+    }
+    return nullptr;
+  }
+
   static PointerResolution resolve_pointer_callee(clang::Expr *callee_expr) {
     auto *decl_ref = llvm::dyn_cast<clang::DeclRefExpr>(callee_expr->IgnoreParenCasts());
     if (decl_ref == nullptr) {
@@ -1550,18 +1629,30 @@ private:
       }
     }
 
-    // A plain function reference: `&f` or `f`.
-    clang::Expr *target_expr = init_stripped;
-    if (auto *unary = llvm::dyn_cast<clang::UnaryOperator>(target_expr);
-        unary != nullptr && unary->getOpcode() == clang::UO_AddrOf) {
-      target_expr = unary->getSubExpr()->IgnoreParenCasts();
-    }
-    if (auto *fn_ref = llvm::dyn_cast<clang::DeclRefExpr>(target_expr)) {
-      if (auto *function = llvm::dyn_cast<clang::FunctionDecl>(fn_ref->getDecl())) {
-        return PointerResolution{PointerResolution::Kind::Function, function};
-      }
+    if (clang::FunctionDecl *function = strip_to_function_ref(init_stripped)) {
+      return PointerResolution{PointerResolution::Kind::Function, function};
     }
     return {};
+  }
+
+  // The struct/union field a call's callee expression names, when it is a
+  // `MemberExpr` on one (plan/codekb.md item 43 Stage FP-1: `o->read(x)`'s
+  // declared_target becomes `ops::read`'s own symbol, via the same
+  // `ensure_symbol`/`get_symbol_in_group` stub path every other
+  // cross-group reference uses). `std::nullopt` for every other
+  // unresolved-function-pointer-call shape (a plain variable, an array
+  // element, ...), which leaves `declared_target` unset exactly as before
+  // this task for those cases.
+  std::optional<uint32_t> declared_field_target(clang::Expr *callee_expr) {
+    auto *member = llvm::dyn_cast<clang::MemberExpr>(callee_expr->IgnoreParenCasts());
+    if (member == nullptr) {
+      return std::nullopt;
+    }
+    auto *field = llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
+    if (field == nullptr) {
+      return std::nullopt;
+    }
+    return ensure_symbol(field);
   }
 
   void handle_function_pointer_call(uint32_t caller, clang::CallExpr *call) {
@@ -1574,7 +1665,124 @@ private:
     const ResolutionFailure failure = resolution.kind == PointerResolution::Kind::Dlsym
                                           ? ResolutionFailure::UnsupportedDynamicLoading
                                           : ResolutionFailure::UnknownFunctionPointerTarget;
-    emit_unresolved_call(caller, range, DispatchKind::FunctionPointer, failure);
+    emit_unresolved_call(caller, range, DispatchKind::FunctionPointer, failure,
+                         declared_field_target(call->getCallee()));
+  }
+
+  // Whether `field`'s CANONICAL type is a function pointer (plan/codekb.md
+  // item 43 Stage FP-1's binding filter): a `typedef`'d function-pointer
+  // field must still count, hence `getCanonicalType()` rather than a direct
+  // check on the as-written type.
+  static bool is_function_pointer_field(const clang::FieldDecl *field) {
+    return field->getType().getCanonicalType()->isFunctionPointerType();
+  }
+
+  // Emits one `binds_function_pointer` relation: `field` (a function-
+  // pointer-typed struct/union field) -> `function` (the concrete function
+  // bound into it), evidenced at `range` (the initializer/assignment
+  // expression). A no-op if either endpoint cannot be interned as a symbol.
+  void emit_binds_function_pointer(const clang::FieldDecl *field, clang::FunctionDecl *function,
+                                   clang::SourceRange range) {
+    const std::optional<uint32_t> field_symbol = ensure_symbol(field);
+    if (!field_symbol) {
+      return;
+    }
+    const std::optional<uint32_t> function_symbol = ensure_symbol(function);
+    if (!function_symbol) {
+      return;
+    }
+    const SpanPair spans = make_span_pair(range);
+    const uint64_t evidence = builder_.add_evidence(spans.source_span, spans.expansion_span);
+    builder_.add_relation(RelationKind::BindsFunctionPointer, *field_symbol, *function_symbol,
+                          evidence);
+  }
+
+  // One (field, initializer expression) pair from a SEMANTIC
+  // `InitListExpr`, reached either directly from
+  // `collect_function_pointer_bindings`'s struct/union zip or its union
+  // arm. Recurses into a nested `InitListExpr` (a record-typed field, e.g.
+  // the kernel's array-of-ops-tables shape's per-element sub-object) via
+  // `collect_function_pointer_bindings` itself; skips an implicit filler
+  // (`ImplicitValueInitExpr`, the semantic form's placeholder for a field
+  // the source never mentioned); and otherwise emits a
+  // `binds_function_pointer` edge only when `field` is itself
+  // function-pointer-typed and `init` (after stripping) names a function
+  // directly -- never for a null/other-pointer/call-result RHS.
+  void bind_function_pointer_field_init(const clang::FieldDecl *field, clang::Expr *init) {
+    if (init == nullptr || llvm::isa<clang::ImplicitValueInitExpr>(init)) {
+      return;
+    }
+    if (auto *nested = llvm::dyn_cast<clang::InitListExpr>(init)) {
+      collect_function_pointer_bindings(nested);
+      return;
+    }
+    if (!is_function_pointer_field(field)) {
+      return;
+    }
+    if (clang::FunctionDecl *function = strip_to_function_ref(init)) {
+      emit_binds_function_pointer(field, function, init->getSourceRange());
+    }
+  }
+
+  // Walks one SEMANTIC `InitListExpr` for `binds_function_pointer` edges
+  // (plan/codekb.md item 43 Stage FP-1). An array type recurses into each
+  // element that is itself an `InitListExpr` (the kernel's
+  // array-of-ops-tables shape); a union picks its one
+  // `getInitializedFieldInUnion()` initializer; a struct (or a plain C
+  // union is handled above, so this arm is structs only) zips
+  // `RecordDecl::fields()` against `InitListExpr::getInit(i)` by POSITION
+  // -- valid only because the SEMANTIC form (unlike the syntactic,
+  // as-written form) always reorders and pads its inits to declaration
+  // order regardless of whether the source used designated or positional
+  // syntax, so this one zip handles both uniformly without needing to
+  // inspect any designator itself.
+  //
+  // Marks every list it visits in `processed_init_lists_` FIRST (returning
+  // immediately if already marked): `VisitInitListExpr` always redirects to
+  // a list's semantic form before calling here, but Clang's default
+  // `RecursiveASTVisitor` traversal separately walks the AS-WRITTEN
+  // (syntactic) children too, so a nested record-typed field's own
+  // initializer list can be reached BOTH by this function's own recursion
+  // (from a semantic parent's `getInit(i)`) AND, independently, by
+  // `VisitInitListExpr` firing again for that nested list's own written
+  // form and redirecting it to its semantic dual -- this guard is what
+  // keeps that case (and the plain, no-separate-form case, which is
+  // trivially its own semantic form) to exactly one emission attempt.
+  void collect_function_pointer_bindings(clang::InitListExpr *list) {
+    if (list == nullptr || !processed_init_lists_.insert(list).second) {
+      return;
+    }
+    const clang::QualType type = list->getType();
+    if (type->isArrayType()) {
+      for (unsigned i = 0; i < list->getNumInits(); ++i) {
+        if (auto *element = llvm::dyn_cast_or_null<clang::InitListExpr>(list->getInit(i))) {
+          collect_function_pointer_bindings(element);
+        }
+      }
+      return;
+    }
+    const clang::RecordDecl *record = type->getAsRecordDecl();
+    if (record == nullptr) {
+      return;
+    }
+    if (const clang::RecordDecl *def = record->getDefinition()) {
+      record = def;
+    }
+    if (record->isUnion()) {
+      if (clang::FieldDecl *field = list->getInitializedFieldInUnion();
+          field != nullptr && list->getNumInits() > 0) {
+        bind_function_pointer_field_init(field, list->getInit(0));
+      }
+      return;
+    }
+    unsigned index = 0;
+    for (const clang::FieldDecl *field : record->fields()) {
+      if (index >= list->getNumInits()) {
+        break;
+      }
+      bind_function_pointer_field_init(field, list->getInit(index));
+      ++index;
+    }
   }
 
   // `overrides` edges: one per direct overridden method Clang resolved,
@@ -1773,6 +1981,12 @@ private:
   std::vector<std::optional<uint32_t>> function_stack_;
   std::vector<TypeRefContext> type_context_stack_;
   llvm::DenseMap<clang::FileID, bool> external_file_cache_;
+  // Every semantic `InitListExpr` already walked by
+  // `collect_function_pointer_bindings` (plan/codekb.md item 43 Stage
+  // FP-1), so a list reached both by that manual recursion and by
+  // `VisitInitListExpr`'s own default traversal is only ever processed
+  // once; see `collect_function_pointer_bindings`'s doc comment.
+  llvm::SmallPtrSet<const clang::InitListExpr *, 16> processed_init_lists_;
 };
 
 // Records `#include` directives as `File`-kind symbols plus `includes`
