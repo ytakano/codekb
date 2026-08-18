@@ -190,7 +190,121 @@ fn default_watch_debounce_ms() -> u64 {
     u64::try_from(codekb_mcp::daemon::DEFAULT_WATCH_DEBOUNCE.as_millis()).unwrap_or(2000)
 }
 
+/// Environment variable that, when set to exactly `1`, makes [`main`]
+/// install [`install_sigusr1_backtrace_handler`]'s `SIGUSR1` handler before
+/// dispatching to any subcommand.
+const BACKTRACE_ON_SIGUSR1_ENV_VAR: &str = "CODEKB_BACKTRACE_ON_SIGUSR1";
+
+/// Installs a `SIGUSR1` handler that dumps the interrupted thread's
+/// backtrace to stderr, gated behind `$CODEKB_BACKTRACE_ON_SIGUSR1=1`
+/// (`plan/codekb.md` item 43, DEFECT-D). A no-op when the variable is
+/// unset, so this has zero effect on ordinary runs.
+///
+/// # Why this exists, and why it is opt-in
+///
+/// DEFECT-D records a `codekb update` observed busy-spinning at 100%
+/// single-threaded user CPU for hours, on a machine where
+/// `perf_event_paranoid=4` blocks `perf` and `yama.ptrace_scope=1` blocks
+/// `ptrace` attach -- so the spin could not be attributed with either of the
+/// usual external tools. This handler exists solely to make a *future*
+/// occurrence attributable from inside the process itself: `kill -SIGUSR1
+/// <pid>` is delivered to whichever thread the kernel currently picks
+/// (exactly the spinning one, if there is one, since it is the one actually
+/// running), and that thread prints its own backtrace to stderr -- no perf,
+/// no ptrace, and no debugger attach required.
+///
+/// # Signal-safety: intentionally, narrowly violated
+///
+/// [`std::backtrace::Backtrace::force_capture`] and `eprintln!` both
+/// allocate and format text, so calling them from a signal handler is not
+/// async-signal-safe: if the interrupted code was itself inside a
+/// non-reentrant allocator call, running this handler is technically
+/// undefined behavior. This is accepted deliberately, not overlooked --
+/// this handler is diagnostic-only, opt-in, default-off, and its only
+/// realistic failure mode is crashing a process that is already stuck and
+/// about to be killed for diagnosis anyway. A strictly async-signal-safe
+/// handler (writing raw, unresolved frame addresses with `write(2)`) would
+/// not answer DEFECT-D's actual question -- "which function is this thread
+/// spinning in" -- without a separate offline symbolization pass this
+/// project has no other use for.
+///
+/// # `RUST_BACKTRACE`
+///
+/// Unaffected either way: unlike the panic hook's backtrace,
+/// [`std::backtrace::Backtrace::force_capture`] always resolves symbols
+/// regardless of `RUST_BACKTRACE`/`RUST_LIB_BACKTRACE`.
+#[cfg(unix)]
+fn install_sigusr1_backtrace_handler() {
+    if std::env::var(BACKTRACE_ON_SIGUSR1_ENV_VAR).as_deref() != Ok("1") {
+        return;
+    }
+
+    #[expect(
+        clippy::as_conversions,
+        reason = "libc::sigaction's sa_sigaction field is a raw `sighandler_t` (usize); casting \
+                  an extern \"C\" fn pointer to it (via an intermediate raw pointer, required by \
+                  rustc's function_casts_as_integer lint) has no TryFrom/From alternative"
+    )]
+    let handler_addr = handle_sigusr1_backtrace as *const () as usize;
+
+    // SAFETY: `action` is a `libc::sigaction` fully zero-initialized by
+    // `mem::zeroed` and then every field the kernel reads
+    // (`sa_sigaction`/`sa_mask`/`sa_flags`) is explicitly set before
+    // `sigaction` is called, so no field is read uninitialized.
+    // `sigemptyset`/`sigaction` are each given a live, valid pointer to
+    // `action` (or `action.sa_mask`) for the duration of their own call and
+    // nothing else aliases it concurrently. The installed handler,
+    // `handle_sigusr1_backtrace`, is a plain `extern "C" fn(c_int)`, matching
+    // the signature `sigaction` expects for a non-`SA_SIGINFO` handler.
+    // Passing `null_mut()` for `oldact` is valid per `sigaction(2)` (the
+    // previous disposition is simply not returned); this process never
+    // needs to restore it.
+    #[allow(
+        unsafe_code,
+        reason = "raw libc::sigaction: no signal-handling crate (e.g. signal-hook) is a direct \
+                  dependency of codekb-cli -- only signal-hook-registry is, transitively through \
+                  tokio's \"signal\" feature, and it exposes no public handler-registration API \
+                  of its own -- so this narrow, best-effort handler uses libc directly; see \
+                  SAFETY above"
+    )]
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler_addr;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        if libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()) != 0 {
+            eprintln!(
+                "codekb: failed to install SIGUSR1 backtrace handler: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+/// Non-Unix fallback: `SIGUSR1` and `sigaction` are POSIX-only, so this
+/// diagnostic is simply unavailable elsewhere -- `$CODEKB_BACKTRACE_ON_SIGUSR1`
+/// is silently a no-op rather than a build error on those platforms.
+#[cfg(not(unix))]
+fn install_sigusr1_backtrace_handler() {}
+
+/// The `SIGUSR1` handler [`install_sigusr1_backtrace_handler`] installs:
+/// dumps the interrupted thread's backtrace to stderr behind a fixed marker
+/// line (`codekb: SIGUSR1 backtrace (CODEKB_BACKTRACE_ON_SIGUSR1)`) that log
+/// greps can key on, followed by this process's pid. See
+/// [`install_sigusr1_backtrace_handler`]'s doc comment for why this
+/// deliberately does not keep to strict async-signal-safety.
+#[cfg(unix)]
+extern "C" fn handle_sigusr1_backtrace(_signum: libc::c_int) {
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    eprintln!(
+        "codekb: SIGUSR1 backtrace (CODEKB_BACKTRACE_ON_SIGUSR1) pid={}\n{backtrace}",
+        std::process::id()
+    );
+}
+
 fn main() -> ExitCode {
+    install_sigusr1_backtrace_handler();
+
     let cli = Cli::parse();
 
     match cli.command {

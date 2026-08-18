@@ -6088,6 +6088,191 @@ mod tests {
         );
     }
 
+    // --- DEFECT-D liveness regression tests (plan/codekb.md item 43): a
+    // `codekb update` process was once observed busy-spinning at 100%
+    // single-threaded CPU for hours, on a machine where `perf`/`ptrace` are
+    // both blocked, so the spin itself could not be attributed. A code audit
+    // found no spin loops (every channel/IO wait blocks; the delegated-path
+    // poll loop sleeps). These two tests instead pin the *known*
+    // driver-death shapes `run_update` must already survive without
+    // hanging, so a future regression in either one is caught here rather
+    // than rediscovered live.
+
+    /// Writes a `codekb-clang-driver` stand-in that exits immediately with a
+    /// nonzero status, without ever writing a byte of protocol output to
+    /// stdout, and returns a [`DriverConfig`] pointing at it.
+    ///
+    /// This is deliberately different from
+    /// [`config_with_broken_cxx_fixture`]: that fixture is a real driver
+    /// invocation that completes its protocol session normally with
+    /// `summary.failed = true`, because the *translation unit* fails to
+    /// parse -- `codekb_extract_cxx::run_driver`'s `Ok` path. This fixture
+    /// makes the *driver process itself* crash before ever starting a
+    /// session -- `run_driver`'s `Err(ExtractCxxError::DriverExit)` path.
+    /// `codekb-extract-cxx/tests/driver_integration.rs`'s
+    /// `default_resource_limits_do_not_break_normal_extraction_but_a_tiny_memory_limit_fails`
+    /// already exercises `DriverExit` at the `run_driver` level (via a 1-byte
+    /// memory rlimit); this repository's own orchestration level
+    /// (`run_update`) had no equivalent regression test before this one.
+    fn instant_failure_cxx_driver_config(repo: &RepoRoot) -> DriverConfig {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = repo.path().join("fake-cxx-driver-exit1.sh");
+        fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        DriverConfig::new(script)
+    }
+
+    /// A driver process that crashes outright (as opposed to completing a
+    /// protocol session that merely reports a failed translation unit) is a
+    /// per-shard [`codekb_extract_cxx::ExtractCxxError::DriverExit`], which
+    /// [`materialize_cxx`]'s sequential pass propagates with `?` rather than
+    /// recording a per-context `Failed` run and continuing -- deliberately,
+    /// per [`run_cxx_driver_window`]'s own doc comment ("matching the point
+    /// serial extraction would have failed at"): a driver crash is treated
+    /// as a systemic failure of this update, not a per-translation-unit
+    /// diagnostic. The liveness property this test actually pins is
+    /// narrower than that design choice: whatever `run_update` decides to
+    /// return, it must return **promptly** (this whole test easily finishes
+    /// well inside the surrounding test harness's own timeout) rather than
+    /// hang, and the snapshot must not be left `Active` -- i.e. a crashed
+    /// driver can never look like "the update was fine".
+    #[test]
+    fn cxx_driver_exits_immediately_with_failure_fails_the_update_promptly() {
+        let repo = temp_repo("cxx-driver-exit1");
+        let config = config_with_member_calls_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+        let driver = instant_failure_cxx_driver_config(&repo);
+
+        let started = std::time::Instant::now();
+        let result = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "run_update took {elapsed:?} for a driver that exits in milliseconds"
+        );
+        match result {
+            Err(CliError::ExtractCxx(codekb_extract_cxx::ExtractCxxError::DriverExit {
+                ..
+            })) => {}
+            other => {
+                panic!("expected Err(CliError::ExtractCxx(DriverExit {{ .. }})), got {other:?}")
+            }
+        }
+        assert_eq!(
+            store.active_snapshot().unwrap(),
+            None,
+            "a crashed driver must never leave a snapshot Active -- this is the repository's \
+             very first update, so there was no previous active snapshot for it to fall back to"
+        );
+    }
+
+    /// Writes a `codekb-clang-driver` stand-in that ignores every argument
+    /// and stdin entirely and sleeps forever, first recording its own pid to
+    /// `<repo>/driver.pid`, and returns a [`DriverConfig`] with a short
+    /// (2s) timeout pointing at it.
+    ///
+    /// `exec`s straight into `sleep` rather than leaving it as a grandchild
+    /// of the shell, so the fake driver has the same single-process shape
+    /// as the real `codekb-clang-driver`: `Child::kill`ing the pid
+    /// `run_driver` itself spawned is then guaranteed to kill the process
+    /// actually sleeping, with no process-group plumbing required (and this
+    /// test's "no child left running" assertion actually proves something
+    /// about `run_driver`'s own kill-on-timeout path, not about `sh`/`sleep`
+    /// parent-child mechanics).
+    fn hanging_cxx_driver_config(repo: &RepoRoot) -> (DriverConfig, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = repo.path().join("fake-cxx-driver-hang.sh");
+        let pidfile = repo.path().join("driver.pid");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 10000\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        let driver = DriverConfig {
+            timeout: Duration::from_secs(2),
+            ..DriverConfig::new(script)
+        };
+        (driver, pidfile)
+    }
+
+    /// The HANG half of the DEFECT-D liveness pair: a driver that never
+    /// writes a single protocol frame and never exits on its own. Pins two
+    /// things at once -- `run_driver`'s wall-clock timeout actually fires
+    /// (`codekb update` does not block forever on a wedged driver) and its
+    /// kill-on-timeout path actually terminates the child process it spawned
+    /// (no orphaned `codekb-clang-driver`-shaped process left running after
+    /// `run_update` returns).
+    #[test]
+    fn cxx_driver_hang_is_killed_on_timeout_and_the_update_finishes_promptly() {
+        let repo = temp_repo("cxx-driver-hang");
+        let config = config_with_member_calls_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+        let (driver, pidfile) = hanging_cxx_driver_config(&repo);
+
+        let started = std::time::Instant::now();
+        let result = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "run_update took {elapsed:?} -- the 2s driver timeout must make it return promptly, \
+             not hang for anywhere near the fake driver's sleep(10000)"
+        );
+        match result {
+            Err(CliError::ExtractCxx(codekb_extract_cxx::ExtractCxxError::Timeout { seconds })) => {
+                assert_eq!(seconds, 2);
+            }
+            other => panic!("expected Err(CliError::ExtractCxx(Timeout {{ .. }})), got {other:?}"),
+        }
+
+        // By the time `run_driver` returns a `Timeout` error it has already
+        // called `Child::kill` followed by a blocking `Child::wait` (see
+        // `driver.rs`'s `run_driver` doc comment, "Design: timeout without
+        // unsound cross-thread signaling"), so the fake driver's pid must no
+        // longer exist at all -- not merely be unresponsive.
+        let pid_text = fs::read_to_string(&pidfile)
+            .unwrap_or_else(|err| panic!("fake driver never wrote its pidfile: {err}"));
+        let pid: u32 = pid_text.trim().parse().unwrap_or_else(|err| {
+            panic!("fake driver wrote a non-numeric pidfile {pid_text:?}: {err}")
+        });
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the timed-out fake driver process (pid {pid}) must have been killed on timeout, \
+             not left running"
+        );
+    }
+
     /// DEFECT-A reproduction (plan/codekb.md item 43's incremental/reuse
     /// accounting record): a repository with ONE valid and ONE permanently
     /// broken C++ context. The first update must record one succeeded and
