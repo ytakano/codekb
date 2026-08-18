@@ -142,16 +142,29 @@ impl CallGraph {
 /// (base and widened alike) the call site contributes, since effective
 /// completeness is a property of the call site, not of one target.
 ///
-/// Every call site whose resolution is [`Resolution::Unresolved`]
-/// contributes no edge, but is recorded in the unresolved side table keyed
-/// by its caller's norm id, for frontier reporting by [`crate::find_paths`].
-/// Every `candidate_set` call site with zero targets *after* widening (a
-/// legitimate empty candidate set, docs/semantic-model.md section 3.1)
-/// likewise contributes no edge, but is recorded in the
-/// `CallGraph::empty_candidates_at` side table, keyed the same way, so it
-/// stays visible and distinguishable from the unresolved frontier -- a call
-/// site widening backfills with a cross-context target is, by construction,
-/// no longer empty.
+/// Every call site whose resolution is [`Resolution::Unresolved`] and has no
+/// `widened_call_targets` row contributes no edge, but is recorded in the
+/// unresolved side table keyed by its caller's norm id, for frontier
+/// reporting by [`crate::find_paths`]. Every `candidate_set` call site with
+/// zero targets *after* widening (a legitimate empty candidate set,
+/// docs/semantic-model.md section 3.1) likewise contributes no edge, but is
+/// recorded in the `CallGraph::empty_candidates_at` side table, keyed the
+/// same way, so it stays visible and distinguishable from the unresolved
+/// frontier -- a call site widening backfills with a cross-context target is,
+/// by construction, no longer empty.
+///
+/// Stage FP-2 (plan/codekb.md item 43) adds a second source of
+/// `widened_call_targets` rows, this time attached to an `Unresolved`
+/// (rather than `candidate_set`) call site: provenance
+/// [`EdgeProvenance::FunctionPointerBinding`], one `May` [`CallEdge`] per
+/// concrete function some `RelationKind::BindsFunctionPointer` relation
+/// binds to the field the call site's `declared_target` names. Such a site's
+/// base resolution never changes -- it still contributes no *base* edge --
+/// but it leaves the unresolved side table (and joins the widened-edge
+/// output) exactly when it has at least one widened row, with a
+/// `completeness` of `snapshot`'s `effective_completeness` row (always
+/// `CandidateCompleteness::Unknown` when normalization wrote one for this
+/// overlay) or `Unknown` itself as the safe default otherwise.
 ///
 /// # Physical shards, not per-registration bulk reads (plan/codekb.md item
 /// # 43 Stage 6c)
@@ -306,6 +319,10 @@ fn load_shard_group(
     let call_sites = store.shard_call_sites(group.shard_id, first.build_context_id)?;
     let call_targets = store.shard_call_targets(group.shard_id)?;
     let targets_by_site = index_local_targets(&call_targets);
+    let ctx = CallSiteEdgeContext {
+        widened_by_site,
+        effective_completeness,
+    };
 
     for call_site in &call_sites {
         let caller_virtual = to_virtual_symbol(first.symbol_offset, call_site.caller)?;
@@ -328,11 +345,18 @@ fn load_shard_group(
         for registration in &group.registrations {
             let virtual_call_site =
                 to_virtual_call_site(registration.call_site_offset, call_site.id)?;
+            let site = RegisteredCallSite {
+                caller_norm,
+                virtual_call_site,
+                call_site,
+                registration,
+            };
 
-            let Resolution::Unresolved(reason) = &call_site.resolution else {
-                let Resolution::CandidateSet(base) = &call_site.resolution else {
-                    // Exact: Must edges only, no completeness, never widened
-                    // (widening only ever targets a `candidate_set` call site).
+            match &call_site.resolution {
+                Resolution::Exact => {
+                    // Must edges only, no completeness, never widened
+                    // (widening only ever targets a `candidate_set` or
+                    // `Unresolved` call site).
                     for edge in base_edges(
                         &resolved_targets,
                         caller_norm,
@@ -342,68 +366,173 @@ fn load_shard_group(
                     )? {
                         accumulator.insert_edge(edge);
                     }
-                    continue;
-                };
-                let completeness = effective_completeness
-                    .get(&virtual_call_site)
-                    .copied()
-                    .unwrap_or(*base);
-                let site_widened = widened_by_site.get(&virtual_call_site);
-
-                let has_any_target =
-                    !resolved_targets.is_empty() || site_widened.is_some_and(|w| !w.is_empty());
-                if !has_any_target {
+                }
+                Resolution::CandidateSet(base) => {
+                    emit_candidate_set_edges(&site, &resolved_targets, *base, &ctx, accumulator)?;
+                }
+                Resolution::Unresolved(reason) => {
+                    // Stage FP-2 (plan/codekb.md item 43): an `Unresolved`
+                    // site (base resolution unchanged, per
+                    // docs/semantic-model.md section 3.1) whose
+                    // `declared_target` field has at least one recorded
+                    // `RelationKind::BindsFunctionPointer` binding gets `May`
+                    // edges from the `function_pointer_binding` overlay
+                    // instead of landing in the unresolved frontier --
+                    // mirroring the `CandidateSet` arm's own widened-target
+                    // handling.
+                    if emit_function_pointer_binding_edges(&site, &ctx, accumulator)? {
+                        continue;
+                    }
                     accumulator
-                        .empty_candidates
+                        .unresolved
                         .entry(caller_norm)
                         .or_default()
-                        .push(EmptyCandidateSite {
+                        .push(UnresolvedSite {
                             call_site: virtual_call_site,
-                            dispatch: call_site.dispatch,
-                            completeness,
+                            reason: reason.clone(),
                             build_context: registration.build_context_id,
                             span: to_virtual_span(call_site.span, registration.fact_file_offset)?,
                         });
                 }
-
-                for edge in base_edges(
-                    &resolved_targets,
-                    caller_norm,
-                    virtual_call_site,
-                    registration,
-                    Some(completeness),
-                )? {
-                    accumulator.insert_edge(edge);
-                }
-                for &(target_norm, provenance) in site_widened.into_iter().flatten() {
-                    let evidence =
-                        to_virtual_evidence(registration.evidence_offset, call_site.evidence)?;
-                    accumulator.insert_edge(CallEdge {
-                        caller: caller_norm,
-                        target: target_norm,
-                        modality: EdgeModality::May,
-                        completeness: Some(completeness),
-                        call_site: virtual_call_site,
-                        evidence,
-                        build_context: registration.build_context_id,
-                        provenance,
-                    });
-                }
-                continue;
-            };
-            accumulator
-                .unresolved
-                .entry(caller_norm)
-                .or_default()
-                .push(UnresolvedSite {
-                    call_site: virtual_call_site,
-                    reason: reason.clone(),
-                    build_context: registration.build_context_id,
-                    span: to_virtual_span(call_site.span, registration.fact_file_offset)?,
-                });
+            }
         }
     }
     Ok(())
+}
+
+/// The two overlay indexes [`emit_candidate_set_edges`]/
+/// [`emit_function_pointer_binding_edges`] both need, bundled into one
+/// reference purely to keep those functions' own argument counts under
+/// clippy's `too_many_arguments` threshold.
+struct CallSiteEdgeContext<'a> {
+    widened_by_site: &'a WidenedBySite,
+    effective_completeness: &'a HashMap<CallSiteId, CandidateCompleteness>,
+}
+
+/// One physical call site's per-registration identity, bundled into one
+/// reference for the same reason as [`CallSiteEdgeContext`].
+struct RegisteredCallSite<'a> {
+    caller_norm: u32,
+    virtual_call_site: CallSiteId,
+    call_site: &'a CallSiteFact,
+    registration: &'a ShardRegistration,
+}
+
+/// [`load_shard_group`]'s `candidate_set` branch: emits `site`'s base
+/// targets (as `Must`/`May` edges per their own modality) plus, when
+/// `ctx.widened_by_site` has a row for `site`, its `cross_context` widened
+/// targets -- or records `site` in the empty-candidate side table when
+/// neither contributes anything (a legitimate empty candidate set,
+/// docs/semantic-model.md section 3.1).
+///
+/// # Errors
+///
+/// Returns [`GraphError::IdOverflow`] if a virtual id computed from
+/// `site.registration`'s offset does not fit its storage width.
+fn emit_candidate_set_edges(
+    site: &RegisteredCallSite<'_>,
+    resolved_targets: &[ResolvedTarget],
+    base: CandidateCompleteness,
+    ctx: &CallSiteEdgeContext<'_>,
+    accumulator: &mut GraphAccumulator,
+) -> Result<(), GraphError> {
+    let completeness = ctx
+        .effective_completeness
+        .get(&site.virtual_call_site)
+        .copied()
+        .unwrap_or(base);
+    let site_widened = ctx.widened_by_site.get(&site.virtual_call_site);
+
+    let has_any_target =
+        !resolved_targets.is_empty() || site_widened.is_some_and(|w| !w.is_empty());
+    if !has_any_target {
+        accumulator
+            .empty_candidates
+            .entry(site.caller_norm)
+            .or_default()
+            .push(EmptyCandidateSite {
+                call_site: site.virtual_call_site,
+                dispatch: site.call_site.dispatch,
+                completeness,
+                build_context: site.registration.build_context_id,
+                span: to_virtual_span(site.call_site.span, site.registration.fact_file_offset)?,
+            });
+    }
+
+    for edge in base_edges(
+        resolved_targets,
+        site.caller_norm,
+        site.virtual_call_site,
+        site.registration,
+        Some(completeness),
+    )? {
+        accumulator.insert_edge(edge);
+    }
+    for &(target_norm, provenance) in site_widened.into_iter().flatten() {
+        let evidence =
+            to_virtual_evidence(site.registration.evidence_offset, site.call_site.evidence)?;
+        accumulator.insert_edge(CallEdge {
+            caller: site.caller_norm,
+            target: target_norm,
+            modality: EdgeModality::May,
+            completeness: Some(completeness),
+            call_site: site.virtual_call_site,
+            evidence,
+            build_context: site.registration.build_context_id,
+            provenance,
+        });
+    }
+    Ok(())
+}
+
+/// [`load_shard_group`]'s Stage FP-2 branch: attempts to emit `May` edges
+/// for `site` (a base-`Unresolved` site) from the `function_pointer_binding`
+/// overlay. Returns `true` if it emitted at least one edge -- the caller
+/// must then treat the site as resolved rather than recording it in the
+/// unresolved side table -- or `false` if `ctx.widened_by_site` has nothing
+/// for it (the field has no recorded binding anywhere, or this is not the
+/// kind of call site Stage FP-2 ever widens). Completeness is `snapshot`'s
+/// `effective_completeness` row when normalization wrote one for this
+/// overlay, otherwise [`CandidateCompleteness::Unknown`] as the safe default
+/// -- the same value this crate's `edge.rs` uses for an edge with no
+/// completeness at all.
+///
+/// # Errors
+///
+/// Returns [`GraphError::IdOverflow`] if a virtual evidence id computed from
+/// `site.registration`'s offset does not fit its storage width.
+fn emit_function_pointer_binding_edges(
+    site: &RegisteredCallSite<'_>,
+    ctx: &CallSiteEdgeContext<'_>,
+    accumulator: &mut GraphAccumulator,
+) -> Result<bool, GraphError> {
+    let Some(widened) = ctx
+        .widened_by_site
+        .get(&site.virtual_call_site)
+        .filter(|targets| !targets.is_empty())
+    else {
+        return Ok(false);
+    };
+    let completeness = ctx
+        .effective_completeness
+        .get(&site.virtual_call_site)
+        .copied()
+        .unwrap_or(CandidateCompleteness::Unknown);
+    for &(target_norm, provenance) in widened {
+        let evidence =
+            to_virtual_evidence(site.registration.evidence_offset, site.call_site.evidence)?;
+        accumulator.insert_edge(CallEdge {
+            caller: site.caller_norm,
+            target: target_norm,
+            modality: EdgeModality::May,
+            completeness: Some(completeness),
+            call_site: site.virtual_call_site,
+            evidence,
+            build_context: site.registration.build_context_id,
+            provenance,
+        });
+    }
+    Ok(true)
 }
 
 /// Builds one `Base`-provenance [`CallEdge`] per entry in `resolved_targets`,

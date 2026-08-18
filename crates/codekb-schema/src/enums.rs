@@ -314,15 +314,25 @@ impl Resolution {
 /// `call_target` facts named (`CrossContext`).
 ///
 /// Also the vocabulary stored in `codekb-store`'s `widened_call_targets.
-/// provenance` column: every row written there is `CrossContext` today (a
-/// `Base` edge is simply the untouched `call_targets` table, never copied
-/// into the overlay), but the column is `TEXT` so a future widening source
-/// can be added without a migration.
+/// provenance` column (a `Base` edge is simply the untouched `call_targets`
+/// table, never copied into the overlay): `CrossContext` for the virtual
+/// override widening above, and `FunctionPointerBinding` (plan/codekb.md
+/// item 43 Stage FP-2) for a DIFFERENT overlay source -- a call site whose
+/// resolution is `Unresolved(UnknownFunctionPointerTarget)` and whose
+/// `declared_target` names a function-pointer struct/union field
+/// (docs/semantic-model.md's Stage FP-1) that at least one
+/// `RelationKind::BindsFunctionPointer` relation somewhere in the snapshot
+/// binds to a concrete function. Unlike `CrossContext`, this overlay never
+/// touches a `candidate_set` call site: its base resolution stays
+/// `Unresolved`, and the derived `May` candidates live only in this overlay
+/// (see `codekb-normalize`'s widening pass doc comment). The column stays
+/// `TEXT` so a future widening source can be added without a migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeProvenance {
     Base,
     CrossContext,
+    FunctionPointerBinding,
 }
 
 /// Cross-snapshot symbol match quality (docs/semantic-model.md section 4.3).
@@ -654,9 +664,14 @@ mod tests {
     fn edge_provenance_roundtrips_and_matches_snake_case() {
         roundtrip(&EdgeProvenance::Base);
         roundtrip(&EdgeProvenance::CrossContext);
+        roundtrip(&EdgeProvenance::FunctionPointerBinding);
         assert_eq!(
             serde_json::to_value(EdgeProvenance::CrossContext).unwrap(),
             json!("cross_context")
+        );
+        assert_eq!(
+            serde_json::to_value(EdgeProvenance::FunctionPointerBinding).unwrap(),
+            json!("function_pointer_binding")
         );
     }
 

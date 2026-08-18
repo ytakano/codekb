@@ -14,17 +14,30 @@
 //! belongs to one specific pipeline step, not "some mutable state").
 //!
 //! * `widened_call_targets(snapshot, call_site_id, target_norm_id,
-//!   provenance)`: for a `candidate_set` call site with a `declared_target`,
-//!   every norm symbol `codekb-normalize` found reachable from the declared
-//!   target through the snapshot-wide `overrides` chain that the call
-//!   site's own build context did not already name as a `call_target`.
-//!   `provenance` is a [`codekb_schema::EdgeProvenance`] (always
-//!   `cross_context` -- see that enum's doc comment).
+//!   provenance)`: `provenance` is a [`codekb_schema::EdgeProvenance`] (see
+//!   that enum's doc comment for the two sources today). Either: every norm
+//!   symbol `codekb-normalize` found reachable from a `candidate_set` call
+//!   site's `declared_target` through the snapshot-wide `overrides` chain
+//!   that the call site's own build context did not already name as a
+//!   `call_target` (`cross_context`); or every concrete function a
+//!   `RelationKind::BindsFunctionPointer` relation anywhere in the snapshot
+//!   binds to the function-pointer field named by an
+//!   `Unresolved(UnknownFunctionPointerTarget)` call site's `declared_target`
+//!   (`function_pointer_binding`, plan/codekb.md item 43 Stage FP-2).
 //! * `effective_completeness(snapshot, call_site_id, completeness)`: the
 //!   coarse partial-degradation overlay applied snapshot-wide once at least
 //!   one extractor run failed (docs/semantic-model.md section 3.2):
-//!   present only for a call site whose effective completeness differs from
-//!   its base `Resolution::CandidateSet` completeness.
+//!   present only for a `candidate_set` call site whose effective
+//!   completeness differs from its base `Resolution::CandidateSet`
+//!   completeness. Stage FP-2 reuses this same table for a call site that
+//!   has NO base `CandidateCompleteness` at all (its resolution is
+//!   `Unresolved`): a row here is what makes such a site's derived
+//!   `function_pointer_binding` candidates carry a completeness at all, and
+//!   it is always [`CandidateCompleteness::Unknown`] -- "no completeness
+//!   statement can be made" -- since an unindexed translation unit could
+//!   always bind another function to the field and, unlike the
+//!   `candidate_set` case, there is no per-context "as extracted" value to
+//!   weaken from.
 
 use codekb_schema::{CallSiteId, CandidateCompleteness, EdgeProvenance, SnapshotId};
 use rusqlite::{Connection, params};

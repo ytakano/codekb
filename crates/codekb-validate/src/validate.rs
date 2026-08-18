@@ -59,10 +59,19 @@
 //!    norm row's canonical symbol exists and maps back to that same norm id.
 //! 10. `effective_completeness_never_stronger` -- Part 3's merge-time
 //!     candidate-set widening overlay (docs/semantic-model.md section 3.2):
-//!     every `effective_completeness` row names an existing `candidate_set`
-//!     call site, and its effective completeness is never a *stronger*
-//!     guarantee than that call site's base completeness (an overlay may
-//!     only ever weaken, never strengthen, what the base extraction found).
+//!     every `effective_completeness` row names an existing call site that
+//!     is either (a) a `candidate_set` call site, whose effective
+//!     completeness is never a *stronger* guarantee than that call site's
+//!     base completeness (an overlay may only ever weaken, never
+//!     strengthen, what the base extraction found), or (b) the documented
+//!     Stage FP-2 carve-out: an `Unresolved(UnknownFunctionPointerTarget)`
+//!     call site, whose effective completeness must be exactly
+//!     `CandidateCompleteness::Unknown` -- the base resolution carries no
+//!     completeness at all to weaken from, so `Unknown` ("no completeness
+//!     statement can be made") is the only value that never invents
+//!     certainty. Any other effective value, or any other `Unresolved`
+//!     failure reason paired with an `effective_completeness` row at all,
+//!     is a violation.
 //! 11. `widened_targets_reference_valid_norm_symbols` -- every
 //!     `widened_call_targets` row names an existing call site and an
 //!     existing norm symbol.
@@ -105,7 +114,7 @@ use std::collections::{HashMap, HashSet};
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, EdgeModality,
-    EdgeProvenance, Language, RelationFact, Resolution, SnapshotId,
+    EdgeProvenance, Language, RelationFact, Resolution, ResolutionFailure, SnapshotId,
 };
 // `SymbolId` is only named by the `#[cfg(test)]`-only
 // `dense_symbol_to_norm_map`/`lookup_norm_id` signatures (see their doc
@@ -1228,9 +1237,19 @@ impl CallSiteResolver {
 /// rule); an effective value ranked above the base completeness would mean
 /// the overlay invented certainty the base extraction never found.
 ///
+/// Stage FP-2 (plan/codekb.md item 43) adds one documented carve-out: a base
+/// resolution of `Unresolved(UnknownFunctionPointerTarget)` has no
+/// `CandidateCompleteness` of its own to compare against, but MAY carry an
+/// `effective_completeness` row of exactly [`CandidateCompleteness::Unknown`]
+/// (`codekb-normalize`'s function-pointer-binding widening writes this row
+/// alongside its derived `May` candidates). Any other effective value for
+/// such a site, or an `effective_completeness` row on a site whose
+/// `Unresolved` failure reason is anything else, is still a violation --
+/// this carve-out is exact, not a general "Unresolved is exempt" relaxation.
+///
 /// `effective_completeness` is sparse (bounded by the number of call sites
-/// Part 3 actually degraded), so this resolves each entry's virtual call
-/// site id on demand via [`CallSiteResolver`] instead of materializing a
+/// Part 3 actually degraded/widened), so this resolves each entry's virtual
+/// call site id on demand via [`CallSiteResolver`] instead of materializing a
 /// snapshot-wide `HashMap<CallSiteId, CallSiteFact>` the way the
 /// pre-Stage-6e version did.
 fn check_effective_completeness_never_stronger(
@@ -1262,18 +1281,36 @@ fn check_effective_completeness_never_stronger(
             ));
             continue;
         };
-        let Resolution::CandidateSet(base) = &site.resolution else {
-            violations.push(Violation::new(
-                RULE,
-                format!(
-                    "call site {} has an effective completeness but is not a candidate_set \
-                     resolution",
-                    call_site_id.0
-                ),
-            ));
-            continue;
+        let base = match &site.resolution {
+            Resolution::CandidateSet(base) => *base,
+            Resolution::Unresolved(ResolutionFailure::UnknownFunctionPointerTarget) => {
+                if *effective == CandidateCompleteness::Unknown {
+                    continue;
+                }
+                violations.push(Violation::new(
+                    RULE,
+                    format!(
+                        "call site {}'s effective completeness {effective:?} is not the \
+                         documented function-pointer-binding carve-out (must be Unknown) for \
+                         its unknown_function_pointer_target base resolution",
+                        call_site_id.0
+                    ),
+                ));
+                continue;
+            }
+            Resolution::Exact | Resolution::Unresolved(_) => {
+                violations.push(Violation::new(
+                    RULE,
+                    format!(
+                        "call site {} has an effective completeness but is not a candidate_set \
+                         resolution",
+                        call_site_id.0
+                    ),
+                ));
+                continue;
+            }
         };
-        if completeness_rank(*effective) > completeness_rank(*base) {
+        if completeness_rank(*effective) > completeness_rank(base) {
             violations.push(Violation::new(
                 RULE,
                 format!(

@@ -1109,7 +1109,11 @@ type CallSiteIndexes = (
 /// `widened_sites` is virtual-id-keyed already: Part 3's merge-time widening
 /// overlay materializes one row per registration at normalization time, so
 /// it is not itself a per-shard read (see `codekb-graph`'s own
-/// `WidenedBySite` doc comment).
+/// `WidenedBySite` doc comment). It gates BOTH side indexes below: a
+/// `CandidateSet` site with a widened target is no longer an empty candidate
+/// set, and (Stage FP-2) an `Unresolved` site with a widened
+/// `function_pointer_binding` target is no longer part of the unresolved
+/// frontier.
 ///
 /// # Errors
 ///
@@ -1143,7 +1147,14 @@ fn scan_call_sites(
             for registration in &group.registrations {
                 let virtual_id = to_virtual_call_site(registration.call_site_offset, site.id)?;
                 match &site.resolution {
-                    Resolution::Unresolved(_) => {
+                    // Stage FP-2 (plan/codekb.md item 43): a base-Unresolved
+                    // site that merge-time widening gave at least one
+                    // `function_pointer_binding` candidate leaves the
+                    // unresolved frontier -- it now carries the same
+                    // epistemic status as a `CandidateSet(Incomplete)` site,
+                    // mirroring the `CandidateSet` arm's own widened check
+                    // below.
+                    Resolution::Unresolved(_) if !widened_sites.contains(&virtual_id) => {
                         unresolved_by_caller_norm
                             .entry(caller_norm)
                             .or_default()
@@ -1157,7 +1168,8 @@ fn scan_call_sites(
                             .or_default()
                             .push(virtual_id);
                     }
-                    Resolution::CandidateSet(_) | Resolution::Exact => {}
+                    Resolution::Unresolved(_) | Resolution::CandidateSet(_) | Resolution::Exact => {
+                    }
                 }
                 let virtual_site = offset_call_site_fact(site, registration)?;
                 call_sites_by_id.insert(virtual_id, virtual_site);

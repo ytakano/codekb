@@ -18,11 +18,12 @@
 //! superseded lower-authority duplicate *relation* is deferred until the
 //! query layer proves it needs that (YAGNI).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use codekb_schema::{
     CallSiteId, CandidateCompleteness, EdgeProvenance, FileId, Language, RelationKind, Resolution,
-    SemanticAuthority, SnapshotId, StableSymbolKey, SymbolFact, SymbolId, SymbolKind,
+    ResolutionFailure, SemanticAuthority, SnapshotId, StableSymbolKey, SymbolFact, SymbolId,
+    SymbolKind,
 };
 use codekb_store::{
     ExtractorRunStatus, NormSymbol, ShardGroup, ShardRegistration, Store, SymbolNormResolver,
@@ -621,10 +622,12 @@ struct WideningOutcome {
 }
 
 /// Computes the merge-time candidate-set widening overlay (Part 3) over
-/// every `candidate_set` call site in `snapshot`:
+/// every `candidate_set` call site in `snapshot`, plus (Stage FP-2) the
+/// function-pointer-binding overlay over every `Unresolved
+/// (UnknownFunctionPointerTarget)` call site:
 ///
-/// 1. **Widening**: for a call site with a `declared_target`, the norm ids
-///    reachable from the declared target's norm id through the
+/// 1. **Widening**: for a `candidate_set` call site with a `declared_target`,
+///    the norm ids reachable from the declared target's norm id through the
 ///    snapshot-wide `overrides` chain (transitive, any depth), minus the
 ///    call site's own base targets' norm image, become its widened targets.
 ///    The declared target's own norm id is only ever a candidate if it was
@@ -641,8 +644,23 @@ struct WideningOutcome {
 ///    finer per-file attribution -- future work). A base already at
 ///    `Partial` needs no row, and a base at `Unknown` -- WEAKER than
 ///    `Partial` -- must never be "degraded" up to it.
+/// 3. **Function-pointer-binding widening** (Stage FP-2, plan/codekb.md item
+///    43): for an `Unresolved(UnknownFunctionPointerTarget)` call site whose
+///    `declared_target` names a function-pointer field (Stage FP-1) that at
+///    least one `RelationKind::BindsFunctionPointer` relation anywhere in the
+///    snapshot binds to a concrete function, every such bound function
+///    becomes a `May` widened target with provenance
+///    `EdgeProvenance::FunctionPointerBinding`, and the call site gets an
+///    `effective_completeness` row of `CandidateCompleteness::Unknown` (open
+///    world: an unindexed translation unit could always bind another
+///    function). Unlike (1)/(2), this never touches a `candidate_set` call
+///    site and the base resolution never changes -- the derived candidates
+///    live only in the two overlay tables (docs/semantic-model.md section
+///    3.1: an unresolved site still produces no BASE target edges). A field
+///    with no recorded binding anywhere leaves the call site untouched: it
+///    stays a pure `Unresolved` frontier site.
 ///
-/// Both are derived overlays: this function never reads or writes a
+/// All three are derived overlays: this function never reads or writes a
 /// `call_sites`/`call_targets` row itself beyond the read-only per-shard
 /// [`Store::shard_call_sites`]/[`Store::shard_call_targets`]/[`Store::shard_relations`]/
 /// [`Store::extractor_runs`] calls needed to compute them.
@@ -756,93 +774,247 @@ fn widen_shard_group(
     let empty_targets: BTreeSet<u32> = BTreeSet::new();
 
     for call_site in store.shard_call_sites(group.shard_id, first.build_context_id)? {
-        let Resolution::CandidateSet(base_completeness) = call_site.resolution else {
-            continue;
-        };
-
-        // Degrade only a completeness STRONGER than `Partial`. `Partial`
-        // itself needs no row (nothing to demote), and `Unknown` is WEAKER
-        // than `Partial` in the model's ordering (docs/semantic-model.md;
-        // the validator's `effective_completeness_never_stronger` rule
-        // ranks Unknown below Partial) -- writing `Partial` over an
-        // `Unknown` base would PROMOTE the claim, which the first real
-        // C++ repository (Autoware, plan item 24) immediately flagged as
-        // 11 validation violations: its driver emits Unknown-completeness
-        // candidate sets, and fixtures never combined one with a failed
-        // extractor run.
-        let degradable = matches!(
-            base_completeness,
-            CandidateCompleteness::CompleteWithinBuildContext
-                | CandidateCompleteness::CompleteWithinRepository
-                | CandidateCompleteness::RepositoryLocal
-        );
-        if has_failed_run && degradable {
-            for registration in &group.registrations {
-                let virtual_call_site =
-                    to_virtual_call_site(registration.call_site_offset, call_site.id)?;
-                outcome
-                    .effective_rows
-                    .push((virtual_call_site, CandidateCompleteness::Partial));
+        match call_site.resolution {
+            Resolution::CandidateSet(base_completeness) => {
+                let ctx = CandidateSetWideningContext {
+                    first,
+                    group,
+                    resolver,
+                    overrides,
+                    has_failed_run,
+                    multiplicity_usize,
+                    base_targets_by_site: &base_targets_by_site,
+                    empty_targets: &empty_targets,
+                };
+                widen_candidate_set_call_site(
+                    call_site.id,
+                    call_site.declared_target,
+                    base_completeness,
+                    &ctx,
+                    outcome,
+                )?;
             }
-            outcome.degraded_call_sites = outcome
-                .degraded_call_sites
-                .checked_add(multiplicity_usize)
-                .ok_or(NormalizeError::CountOverflow)?;
-        }
-
-        let Some(declared_target) = call_site.declared_target else {
-            continue;
-        };
-        let declared_virtual = to_virtual_symbol(first.symbol_offset, declared_target)?;
-        let Some(declared_norm) = resolver.resolve(declared_virtual) else {
-            outcome.corrupt_declared_targets = outcome
-                .corrupt_declared_targets
-                .checked_add(multiplicity_usize)
-                .ok_or(NormalizeError::CountOverflow)?;
-            continue;
-        };
-
-        let base_targets = base_targets_by_site
-            .get(&call_site.id)
-            .unwrap_or(&empty_targets);
-        let mut candidates = transitive_overriders(&overrides.reverse_overrides, declared_norm);
-        candidates.retain(|&norm| {
-            !is_fully_test_gated(
-                norm,
-                &overrides.norm_to_sessions,
-                &overrides.test_gated_symbols,
-            )
-        });
-        if !base_targets.contains(&declared_norm) {
-            candidates.remove(&declared_norm);
-        }
-
-        let delta: Vec<u32> = candidates.difference(base_targets).copied().collect();
-        if delta.is_empty() {
-            continue;
-        }
-        outcome.widened_call_sites = outcome
-            .widened_call_sites
-            .checked_add(multiplicity_usize)
-            .ok_or(NormalizeError::CountOverflow)?;
-        let delta_contribution = delta
-            .len()
-            .checked_mul(multiplicity_usize)
-            .ok_or(NormalizeError::CountOverflow)?;
-        outcome.widened_targets = outcome
-            .widened_targets
-            .checked_add(delta_contribution)
-            .ok_or(NormalizeError::CountOverflow)?;
-        for target_norm in &delta {
-            for registration in &group.registrations {
-                let virtual_call_site =
-                    to_virtual_call_site(registration.call_site_offset, call_site.id)?;
-                outcome.widened_rows.push((
-                    virtual_call_site,
-                    *target_norm,
-                    EdgeProvenance::CrossContext,
-                ));
+            Resolution::Unresolved(ResolutionFailure::UnknownFunctionPointerTarget) => {
+                let ctx = FunctionPointerWideningContext {
+                    first,
+                    group,
+                    resolver,
+                    fp_bindings: &overrides.fp_bindings,
+                    multiplicity_usize,
+                };
+                widen_function_pointer_call_site(
+                    call_site.id,
+                    call_site.declared_target,
+                    &ctx,
+                    outcome,
+                )?;
             }
+            Resolution::Exact | Resolution::Unresolved(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Bundles [`widen_candidate_set_call_site`]'s per-shard-group context into
+/// one reference, purely to keep that function's own argument count under
+/// clippy's `too_many_arguments` threshold -- every field here is exactly
+/// what [`widen_shard_group`] already has in scope.
+struct CandidateSetWideningContext<'a> {
+    first: &'a ShardRegistration,
+    group: &'a ShardGroup,
+    resolver: &'a SymbolNormResolver,
+    overrides: &'a OverridesAndSessions,
+    has_failed_run: bool,
+    multiplicity_usize: usize,
+    base_targets_by_site: &'a HashMap<CallSiteId, BTreeSet<u32>>,
+    empty_targets: &'a BTreeSet<u32>,
+}
+
+/// [`widen_shard_group`]'s `candidate_set` branch: computes the
+/// widening/degradation decision for one physical call site --
+/// [`widen_candidate_sets`]'s doc comment, points 1 and 2.
+///
+/// # Errors
+///
+/// Returns [`NormalizeError::CountOverflow`] if a counter overflows, and
+/// [`NormalizeError::IdOverflow`] if a virtual id computed from a shard
+/// offset does not fit its storage width.
+fn widen_candidate_set_call_site(
+    call_site_id: CallSiteId,
+    declared_target: Option<SymbolId>,
+    base_completeness: CandidateCompleteness,
+    ctx: &CandidateSetWideningContext<'_>,
+    outcome: &mut WideningOutcome,
+) -> Result<(), NormalizeError> {
+    // Degrade only a completeness STRONGER than `Partial`. `Partial` itself
+    // needs no row (nothing to demote), and `Unknown` is WEAKER than
+    // `Partial` in the model's ordering (docs/semantic-model.md; the
+    // validator's `effective_completeness_never_stronger` rule ranks Unknown
+    // below Partial) -- writing `Partial` over an `Unknown` base would
+    // PROMOTE the claim, which the first real C++ repository (Autoware, plan
+    // item 24) immediately flagged as 11 validation violations: its driver
+    // emits Unknown-completeness candidate sets, and fixtures never combined
+    // one with a failed extractor run.
+    let degradable = matches!(
+        base_completeness,
+        CandidateCompleteness::CompleteWithinBuildContext
+            | CandidateCompleteness::CompleteWithinRepository
+            | CandidateCompleteness::RepositoryLocal
+    );
+    if ctx.has_failed_run && degradable {
+        for registration in &ctx.group.registrations {
+            let virtual_call_site =
+                to_virtual_call_site(registration.call_site_offset, call_site_id)?;
+            outcome
+                .effective_rows
+                .push((virtual_call_site, CandidateCompleteness::Partial));
+        }
+        outcome.degraded_call_sites = outcome
+            .degraded_call_sites
+            .checked_add(ctx.multiplicity_usize)
+            .ok_or(NormalizeError::CountOverflow)?;
+    }
+
+    let Some(declared_target) = declared_target else {
+        return Ok(());
+    };
+    let declared_virtual = to_virtual_symbol(ctx.first.symbol_offset, declared_target)?;
+    let Some(declared_norm) = ctx.resolver.resolve(declared_virtual) else {
+        outcome.corrupt_declared_targets = outcome
+            .corrupt_declared_targets
+            .checked_add(ctx.multiplicity_usize)
+            .ok_or(NormalizeError::CountOverflow)?;
+        return Ok(());
+    };
+
+    let base_targets = ctx
+        .base_targets_by_site
+        .get(&call_site_id)
+        .unwrap_or(ctx.empty_targets);
+    let mut candidates = transitive_overriders(&ctx.overrides.reverse_overrides, declared_norm);
+    candidates.retain(|&norm| {
+        !is_fully_test_gated(
+            norm,
+            &ctx.overrides.norm_to_sessions,
+            &ctx.overrides.test_gated_symbols,
+        )
+    });
+    if !base_targets.contains(&declared_norm) {
+        candidates.remove(&declared_norm);
+    }
+
+    let delta: Vec<u32> = candidates.difference(base_targets).copied().collect();
+    if delta.is_empty() {
+        return Ok(());
+    }
+    outcome.widened_call_sites = outcome
+        .widened_call_sites
+        .checked_add(ctx.multiplicity_usize)
+        .ok_or(NormalizeError::CountOverflow)?;
+    let delta_contribution = delta
+        .len()
+        .checked_mul(ctx.multiplicity_usize)
+        .ok_or(NormalizeError::CountOverflow)?;
+    outcome.widened_targets = outcome
+        .widened_targets
+        .checked_add(delta_contribution)
+        .ok_or(NormalizeError::CountOverflow)?;
+    for target_norm in &delta {
+        for registration in &ctx.group.registrations {
+            let virtual_call_site =
+                to_virtual_call_site(registration.call_site_offset, call_site_id)?;
+            outcome.widened_rows.push((
+                virtual_call_site,
+                *target_norm,
+                EdgeProvenance::CrossContext,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Bundles [`widen_function_pointer_call_site`]'s per-shard-group context
+/// (everything invariant across the one physical call site it is called for)
+/// into one reference, purely to keep that function's own argument count
+/// under clippy's `too_many_arguments` threshold -- every field here is
+/// exactly what [`widen_shard_group`] already has in scope.
+struct FunctionPointerWideningContext<'a> {
+    first: &'a ShardRegistration,
+    group: &'a ShardGroup,
+    resolver: &'a SymbolNormResolver,
+    fp_bindings: &'a BTreeMap<u32, BTreeSet<u32>>,
+    multiplicity_usize: usize,
+}
+
+/// [`widen_shard_group`]'s Stage FP-2 branch: one physical call site whose
+/// resolution is `Unresolved(UnknownFunctionPointerTarget)`. If its
+/// `declared_target` (the function-pointer field the call dereferences,
+/// Stage FP-1) resolves to a norm id `ctx.fp_bindings` records at least one
+/// bound function for, emits one widened row per (registration, bound
+/// function) pair with provenance [`EdgeProvenance::FunctionPointerBinding`],
+/// plus one `effective_completeness` row of
+/// [`CandidateCompleteness::Unknown`] per registration -- see
+/// [`widen_candidate_sets`]'s doc comment (point 3) for why the derived
+/// completeness is always `Unknown` rather than something weakened from a
+/// base value. A call site with no `declared_target`, a `declared_target`
+/// with no norm mapping (counted as a `corrupt_declared_targets`, mirroring
+/// [`widen_shard_group`]'s own CandidateSet-branch guard), or a field with no
+/// recorded binding anywhere is left untouched: it stays (or remains
+/// counted as) a pure `Unresolved` frontier site.
+///
+/// # Errors
+///
+/// Returns [`NormalizeError::CountOverflow`] if a counter overflows, and
+/// [`NormalizeError::IdOverflow`] if a virtual id computed from a shard
+/// offset does not fit its storage width.
+fn widen_function_pointer_call_site(
+    call_site_id: CallSiteId,
+    declared_target: Option<SymbolId>,
+    ctx: &FunctionPointerWideningContext<'_>,
+    outcome: &mut WideningOutcome,
+) -> Result<(), NormalizeError> {
+    let Some(field_target) = declared_target else {
+        return Ok(());
+    };
+    let field_virtual = to_virtual_symbol(ctx.first.symbol_offset, field_target)?;
+    let Some(field_norm) = ctx.resolver.resolve(field_virtual) else {
+        outcome.corrupt_declared_targets = outcome
+            .corrupt_declared_targets
+            .checked_add(ctx.multiplicity_usize)
+            .ok_or(NormalizeError::CountOverflow)?;
+        return Ok(());
+    };
+    let Some(bound_functions) = ctx.fp_bindings.get(&field_norm) else {
+        return Ok(());
+    };
+    if bound_functions.is_empty() {
+        return Ok(());
+    }
+
+    outcome.widened_call_sites = outcome
+        .widened_call_sites
+        .checked_add(ctx.multiplicity_usize)
+        .ok_or(NormalizeError::CountOverflow)?;
+    let delta_contribution = bound_functions
+        .len()
+        .checked_mul(ctx.multiplicity_usize)
+        .ok_or(NormalizeError::CountOverflow)?;
+    outcome.widened_targets = outcome
+        .widened_targets
+        .checked_add(delta_contribution)
+        .ok_or(NormalizeError::CountOverflow)?;
+
+    for registration in &ctx.group.registrations {
+        let virtual_call_site = to_virtual_call_site(registration.call_site_offset, call_site_id)?;
+        outcome
+            .effective_rows
+            .push((virtual_call_site, CandidateCompleteness::Unknown));
+        for &function_norm in bound_functions {
+            outcome.widened_rows.push((
+                virtual_call_site,
+                function_norm,
+                EdgeProvenance::FunctionPointerBinding,
+            ));
         }
     }
     Ok(())
@@ -884,16 +1056,29 @@ struct OverridesAndSessions {
     /// comment for why one representative per physical member -- rather
     /// than every registration's own virtual copy -- is equivalent.
     norm_to_sessions: HashMap<u32, Vec<SymbolId>>,
+    /// Stage FP-2's binding map: every `RelationKind::BindsFunctionPointer`
+    /// relation anywhere in the snapshot, keyed by the function-pointer
+    /// field's norm id and valued by the norm ids of every concrete function
+    /// bound to it (subject = field, object = function -- see that
+    /// [`RelationKind`] variant's own doc comment). `BTreeSet` rather than
+    /// `Vec`/`HashSet` so [`widen_function_pointer_call_site`]'s emission
+    /// order is deterministic across parallel and serial extraction, exactly
+    /// like `reverse_overrides`'s own downstream `BTreeSet` in
+    /// [`transitive_overriders`].
+    fp_bindings: BTreeMap<u32, BTreeSet<u32>>,
 }
 
 /// Builds [`OverridesAndSessions`] -- see [`widen_candidate_sets`]'s doc
 /// comment for the overall widening algorithm this feeds. Scans each of
 /// `groups`' distinct physical shards exactly once: one
 /// [`Store::shard_relations`] call (for `reverse_overrides`/
-/// `test_gated_symbols`) and one [`Store::shard_symbol_stable_keys`] call
-/// (for `norm_to_sessions`, cheaper than re-deriving it from a second
-/// [`Store::shard_normalization_symbols`] scan since this only needs each
-/// physical symbol's presence, not its authority/definition).
+/// `test_gated_symbols`/`fp_bindings` -- Stage FP-2 adds the third without a
+/// second relations scan, since `RelationKind::BindsFunctionPointer` facts
+/// come from the exact same physical rows already being read here) and one
+/// [`Store::shard_symbol_stable_keys`] call (for `norm_to_sessions`, cheaper
+/// than re-deriving it from a second [`Store::shard_normalization_symbols`]
+/// scan since this only needs each physical symbol's presence, not its
+/// authority/definition).
 ///
 /// # Errors
 ///
@@ -909,6 +1094,7 @@ fn build_overrides_and_sessions(
     let mut reverse_overrides: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut test_gated_symbols: HashSet<SymbolId> = HashSet::new();
     let mut norm_to_sessions: HashMap<u32, Vec<SymbolId>> = HashMap::new();
+    let mut fp_bindings: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
 
     for group in groups {
         let first = first_registration(group)?;
@@ -932,6 +1118,18 @@ fn build_overrides_and_sessions(
                     let object_virtual = to_virtual_symbol(symbol_offset, relation.object)?;
                     test_gated_symbols.insert(object_virtual);
                 }
+                RelationKind::BindsFunctionPointer => {
+                    let field_virtual = to_virtual_symbol(symbol_offset, relation.subject)?;
+                    let function_virtual = to_virtual_symbol(symbol_offset, relation.object)?;
+                    let field_norm = resolver.resolve(field_virtual);
+                    let function_norm = resolver.resolve(function_virtual);
+                    if let (Some(field_norm), Some(function_norm)) = (field_norm, function_norm) {
+                        fp_bindings
+                            .entry(field_norm)
+                            .or_default()
+                            .insert(function_norm);
+                    }
+                }
                 _ => {}
             }
         }
@@ -949,6 +1147,7 @@ fn build_overrides_and_sessions(
         reverse_overrides,
         test_gated_symbols,
         norm_to_sessions,
+        fp_bindings,
     })
 }
 

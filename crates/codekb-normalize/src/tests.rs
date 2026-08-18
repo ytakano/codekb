@@ -16,8 +16,9 @@ use std::path::PathBuf;
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, DispatchKind,
     EdgeModality, EdgeProvenance, Evidence, EvidenceId, FactBatch, FactOrigin, FileFact, FileId,
-    Language, RelationFact, RelationKind, Resolution, SemanticAuthority, SnapshotId, SnapshotState,
-    SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind, Visibility,
+    Language, RelationFact, RelationKind, Resolution, ResolutionFailure, SemanticAuthority,
+    SnapshotId, SnapshotState, SourceSpan, StableSymbolKey, SymbolFact, SymbolId, SymbolKind,
+    Visibility,
 };
 use codekb_store::{ExtractorRunStatus, Store, StoreError};
 
@@ -1049,6 +1050,318 @@ fn widening_and_degradation_are_deterministic_across_identically_built_snapshots
         effective_a,
         vec![(WIDENING_CALL_SITE, CandidateCompleteness::Partial)]
     );
+}
+
+// --- Stage FP-2 (plan/codekb.md item 43): the function-pointer-binding
+// overlay over an `Unresolved(UnknownFunctionPointerTarget)` call site.
+//
+// Scenario shared by every test below: a function-pointer field
+// `app::ops::read` is bound to two concrete functions,
+// `app::read_fast`/`app::read_slow` (`binds_function_pointer` relations,
+// mirroring the C driver's Stage FP-1 output for a designated-initializer
+// table plus a runtime-conditional assignment), and `app::invoke` has one
+// `Unresolved(UnknownFunctionPointerTarget)` call site whose
+// `declared_target` is the field -- modeling `o->read(x)` in
+// `fixtures/cxx/c_function_pointers`.
+
+const FP_OPS_READ: u32 = 0;
+const FP_READ_FAST: u32 = 1;
+const FP_READ_SLOW: u32 = 2;
+const FP_INVOKE: u32 = 3;
+const FP_CALL_SITE: CallSiteId = CallSiteId(0);
+
+fn fp_widening_scenario_batch(bc: BuildContextId, bind_both: bool) -> FactBatch {
+    let ops_read_key = sample_key("app::ops::read", SymbolKind::Field, 0xA001);
+    let read_fast_key = sample_key("app::read_fast", SymbolKind::Function, 0xA002);
+    let read_slow_key = sample_key("app::read_slow", SymbolKind::Function, 0xA003);
+    let invoke_key = sample_key("app::invoke", SymbolKind::Function, 0xA004);
+
+    let mut relations = vec![RelationFact {
+        subject: SymbolId(FP_OPS_READ),
+        kind: RelationKind::BindsFunctionPointer,
+        object: SymbolId(FP_READ_FAST),
+        build_context: bc,
+        evidence: EvidenceId(4),
+    }];
+    if bind_both {
+        relations.push(RelationFact {
+            subject: SymbolId(FP_OPS_READ),
+            kind: RelationKind::BindsFunctionPointer,
+            object: SymbolId(FP_READ_SLOW),
+            build_context: bc,
+            evidence: EvidenceId(5),
+        });
+    }
+
+    FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/ops.c".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            sample_symbol(FP_OPS_READ, &ops_read_key, bc, 0, true),
+            sample_symbol(FP_READ_FAST, &read_fast_key, bc, 1, true),
+            sample_symbol(FP_READ_SLOW, &read_slow_key, bc, 2, true),
+            sample_symbol(FP_INVOKE, &invoke_key, bc, 3, true),
+        ],
+        relations,
+        call_sites: vec![CallSiteFact {
+            id: FP_CALL_SITE,
+            caller: SymbolId(FP_INVOKE),
+            span: sample_span(),
+            dispatch: DispatchKind::FunctionPointer,
+            declared_target: Some(SymbolId(FP_OPS_READ)),
+            receiver_type: None,
+            resolution: Resolution::Unresolved(ResolutionFailure::UnknownFunctionPointerTarget),
+            build_context: bc,
+            evidence: EvidenceId(6),
+        }],
+        call_targets: Vec::new(),
+        evidence: vec![
+            sample_evidence(0, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(1, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(2, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(3, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(4, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(5, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(6, bc, SemanticAuthority::CompilerResolved),
+        ],
+    }
+}
+
+/// Walks a fresh snapshot through the real lifecycle and ingests
+/// [`fp_widening_scenario_batch`], advancing to `Normalizing`. Returns the
+/// snapshot id.
+fn build_fp_widening_snapshot(store: &Store, bind_both: bool) -> SnapshotId {
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+
+    let bc = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-fp-widening", "{}")
+        .expect("intern build context");
+
+    let batch = fp_widening_scenario_batch(bc, bind_both);
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    snapshot
+}
+
+#[test]
+fn fp_widening_adds_every_bound_function_as_a_may_candidate() {
+    let (store, _path) = temp_store("fp-widen-both");
+    let snapshot = build_fp_widening_snapshot(&store, true);
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.widened_call_sites, 1);
+    assert_eq!(stats.widened_targets, 2);
+    assert_eq!(stats.widening_corrupt_declared_targets, 0);
+    assert_eq!(stats.degraded_call_sites, 0);
+
+    let read_fast_norm = store
+        .norm_id_of(snapshot, SymbolId(FP_READ_FAST))
+        .expect("norm_id_of read_fast")
+        .expect("read_fast is mapped");
+    let read_slow_norm = store
+        .norm_id_of(snapshot, SymbolId(FP_READ_SLOW))
+        .expect("norm_id_of read_slow")
+        .expect("read_slow is mapped");
+
+    let widened = store
+        .all_widened_call_targets(snapshot)
+        .expect("all_widened_call_targets");
+    assert_eq!(widened.len(), 2, "{widened:#?}");
+    for (call_site, _target_norm, provenance) in &widened {
+        assert_eq!(*call_site, FP_CALL_SITE);
+        assert_eq!(*provenance, EdgeProvenance::FunctionPointerBinding);
+    }
+    let widened_norms: std::collections::BTreeSet<u32> = widened
+        .iter()
+        .map(|(_, target_norm, _)| *target_norm)
+        .collect();
+    assert_eq!(
+        widened_norms,
+        std::collections::BTreeSet::from([read_fast_norm, read_slow_norm])
+    );
+
+    // The base resolution never changes: an `Unresolved` call site still
+    // produces no BASE target edges (rule 6), only overlay rows.
+    assert!(
+        store
+            .all_call_targets(snapshot)
+            .expect("all_call_targets")
+            .is_empty()
+    );
+
+    assert_eq!(
+        store
+            .all_effective_completeness(snapshot)
+            .expect("all_effective_completeness"),
+        vec![(FP_CALL_SITE, CandidateCompleteness::Unknown)],
+        "Stage FP-2's derived completeness is always Unknown -- open world, no base value to \
+         weaken from"
+    );
+}
+
+#[test]
+fn fp_widening_is_a_no_op_for_a_field_with_no_bindings_anywhere() {
+    let (store, _path) = temp_store("fp-widen-unbound");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-fp-unbound", "{}")
+        .expect("intern build context");
+
+    // No `binds_function_pointer` relation at all: the field is declared
+    // and dereferenced, but nothing anywhere in the snapshot ever binds a
+    // function to it (the `close` field / `call_close` shape in
+    // `c_ops_struct_cross_tu`'s update-level test).
+    let ops_close_key = sample_key("app::ops::close", SymbolKind::Field, 0xA011);
+    let invoke_key = sample_key("app::invoke", SymbolKind::Function, 0xA012);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/ops.c".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![
+            sample_symbol(0, &ops_close_key, bc, 0, true),
+            sample_symbol(1, &invoke_key, bc, 1, true),
+        ],
+        relations: Vec::new(),
+        call_sites: vec![CallSiteFact {
+            id: FP_CALL_SITE,
+            caller: SymbolId(1),
+            span: sample_span(),
+            dispatch: DispatchKind::FunctionPointer,
+            declared_target: Some(SymbolId(0)),
+            receiver_type: None,
+            resolution: Resolution::Unresolved(ResolutionFailure::UnknownFunctionPointerTarget),
+            build_context: bc,
+            evidence: EvidenceId(2),
+        }],
+        call_targets: Vec::new(),
+        evidence: vec![
+            sample_evidence(0, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(1, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(2, bc, SemanticAuthority::CompilerResolved),
+        ],
+    };
+    store
+        .ingest_batch(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.widened_call_sites, 0);
+    assert_eq!(stats.widened_targets, 0);
+    assert!(
+        store
+            .all_widened_call_targets(snapshot)
+            .expect("all_widened_call_targets")
+            .is_empty()
+    );
+    assert!(
+        store
+            .all_effective_completeness(snapshot)
+            .expect("all_effective_completeness")
+            .is_empty(),
+        "an untouched field must stay a pure Unresolved frontier site, no overlay row at all"
+    );
+}
+
+#[test]
+fn fp_widening_skips_and_counts_a_declared_target_with_no_norm_mapping() {
+    let (store, _path) = temp_store("fp-widen-corrupt-declared-target");
+    let snapshot = store.create_snapshot(1, "test").expect("create snapshot");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let bc = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-fp-corrupt", "{}")
+        .expect("intern build context");
+
+    // `declared_target` names `SymbolId(999)`, never ingested as a symbol --
+    // mirrors `widening_skips_and_counts_a_declared_target_with_no_norm_mapping`'s
+    // CandidateSet-side counterpart.
+    let invoke_key = sample_key("app::invoke", SymbolKind::Function, 0xA021);
+    let batch = FactBatch {
+        files: Vec::new(),
+        types: Vec::new(),
+        symbols: vec![sample_symbol(FP_INVOKE, &invoke_key, bc, 30, true)],
+        relations: Vec::new(),
+        call_sites: vec![CallSiteFact {
+            id: FP_CALL_SITE,
+            caller: SymbolId(FP_INVOKE),
+            span: sample_span(),
+            dispatch: DispatchKind::FunctionPointer,
+            declared_target: Some(SymbolId(999)),
+            receiver_type: None,
+            resolution: Resolution::Unresolved(ResolutionFailure::UnknownFunctionPointerTarget),
+            build_context: bc,
+            evidence: EvidenceId(31),
+        }],
+        call_targets: Vec::new(),
+        evidence: vec![
+            sample_evidence(30, bc, SemanticAuthority::CompilerResolved),
+            sample_evidence(31, bc, SemanticAuthority::CompilerResolved),
+        ],
+    };
+    store
+        .ingest_batch_unchecked(snapshot, &batch, "1.0.0", Some(1))
+        .expect("ingest batch (unchecked)");
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    assert_eq!(stats.widening_corrupt_declared_targets, 1);
+    assert_eq!(stats.widened_call_sites, 0);
+    assert!(
+        store
+            .all_widened_call_targets(snapshot)
+            .expect("all_widened_call_targets")
+            .is_empty()
+    );
+}
+
+#[test]
+fn fp_widening_is_deterministic_across_identically_built_snapshots() {
+    let (store, _path) = temp_store("fp-widen-determinism");
+    let snapshot_a = build_fp_widening_snapshot(&store, true);
+    let snapshot_b = build_fp_widening_snapshot(&store, true);
+
+    let stats_a = normalize_snapshot(&store, snapshot_a).expect("normalize a");
+    let stats_b = normalize_snapshot(&store, snapshot_b).expect("normalize b");
+    assert_eq!(stats_a, stats_b);
+
+    let widened_a = store
+        .all_widened_call_targets(snapshot_a)
+        .expect("all_widened_call_targets a");
+    let widened_b = store
+        .all_widened_call_targets(snapshot_b)
+        .expect("all_widened_call_targets b");
+    assert_eq!(widened_a, widened_b);
+    assert_eq!(widened_a.len(), 2);
+
+    let effective_a = store
+        .all_effective_completeness(snapshot_a)
+        .expect("all_effective_completeness a");
+    let effective_b = store
+        .all_effective_completeness(snapshot_b)
+        .expect("all_effective_completeness b");
+    assert_eq!(effective_a, effective_b);
 }
 
 // --- Part 3 continued: plan/codekb.md item 28's `test_gated` exclusion.

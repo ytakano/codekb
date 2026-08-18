@@ -1195,6 +1195,121 @@ fn widened_targets_referencing_a_real_call_site_and_norm_symbol_is_not_a_violati
     );
 }
 
+// --- Stage FP-2: rule 10's function-pointer-binding carve-out ---
+
+/// Builds a minimal snapshot with one `Unresolved(failure)` call site
+/// (`CallSiteId(0)`) whose caller (`SymbolId(0)`) is normalized to norm id
+/// `0` -- the Stage FP-2 counterpart of
+/// [`snapshot_with_one_candidate_set_call_site`], used to exercise rule 10's
+/// documented carve-out for a function-pointer-binding-derived
+/// `effective_completeness` row.
+fn snapshot_with_one_unresolved_call_site(store: &Store, failure: ResolutionFailure) -> SnapshotId {
+    let caller_key = key("app::caller", SymbolKind::Function, 0x1);
+    let batch = FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/main.c".to_owned(),
+        }],
+        symbols: vec![symbol(0, &caller_key, BuildContextId(0), 0, None)],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(FileId(0), 1),
+            dispatch: DispatchKind::FunctionPointer,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::Unresolved(failure),
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(0),
+        }],
+        evidence: vec![evidence(0, BuildContextId(0), FileId(0))],
+        ..empty_batch()
+    };
+    let (snapshot, _bc) = snapshot_with_batch(store, &batch);
+
+    store
+        .advance_snapshot(snapshot, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    let norm_rows = vec![NormSymbol {
+        id: 0,
+        stable_key: caller_key,
+        display_name: "app::caller".to_owned(),
+        qualified_name: "app::caller".to_owned(),
+        kind: SymbolKind::Function,
+        canonical_symbol_id: SymbolId(0),
+        authority: SemanticAuthority::CompilerResolved,
+        representative_count: 1,
+        corroborated_by_lower_authority: false,
+    }];
+    store
+        .write_normalization(snapshot, &norm_rows, &[])
+        .expect("write normalization");
+    snapshot
+}
+
+#[test]
+fn function_pointer_binding_carve_out_with_effective_unknown_is_not_a_violation() {
+    let (store, _path) = temp_store("fp-binding-carve-out-legal");
+    let snapshot = snapshot_with_one_unresolved_call_site(
+        &store,
+        ResolutionFailure::UnknownFunctionPointerTarget,
+    );
+    store
+        .write_effective_completeness(snapshot, &[(CallSiteId(0), CandidateCompleteness::Unknown)])
+        .expect("write effective completeness");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        report
+            .violations
+            .iter()
+            .all(|v| v.rule != "effective_completeness_never_stronger"),
+        "the documented carve-out (Unresolved(UnknownFunctionPointerTarget) + effective Unknown) \
+         must not be flagged: {report:#?}"
+    );
+}
+
+#[test]
+fn function_pointer_binding_carve_out_rejects_a_non_unknown_effective_value() {
+    let (store, _path) = temp_store("fp-binding-carve-out-wrong-value");
+    let snapshot = snapshot_with_one_unresolved_call_site(
+        &store,
+        ResolutionFailure::UnknownFunctionPointerTarget,
+    );
+    // Only `Unknown` is legal for this carve-out -- `Partial` (or any other
+    // value) still invents a completeness statement the base resolution
+    // never carried.
+    store
+        .write_effective_completeness(snapshot, &[(CallSiteId(0), CandidateCompleteness::Partial)])
+        .expect("write effective completeness");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        only_rule(&report, "effective_completeness_never_stronger"),
+        "{report:#?}"
+    );
+    assert_eq!(report.violations.len(), 1);
+}
+
+#[test]
+fn function_pointer_binding_carve_out_does_not_apply_to_other_unresolved_reasons() {
+    let (store, _path) = temp_store("fp-binding-carve-out-wrong-reason");
+    // A DIFFERENT `Unresolved` failure reason: the carve-out is exact, not a
+    // general "any Unresolved site may carry effective_completeness"
+    // relaxation.
+    let snapshot = snapshot_with_one_unresolved_call_site(&store, ResolutionFailure::ParseFailure);
+    store
+        .write_effective_completeness(snapshot, &[(CallSiteId(0), CandidateCompleteness::Unknown)])
+        .expect("write effective completeness");
+
+    let report = validate_snapshot(&store, snapshot).expect("validate");
+    assert!(
+        only_rule(&report, "effective_completeness_never_stronger"),
+        "{report:#?}"
+    );
+    assert_eq!(report.violations.len(), 1);
+}
+
 // --- Rule 9's in-memory replacement for the per-symbol `Store::norm_id_of`
 // round trip: pinned two ways -- through `validate_snapshot` end to end
 // (matching this file's existing store-backed style) and directly against

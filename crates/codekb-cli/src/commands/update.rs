@@ -4629,7 +4629,8 @@ mod tests {
         ScipSection, init_repository,
     };
     use codekb_schema::{
-        DispatchKind, RelationKind, Resolution, SnapshotState, StableSymbolKey, SymbolId,
+        CandidateCompleteness, DispatchKind, EdgeProvenance, RelationKind, Resolution,
+        SnapshotState, StableSymbolKey, SymbolId,
     };
     use serde_json::json;
 
@@ -5230,17 +5231,20 @@ mod tests {
     /// inline under `repo` (plan/codekb.md item 43 Stage FP-1's cross-TU
     /// seed for C ops-struct function-pointer resolution): a shared
     /// `ops.h` declaring `struct ops { int (*read)(int); int
-    /// (*write)(int); }`, `provider.c` binding both fields to concrete
-    /// functions via a designated-initializer table (the Linux kernel's
-    /// `struct file_operations` shape), and `caller.c` calling through one
-    /// field via a parameter without ever seeing `provider.c`'s table.
-    /// Returns a `Config` pointing at both translation units with Rust
-    /// disabled.
+    /// (*write)(int); int (*close)(int); }`, `provider.c` binding `read`/
+    /// `write` to concrete functions via a designated-initializer table
+    /// (the Linux kernel's `struct file_operations` shape), and `caller.c`
+    /// calling through both `read` (bound) and `close` (Stage FP-2's
+    /// negative control: no `binds_function_pointer` relation for `close`
+    /// exists anywhere in this fixture) via a parameter, without either
+    /// call ever seeing `provider.c`'s table. Returns a `Config` pointing
+    /// at both translation units with Rust disabled.
     fn config_with_ops_struct_cross_tu_fixture(repo: &RepoRoot) -> Config {
         fs::create_dir_all(repo.path().join("src")).unwrap();
         fs::write(
             repo.path().join("src/ops.h"),
-            "struct ops {\n    int (*read)(int);\n    int (*write)(int);\n};\n",
+            "struct ops {\n    int (*read)(int);\n    int (*write)(int);\n    \
+             int (*close)(int);\n};\n",
         )
         .unwrap();
 
@@ -5258,7 +5262,8 @@ mod tests {
         fs::write(
             repo.path().join(caller_rel),
             "#include \"ops.h\"\n\
-             int call_read(struct ops *o, int x) { return o->read(x); }\n",
+             int call_read(struct ops *o, int x) { return o->read(x); }\n\
+             int call_close(struct ops *o, int x) { return o->close(x); }\n",
         )
         .unwrap();
 
@@ -5418,6 +5423,183 @@ mod tests {
             call_read_declared_target_norm_id,
             Some(read_norm_id),
             "call_read's call site declared_target must resolve to ops::read's norm id"
+        );
+    }
+
+    /// Stage FP-2 (plan/codekb.md item 43): merge-time function-pointer-
+    /// binding widening over the same `c_ops_struct_cross_tu` shape as
+    /// [`c_ops_struct_cross_tu_field_norm_id_unifies_bindings_and_declared_target`],
+    /// which already proved `ops::read`'s field norm id unifies
+    /// `provider.c`'s `binds_function_pointer` relation with `caller.c`'s
+    /// `declared_target` -- this test's own job is the DERIVED overlay that
+    /// unification feeds: `call_read`'s call site (still base `Unresolved`,
+    /// unresolved has no targets per rule 6) gains exactly one widened
+    /// target (`read_impl`, the only function `provider.c` binds to
+    /// `ops::read`) with provenance `function_pointer_binding` and
+    /// effective completeness `unknown`; a `QueryService` query for
+    /// `read_impl`'s callers shows `call_read` with a `may` edge of that
+    /// same provenance/completeness; `call_read`'s call site leaves the
+    /// unresolved frontier; and the fixture's negative control --
+    /// `call_close`, calling through `ops::close`, a field NO
+    /// `binds_function_pointer` relation anywhere in this fixture ever
+    /// binds -- stays a pure `Unresolved` frontier site with zero widened
+    /// targets.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "test code: one end-to-end scenario covering the overlay tables and both the \
+                  positive (call_read) and negative (call_close) query-layer views"
+    )]
+    fn c_ops_struct_cross_tu_widens_function_pointer_bindings_across_tus() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-ops-struct-cross-tu-fp-widening");
+        let config = config_with_ops_struct_cross_tu_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        assert_eq!(summary.cxx_failed_shards, 0);
+        let snapshot = summary.snapshot;
+
+        let symbols_by_id: HashMap<SymbolId, _> = store
+            .all_symbols(snapshot)
+            .unwrap()
+            .into_iter()
+            .map(|symbol| (symbol.id, symbol))
+            .collect();
+        let all_call_sites = store.all_call_sites(snapshot).unwrap();
+        let call_site_of = |caller_name: &str| {
+            all_call_sites
+                .iter()
+                .find(|site| {
+                    symbols_by_id
+                        .get(&site.caller)
+                        .is_some_and(|caller| caller.qualified_name == caller_name)
+                })
+                .unwrap_or_else(|| panic!("expected a call site whose caller is {caller_name}"))
+        };
+
+        // Both call sites stay base `Unresolved` (rule 6: unresolved has no
+        // targets) -- Stage FP-2 never touches the base fact, only the
+        // overlay tables.
+        let call_read_site = call_site_of("call_read");
+        let call_close_site = call_site_of("call_close");
+        assert!(
+            call_read_site.resolution.is_unresolved(),
+            "{call_read_site:?}"
+        );
+        assert!(
+            call_close_site.resolution.is_unresolved(),
+            "{call_close_site:?}"
+        );
+
+        let read_impl_norm_id = store
+            .norm_symbols(snapshot)
+            .unwrap()
+            .into_iter()
+            .find(|symbol| symbol.qualified_name == "read_impl")
+            .unwrap_or_else(|| panic!("expected a norm symbol named read_impl"))
+            .id;
+
+        // `call_read`'s widened targets = exactly the provider.c function(s)
+        // bound to `ops::read` (only `read_impl` in this fixture), with
+        // provenance `function_pointer_binding` and effective completeness
+        // `Unknown` (Stage FP-2's documented, always-open-world value).
+        let widened = store.all_widened_call_targets(snapshot).unwrap();
+        let call_read_widened: Vec<_> = widened
+            .iter()
+            .filter(|(call_site, _, _)| *call_site == call_read_site.id)
+            .collect();
+        assert_eq!(
+            call_read_widened,
+            vec![&(
+                call_read_site.id,
+                read_impl_norm_id,
+                EdgeProvenance::FunctionPointerBinding
+            )],
+            "{widened:#?}"
+        );
+        let call_close_widened: Vec<_> = widened
+            .iter()
+            .filter(|(call_site, _, _)| *call_site == call_close_site.id)
+            .collect();
+        assert!(
+            call_close_widened.is_empty(),
+            "call_close's field (ops::close) has no binds_function_pointer relation anywhere \
+             in this fixture, so it must gain no widened targets: {call_close_widened:#?}"
+        );
+
+        let effective = store.all_effective_completeness(snapshot).unwrap();
+        assert!(
+            effective.contains(&(call_read_site.id, CandidateCompleteness::Unknown)),
+            "{effective:#?}"
+        );
+        assert!(
+            !effective
+                .iter()
+                .any(|(call_site, _)| *call_site == call_close_site.id),
+            "{effective:#?}"
+        );
+
+        let call_read_norm_id = store
+            .norm_symbols(snapshot)
+            .unwrap()
+            .into_iter()
+            .find(|symbol| symbol.qualified_name == "call_read")
+            .unwrap_or_else(|| panic!("expected a norm symbol named call_read"))
+            .id;
+        let call_close_norm_id = store
+            .norm_symbols(snapshot)
+            .unwrap()
+            .into_iter()
+            .find(|symbol| symbol.qualified_name == "call_close")
+            .unwrap_or_else(|| panic!("expected a norm symbol named call_close"))
+            .id;
+
+        // Query-layer view, through the same `QueryService` `codekb query`
+        // itself uses: `read_impl`'s callers must show `call_read` with a
+        // `may` edge of this same provenance/completeness, and
+        // `call_read`'s own unresolved frontier (found via its callees,
+        // which is where `call_read`'s OWN call site is attached) must now
+        // be empty, while `call_close`'s remains non-empty.
+        let query = codekb_query::QueryService::open(Arc::new(store), snapshot).unwrap();
+        let limits = codekb_query::QueryLimits::default();
+
+        let callers = query
+            .find_callers(read_impl_norm_id, true, &limits)
+            .unwrap();
+        assert_eq!(callers.results.len(), 1, "{callers:#?}");
+        let call_read_edge = &callers.results[0];
+        assert_eq!(call_read_edge.from.qualified_name, "call_read");
+        assert_eq!(call_read_edge.modality, codekb_schema::EdgeModality::May);
+        assert_eq!(
+            call_read_edge.provenance,
+            EdgeProvenance::FunctionPointerBinding
+        );
+        assert_eq!(
+            call_read_edge.completeness,
+            Some(CandidateCompleteness::Unknown)
+        );
+        assert!(
+            callers.unresolved_frontier.is_empty(),
+            "call_read's call site widened, so it must not appear as an unresolved frontier \
+             site attached to read_impl's own callers: {callers:#?}"
+        );
+
+        let call_read_callees = query
+            .find_callees(call_read_norm_id, true, &limits)
+            .unwrap();
+        assert!(
+            call_read_callees.unresolved_frontier.is_empty(),
+            "call_read itself must have left the unresolved frontier: {call_read_callees:#?}"
+        );
+        let call_close_callees = query
+            .find_callees(call_close_norm_id, true, &limits)
+            .unwrap();
+        assert_eq!(
+            call_close_callees.unresolved_frontier.len(),
+            1,
+            "the negative control (call_close, through the never-bound ops::close field) must \
+             remain in the unresolved frontier: {call_close_callees:#?}"
         );
     }
 

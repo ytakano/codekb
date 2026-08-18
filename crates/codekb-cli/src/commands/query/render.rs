@@ -498,6 +498,7 @@ fn edge_provenance_text(provenance: EdgeProvenance) -> &'static str {
     match provenance {
         EdgeProvenance::Base => "base",
         EdgeProvenance::CrossContext => "cross-context",
+        EdgeProvenance::FunctionPointerBinding => "function-pointer-binding",
     }
 }
 
@@ -668,6 +669,34 @@ mod tests {
             format_call_ref_line(&edge),
             "app::Caller -> app::Callee  dispatch=direct modality=must completeness=- \
              via=base at src/app.cpp:10"
+        );
+    }
+
+    /// Plan/codekb.md item 43 Stage FP-2: a function-pointer-binding-derived
+    /// `May` edge shows `via=function-pointer-binding`, mirroring the
+    /// `cross-context` case above -- the two prior tests together make
+    /// `edge_provenance_text`'s match exhaustive across every
+    /// [`EdgeProvenance`] variant.
+    #[test]
+    fn format_call_ref_line_shows_function_pointer_binding_provenance() {
+        let edge = CallRef {
+            from: sample_symbol_ref(1, "call_read"),
+            to: sample_symbol_ref(2, "read_impl"),
+            modality: EdgeModality::May,
+            dispatch: DispatchKind::FunctionPointer,
+            completeness: Some(CandidateCompleteness::Unknown),
+            provenance: EdgeProvenance::FunctionPointerBinding,
+            call_site: SourceLocation {
+                file: "src/caller.c".to_owned(),
+                line: 1,
+            },
+            build_context: 0,
+        };
+
+        assert_eq!(
+            format_call_ref_line(&edge),
+            "call_read -> read_impl  dispatch=function_pointer modality=may \
+             completeness=unknown via=function-pointer-binding at src/caller.c:1"
         );
     }
 }

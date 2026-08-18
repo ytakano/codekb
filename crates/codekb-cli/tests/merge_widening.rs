@@ -356,3 +356,98 @@ fn cross_tu_override_widens_into_a_cross_context_may_edge() {
         "the widened edge must cite TU1's own call site: {json_text}"
     );
 }
+
+/// Stage FP-2 (plan/codekb.md item 43): `fixtures/cxx/c_function_pointers`
+/// through a full `codekb init`/`update`. The driver-level golden
+/// (`codekb-extract-cxx/tests/golden.rs`) already pins that `invoke`'s call
+/// through `o->read(x)` stays `Unresolved(unknown_function_pointer_target)`
+/// with `declared_target = ops::read` -- this test's own job is the
+/// merge-time overlay that base fact feeds: `ops::read` has TWO
+/// `binds_function_pointer` bindings within this single TU (`configure`'s
+/// runtime-conditional assignments to `read_fast`/`read_slow`, plus
+/// `default_ops`'s designated initializer, all naming the same two
+/// functions), so widening must add BOTH `read_fast` and `read_slow` as
+/// `function_pointer_binding` `may` candidates on `invoke`'s call site,
+/// each with completeness `unknown` (Stage FP-2's documented, always
+/// open-world value -- there is no per-context base completeness to weaken
+/// from, unlike the `cross_context` case above).
+#[test]
+fn function_pointer_binding_widens_into_a_function_pointer_binding_may_edge() {
+    let driver = driver_binary();
+    let dir = temp_dir("function-pointer-binding");
+    let fixture_dir = codekb_fixtures::repo_root().join("fixtures/cxx/c_function_pointers");
+    copy_dir_recursive(&fixture_dir, &dir);
+
+    let init_output = codekb_with_driver(&["init", "--dir", dir.to_str().unwrap()], &dir, &driver);
+    assert!(
+        init_output.status.success(),
+        "init failed: {}",
+        stderr_of(&init_output)
+    );
+    write_cxx_config(&dir);
+
+    let update_output =
+        codekb_with_driver(&["update", "--dir", dir.to_str().unwrap()], &dir, &driver);
+    assert!(
+        update_output.status.success(),
+        "update failed: {}",
+        stderr_of(&update_output)
+    );
+    let update_text = stdout_of(&update_output);
+    assert!(
+        update_text.contains("C++ failed shards: 0"),
+        "{update_text}"
+    );
+    assert!(
+        update_text.contains("call site(s) widened"),
+        "expected the merge-time widening summary line: {update_text}"
+    );
+
+    for function_name in ["read_fast", "read_slow"] {
+        let callers_output = codekb_with_driver(
+            &[
+                "query",
+                "callers",
+                function_name,
+                "--include-candidates",
+                "--json",
+                "--dir",
+                dir.to_str().unwrap(),
+            ],
+            &dir,
+            &driver,
+        );
+        assert!(
+            callers_output.status.success(),
+            "callers failed for {function_name}: {}",
+            stderr_of(&callers_output)
+        );
+        let json_text = stdout_of(&callers_output);
+        let envelope: serde_json::Value = serde_json::from_str(&json_text)
+            .unwrap_or_else(|err| panic!("invalid JSON: {err}\n{json_text}"));
+        let results = envelope["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing results array in {json_text}"));
+        assert_eq!(
+            results.len(),
+            1,
+            "invoke's call site is the only caller of {function_name}: {json_text}"
+        );
+        let edge = &results[0];
+        assert_eq!(edge["from"]["qualified_name"], "invoke", "{json_text}");
+        assert_eq!(edge["modality"], "may", "{json_text}");
+        assert_eq!(
+            edge["provenance"], "function_pointer_binding",
+            "{json_text}"
+        );
+        assert_eq!(edge["completeness"], "unknown", "{json_text}");
+        assert!(
+            envelope["unresolved_frontier"]
+                .as_array()
+                .unwrap_or_else(|| panic!("missing unresolved_frontier array in {json_text}"))
+                .is_empty(),
+            "invoke's call site widened, so it must leave the unresolved frontier attached to \
+             {function_name}'s own callers: {json_text}"
+        );
+    }
+}
