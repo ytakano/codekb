@@ -527,7 +527,7 @@ pub fn validate_snapshot(
         check_norm_map_complete_backward(&norm_symbols, &resolver, symbol_total, &mut violations);
     }
 
-    let call_site_resolver = CallSiteResolver::build(&groups);
+    let call_site_resolver = CallSiteResolver::build(&groups, &shard_cache)?;
     check_effective_completeness_never_stronger(
         &call_site_resolver,
         &shard_cache,
@@ -1198,21 +1198,74 @@ fn completeness_rank(completeness: CandidateCompleteness) -> u8 {
 /// overlay, bounded by the number of call sites Part 3's widening pass
 /// actually degraded) back to a physical row; every other rule works
 /// forward (shard-then-registration) and never needs this direction.
+///
+/// # The offset-tie hazard
+///
+/// Registrations can TIE on `call_site_offset`: a registration whose own
+/// shard contributes zero call sites leaves the running call-site offset
+/// unchanged, so the NEXT registration (any shard) starts at that same
+/// value. `codekb_store::reuse`'s private `next_registration_offsets`
+/// already documents the general shape this produces (for the same reason,
+/// on registration WRITES rather than lookups like this one) -- within a
+/// run of registrations sharing one offset, at most ONE can have a nonzero
+/// count (a nonzero count is what ends the run, by definition), and that
+/// one row is the sole registration actually covering ids at that offset;
+/// every other tied row covers an empty range. [`build`](Self::build) must
+/// therefore put that one nonzero
+/// row LAST among a tied group, so [`locate`](Self::locate)'s
+/// `partition_point` (which always picks the last candidate with
+/// `offset <= id`) lands on it -- sorting by `call_site_offset` ALONE is not
+/// enough, because `groups` is flattened group-major (every registration of
+/// one physical shard together, in the order that shard's group first
+/// appears -- see [`ShardGroup`]'s doc comment), not chronological
+/// registration order: a shard sharing an offset with a LATER-appearing
+/// group's zero-count registration can end up flattened before it even
+/// though it was registered after, and a plain stable sort on offset alone
+/// then leaves the zero-count row last. Including each row's own shard's
+/// call-site COUNT as a secondary, ascending sort key fixes this
+/// unconditionally: the zero-count rows (there can be several) always sort
+/// before the at-most-one nonzero-count row, regardless of flattening
+/// order.
 struct CallSiteResolver {
-    /// `(call_site_offset, shard_id)`, ascending by offset.
+    /// `(call_site_offset, shard_id)`, ascending by `call_site_offset`,
+    /// ties broken during [`build`](Self::build) so the row that actually
+    /// covers each offset sorts last -- see this type's own doc comment.
     registrations: Vec<(i64, i64)>,
 }
 
 impl CallSiteResolver {
-    fn build(groups: &[ShardGroup]) -> Self {
-        let mut registrations = Vec::new();
+    /// # Errors
+    ///
+    /// Returns [`ValidateError::Internal`] if a group names a shard missing
+    /// from `shard_cache`, or if a shard's call-site count does not fit an
+    /// `i64` -- both internal bookkeeping bugs, never something a
+    /// snapshot's own fact content could cause (mirrors [`shard_for`]).
+    fn build(
+        groups: &[ShardGroup],
+        shard_cache: &HashMap<i64, ShardPhysical>,
+    ) -> Result<Self, ValidateError> {
+        // Scored by `(call_site_offset, call_site_count)` ascending while
+        // building, then the count is dropped -- see this type's doc
+        // comment for why the count tie-break is needed.
+        let mut scored: Vec<(i64, i64, i64)> = Vec::new();
         for group in groups {
+            let shard = shard_for(shard_cache, group.shard_id)?;
+            let count = i64::try_from(shard.call_sites.len()).map_err(|_| {
+                ValidateError::Internal(format!(
+                    "shard {}: call site count does not fit an i64",
+                    group.shard_id
+                ))
+            })?;
             for registration in &group.registrations {
-                registrations.push((registration.call_site_offset, group.shard_id));
+                scored.push((registration.call_site_offset, count, group.shard_id));
             }
         }
-        registrations.sort_by_key(|&(offset, _)| offset);
-        Self { registrations }
+        scored.sort_by_key(|&(offset, count, _)| (offset, count));
+        let registrations = scored
+            .into_iter()
+            .map(|(offset, _, shard_id)| (offset, shard_id))
+            .collect();
+        Ok(Self { registrations })
     }
 
     /// The physical `(shard_id, local call-site id)` `call_site`'s virtual

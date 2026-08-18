@@ -1310,6 +1310,216 @@ fn function_pointer_binding_carve_out_does_not_apply_to_other_unresolved_reasons
     assert_eq!(report.violations.len(), 1);
 }
 
+// --- `CallSiteResolver`'s offset-tie hazard: reproduces the live kernel
+// failure (8,771 rule-10 "effective completeness references missing call
+// site N" violations) whose root cause was `CallSiteResolver::build`
+// sorting registrations by `call_site_offset` alone. See that type's own
+// doc comment for the full argument; this fixture builds the exact tie
+// shape via public store APIs, mirroring
+// `codekb-store::tests::setup_symbol_offset_tie_fixture`'s construction one
+// family over (call sites here, symbols there).
+
+/// Shard A: a file, one symbol (`app::caller`), one `candidate_set` call
+/// site it makes (base completeness `repository_local`), and their shared
+/// evidence -- nonzero counts in every family, so it can carry the widened
+/// call site rule 10 checks.
+fn call_site_bearing_batch() -> FactBatch {
+    let file0 = FileId(0);
+    FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/caller.cpp".to_owned(),
+        }],
+        symbols: vec![symbol(
+            0,
+            &key("app::caller", SymbolKind::Function, 0x1),
+            BuildContextId(0),
+            0,
+            Some(span(file0, 1)),
+        )],
+        call_sites: vec![CallSiteFact {
+            id: CallSiteId(0),
+            caller: SymbolId(0),
+            span: span(file0, 2),
+            dispatch: DispatchKind::CxxVirtual,
+            declared_target: None,
+            receiver_type: None,
+            resolution: Resolution::CandidateSet(CandidateCompleteness::RepositoryLocal),
+            build_context: BuildContextId(0),
+            evidence: EvidenceId(0),
+        }],
+        evidence: vec![evidence(0, BuildContextId(0), file0)],
+        ..empty_batch()
+    }
+}
+
+/// Shard B: a header with SOME symbols but ZERO call sites -- the real
+/// shape the bug report's own module docs call out ("a header block with
+/// symbols but no call sites leaves `call_site_offset` unchanged"). Unlike
+/// [`call_site_bearing_batch`] (always ingested as `dest`'s first build
+/// context, so `BuildContextId(0)` is correct there), this shard is
+/// ingested into a `dest` that already holds an earlier context, so its own
+/// build context must be passed in rather than hardcoded.
+fn header_batch_without_call_sites(build_context: BuildContextId) -> FactBatch {
+    let file0 = FileId(0);
+    FactBatch {
+        files: vec![FileFact {
+            id: file0,
+            relative_path: "src/header.h".to_owned(),
+        }],
+        symbols: vec![symbol(
+            0,
+            &key("app::header_decl", SymbolKind::Function, 0x2),
+            build_context,
+            0,
+            None,
+        )],
+        evidence: vec![evidence(0, build_context, file0)],
+        ..empty_batch()
+    }
+}
+
+/// Builds the offset-tie shape [`crate::validate::CallSiteResolver`]'s doc
+/// comment describes:
+///
+/// 1. A "source" snapshot ingests shard A ([`call_site_bearing_batch`]).
+/// 2. `dest` [`Store::reuse_session`]s shard A in as its FIRST registration
+///    (`context_a1`) -- shard A's group's first appearance, so
+///    `distinct_shard_groups` places it at group index `0`.
+/// 3. `dest` freshly ingests shard B
+///    ([`header_batch_without_call_sites`]: symbols but zero call sites)
+///    under `context_b` -- shard B's only registration, and its group's
+///    first appearance, landing at group index `1` (strictly after shard
+///    A's).
+/// 4. `dest` [`Store::reuse_session`]s shard A in a SECOND time
+///    (`context_a2`). Shard A's fixed, nonzero call-site count means step 2
+///    already advanced the running call-site offset past shard B's zero
+///    contribution in step 3, so this second registration's
+///    `call_site_offset` lands exactly on the value shard B's registration
+///    also recorded -- the tie.
+///
+/// Returns `dest` and shard A's second registration's own virtual call-site
+/// id for local call site `0` -- the id `CallSiteResolver::locate` shadowed
+/// with shard B's (call-site-less) registration before the fix.
+fn setup_call_site_offset_tie_fixture(tag: &str) -> (Store, SnapshotId, CallSiteId) {
+    let (store, _path) = temp_store(tag);
+
+    let (source, source_context) = snapshot_with_batch(&store, &call_site_bearing_batch());
+
+    let dest = store.create_snapshot(1, "test").expect("create dest");
+    store
+        .advance_snapshot(dest, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let context_a1 = store
+        .intern_build_context(dest, Language::Cxx, "hash-a1", "{}")
+        .expect("intern context a1");
+    store
+        .reuse_session(source, source_context, dest, context_a1)
+        .expect("reuse shard A into dest as its first registration");
+
+    let context_b = store
+        .intern_build_context(dest, Language::Cxx, "hash-b", "{}")
+        .expect("intern context b");
+    store
+        .ingest_batch(
+            dest,
+            &header_batch_without_call_sites(context_b),
+            "1.0.0",
+            Some(1),
+        )
+        .expect("ingest shard B (zero call sites)");
+
+    let context_a2 = store
+        .intern_build_context(dest, Language::Cxx, "hash-a2", "{}")
+        .expect("intern context a2");
+    store
+        .reuse_session(source, source_context, dest, context_a2)
+        .expect("reuse shard A into dest a second time, tying shard B's call_site_offset");
+
+    let groups = store
+        .distinct_shard_groups(dest)
+        .expect("distinct shard groups");
+    let covering_group = groups.first().expect("shard A's group");
+    assert_eq!(
+        covering_group.registrations.len(),
+        2,
+        "shard A must be registered twice"
+    );
+    let a_second = covering_group
+        .registrations
+        .get(1)
+        .expect("shard A's second registration");
+    let tied_call_site =
+        CallSiteId(u32::try_from(a_second.call_site_offset).expect("call_site_offset fits a u32"));
+
+    store
+        .advance_snapshot(dest, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing (write_effective_completeness requires it)");
+
+    (store, dest, tied_call_site)
+}
+
+/// Confirms [`setup_call_site_offset_tie_fixture`] actually built the tie
+/// shape its own doc comment claims -- see
+/// `codekb-store::tests::symbol_offset_tie_fixture_actually_ties`'s twin for
+/// why this is checked independently of the rule-10 check below.
+#[test]
+fn call_site_offset_tie_fixture_actually_ties() {
+    let (store, dest, _tied_call_site) = setup_call_site_offset_tie_fixture("tie-fixture-shape");
+    let groups = store
+        .distinct_shard_groups(dest)
+        .expect("distinct shard groups");
+    assert_eq!(
+        groups.len(),
+        2,
+        "shard A and shard B must be two distinct physical shards"
+    );
+    let covering_group = groups.first().expect("shard A's group");
+    let tied_group = groups.get(1).expect("shard B's group");
+    assert_eq!(tied_group.registrations.len(), 1);
+    let a_second = covering_group
+        .registrations
+        .get(1)
+        .expect("shard A's second registration");
+    let b_first = tied_group
+        .registrations
+        .first()
+        .expect("shard B's only registration");
+    assert_eq!(
+        a_second.call_site_offset, b_first.call_site_offset,
+        "shard A's second registration must tie shard B's only registration on call_site_offset"
+    );
+}
+
+/// [`crate::validate::CallSiteResolver`], built over
+/// [`setup_call_site_offset_tie_fixture`]'s tied shards, must resolve rule
+/// 10's `effective_completeness` overlay against shard A's SECOND
+/// registration's own call site, not shard B's tied, call-site-less one.
+/// Before the fix, this misresolved to shard B and reported the exact
+/// symptom the live kernel run hit: "effective completeness references
+/// missing call site N".
+#[test]
+fn rule_effective_completeness_never_stronger_resolves_correctly_across_a_call_site_offset_tie() {
+    let (store, dest, tied_call_site) =
+        setup_call_site_offset_tie_fixture("effective-completeness-offset-tie");
+    // Weaker than the base (`repository_local`): a legitimate widening, not
+    // itself a rule-10 violation once resolved to the right physical row.
+    store
+        .write_effective_completeness(dest, &[(tied_call_site, CandidateCompleteness::Partial)])
+        .expect("write effective completeness");
+
+    let report = validate_snapshot(&store, dest).expect("validate");
+    assert!(
+        report
+            .violations
+            .iter()
+            .all(|v| v.rule != "effective_completeness_never_stronger"),
+        "a correctly-resolved, weaker-than-base effective completeness row on shard A's tied \
+         second registration must not be a violation: {:#?}",
+        report.violations
+    );
+}
+
 // --- Rule 9's in-memory replacement for the per-symbol `Store::norm_id_of`
 // round trip: pinned two ways -- through `validate_snapshot` end to end
 // (matching this file's existing store-backed style) and directly against

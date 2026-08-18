@@ -4061,3 +4061,330 @@ fn build_symbol_norm_resolver_matches_all_norm_symbol_map_across_shared_and_unsh
 
     assert_eq!(got, expected);
 }
+
+/// A shard with ZERO symbols but SOME other content (one file, one
+/// symbol-less type, one evidence row): a minimal, but not
+/// `ShardCounts::ZERO`, physical shard whose registrations never advance a
+/// snapshot's running `symbol_offset` -- the shape a real
+/// forward-declaration-only C++ header (a type alias, no symbols of its
+/// own) produces, and the shape needed to reproduce the offset-tie hazard
+/// [`Store::build_symbol_norm_resolver`]'s doc comment describes. Carries
+/// one [`Evidence`] row (referencing nothing else in the batch) purely so
+/// `group_by_build_context` -- which groups a batch by the `build_context`
+/// field on symbols/relations/call sites/evidence, the only four families
+/// that carry one -- has something to key this shard's `build_context` on;
+/// a batch with none of those four is prepared into zero shards and never
+/// registered at all.
+fn symbol_free_batch(build_context: BuildContextId, tag: &str) -> FactBatch {
+    FactBatch {
+        files: vec![codekb_schema::FileFact {
+            id: FileId(0),
+            relative_path: format!("src/{tag}.h"),
+        }],
+        types: vec![codekb_schema::TypeFact {
+            id: codekb_schema::TypeId(0),
+            name: format!("app::{tag}::Alias"),
+            symbol: None,
+        }],
+        symbols: Vec::new(),
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![sample_evidence(0, build_context)],
+    }
+}
+
+/// Builds the exact offset-tie shape [`Store::build_symbol_norm_resolver`]'s
+/// doc comment (and [`PlacementIndex`](crate)'s twin in `codekb-query`, and
+/// `CallSiteResolver`'s twin in `codekb-validate`) describes, via public
+/// store APIs only:
+///
+/// 1. A "source" snapshot ingests shard A ([`full_fact_batch`]: nonzero
+///    counts in every family) under `source_context`.
+/// 2. The destination snapshot [`Store::reuse_session`]s shard A in as its
+///    FIRST registration (`context_a1`) -- this is shard A's group's first
+///    appearance, so `distinct_shard_groups` places it at group index `0`.
+/// 3. The destination snapshot then freshly ingests shard B
+///    ([`symbol_free_batch`]: zero symbols), under `context_b` -- shard B's
+///    only registration, and its group's first appearance, landing at group
+///    index `1` (strictly after shard A's).
+/// 4. The destination snapshot [`Store::reuse_session`]s shard A in a
+///    SECOND time (`context_a2`). Shard A's fixed, nonzero symbol count
+///    means step 2's registration already advanced the running symbol
+///    offset past shard B's zero contribution in step 3, so this second
+///    registration's `symbol_offset` lands exactly on the value shard B's
+///    registration also recorded -- the tie.
+///
+/// Flattened GROUP-major (`distinct_shard_groups`' order: shard A's group,
+/// both its registrations, then shard B's group), a plain stable sort by
+/// `symbol_offset` alone would put shard B's zero-count registration AFTER
+/// shard A's real, nonzero-count second registration at the tied offset,
+/// even though shard B was registered chronologically BEFORE it --
+/// reproducing the bug shape before the fix, and proving it stays fixed
+/// afterward.
+fn setup_symbol_offset_tie_fixture(tag: &str) -> (Store, SnapshotId) {
+    let (store, _path) = open_store(tag);
+
+    let source = store.create_snapshot(1, "t").expect("create source");
+    let source_context = store
+        .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+        .expect("intern source context");
+    ingest(&store, source, &full_fact_batch(source_context)).expect("ingest shard A");
+
+    let dest = store.create_snapshot(1, "t").expect("create dest");
+    let context_a1 = store
+        .intern_build_context(dest, Language::Cxx, "hash-a", "{}")
+        .expect("intern context a1");
+    store
+        .reuse_session(source, source_context, dest, context_a1)
+        .expect("reuse shard A into dest as its first registration");
+
+    let context_b = store
+        .intern_build_context(dest, Language::Cxx, "hash-b", "{}")
+        .expect("intern context b");
+    ingest(&store, dest, &symbol_free_batch(context_b, tag))
+        .expect("ingest shard B (zero symbols)");
+
+    let context_a2 = store
+        .intern_build_context(dest, Language::Cxx, "hash-a-again", "{}")
+        .expect("intern context a2");
+    store
+        .reuse_session(source, source_context, dest, context_a2)
+        .expect("reuse shard A into dest a second time, tying shard B's offset");
+
+    (store, dest)
+}
+
+/// Confirms [`setup_symbol_offset_tie_fixture`] actually built the tie
+/// shape its own doc comment claims, independent of anything
+/// [`SymbolNormResolver`](crate::SymbolNormResolver) does with it -- so a
+/// future refactor of the fixture that accidentally stops reproducing the
+/// hazard fails loudly here instead of the resolver tests below silently
+/// passing for the wrong reason.
+#[test]
+fn symbol_offset_tie_fixture_actually_ties() {
+    let (store, dest) = setup_symbol_offset_tie_fixture("tie-fixture-shape");
+    let groups = store
+        .distinct_shard_groups(dest)
+        .expect("distinct shard groups");
+    assert_eq!(
+        groups.len(),
+        2,
+        "shard A and shard B must be two distinct physical shards"
+    );
+    let covering_group = groups.first().expect("shard A's group");
+    let tied_group = groups.get(1).expect("shard B's group");
+    assert_eq!(
+        covering_group.registrations.len(),
+        2,
+        "shard A must be registered twice"
+    );
+    assert_eq!(
+        tied_group.registrations.len(),
+        1,
+        "shard B must be registered once"
+    );
+    let a_second = covering_group
+        .registrations
+        .get(1)
+        .expect("shard A's second registration");
+    let b_first = tied_group
+        .registrations
+        .first()
+        .expect("shard B's only registration");
+    assert_eq!(
+        a_second.symbol_offset, b_first.symbol_offset,
+        "shard A's second registration must tie shard B's only registration on symbol_offset"
+    );
+}
+
+/// [`Store::build_symbol_norm_resolver`], built over
+/// [`setup_symbol_offset_tie_fixture`]'s tied shards, must resolve EVERY
+/// virtual symbol id in the snapshot to exactly the norm id
+/// [`Store::all_norm_symbol_map`] reports for it -- an exhaustive sweep,
+/// not just the tied ids, so a resolver that got the tie right but broke
+/// something else would still fail this test. Before the fix, shard A's
+/// second registration's ids resolved to `None` (shadowed by shard B's
+/// zero-count tied registration); this proves they resolve correctly now.
+#[test]
+fn build_symbol_norm_resolver_resolves_every_id_across_a_reused_shards_offset_tie() {
+    let (store, dest) = setup_symbol_offset_tie_fixture("resolver-offset-tie");
+    store
+        .advance_snapshot(dest, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    store
+        .advance_snapshot(dest, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+
+    let all_symbols = store.all_symbols(dest).expect("all symbols");
+    // `full_fact_batch`'s two symbols (`app::foo` local id 0, `app::bar`
+    // local id 1) carry the same stable key at every registration of shard
+    // A (both registrations share the same physical rows); shard B
+    // contributes no symbols at all.
+    let foo = all_symbols
+        .iter()
+        .find(|symbol| symbol.qualified_name == "app::foo")
+        .cloned()
+        .expect("app::foo symbol");
+    let bar = all_symbols
+        .iter()
+        .find(|symbol| symbol.qualified_name == "app::bar")
+        .cloned()
+        .expect("app::bar symbol");
+
+    let norm_rows = vec![
+        NormSymbol {
+            id: 0,
+            stable_key: foo.stable_key.clone(),
+            display_name: foo.display_name.clone(),
+            qualified_name: foo.qualified_name.clone(),
+            kind: foo.kind,
+            canonical_symbol_id: foo.id,
+            authority: SemanticAuthority::CompilerResolved,
+            representative_count: 2,
+            corroborated_by_lower_authority: false,
+        },
+        NormSymbol {
+            id: 1,
+            stable_key: bar.stable_key.clone(),
+            display_name: bar.display_name.clone(),
+            qualified_name: bar.qualified_name.clone(),
+            kind: bar.kind,
+            canonical_symbol_id: bar.id,
+            authority: SemanticAuthority::CompilerResolved,
+            representative_count: 2,
+            corroborated_by_lower_authority: false,
+        },
+    ];
+    store
+        .write_normalization(dest, &norm_rows, &[])
+        .expect("write normalization");
+
+    let expected = store
+        .all_norm_symbol_map(dest)
+        .expect("all_norm_symbol_map");
+    assert_eq!(
+        expected.len(),
+        4,
+        "shard A's two symbols, each from two registrations"
+    );
+
+    let groups = store
+        .distinct_shard_groups(dest)
+        .expect("distinct shard groups");
+    let covering_group = groups.first().expect("shard A's group");
+    let mut stable_key_to_norm: HashMap<u32, u32> = HashMap::new();
+    for (local_id, stable_key_id) in store
+        .shard_symbol_stable_keys(covering_group.shard_id)
+        .expect("shard symbol stable keys")
+    {
+        let norm_id = u32::from(local_id != 0);
+        stable_key_to_norm.insert(u32::try_from(stable_key_id).unwrap(), norm_id);
+    }
+
+    let resolver = store
+        .build_symbol_norm_resolver(&groups, &stable_key_to_norm)
+        .expect("build symbol norm resolver");
+
+    let mut got: Vec<(SymbolId, u32)> = Vec::new();
+    for symbol in &all_symbols {
+        if let Some(norm) = resolver.resolve(symbol.id) {
+            got.push((symbol.id, norm));
+        }
+    }
+    got.sort_by_key(|(symbol, _)| symbol.0);
+
+    assert_eq!(
+        got, expected,
+        "every virtual symbol id, including shard A's tied second \
+         registration, must resolve to the same norm id all_norm_symbol_map reports"
+    );
+}
+
+/// Audit finding (task: "audit `symbols_by_id`/`locate_symbol` for the same
+/// tie hazard `SymbolNormResolver` had"): unlike `SymbolNormResolver` and
+/// `PlacementIndex`, `Store::symbols_by_id` binary-searches
+/// `snapshot_shard_entries`'s list, which is produced by a SQL `ORDER BY
+/// symbol_offset` query (`facts.rs`) over an index
+/// (`idx_snapshot_shards_snapshot_symbol_offset`) added specifically to
+/// satisfy it -- NOT by this crate's Rust-side group-major flatten-then-sort
+/// (`distinct_shard_groups` groups by shard, `SymbolNormResolver`/
+/// `PlacementIndex`/`CallSiteResolver` then flatten those groups). A
+/// non-unique SQLite index disambiguates equal keys by the table's own
+/// rowid, and `snapshot_shards` rows are appended in registration order
+/// with no deletions in this flow, so ties on `symbol_offset` come back in
+/// true chronological registration order -- exactly the order the "at most
+/// one nonzero-count row, and it is chronologically last" argument this
+/// module's doc comments make needs, with no group-major reshuffling to
+/// break it. This test exercises `symbols_by_id` (directly) and
+/// `Store::norm_id_of` (which calls the crate-private `locate_symbol`,
+/// built from the very same SQL list) against the identical tied fixture
+/// the resolver tests above use, and both come back correct: **not
+/// affected** by this bug class, on the current implementation, for this
+/// structural reason -- not by coincidence of this particular fixture.
+#[test]
+fn symbols_by_id_and_locate_symbol_are_not_affected_by_the_offset_tie() {
+    let (store, dest) = setup_symbol_offset_tie_fixture("symbols-by-id-audit");
+
+    let groups = store
+        .distinct_shard_groups(dest)
+        .expect("distinct shard groups");
+    let covering_group = groups.first().expect("shard A's group");
+    let a_second = covering_group
+        .registrations
+        .get(1)
+        .expect("shard A's second (tied) registration");
+
+    // Shard A's second registration's own two virtual symbol ids -- the
+    // exact ids `SymbolNormResolver` shadowed pre-fix.
+    let tied_foo = offset_i64(0, a_second.symbol_offset).expect("offset foo id");
+    let tied_bar = offset_i64(1, a_second.symbol_offset).expect("offset bar id");
+    let tied_ids = [
+        SymbolId(u32::try_from(tied_foo).expect("foo id fits u32")),
+        SymbolId(u32::try_from(tied_bar).expect("bar id fits u32")),
+    ];
+
+    let by_id = store.symbols_by_id(dest, &tied_ids).expect("symbols_by_id");
+    assert_eq!(
+        by_id.len(),
+        2,
+        "symbols_by_id must return both of shard A's tied-offset ids, not shadow them"
+    );
+    let mut names: Vec<&str> = by_id
+        .iter()
+        .map(|symbol| symbol.qualified_name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["app::bar", "app::foo"]);
+
+    store
+        .advance_snapshot(dest, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    store
+        .advance_snapshot(dest, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    let norm_rows = vec![NormSymbol {
+        id: 0,
+        stable_key: sample_key("app::foo", 0x1111),
+        display_name: "app::foo".to_owned(),
+        qualified_name: "app::foo".to_owned(),
+        kind: SymbolKind::Function,
+        canonical_symbol_id: tied_ids[0],
+        authority: SemanticAuthority::CompilerResolved,
+        representative_count: 2,
+        corroborated_by_lower_authority: false,
+    }];
+    store
+        .write_normalization(dest, &norm_rows, &[])
+        .expect("write normalization");
+
+    let norm_id = store
+        .norm_id_of(dest, tied_ids[0])
+        .expect("norm_id_of (uses locate_symbol internally)");
+    assert_eq!(
+        norm_id,
+        Some(0),
+        "locate_symbol must resolve shard A's tied-offset id to its own physical row, \
+         not shadow it with shard B's zero-symbol registration"
+    );
+}

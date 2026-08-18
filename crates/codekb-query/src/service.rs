@@ -685,7 +685,10 @@ struct PhysicalPlacement {
 /// [`Store::session_placements`] oracle.
 struct PlacementIndex {
     /// (registration, shard slot), globally sorted ascending by
-    /// `symbol_offset`.
+    /// `symbol_offset`. Ties on `symbol_offset` are broken, during
+    /// [`PlacementIndex::build`], by each row's own shard's symbol count
+    /// ascending, so the at-most-one row that actually covers a tied offset
+    /// sorts last -- see [`PlacementIndex::build`]'s doc comment.
     registrations: Vec<(ShardRegistration, usize)>,
     /// Each shard's own registrations, in the same (ascending-offset) order
     /// as [`ShardGroup::registrations`] -- used by [`PlacementIndex::expand`]
@@ -703,6 +706,33 @@ impl PlacementIndex {
     /// once (via [`Store::shard_placements`]), regardless of how many build
     /// contexts registered it.
     ///
+    /// # The offset-tie hazard
+    ///
+    /// Registrations can TIE on `symbol_offset`: a registration whose own
+    /// shard contributes zero symbols leaves the running symbol offset
+    /// unchanged, so the NEXT registration (any shard) starts at that same
+    /// value -- the same shape `codekb_store::reuse`'s private
+    /// `next_registration_offsets` documents for registration WRITES.
+    /// Within a run of registrations sharing one offset, at most ONE can
+    /// have a nonzero symbol count (a nonzero count is what ends the run),
+    /// and that row is the sole registration actually covering ids at that
+    /// offset; every other tied row covers an empty range. `registrations`
+    /// must put that one nonzero row LAST among a tied group, so
+    /// [`PlacementIndex::get`]'s `partition_point` (which always picks the
+    /// last candidate with `offset <= id`) lands on it -- sorting by
+    /// `symbol_offset` alone is not enough, because `groups` is flattened
+    /// group-major (every registration of one physical shard together, in
+    /// the order that shard's group first appears -- see [`ShardGroup`]'s
+    /// doc comment), not chronological registration order: a shard sharing
+    /// an offset with a LATER-appearing group's zero-count registration can
+    /// end up flattened before it even though it was registered after, and
+    /// a plain stable sort on offset alone then leaves the zero-count row
+    /// last. Including each row's own shard's symbol count (`local.len()`,
+    /// already computed below) as a secondary, ascending sort key fixes
+    /// this unconditionally: the zero-count rows (there can be several)
+    /// always sort before the at-most-one nonzero-count row, regardless of
+    /// flattening order.
+    ///
     /// # Errors
     ///
     /// Returns [`QueryError::Store`] on any store failure, and
@@ -711,7 +741,10 @@ impl PlacementIndex {
     fn build(store: &Store, groups: &[ShardGroup]) -> Result<Self, QueryError> {
         let mut shards = Vec::with_capacity(groups.len());
         let mut shard_registrations = Vec::with_capacity(groups.len());
-        let mut registrations = Vec::new();
+        // Scored by `(symbol_offset, symbol_count)` ascending while
+        // building, then the count is dropped -- see this method's doc
+        // comment for why the count tie-break is needed.
+        let mut scored: Vec<(ShardRegistration, i64, usize)> = Vec::new();
         for (slot, group) in groups.iter().enumerate() {
             let first = first_registration(group)?;
             let raw = store.shard_placements(group.shard_id, first.build_context_id)?;
@@ -739,13 +772,23 @@ impl PlacementIndex {
                     });
                 }
             }
+            let count = i64::try_from(local.len()).map_err(|_| {
+                QueryError::Internal(format!(
+                    "shard {}: session placement count does not fit an i64",
+                    group.shard_id
+                ))
+            })?;
             shards.push(local);
             shard_registrations.push(group.registrations.clone());
             for registration in &group.registrations {
-                registrations.push((*registration, slot));
+                scored.push((*registration, count, slot));
             }
         }
-        registrations.sort_by_key(|(registration, _)| registration.symbol_offset);
+        scored.sort_by_key(|(registration, count, _)| (registration.symbol_offset, *count));
+        let registrations = scored
+            .into_iter()
+            .map(|(registration, _, slot)| (registration, slot))
+            .collect();
         Ok(Self {
             registrations,
             shard_registrations,

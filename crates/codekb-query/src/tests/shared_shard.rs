@@ -520,3 +520,189 @@ fn shared_shard_call_site_indexes_match_a_once_per_registration_oracle() {
         as_sets(&oracle.empty_candidates_by_caller_norm)
     );
 }
+
+// --- `PlacementIndex`'s offset-tie hazard: the same root cause
+// `codekb-store::SymbolNormResolver` and `codekb-validate::CallSiteResolver`
+// had (see those types' own doc comments), reproduced here directly
+// against `QueryService::session_placement`. Unlike this file's other
+// shared-shard fixtures (one physical shard, two registrations, no ties),
+// this one interleaves a SECOND, zero-symbol physical shard between shard
+// A's two registrations so its own registration's `symbol_offset` ties
+// with shard A's second one.
+
+/// Shard A: a single symbol (`app::solo`), defined at `def_line`, under
+/// `build_context` -- nonzero symbol count, always.
+fn solo_symbol_batch(build_context: BuildContextId, def_line: u32) -> FactBatch {
+    let solo_key = key("app::solo", SymbolKind::Function, 100);
+    FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/solo.cpp".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: vec![symbol(
+            0,
+            &solo_key,
+            Visibility::Public,
+            def_line,
+            build_context,
+        )],
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![evidence(0, build_context)],
+    }
+}
+
+/// Shard B: zero symbols, one evidence row (and the file it points at) --
+/// see `codekb-store::tests::symbol_free_batch`'s twin for why a batch
+/// needs at least one symbol/relation/call-site/evidence row (the only four
+/// families carrying a `build_context` field) to be grouped into a shard at
+/// all.
+fn symbol_free_batch(build_context: BuildContextId) -> FactBatch {
+    FactBatch {
+        files: vec![FileFact {
+            id: FileId(0),
+            relative_path: "src/header.h".to_owned(),
+        }],
+        types: Vec::new(),
+        symbols: Vec::new(),
+        relations: Vec::new(),
+        call_sites: Vec::new(),
+        call_targets: Vec::new(),
+        evidence: vec![evidence(0, build_context)],
+    }
+}
+
+/// Builds the offset-tie shape [`crate::service::PlacementIndex`]'s doc
+/// comment describes:
+///
+/// 1. A "source" snapshot ingests shard A ([`solo_symbol_batch`]).
+/// 2. `dest` [`Store::reuse_session`]s shard A in as its FIRST registration
+///    (`context_a1`) -- shard A's group's first appearance, so
+///    `distinct_shard_groups` places it at group index `0`.
+/// 3. `dest` freshly ingests shard B ([`symbol_free_batch`]: zero symbols)
+///    under `context_b` -- shard B's only registration, and its group's
+///    first appearance, landing at group index `1` (strictly after shard
+///    A's).
+/// 4. `dest` [`Store::reuse_session`]s shard A in a SECOND time
+///    (`context_a2`). Shard A's fixed, nonzero symbol count means step 2
+///    already advanced the running symbol offset past shard B's zero
+///    contribution in step 3, so this second registration's `symbol_offset`
+///    lands exactly on the value shard B's registration also recorded --
+///    the tie.
+fn build_offset_tie_snapshot(store: &Store) -> SnapshotId {
+    let source = store.create_snapshot(1, "test").expect("create source");
+    let source_context = store
+        .intern_build_context(source, Language::Cxx, "hash-a-source", "{}")
+        .expect("intern source context");
+    store
+        .ingest_batch(
+            source,
+            &solo_symbol_batch(source_context, 1),
+            "1.0.0",
+            Some(1),
+        )
+        .expect("ingest shard A into source");
+
+    let dest = store.create_snapshot(1, "test").expect("create dest");
+    store
+        .advance_snapshot(dest, SnapshotState::Extracting)
+        .expect("creating -> extracting");
+    let context_a1 = store
+        .intern_build_context(dest, Language::Cxx, "hash-a1", "{}")
+        .expect("intern context a1");
+    store
+        .reuse_session(source, source_context, dest, context_a1)
+        .expect("reuse shard A into dest as its first registration");
+
+    let context_b = store
+        .intern_build_context(dest, Language::Cxx, "hash-b", "{}")
+        .expect("intern context b");
+    store
+        .ingest_batch(dest, &symbol_free_batch(context_b), "1.0.0", Some(1))
+        .expect("ingest shard B (zero symbols)");
+
+    let context_a2 = store
+        .intern_build_context(dest, Language::Cxx, "hash-a2", "{}")
+        .expect("intern context a2");
+    store
+        .reuse_session(source, source_context, dest, context_a2)
+        .expect("reuse shard A into dest a second time, tying shard B's symbol_offset");
+
+    store
+        .advance_snapshot(dest, SnapshotState::Normalizing)
+        .expect("extracting -> normalizing");
+    normalize_snapshot(store, dest).expect("normalize snapshot");
+    dest
+}
+
+/// Confirms [`build_offset_tie_snapshot`] actually built the tie shape its
+/// own doc comment claims -- see
+/// `codekb-store::tests::symbol_offset_tie_fixture_actually_ties`'s twin
+/// for why this is checked independently of the `PlacementIndex` check
+/// below.
+#[test]
+fn offset_tie_fixture_actually_ties() {
+    let (store, _path) = temp_store("placement-tie-shape");
+    let dest = build_offset_tie_snapshot(&store);
+    let groups = store
+        .distinct_shard_groups(dest)
+        .expect("distinct shard groups");
+    assert_eq!(
+        groups.len(),
+        2,
+        "shard A and shard B must be two distinct physical shards"
+    );
+    let covering_group = groups.first().expect("shard A's group");
+    let tied_group = groups.get(1).expect("shard B's group");
+    assert_eq!(
+        covering_group.registrations.len(),
+        2,
+        "shard A registered twice"
+    );
+    assert_eq!(tied_group.registrations.len(), 1, "shard B registered once");
+    let a_second = covering_group
+        .registrations
+        .get(1)
+        .expect("shard A's second registration");
+    let b_first = tied_group
+        .registrations
+        .first()
+        .expect("shard B's only registration");
+    assert_eq!(
+        a_second.symbol_offset, b_first.symbol_offset,
+        "shard A's second registration must tie shard B's only registration on symbol_offset"
+    );
+}
+
+/// [`crate::service::PlacementIndex`], built by [`QueryService::open`] over
+/// [`build_offset_tie_snapshot`]'s tied shards, must resolve EVERY virtual
+/// symbol id's [`crate::QueryService::session_placement`] to exactly what
+/// the pre-Stage-6d [`Store::session_placements`] oracle reports -- an
+/// exhaustive sweep, matching this file's other oracle-equivalence tests.
+/// Before the fix, shard A's second registration's id resolved into shard
+/// B's (symbol-less) local placement table and failed with
+/// `QueryError::UnmappedSymbol` instead.
+#[test]
+fn placement_index_resolves_session_placement_across_a_symbol_offset_tie() {
+    let (store, _path) = temp_store("placement-offset-tie");
+    let dest = build_offset_tie_snapshot(&store);
+
+    let oracle = store.session_placements(dest).expect("session_placements");
+    assert_eq!(
+        oracle.len(),
+        2,
+        "shard A's one symbol from each of its two registrations"
+    );
+
+    let service = QueryService::open(std::sync::Arc::new(store), dest).expect("open");
+    for expected in &oracle {
+        let got = service
+            .session_placement(expected.id)
+            .unwrap_or_else(|err| panic!("session_placement({:?}) failed: {err}", expected.id));
+        assert_eq!(got.build_context, expected.build_context);
+        assert_eq!(got.visibility, expected.visibility);
+        assert_eq!(got.definition, expected.definition);
+    }
+}

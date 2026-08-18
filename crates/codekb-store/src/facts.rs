@@ -2104,18 +2104,48 @@ impl Store {
     /// or at a gap in a non-dense local id space (only possible via
     /// [`Store::ingest_batch_unchecked`], test fixtures only).
     ///
+    /// # The offset-tie hazard
+    ///
+    /// Registrations can TIE on `symbol_offset`: a registration whose own
+    /// shard contributes zero symbols leaves the running symbol offset
+    /// unchanged, so the NEXT registration (any shard) starts at that same
+    /// value -- the same shape `next_registration_offsets` (`reuse.rs`)
+    /// documents for registration WRITES. Within a run of registrations
+    /// sharing one offset, at most ONE can have a nonzero symbol count (a
+    /// nonzero count is what ends the run), and that row is the sole
+    /// registration actually covering ids at that offset; every other tied
+    /// row covers an empty range. `registrations` must put that one
+    /// nonzero row LAST among a tied group, so [`SymbolNormResolver::resolve`]'s
+    /// `partition_point` (which always picks the last candidate with
+    /// `offset <= id`) lands on it -- sorting by `symbol_offset` alone is
+    /// not enough, because `groups` is flattened group-major (every
+    /// registration of one physical shard together, in the order that
+    /// shard's group first appears -- see [`ShardGroup`]'s doc comment),
+    /// not chronological registration order: a shard sharing an offset with
+    /// a LATER-appearing group's zero-count registration can end up
+    /// flattened before it even though it was registered after, and a plain
+    /// stable sort on offset alone then leaves the zero-count row last.
+    /// Including each row's own shard's symbol COUNT (`local_norms.len()`,
+    /// already computed below) as a secondary, ascending sort key fixes
+    /// this unconditionally: the zero-count rows (there can be several)
+    /// always sort before the at-most-one nonzero-count row, regardless of
+    /// flattening order.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on database failure, or
     /// [`StoreError::IdOverflow`] if a stored local id does not fit a
-    /// `usize`.
+    /// `usize`, or a shard's symbol count does not fit an `i64`.
     pub fn build_symbol_norm_resolver(
         &self,
         groups: &[ShardGroup],
         stable_key_to_norm: &HashMap<u32, u32>,
     ) -> Result<SymbolNormResolver, StoreError> {
         let mut shard_norm_ids: Vec<Vec<Option<u32>>> = Vec::with_capacity(groups.len());
-        let mut registrations: Vec<(i64, usize)> = Vec::new();
+        // Scored by `(symbol_offset, symbol_count)` ascending while
+        // building, then the count is dropped -- see this method's doc
+        // comment for why the count tie-break is needed.
+        let mut scored: Vec<(i64, i64, usize)> = Vec::new();
         for (slot, group) in groups.iter().enumerate() {
             let pairs = self.shard_symbol_stable_keys(group.shard_id)?;
             let mut local_norms: Vec<Option<u32>> = Vec::new();
@@ -2131,12 +2161,17 @@ impl Store {
                     *entry = norm_id;
                 }
             }
+            let count = i64::try_from(local_norms.len()).map_err(|_| StoreError::IdOverflow)?;
             shard_norm_ids.push(local_norms);
             for registration in &group.registrations {
-                registrations.push((registration.symbol_offset, slot));
+                scored.push((registration.symbol_offset, count, slot));
             }
         }
-        registrations.sort_by_key(|&(offset, _)| offset);
+        scored.sort_by_key(|&(offset, count, _)| (offset, count));
+        let registrations = scored
+            .into_iter()
+            .map(|(offset, _, slot)| (offset, slot))
+            .collect();
         Ok(SymbolNormResolver {
             registrations,
             shard_norm_ids,
@@ -2511,8 +2546,11 @@ pub struct SymbolNormResolver {
     /// by `symbol_offset` across every shard group -- binary searched
     /// exactly like [`Store::symbols_by_id`]'s own `partition_point` use
     /// (see [`ShardRegistration`]'s doc comment for why any one family's
-    /// offset order works for every family). `shard_slot` indexes
-    /// `shard_norm_ids`.
+    /// offset order works for every family). Ties on `symbol_offset` are
+    /// broken, during [`Store::build_symbol_norm_resolver`], by each row's
+    /// own shard's symbol count ascending, so the at-most-one row that
+    /// actually covers a tied offset sorts last -- see that method's doc
+    /// comment. `shard_slot` indexes `shard_norm_ids`.
     registrations: Vec<(i64, usize)>,
     /// One entry per distinct physical shard (`shard_slot`-indexed): that
     /// shard's local symbol ids' norm ids, dense from local id `0`. `None`
