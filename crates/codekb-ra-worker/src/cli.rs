@@ -11,6 +11,15 @@ use clap::Parser;
 /// streams its semantic facts over stdout using the `codekb-schema`
 /// extractor wire protocol -- or, with `--batch`, loads a workspace once
 /// and streams one such session per named crate instance, consecutively.
+///
+/// A standalone `--print-extractor-version` flag (plan/codekb.md's live
+/// extractor-version staleness fix: prints [`crate::emit::EXTRACTOR_VERSION`]
+/// and exits, mirroring `codekb-clang-driver --print-extractor-version`) is
+/// deliberately NOT a field of this struct: `main`'s own raw `argv` scan
+/// (before [`Args::parse`] ever runs) handles it instead, so a bare
+/// `codekb-ra-worker --print-extractor-version` invocation needs none of
+/// this struct's otherwise-required fields (`--workspace-root`,
+/// `--build-context`/`--package`/`--target` unless `--batch`/`--oracle`).
 #[derive(Debug, Parser)]
 #[command(name = "codekb-ra-worker")]
 pub struct Args {

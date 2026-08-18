@@ -23,4 +23,4 @@ mod worker;
 
 pub use config::{BatchEntry, RaWorkerConfig, RustTarget, WORKER_ENV_VAR, locate_worker};
 pub use error::ExtractRustError;
-pub use worker::{RustExtraction, run_worker, run_worker_batch};
+pub use worker::{RustExtraction, probe_extractor_version, run_worker, run_worker_batch};

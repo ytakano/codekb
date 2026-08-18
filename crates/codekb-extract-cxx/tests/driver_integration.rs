@@ -20,7 +20,8 @@ use std::path::Path;
 use std::sync::{Arc, Once};
 
 use codekb_extract_cxx::{
-    DRIVER_ENV_VAR, DriverConfig, ExtractCxxError, KnownBlocks, locate_driver, run_driver,
+    DRIVER_ENV_VAR, DriverConfig, ExtractCxxError, KnownBlocks, locate_driver,
+    probe_extractor_version, run_driver,
 };
 use codekb_fixtures::{Fixture, FixtureLanguage};
 use codekb_schema::{
@@ -173,6 +174,47 @@ fn run_driver_expect_one_batch(name: &str, main_file_relative: &str) -> (Fixture
         .batch
         .expect("a fresh, empty known_blocks never drops the sole group's batch");
     (fixture, batch)
+}
+
+/// plan/codekb.md's live extractor-version staleness fix:
+/// `--print-extractor-version` (via [`probe_extractor_version`]) must report
+/// exactly the same version this driver stamps on every extraction
+/// session's own protocol header ([`codekb_schema::ExtractorOutputHeader::extractor_version`]),
+/// so `codekb update`'s decide-time comparison against a previously
+/// recorded run and the header's own field can never silently drift apart.
+/// Asserted against whatever the real driver binary reports right now --
+/// never a hardcoded literal -- so a future version bump does not break
+/// this test.
+#[test]
+fn print_extractor_version_matches_the_extraction_session_header() {
+    let repo_root = codekb_fixtures::repo_root();
+    let probed = probe_extractor_version(Some(&repo_root))
+        .expect("the real driver must report a version via --print-extractor-version");
+    assert!(!probed.is_empty());
+
+    // `run_driver_expect_one_batch` discards the header, so this calls
+    // `run_driver` directly instead, to keep the header in hand for the
+    // comparison below.
+    let config = driver_config();
+    let fixture = find_cxx_fixture("member_calls");
+    let compile_commands = fixture.dir.join("compile_commands.json");
+    let main_file = fixture.dir.join("src/member_calls.cpp");
+    let extraction = run_driver(
+        &config,
+        &compile_commands,
+        &main_file,
+        BuildContextId(0),
+        None,
+        None,
+        &no_known_blocks(),
+    )
+    .expect("run_driver completes a protocol session for a clean fixture");
+
+    assert_eq!(
+        extraction.header.extractor_version, probed,
+        "--print-extractor-version must match the version stamped on a real extraction \
+         session's own header"
+    );
 }
 
 #[test]

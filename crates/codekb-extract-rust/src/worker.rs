@@ -485,6 +485,41 @@ fn run_and_collect(
     }
 }
 
+/// Probes the currently-installed `codekb-ra-worker`'s extractor version
+/// (plan/codekb.md's live extractor-version staleness fix): locates it
+/// ([`crate::locate_worker`]) and runs it with `--print-extractor-version`.
+///
+/// Returns `None` -- never an error -- whenever the version cannot be
+/// determined: no worker is located at all, it fails to spawn, it exits with
+/// a non-zero status, or its trimmed stdout is empty. A caller that gets
+/// `None` must skip any extractor-version comparison entirely rather than
+/// treat it as "the version is empty"; the existing missing-worker handling
+/// elsewhere already covers "extraction is needed but the worker is
+/// unavailable", so this probe deliberately does not duplicate that as an
+/// error here. Intended to be called once per `codekb update`, not once per
+/// crate instance -- the version cannot change mid-update. Mirrors
+/// `codekb_extract_cxx::probe_extractor_version` exactly.
+#[must_use]
+pub fn probe_extractor_version(repo_root: Option<&Path>) -> Option<String> {
+    let binary = crate::locate_worker(repo_root)?;
+    let Ok(output) = Command::new(&binary)
+        .arg("--print-extractor-version")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return None;
+    };
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version)
+    }
+}
+
 /// Applies `config`'s [`RaWorkerConfig::memory_limit_bytes`]/
 /// [`RaWorkerConfig::cpu_time_limit_secs`] to `command` before it is
 /// spawned, via a `pre_exec` hook (`plan/codekb.md` Phase 15 security

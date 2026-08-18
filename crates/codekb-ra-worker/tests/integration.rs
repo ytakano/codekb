@@ -77,6 +77,58 @@ fn assert_checks(expected: &ExpectedFacts, extraction: &RustExtraction) {
     );
 }
 
+/// plan/codekb.md's live extractor-version staleness fix:
+/// `--print-extractor-version` (via
+/// [`codekb_extract_rust::probe_extractor_version`]) must report exactly
+/// the same version this worker stamps on every extraction session's own
+/// protocol header ([`codekb_schema::ExtractorOutputHeader::extractor_version`]),
+/// so `codekb update`'s decide-time comparison against a previously
+/// recorded run and the header's own field can never silently drift apart.
+/// Asserted against whatever the real worker binary reports right now --
+/// never a hardcoded literal -- so a future version bump does not break
+/// this test.
+///
+/// Sets `CODEKB_RA_WORKER` to `env!("CARGO_BIN_EXE_codekb-ra-worker")` for
+/// the duration of the probe call: `probe_extractor_version`, like
+/// [`codekb_extract_rust::locate_worker`], cannot rely on this test
+/// binary's own location (see `locate_worker`'s doc comment: a `cargo
+/// test` binary does not run from `target/{debug,release}/` in a way that
+/// makes a `codekb-ra-worker` sibling discoverable), so the environment
+/// variable is the only way to point it at exactly the same binary
+/// `extract`'s `RaWorkerConfig` already names directly. No other test in
+/// this file reads that variable, so this is safe without an additional
+/// lock.
+#[test]
+#[allow(
+    unsafe_code,
+    reason = "test code: std::env::set_var/remove_var are unsafe in edition 2024; no other \
+              test in this integration binary reads CODEKB_RA_WORKER"
+)]
+fn print_extractor_version_matches_the_extraction_session_header() {
+    let worker_binary = env!("CARGO_BIN_EXE_codekb-ra-worker");
+    // SAFETY: not FFI; no other test in this integration binary reads or
+    // mutates `CODEKB_RA_WORKER`, so there is no concurrent access to race.
+    unsafe {
+        std::env::set_var(codekb_extract_rust::WORKER_ENV_VAR, worker_binary);
+    }
+    let probed = codekb_extract_rust::probe_extractor_version(None);
+    // SAFETY: see above.
+    unsafe {
+        std::env::remove_var(codekb_extract_rust::WORKER_ENV_VAR);
+    }
+    let probed =
+        probed.expect("the real worker must report a version via --print-extractor-version");
+    assert!(!probed.is_empty());
+
+    let fixture = find_fixture("modules");
+    let extraction = extract(&fixture, "fixture_modules", &RustTarget::Lib, false);
+    assert_eq!(
+        extraction.header.extractor_version, probed,
+        "--print-extractor-version must match the version stamped on a real extraction \
+         session's own header"
+    );
+}
+
 #[test]
 fn modules_fixture_extracts_expected_symbols_relations_and_calls() {
     let fixture = find_fixture("modules");

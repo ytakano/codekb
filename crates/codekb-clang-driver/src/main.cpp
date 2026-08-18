@@ -10,6 +10,13 @@
 //                        --file <representative TU>
 //                        --prefix-header <path> --pch-out <path>
 //                        [--extra-arg <arg>]...
+//   codekb-clang-driver --print-extractor-version
+//
+// `--print-extractor-version` is a standalone probe (plan/codekb.md's live
+// extractor-version staleness fix): prints `kExtractorVersion` (exactly, no
+// decoration) to stdout and exits 0, ignoring every other argument. Handled
+// before any other CLI parsing or compilation-database work, so it never
+// needs `--compile-commands`/`--file`/`--build-context`.
 //
 // Loads the exact compile command for `--file` out of the JSON compilation
 // database at `--compile-commands`, builds the Clang AST for it under a
@@ -59,7 +66,8 @@
 //
 // Exit codes:
 //   0 - a complete protocol session was streamed to stdout (extraction
-//       mode), or a PCH was written to `--pch-out` (`--emit-pch` mode).
+//       mode), a PCH was written to `--pch-out` (`--emit-pch` mode), or the
+//       extractor version was printed (`--print-extractor-version` mode).
 //       This is the exit code even when the translation unit itself
 //       failed to parse: `Done.failed` records that as data, not a
 //       process error (see the comment on `main`'s try block below).
@@ -767,6 +775,19 @@ int run_emit_pch(const Cli &cli) {
 } // namespace
 
 int main(int argc, char **argv) {
+  // `--print-extractor-version` (plan/codekb.md's live extractor-version
+  // staleness fix): a version probe `codekb-extract-cxx` runs once per
+  // `codekb update` to detect an upgraded driver, handled before any other
+  // argument parsing or compilation-database work -- it needs neither. Just
+  // `kExtractorVersion` itself, no decoration, so the caller can compare it
+  // byte-for-byte against a previously recorded extractor run's version.
+  for (int i = 1; i < argc; ++i) {
+    if (llvm::StringRef(argv[i]) == "--print-extractor-version") {
+      std::cout << codekb::kExtractorVersion << "\n";
+      return 0;
+    }
+  }
+
   // Nothing above this point can throw (no Clang/LLVM API has run yet),
   // and everything below is one call into `run`/`run_emit_pch`, so a
   // single try/catch here is sufficient to guarantee no exception escapes

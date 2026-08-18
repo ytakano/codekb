@@ -539,6 +539,13 @@ fn run_update_and_render_with_jobs(
     let cxx_driver = locate_cxx_driver(&repo);
     let ra_worker = locate_ra_worker(&repo, &config);
 
+    // Probed once per update (plan/codekb.md's live extractor-version
+    // staleness fix): `None` when the corresponding extractor cannot even be
+    // located, mirroring `cxx_driver`/`ra_worker` themselves -- see
+    // `run_update`'s doc comment for how these two are used.
+    let current_cxx_version = codekb_extract_cxx::probe_extractor_version(Some(repo.path()));
+    let current_rust_version = codekb_extract_rust::probe_extractor_version(Some(repo.path()));
+
     let summary = run_update(
         &repo,
         &config,
@@ -547,6 +554,8 @@ fn run_update_and_render_with_jobs(
         ra_worker.as_ref(),
         full,
         jobs,
+        current_cxx_version.as_deref(),
+        current_rust_version.as_deref(),
     )?;
 
     render_summary(&config, &summary)
@@ -1084,6 +1093,34 @@ fn locate_ra_worker(repo: &RepoRoot, config: &Config) -> Option<RaWorkerConfig> 
 /// [`materialize_cxx`]). `ra_worker`, when `Some`, is used to run
 /// `codekb-ra-worker` once per discovered Rust build context, with the same
 /// error-vs-failed-shard distinction (see [`materialize_rust`]).
+/// `current_cxx_version`/`current_rust_version` are the currently-installed
+/// C++/Rust extractors' probed versions (plan/codekb.md's live
+/// extractor-version staleness fix -- [`codekb_extract_cxx::probe_extractor_version`]/
+/// [`codekb_extract_rust::probe_extractor_version`]), threaded in as plain
+/// parameters rather than probed internally so a test can inject an
+/// arbitrary version string to exercise the invalidation without touching a
+/// real driver/worker binary at all (plan/codekb.md's own "design for
+/// testability" requirement for this fix). They are threaded into
+/// [`decide_cxx`]/[`decide_rust`] (and, through them,
+/// [`incremental::decide_shard`]/`incremental::find_reusable_shard`) and
+/// into [`compute_unchanged_snapshot`]'s no-change short-circuit guard. Each
+/// is compared only against previous runs of its OWN language -- a C++
+/// context's previous `extractor_version` is never compared against
+/// `current_rust_version`, and vice versa. `None` (the corresponding
+/// extractor could not be probed, most commonly because it is not
+/// installed/located at all) skips the comparison entirely for that
+/// language -- the existing missing-extractor handling elsewhere already
+/// covers "extraction is needed but the extractor is unavailable". [`run`]'s
+/// production path probes both once per update and passes the results
+/// through; every other caller in this module's own tests passes `(None,
+/// None)`, preserving this function's pre-fix behavior.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the update transaction's own dependency-injected inputs (repo/config/\
+              store/snapshot/both extractors/full/jobs) plus the two probed extractor versions; \
+              splitting further would need its own bundling struct for no real gain over the \
+              existing IngestSink pattern"
+)]
 pub fn run_update(
     repo: &RepoRoot,
     config: &Config,
@@ -1092,13 +1129,24 @@ pub fn run_update(
     ra_worker: Option<&RaWorkerConfig>,
     full: bool,
     jobs: usize,
+    current_cxx_version: Option<&str>,
+    current_rust_version: Option<&str>,
 ) -> Result<UpdateSummary, CliError> {
     let orphaned_snapshots = demote_orphaned_snapshots(store)?;
     let snapshot =
         store.create_snapshot(codekb_schema::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"))?;
 
     match extract_into_snapshot(
-        repo, config, store, snapshot, cxx_driver, ra_worker, full, jobs,
+        repo,
+        config,
+        store,
+        snapshot,
+        cxx_driver,
+        ra_worker,
+        full,
+        jobs,
+        current_cxx_version,
+        current_rust_version,
     ) {
         Ok(mut summary) => {
             summary.orphaned_snapshots = orphaned_snapshots;
@@ -1426,9 +1474,9 @@ fn no_stat_cache_env_lock() -> &'static ReentrantEnvLock {
 #[expect(
     clippy::too_many_arguments,
     reason = "threads the update transaction's own dependency-injected inputs \
-              (repo/config/store/snapshot/both extractors/full/jobs) through the decide/\
-              materialize split; splitting further would need its own bundling struct for \
-              no real gain over the existing IngestSink pattern"
+              (repo/config/store/snapshot/both extractors/full/jobs/both probed extractor \
+              versions) through the decide/materialize split; splitting further would need its \
+              own bundling struct for no real gain over the existing IngestSink pattern"
 )]
 fn extract_into_snapshot(
     repo: &RepoRoot,
@@ -1439,6 +1487,8 @@ fn extract_into_snapshot(
     ra_worker: Option<&RaWorkerConfig>,
     full: bool,
     jobs: usize,
+    current_cxx_version: Option<&str>,
+    current_rust_version: Option<&str>,
 ) -> Result<UpdateSummary, CliError> {
     store.advance_snapshot(snapshot, SnapshotState::Extracting)?;
 
@@ -1518,6 +1568,7 @@ fn extract_into_snapshot(
             &mut plan,
             &mut file_hash_cache,
             jobs,
+            current_cxx_version,
         )?)
     };
 
@@ -1535,6 +1586,7 @@ fn extract_into_snapshot(
             &mut plan,
             &mut file_hash_cache,
             jobs,
+            current_rust_version,
         )?
     } else {
         None
@@ -1553,8 +1605,16 @@ fn extract_into_snapshot(
 
     // --- Short-circuit check (see `run_update`'s "No-change short-circuit"
     // doc section for the exact trigger conditions).
-    let unchanged_active =
-        compute_unchanged_snapshot(store, config, prev_snapshot, snapshot, full, &plan)?;
+    let unchanged_active = compute_unchanged_snapshot(
+        store,
+        config,
+        prev_ctx,
+        snapshot,
+        full,
+        &plan,
+        current_cxx_version,
+        current_rust_version,
+    )?;
     if let Some(prev) = unchanged_active {
         if cxx_decision.is_some() {
             summary
@@ -1784,6 +1844,16 @@ fn materialize_and_activate(
 ///   diffing SCIP imports the way shards are diffed is unimplemented, see
 ///   plan/codekb.md's remaining-work list);
 /// - a previous active snapshot exists;
+/// - none of that previous snapshot's contexts recorded a `Succeeded` run
+///   whose `extractor_version` differs from the probed currently-installed
+///   extractor's version for its language
+///   ([`incremental::PrevSnapshotIndex::extractor_version_changed`],
+///   `current_cxx_version`/`current_rust_version` -- plan/codekb.md's live
+///   extractor-version staleness fix). A per-context mismatch already makes
+///   [`incremental::decide_shard`] decide `Extract` for every context this
+///   run actually discovers, which alone would already make `plan.extracted`
+///   non-empty above; this is an explicit, independent check of the same
+///   condition, as defense in depth;
 /// - and that previous snapshot's interned `(language, identity_hash)`
 ///   multiset is identical to this snapshot's ([`context_sets_equal`]).
 ///   [`incremental::decide_shard`] alone cannot see a context that was
@@ -1795,22 +1865,34 @@ fn materialize_and_activate(
 ///
 /// Propagates any [`CliError`] [`context_sets_equal`]'s store reads can
 /// produce.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the short-circuit's own inputs (store/config/prev/snapshot/full/plan) plus \
+              the two probed current extractor versions through one trigger-check function; \
+              splitting further would need its own bundling struct for no real gain over the \
+              existing IngestSink pattern"
+)]
 fn compute_unchanged_snapshot(
     store: &Store,
     config: &Config,
-    prev_snapshot: Option<SnapshotId>,
+    prev: Option<(SnapshotId, &incremental::PrevSnapshotIndex)>,
     snapshot: SnapshotId,
     full: bool,
     plan: &incremental::ShardPlan,
+    current_cxx_version: Option<&str>,
+    current_rust_version: Option<&str>,
 ) -> Result<Option<SnapshotId>, CliError> {
     if full || !plan.extracted.is_empty() || !config.scip.indexes.is_empty() {
         return Ok(None);
     }
-    let Some(prev) = prev_snapshot else {
+    let Some((prev_snapshot, prev_index)) = prev else {
         return Ok(None);
     };
-    if context_sets_equal(store, prev, snapshot)? {
-        Ok(Some(prev))
+    if prev_index.extractor_version_changed(current_cxx_version, current_rust_version) {
+        return Ok(None);
+    }
+    if context_sets_equal(store, prev_snapshot, snapshot)? {
+        Ok(Some(prev_snapshot))
     } else {
         Ok(None)
     }
@@ -2031,9 +2113,10 @@ struct CxxDecisionSet {
 /// in (`prev`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan/jobs) through \
-              the existing per-context decision loop; splitting further would need its \
-              own bundling struct for no real gain over the existing IngestSink pattern"
+    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan/jobs/the probed \
+              current extractor version) through the existing per-context decision loop; \
+              splitting further would need its own bundling struct for no real gain over the \
+              existing IngestSink pattern"
 )]
 fn decide_cxx(
     repo: &RepoRoot,
@@ -2047,6 +2130,7 @@ fn decide_cxx(
     plan: &mut incremental::ShardPlan,
     cache: &mut incremental::FileHashCache,
     jobs: usize,
+    current_extractor_version: Option<&str>,
 ) -> Result<CxxDecisionSet, CliError> {
     if cxx_driver.is_none() {
         summary.cxx_extraction_skipped = true;
@@ -2102,6 +2186,7 @@ fn decide_cxx(
             discovered
                 .iter()
                 .map(|(_, _, identity_hash)| (Language::Cxx, identity_hash.as_str())),
+            current_extractor_version,
         );
         let effective_jobs = jobs.max(1);
         prehash_input_files(repo, &candidate_paths, effective_jobs, cache)?;
@@ -2127,6 +2212,7 @@ fn decide_cxx(
             &identity_hash,
             full,
             cache,
+            current_extractor_version,
         )?;
         match &decision {
             incremental::ShardDecision::Reuse { .. } => plan.reused.push(build_context),
@@ -3533,8 +3619,9 @@ struct RustDecisionSet {
 /// in (`prev`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan/jobs) through \
-              the existing per-context decision loop; mirrors decide_cxx"
+    reason = "threads the incremental-update plumbing (prev_snapshot/full/plan/jobs/the probed \
+              current extractor version) through the existing per-context decision loop; \
+              mirrors decide_cxx"
 )]
 fn decide_rust(
     repo: &RepoRoot,
@@ -3548,6 +3635,7 @@ fn decide_rust(
     plan: &mut incremental::ShardPlan,
     cache: &mut incremental::FileHashCache,
     jobs: usize,
+    current_extractor_version: Option<&str>,
 ) -> Result<Option<RustDecisionSet>, CliError> {
     let workspace_root =
         resolve_repo_relative(repo, &config.rust.workspace_root, "rust.workspace_root")?;
@@ -3594,6 +3682,7 @@ fn decide_rust(
             identity_hashes
                 .iter()
                 .map(|identity_hash| (Language::Rust, identity_hash.as_str())),
+            current_extractor_version,
         );
         let effective_jobs = jobs.max(1);
         prehash_input_files(repo, &candidate_paths, effective_jobs, cache)?;
@@ -3620,6 +3709,7 @@ fn decide_rust(
             identity_hash,
             full,
             cache,
+            current_extractor_version,
         )?;
         decide_total = decide_total.saturating_add(decide_started.elapsed());
         match &decision {
@@ -4739,7 +4829,7 @@ mod tests {
         let config = config_with_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
 
         assert_eq!(summary.cxx_contexts, 1);
         assert_eq!(summary.rust_contexts, 0);
@@ -4773,7 +4863,7 @@ mod tests {
         assert!(config.rust.enabled);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
 
         assert!(summary.rust_skipped_no_manifest);
         assert_eq!(summary.rust_contexts, 0);
@@ -4786,14 +4876,26 @@ mod tests {
         let good_config = config_with_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &good_config, &store, None, None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &good_config,
+            &store,
+            None,
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
         bad_config.cxx.compile_commands = vec![PathBuf::from("does/not/exist.json")];
 
         let before = store.list_snapshots().unwrap();
-        let err = run_update(&repo, &bad_config, &store, None, None, false, 1).unwrap_err();
+        let err =
+            run_update(&repo, &bad_config, &store, None, None, false, 1, None, None).unwrap_err();
         assert!(matches!(err, CliError::CxxDiscovery(_)));
 
         // Phase 1 acceptance criterion: a failed update leaves the active
@@ -4815,7 +4917,7 @@ mod tests {
         config.cxx.compile_commands = vec![PathBuf::from("../outside.json")];
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let err = run_update(&repo, &config, &store, None, None, false, 1).unwrap_err();
+        let err = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap_err();
         assert!(matches!(
             err,
             CliError::PathEscapesRepo {
@@ -4847,7 +4949,7 @@ mod tests {
         ];
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
 
         // Both databases' single entry got interned as its own build
         // context, into the same snapshot -- the point of chaining
@@ -4894,7 +4996,7 @@ mod tests {
         config.cxx.compile_commands = vec![PathBuf::from("build/*/compile_commands.json")];
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
 
         assert_eq!(summary.cxx_contexts, 2);
         assert_eq!(summary.files_recorded, 2);
@@ -4925,7 +5027,7 @@ mod tests {
             .push(PathBuf::from("build/*/compile_commands.json"));
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
 
         assert_eq!(summary.cxx_contexts, 1);
         assert_eq!(store.active_snapshot().unwrap(), Some(summary.snapshot));
@@ -4961,7 +5063,7 @@ mod tests {
         let config = config_with_scip_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
 
         // One File symbol (src/lib.rs, resolved) plus MyStruct.
         assert_eq!(summary.scip_symbols, 2);
@@ -4985,14 +5087,26 @@ mod tests {
         let good_config = config_with_scip_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &good_config, &store, None, None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &good_config,
+            &store,
+            None,
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
         let mut bad_config = good_config.clone();
         bad_config.scip.indexes = vec![PathBuf::from("does/not/exist.scip")];
 
         let before = store.list_snapshots().unwrap();
-        let err = run_update(&repo, &bad_config, &store, None, None, false, 1).unwrap_err();
+        let err =
+            run_update(&repo, &bad_config, &store, None, None, false, 1, None, None).unwrap_err();
         assert!(matches!(err, CliError::Scip(_)));
 
         // A missing configured SCIP index is a hard error: it must not
@@ -5050,6 +5164,22 @@ mod tests {
             )
         });
         DriverConfig::new(binary)
+    }
+
+    /// Returns the `extractor_version` of `snapshot`'s one `Succeeded`
+    /// extractor run -- for tests that inject an arbitrary
+    /// `current_cxx_version`/`current_rust_version` into [`run_update`] and
+    /// need to know what a real driver/worker actually recorded, without
+    /// hardcoding a version literal that a future extractor bump would
+    /// silently make stale.
+    fn succeeded_extractor_version(store: &Store, snapshot: SnapshotId) -> String {
+        store
+            .extractor_runs(snapshot)
+            .unwrap()
+            .into_iter()
+            .find(|run| run.status == ExtractorRunStatus::Succeeded)
+            .expect("this snapshot must record at least one succeeded extractor run")
+            .extractor_version
     }
 
     /// Writes a copy of `fixtures/cxx/member_calls`'s source file plus a
@@ -5324,7 +5454,18 @@ mod tests {
         let config = config_with_ops_struct_cross_tu_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let summary = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(summary.cxx_failed_shards, 0);
         let snapshot = summary.snapshot;
 
@@ -5456,7 +5597,18 @@ mod tests {
         let config = config_with_ops_struct_cross_tu_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let summary = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(summary.cxx_failed_shards, 0);
         let snapshot = summary.snapshot;
 
@@ -5620,7 +5772,18 @@ mod tests {
         let config = config_with_cxx_and_assembly_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             first.cxx_contexts, 1,
@@ -5645,11 +5808,171 @@ mod tests {
         // excluded rather than perpetually re-extracted and re-failing,
         // this must reach the O-1 no-change short-circuit (DEFECT-C's
         // payoff).
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             second.unchanged,
             "with the assembly entry excluded at discovery, a no-change update must \
              short-circuit -- DEFECT-C"
+        );
+        assert_eq!(second.snapshot, first.snapshot);
+    }
+
+    /// plan/codekb.md's live extractor-version staleness fix, regression:
+    /// before this fix, `codekb update`'s decide loop reused a build
+    /// context's shard whenever its tracked files hashed unchanged, WITHOUT
+    /// ever comparing the previous succeeded run's `extractor_version`
+    /// against the currently-installed extractor's version -- so an
+    /// upgraded `codekb-clang-driver` could never refresh an existing
+    /// index (observed live on the Linux kernel index after the driver's
+    /// emission semantics changed and its version was bumped, `codekb
+    /// update` still reported "no changes detected" and reused every
+    /// shard). `current_cxx_version` is injected as a plain parameter here
+    /// (rather than probed from a real second driver binary) precisely so
+    /// this test can exercise the invalidation deterministically -- see
+    /// `run_update`'s own doc comment for why that parameter exists.
+    #[test]
+    fn cxx_extractor_version_change_forces_reextraction_then_short_circuits() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-extractor-version-invalidation");
+        let config = config_with_cxx_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        // First update: no previous snapshot exists yet, so there is
+        // nothing to compare `current_cxx_version` against regardless of
+        // its value -- `None` mirrors a real first run before anything is
+        // even probed.
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.cxx_contexts, 1);
+        assert_eq!(first.cxx_failed_shards, 0);
+        let recorded_version = succeeded_extractor_version(&store, first.snapshot);
+
+        // Second update: nothing on disk changed, but the injected
+        // "currently-installed" driver version differs from what the first
+        // update recorded -- every C++ context must re-extract, never
+        // reuse, and the invalidation reason must name the version change.
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            Some("9.9.9-does-not-exist"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !second.unchanged,
+            "an extractor version bump must never short-circuit as unchanged"
+        );
+        assert_ne!(second.snapshot, first.snapshot);
+        assert_eq!(second.shards_extracted, 1);
+        assert_eq!(second.shards_reused, 0);
+        let reason = second
+            .invalidation_reasons
+            .values()
+            .next()
+            .expect("the one context must carry an invalidation reason");
+        assert!(
+            reason.contains("extractor version changed"),
+            "expected an extractor-version-changed reason, got: {reason}"
+        );
+
+        // The re-extraction still runs the SAME real driver binary, so it
+        // records that driver's own real version again -- the injected
+        // `current_cxx_version` only ever affects the decide-time
+        // comparison, never what gets recorded as evidence.
+        let second_recorded_version = succeeded_extractor_version(&store, second.snapshot);
+        assert_eq!(second_recorded_version, recorded_version);
+
+        // Third update: the injected version now matches what was just
+        // recorded, and nothing else changed -- must short-circuit exactly
+        // like an update with no version comparison at all would.
+        let third = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            Some(second_recorded_version.as_str()),
+            None,
+        )
+        .unwrap();
+        assert!(
+            third.unchanged,
+            "a probed version matching what was recorded, with nothing else changed, must still \
+             short-circuit"
+        );
+        assert_eq!(third.snapshot, second.snapshot);
+    }
+
+    /// Regression guard for [`cxx_extractor_version_change_forces_reextraction_then_short_circuits`]:
+    /// the version comparison itself must not over-invalidate. A SECOND
+    /// update (not merely a third, post-invalidation one) whose injected
+    /// current version matches exactly what the first update recorded must
+    /// still short-circuit, precisely as it did before this fix existed.
+    #[test]
+    fn cxx_matching_extractor_version_second_update_still_short_circuits() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-extractor-version-matching");
+        let config = config_with_cxx_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        let recorded_version = succeeded_extractor_version(&store, first.snapshot);
+
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            Some(recorded_version.as_str()),
+            None,
+        )
+        .unwrap();
+        assert!(
+            second.unchanged,
+            "a probed version matching what was recorded must not over-invalidate an otherwise \
+             unchanged update"
         );
         assert_eq!(second.snapshot, first.snapshot);
     }
@@ -5661,7 +5984,18 @@ mod tests {
         let config = config_with_member_calls_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let summary = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert!(!summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_failed_shards, 0);
@@ -5725,7 +6059,18 @@ mod tests {
         let config = config_with_broken_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let summary = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert!(!summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_failed_shards, 1);
@@ -5759,7 +6104,18 @@ mod tests {
         let config = config_with_many_cxx_sources(&repo, 6, Some(3));
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 3).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            3,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(first.cxx_failed_shards, 1);
         let first_runs = store.extractor_runs(first.snapshot).unwrap();
@@ -5784,7 +6140,18 @@ mod tests {
         );
 
         // Second update: no files changed at all.
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 3).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            3,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert!(
             !second.unchanged,
@@ -5959,7 +6326,18 @@ mod tests {
         let config = config_with_empty_cxx_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!first.unchanged);
         assert_eq!(first.cxx_failed_shards, 0);
         assert_eq!(first.shards_extracted, 1);
@@ -5972,7 +6350,18 @@ mod tests {
             "an empty source file contributes no facts"
         );
 
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             second.unchanged,
             "an unmodified empty-source-file repository must short-circuit on the second \
@@ -6004,7 +6393,7 @@ mod tests {
         let config = config_with_member_calls_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
 
         assert!(summary.cxx_extraction_skipped);
         assert_eq!(summary.cxx_facts, 0);
@@ -6054,7 +6443,18 @@ mod tests {
         let store = Store::open(&repo.db_path()).unwrap();
 
         // First update, with the driver present: succeeds normally.
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!first.cxx_extraction_skipped);
         assert_eq!(first.cxx_extraction_unavailable_contexts, 0);
         let first_runs = store.extractor_runs(first.snapshot).unwrap();
@@ -6075,7 +6475,7 @@ mod tests {
         )
         .unwrap();
 
-        let second = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let second = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
 
         assert!(second.cxx_extraction_skipped);
         assert_eq!(
@@ -6196,7 +6596,18 @@ mod tests {
         let repo = temp_repo(tag);
         let config = config_with_many_cxx_sources(&repo, n, broken_index);
         let store = Store::open(&repo.db_path()).unwrap();
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, jobs).unwrap();
+        let summary = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            jobs,
+            None,
+            None,
+        )
+        .unwrap();
         (store, summary)
     }
 
@@ -6607,7 +7018,18 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let summary = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert!(!summary.rust_extraction_skipped);
         assert_eq!(summary.rust_failed_shards, 0);
@@ -6675,7 +7097,7 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
 
         assert!(summary.rust_extraction_skipped);
         assert_eq!(summary.rust_facts, 0);
@@ -6726,7 +7148,18 @@ mod tests {
         let store = Store::open(&repo.db_path()).unwrap();
 
         // First update, with the worker present: succeeds normally.
-        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!first.rust_extraction_skipped);
         assert_eq!(first.rust_extraction_unavailable_contexts, 0);
         let first_runs = store.extractor_runs(first.snapshot).unwrap();
@@ -6745,7 +7178,7 @@ mod tests {
         )
         .unwrap();
 
-        let second = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let second = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
 
         assert!(second.rust_extraction_skipped);
         assert_eq!(
@@ -6851,7 +7284,18 @@ mod tests {
         let repo = temp_repo(tag);
         let config = config_with_rust_fixture_n_groups(&repo, n_groups);
         let store = Store::open(&repo.db_path()).unwrap();
-        let summary = run_update(&repo, &config, &store, None, Some(&worker), false, jobs).unwrap();
+        let summary = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            jobs,
+            None,
+            None,
+        )
+        .unwrap();
         (store, summary)
     }
 
@@ -6994,6 +7438,7 @@ mod tests {
             &mut plan,
             &mut cache,
             3,
+            None,
         )
         .unwrap()
         .expect("rustproj has a Cargo.toml");
@@ -7149,7 +7594,7 @@ mod tests {
         let config = config_with_cxx_compile_commands();
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
         assert_eq!(
             summary.cxx_external_tus_skipped, 1,
             "the external-main-file entry must be counted as skipped"
@@ -7283,7 +7728,18 @@ mod tests {
 
         // (a) First update: no previous active snapshot, so both shards are
         // extracted fresh.
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(first.cxx_contexts, 2);
         assert_eq!(first.shards_reused, 0);
         assert_eq!(first.shards_extracted, 2);
@@ -7317,7 +7773,18 @@ mod tests {
         // O-1 no-change short-circuit (plan/codekb.md Phase 11) triggers
         // instead of materializing anything at all -- the previously
         // active snapshot simply remains active.
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             second.unchanged,
             "a genuinely unchanged repo must short-circuit"
@@ -7344,7 +7811,18 @@ mod tests {
         // (c) Third update: `shard_a.cpp`'s body changes. Exactly one shard
         // is extracted (the changed one), the other reused.
         write_two_cxx_sources(&repo, 42);
-        let third = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let third = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(third.shards_reused, 1);
         assert_eq!(third.shards_extracted, 1);
         assert_eq!(third.invalidation_reasons.len(), 1);
@@ -7395,7 +7873,18 @@ mod tests {
         let relations_third = relation_stable_projection(&store, third.snapshot);
         let call_sites_third = call_site_stable_counts(&store, third.snapshot);
 
-        let fourth = run_update(&repo, &config, &store, Some(&driver), None, true, 1).unwrap();
+        let fourth = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            true,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(fourth.shards_reused, 0);
         assert_eq!(fourth.shards_extracted, 2);
         assert!(
@@ -7426,7 +7915,18 @@ mod tests {
         let config = config_with_cxx_compile_commands();
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(first.cxx_contexts, 2);
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
@@ -7435,7 +7935,18 @@ mod tests {
         fs::remove_file(repo.path().join("src/shard_b.cpp")).unwrap();
         write_compile_commands(&repo, &["src/shard_a.cpp"]);
 
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(second.cxx_contexts, 1);
         assert_eq!(second.shards_reused, 1);
         assert_eq!(store.active_snapshot().unwrap(), Some(second.snapshot));
@@ -7464,7 +7975,18 @@ mod tests {
         let config = config_with_cxx_compile_commands();
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let summary = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         let active = store.active_snapshot().unwrap().unwrap();
         assert_eq!(active, summary.snapshot);
 
@@ -7505,11 +8027,33 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!first.unchanged);
         assert_eq!(store.active_snapshot().unwrap(), Some(first.snapshot));
 
-        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             second.unchanged,
             "an unmodified rust fixture must short-circuit on the second update"
@@ -7526,6 +8070,128 @@ mod tests {
         );
     }
 
+    /// Rust-side equivalent of
+    /// [`cxx_extractor_version_change_forces_reextraction_then_short_circuits`]:
+    /// plan/codekb.md's live extractor-version staleness fix applies
+    /// identically to `codekb-ra-worker`.
+    #[test]
+    fn rust_extractor_version_change_forces_reextraction_then_short_circuits() {
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-extractor-version-invalidation");
+        let config = config_with_rust_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!first.unchanged);
+        let recorded_version = succeeded_extractor_version(&store, first.snapshot);
+
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            Some("9.9.9-does-not-exist"),
+        )
+        .unwrap();
+        assert!(
+            !second.unchanged,
+            "an extractor version bump must never short-circuit as unchanged"
+        );
+        assert_ne!(second.snapshot, first.snapshot);
+        assert_eq!(second.shards_extracted, first.rust_contexts);
+        assert_eq!(second.shards_reused, 0);
+        let reason = second
+            .invalidation_reasons
+            .values()
+            .next()
+            .expect("every rust context must carry an invalidation reason");
+        assert!(
+            reason.contains("extractor version changed"),
+            "expected an extractor-version-changed reason, got: {reason}"
+        );
+
+        let second_recorded_version = succeeded_extractor_version(&store, second.snapshot);
+        assert_eq!(second_recorded_version, recorded_version);
+
+        let third = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            Some(second_recorded_version.as_str()),
+        )
+        .unwrap();
+        assert!(
+            third.unchanged,
+            "a probed version matching what was recorded, with nothing else changed, must still \
+             short-circuit"
+        );
+        assert_eq!(third.snapshot, second.snapshot);
+    }
+
+    /// Rust-side equivalent of
+    /// [`cxx_matching_extractor_version_second_update_still_short_circuits`]:
+    /// regression guard that the comparison itself does not over-invalidate.
+    #[test]
+    fn rust_matching_extractor_version_second_update_still_short_circuits() {
+        let worker = real_ra_worker_config();
+        let repo = temp_repo("rust-extractor-version-matching");
+        let config = config_with_rust_fixture(&repo);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        let recorded_version = succeeded_extractor_version(&store, first.snapshot);
+
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            Some(recorded_version.as_str()),
+        )
+        .unwrap();
+        assert!(
+            second.unchanged,
+            "a probed version matching what was recorded must not over-invalidate an otherwise \
+             unchanged update"
+        );
+        assert_eq!(second.snapshot, first.snapshot);
+    }
+
     #[test]
     fn rust_editing_a_source_file_prevents_the_short_circuit() {
         let worker = real_ra_worker_config();
@@ -7533,7 +8199,18 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
 
         fs::write(
             repo.path().join("rustproj").join("src").join("lib.rs"),
@@ -7541,7 +8218,18 @@ mod tests {
         )
         .unwrap();
 
-        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             !second.unchanged,
             "an edited source file must prevent the short-circuit"
@@ -7566,13 +8254,35 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             first.stat_cache_hits, 0,
             "the first update has no previous snapshot, so the stat cache never runs"
         );
 
-        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             second.unchanged,
             "an unmodified rust fixture must still short-circuit while the stat cache warms up"
@@ -7586,7 +8296,18 @@ mod tests {
             "every candidate path is a miss the first time the persistent cache is consulted"
         );
 
-        let third = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let third = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             third.unchanged,
             "still-unmodified facts must short-circuit even once the stat cache is warm"
@@ -7620,8 +8341,30 @@ mod tests {
         // one that actually populates `file_stat_cache` -- see
         // `rust_third_no_change_update_hits_the_persistent_stat_cache`'s doc
         // comment for why the first update alone is not enough to warm it.
-        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
-        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(second.unchanged);
         assert!(
             second.stat_cache_misses > 0,
@@ -7635,7 +8378,18 @@ mod tests {
         )
         .unwrap();
 
-        let third = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let third = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             !third.unchanged,
             "a changed file's content must prevent the short-circuit even with a warm stat cache"
@@ -7689,17 +8443,50 @@ mod tests {
         let config = config_with_rust_fixture(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(first.stat_cache_hits, 0);
 
-        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             second.unchanged,
             "the no-change short-circuit must still work with the stat cache disabled"
         );
         assert_eq!(second.stat_cache_hits, 0);
 
-        let third = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let third = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(third.unchanged);
         assert_eq!(
             third.stat_cache_hits, 0,
@@ -7757,7 +8544,18 @@ mod tests {
         let config = config_with_rust_fixture_two_targets(&repo);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(first.rust_contexts, 2);
 
         fs::remove_file(
@@ -7769,7 +8567,18 @@ mod tests {
         )
         .unwrap();
 
-        let second = run_update(&repo, &config, &store, None, Some(&worker), false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            None,
+            Some(&worker),
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             !second.unchanged,
             "removing a context must prevent the short-circuit even though the \
@@ -7879,7 +8688,7 @@ mod tests {
             .advance_snapshot(orphan, SnapshotState::Extracting)
             .unwrap();
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
         assert_eq!(summary.orphaned_snapshots, 1);
         assert_eq!(
             summary.gc_removed, 1,
@@ -7902,14 +8711,26 @@ mod tests {
 
         let mut bad_config = good_config.clone();
         bad_config.cxx.compile_commands = vec![PathBuf::from("does/not/exist.json")];
-        let err = run_update(&repo, &bad_config, &store, None, None, false, 1).unwrap_err();
+        let err =
+            run_update(&repo, &bad_config, &store, None, None, false, 1, None, None).unwrap_err();
         assert!(matches!(err, CliError::CxxDiscovery(_)));
 
         let after_failure = store.list_snapshots().unwrap();
         assert_eq!(after_failure.len(), 1);
         assert_eq!(after_failure[0].1, SnapshotState::Failed);
 
-        let summary = run_update(&repo, &good_config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(
+            &repo,
+            &good_config,
+            &store,
+            None,
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         let snapshots = store.list_snapshots().unwrap();
         assert_eq!(
             snapshots,
@@ -7952,7 +8773,7 @@ mod tests {
         .unwrap();
         assert!(orphan_cache_file.is_file());
 
-        let summary = run_update(&repo, &config, &store, None, None, false, 1).unwrap();
+        let summary = run_update(&repo, &config, &store, None, None, false, 1, None, None).unwrap();
         assert_eq!(summary.gc_removed, 1, "the orphan must be gc'd away");
 
         assert!(
@@ -8084,7 +8905,18 @@ mod tests {
         let config = config_with_shared_header_cxx_sources(&repo, 3, 2);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let summary = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(summary.cxx_failed_shards, 0);
         assert_eq!(summary.cxx_contexts, 3);
@@ -8156,7 +8988,18 @@ mod tests {
         let config = config_with_shared_header_cxx_sources(&repo, 2, 1);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary = run_update(&repo, &config, &store, Some(&driver), None, false, 2).unwrap();
+        let summary = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            2,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(summary.cxx_failed_shards, 0);
         assert_eq!(summary.cxx_extraction_jobs, 2);
@@ -8196,6 +9039,8 @@ mod tests {
             None,
             false,
             1,
+            None,
+            None,
         )
         .unwrap();
 
@@ -8210,6 +9055,8 @@ mod tests {
             None,
             false,
             4,
+            None,
+            None,
         )
         .unwrap();
 
@@ -8249,7 +9096,18 @@ mod tests {
         let config = config_with_shared_header_cxx_sources(&repo, 2, 1);
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let summary_1 = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let summary_1 = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(summary_1.cxx_blocks_interned, 1);
         assert_eq!(summary_1.cxx_blocks_reused, 1);
         let old_hashes = store.known_block_hashes().unwrap();
@@ -8270,7 +9128,18 @@ mod tests {
         )
         .unwrap();
 
-        let summary_2 = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let summary_2 = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             summary_2.shards_extracted, 2,
             "both TUs must re-extract: the changed header is part of each one's own \
@@ -8400,7 +9269,18 @@ mod tests {
         let config = config_with_shared_header_cxx_sources(&repo, 3, 2);
         let store = Arc::new(Store::open(&repo.db_path()).unwrap());
 
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(first.shards_extracted, 3);
         assert_eq!(first.cxx_blocks_interned, 2);
         assert_eq!(first.cxx_blocks_reused, 4);
@@ -8408,7 +9288,18 @@ mod tests {
         let keys_first = stable_symbol_keys(&store, first.snapshot);
         let shard_count_first = store.distinct_shard_count(first.snapshot).unwrap();
 
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             second.unchanged,
             "an unchanged repo with shared header blocks must still short-circuit"
@@ -8464,7 +9355,18 @@ mod tests {
         let config = config_with_cxx_compile_commands();
         let store = Store::open(&repo.db_path()).unwrap();
 
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!first.unchanged);
         assert_eq!(first.cxx_failed_shards, 0);
         assert_eq!(first.shards_extracted, 4);
@@ -8483,7 +9385,18 @@ mod tests {
         )
         .unwrap();
 
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             !second.unchanged,
             "editing the standalone TU must prevent the no-change short-circuit"
@@ -8508,6 +9421,12 @@ mod tests {
     /// exactly once (`cxx_blocks_interned == 1`); the previous snapshot's
     /// now-orphaned block dies at GC.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "test code: one end-to-end scenario covering three TUs' worth of shared-header \
+                  partial-invalidation bookkeeping (which contexts flip to Extract, block reuse \
+                  vs. interning counts, and orphaned-block GC)"
+    )]
     fn single_header_edit_flips_only_including_tus_to_extract() {
         let driver = real_cxx_driver_config();
         let repo = temp_repo("cxx-shared-header-partial-edit");
@@ -8517,7 +9436,18 @@ mod tests {
         let config = config_with_partially_shared_header_cxx_sources(&repo, 3, 2, 2);
         let store = Arc::new(Store::open(&repo.db_path()).unwrap());
 
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(first.shards_extracted, 3);
         // tu_0: header_0 (intern), header_1 (intern) = 2 interned.
         // tu_1: header_0 (reuse), header_1 (reuse) = 2 reused.
@@ -8539,7 +9469,18 @@ mod tests {
         )
         .unwrap();
 
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             second.shards_extracted, 2,
             "only tu_0 and tu_1 include the changed header: {second:#?}"
@@ -8629,7 +9570,18 @@ mod tests {
         let config = config_with_shared_header_cxx_sources(&repo, 3, 2);
         let store = Arc::new(Store::open(&repo.db_path()).unwrap());
 
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(first.shards_extracted, 3);
 
         // Edit only tu_0.cpp's own body -- an extra no-op statement, no
@@ -8638,7 +9590,18 @@ mod tests {
         let original = fs::read_to_string(&tu0_path).unwrap();
         fs::write(&tu0_path, format!("{original}// a trailing comment\n")).unwrap();
 
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             second.shards_extracted, 1,
             "only tu_0 changed on disk: {second:#?}"
@@ -8687,15 +9650,36 @@ mod tests {
         let repo = temp_repo("cxx-shared-header-mixed-window");
         let config = config_with_partially_shared_header_cxx_sources(&repo, 4, 2, 2);
         let store = Arc::new(Store::open(&repo.db_path()).unwrap());
-        run_update(&repo, &config, &store, Some(&driver), None, false, 4).unwrap();
+        run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            4,
+            None,
+            None,
+        )
+        .unwrap();
 
         fs::write(
             repo.path().join("src/header_1.hpp"),
             "#pragma once\ninline int header_1_value() { return 999; }\n",
         )
         .unwrap();
-        let incremental =
-            run_update(&repo, &config, &store, Some(&driver), None, false, 4).unwrap();
+        let incremental = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            4,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(incremental.shards_extracted, 2);
         assert_eq!(incremental.shards_reused, 2);
 
@@ -8717,6 +9701,8 @@ mod tests {
             None,
             false,
             4,
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(fresh.shards_extracted, 4);
@@ -8771,11 +9757,33 @@ mod tests {
         let store = Arc::new(Store::open(&repo.db_path()).unwrap());
 
         // (a) First update: everything is new.
-        let first = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(first.shards_extracted, 3);
 
         // (b) No-change update: short-circuits.
-        let second = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(second.unchanged);
         assert_eq!(second.snapshot, first.snapshot);
 
@@ -8786,7 +9794,18 @@ mod tests {
             "#pragma once\ninline int header_1_value() { return 999; }\n",
         )
         .unwrap();
-        let third = run_update(&repo, &config, &store, Some(&driver), None, false, 1).unwrap();
+        let third = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(third.shards_extracted, 2);
         assert_eq!(third.shards_reused, 1);
 
@@ -8799,7 +9818,18 @@ mod tests {
         // the result must be logically equivalent to (c) -- see this
         // test's doc comment for why the comparison is at the stable-key
         // level rather than `fact_counts`/raw ids.
-        let fourth = run_update(&repo, &config, &store, Some(&driver), None, true, 1).unwrap();
+        let fourth = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            true,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(fourth.shards_reused, 0);
         assert_eq!(fourth.shards_extracted, 3);
 

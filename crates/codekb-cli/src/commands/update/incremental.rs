@@ -372,6 +372,47 @@ impl PrevSnapshotIndex {
             shard_files,
         })
     }
+
+    /// True when at least one context in this index recorded a `Succeeded`
+    /// run whose `extractor_version` differs from the probed
+    /// currently-installed extractor's version for its language --
+    /// `current_cxx_version` for [`Language::Cxx`]/[`Language::C`],
+    /// `current_rust_version` for [`Language::Rust`].
+    ///
+    /// Used by [`super::compute_unchanged_snapshot`] as an explicit,
+    /// independent guard against the O-1 no-change short-circuit applying
+    /// after an extractor upgrade (plan/codekb.md's live extractor-version
+    /// staleness fix): a per-context version mismatch already makes
+    /// [`find_reusable_shard`] decide `Extract` (making `plan.extracted`
+    /// non-empty) for every context [`super::decide_cxx`]/
+    /// [`super::decide_rust`] actually discovers and decides on this run, but
+    /// this re-checks the previous snapshot's own contexts directly,
+    /// independent of discovery, as defense in depth.
+    ///
+    /// A language whose probe is `None` (the extractor could not be probed)
+    /// is never compared for that language, mirroring
+    /// [`find_reusable_shard`]'s own "skip the comparison" behavior.
+    pub(super) fn extractor_version_changed(
+        &self,
+        current_cxx_version: Option<&str>,
+        current_rust_version: Option<&str>,
+    ) -> bool {
+        for (&(language, _), build_context) in &self.contexts {
+            let Some((extractor_version, _)) = self.succeeded_runs.get(build_context) else {
+                continue;
+            };
+            let current = match language {
+                Language::Cxx | Language::C => current_cxx_version,
+                Language::Rust => current_rust_version,
+            };
+            if let Some(current) = current
+                && extractor_version != current
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Looks up whether `(language, identity_hash)` has a previous shard in
@@ -391,10 +432,27 @@ impl PrevSnapshotIndex {
 /// `index` (see [`PrevSnapshotIndex`]'s doc comment): this used to read the
 /// store directly and could fail, but every failure mode moved into
 /// [`PrevSnapshotIndex::load`], so this function cannot fail at all.
+///
+/// # Extractor-version invalidation (live-staleness fix)
+///
+/// `current_extractor_version`, when `Some`, is the version the
+/// currently-installed extractor for `language` reports right now (probed
+/// once per update -- see `codekb_extract_cxx::probe_extractor_version`/
+/// `codekb_extract_rust::probe_extractor_version`). If the previous
+/// `Succeeded` run's `extractor_version` differs from it, the shard is
+/// `Ineligible` regardless of whether its files are otherwise unchanged: an
+/// upgraded extractor can emit different facts for byte-identical input (a
+/// new relation kind, a fixed resolution bug, ...), so a shard extracted by
+/// an older version must never be silently carried forward as if nothing
+/// changed. `None` (the extractor could not be probed -- e.g. it is not
+/// installed at all) skips this comparison entirely, preserving today's
+/// behavior; the existing missing-extractor handling elsewhere already
+/// covers "extraction is needed but the extractor is unavailable".
 fn find_reusable_shard(
     index: &PrevSnapshotIndex,
     language: Language,
     identity_hash: &str,
+    current_extractor_version: Option<&str>,
 ) -> ReusableShard {
     let key = (language, identity_hash.to_owned());
     let Some(&prev_context) = index.contexts.get(&key) else {
@@ -409,6 +467,14 @@ fn find_reusable_shard(
             reason: "previous shard failed".to_owned(),
         };
     };
+
+    if let Some(current_version) = current_extractor_version
+        && extractor_version != current_version
+    {
+        return ReusableShard::Ineligible {
+            reason: format!("extractor version changed ({extractor_version} -> {current_version})"),
+        };
+    }
 
     let Some(files) = index.shard_files.get(&prev_context) else {
         return ReusableShard::Ineligible {
@@ -433,7 +499,10 @@ fn find_reusable_shard(
 /// `Ineligible` for contributes nothing here -- `decide_shard` would
 /// return `Extract` for that same context before ever reaching its
 /// file-comparison loop, so nothing this function could hash for it would
-/// be consulted anyway.
+/// be consulted anyway. `current_extractor_version` is forwarded verbatim to
+/// [`find_reusable_shard`] (see that function's own doc comment): a shard
+/// [`find_reusable_shard`] would invalidate on a version mismatch
+/// contributes nothing here either, for the same reason.
 ///
 /// # Determinism
 ///
@@ -448,13 +517,15 @@ fn find_reusable_shard(
 pub(super) fn collect_hashable_paths<'a>(
     index: &PrevSnapshotIndex,
     discovered: impl IntoIterator<Item = (Language, &'a str)>,
+    current_extractor_version: Option<&str>,
 ) -> std::collections::HashSet<String> {
     let mut paths = std::collections::HashSet::new();
     for (language, identity_hash) in discovered {
-        let files = match find_reusable_shard(index, language, identity_hash) {
-            ReusableShard::Eligible { files, .. } => files,
-            ReusableShard::Ineligible { .. } => continue,
-        };
+        let files =
+            match find_reusable_shard(index, language, identity_hash, current_extractor_version) {
+                ReusableShard::Eligible { files, .. } => files,
+                ReusableShard::Ineligible { .. } => continue,
+            };
         for path in files {
             if !is_pseudo_file_path(&path) {
                 paths.insert(path);
@@ -495,9 +566,21 @@ pub(super) fn collect_hashable_paths<'a>(
 /// and either way this decides `Extract` for reason `"new context"` exactly
 /// as the old plain `prev_snapshot: Option<SnapshotId>` parameter did.
 ///
+/// `current_extractor_version` is forwarded verbatim to
+/// [`find_reusable_shard`] -- see that function's own doc comment for the
+/// live-staleness invalidation it performs when this is `Some` and differs
+/// from the previous succeeded run's recorded version.
+///
 /// # Errors
 ///
 /// Propagates any [`CliError`] the underlying store reads can produce.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the incremental-update plumbing (store/repo/prev/language/identity_hash/\
+              full/cache) plus the probed current extractor version through the one per-context \
+              decision function; splitting further would need its own bundling struct for no \
+              real gain over the existing IngestSink pattern"
+)]
 pub(super) fn decide_shard(
     store: &Store,
     repo: &RepoRoot,
@@ -506,6 +589,7 @@ pub(super) fn decide_shard(
     identity_hash: &str,
     full: bool,
     cache: &mut FileHashCache,
+    current_extractor_version: Option<&str>,
 ) -> Result<ShardDecision, CliError> {
     if full {
         return Ok(ShardDecision::Extract {
@@ -518,18 +602,22 @@ pub(super) fn decide_shard(
         });
     };
 
-    let (prev_context, extractor_version, protocol_version, prev_files) =
-        match find_reusable_shard(prev_index, language, identity_hash) {
-            ReusableShard::Ineligible { reason } => {
-                return Ok(ShardDecision::Extract { reason });
-            }
-            ReusableShard::Eligible {
-                prev_context,
-                extractor_version,
-                protocol_version,
-                files,
-            } => (prev_context, extractor_version, protocol_version, files),
-        };
+    let (prev_context, extractor_version, protocol_version, prev_files) = match find_reusable_shard(
+        prev_index,
+        language,
+        identity_hash,
+        current_extractor_version,
+    ) {
+        ReusableShard::Ineligible { reason } => {
+            return Ok(ShardDecision::Extract { reason });
+        }
+        ReusableShard::Eligible {
+            prev_context,
+            extractor_version,
+            protocol_version,
+            files,
+        } => (prev_context, extractor_version, protocol_version, files),
+    };
 
     for relative_path in &prev_files {
         if is_pseudo_file_path(relative_path) {
@@ -956,6 +1044,7 @@ mod tests {
             "hash-external",
             false,
             &mut cache,
+            None,
         )
         .unwrap();
         match decision {
@@ -1003,6 +1092,7 @@ mod tests {
             "hash-external-changed",
             false,
             &mut cache,
+            None,
         )
         .unwrap();
         match decision {
@@ -1051,6 +1141,7 @@ mod tests {
             "hash-external-deleted",
             false,
             &mut cache,
+            None,
         )
         .unwrap();
         match decision {
@@ -1107,6 +1198,7 @@ mod tests {
             "hash-pseudo",
             false,
             &mut cache,
+            None,
         )
         .unwrap();
         match decision {
@@ -1160,6 +1252,7 @@ mod tests {
             "hash-empty-path",
             false,
             &mut cache,
+            None,
         )
         .unwrap();
         assert!(
@@ -1205,6 +1298,7 @@ mod tests {
             "hash-empty",
             false,
             &mut cache,
+            None,
         )
         .unwrap();
         match decision {
@@ -1253,6 +1347,7 @@ mod tests {
             "hash-failed",
             false,
             &mut cache,
+            None,
         )
         .unwrap();
         match decision {
@@ -1294,6 +1389,7 @@ mod tests {
             "hash-brand-new",
             false,
             &mut cache,
+            None,
         )
         .unwrap();
         match decision {
@@ -1412,6 +1508,7 @@ mod tests {
             "hash-a",
             false,
             &mut cache,
+            None,
         )
         .unwrap();
         match decision_a {
@@ -1429,6 +1526,7 @@ mod tests {
             "hash-b",
             false,
             &mut cache,
+            None,
         )
         .unwrap();
         match decision_b {
@@ -1469,7 +1567,7 @@ mod tests {
 
         let discovered = [(Language::Cxx, "hash-a"), (Language::Cxx, "hash-b")];
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
-        let paths = collect_hashable_paths(&prev_index, discovered);
+        let paths = collect_hashable_paths(&prev_index, discovered, None);
 
         assert_eq!(
             paths,
@@ -1505,7 +1603,7 @@ mod tests {
 
         let discovered = [(Language::Cxx, "hash-pseudo")];
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
-        let paths = collect_hashable_paths(&prev_index, discovered);
+        let paths = collect_hashable_paths(&prev_index, discovered, None);
 
         assert_eq!(
             paths,
@@ -1525,7 +1623,7 @@ mod tests {
 
         let discovered = [(Language::Cxx, "never-seen-before")];
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
-        let paths = collect_hashable_paths(&prev_index, discovered);
+        let paths = collect_hashable_paths(&prev_index, discovered, None);
 
         assert!(
             paths.is_empty(),
@@ -1559,7 +1657,7 @@ mod tests {
 
         let discovered = [(Language::Cxx, "hash-empty")];
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
-        let paths = collect_hashable_paths(&prev_index, discovered);
+        let paths = collect_hashable_paths(&prev_index, discovered, None);
 
         assert!(
             paths.is_empty(),

@@ -41,6 +41,18 @@ use batch::BatchEntry;
 use cli::TargetSelector;
 
 fn main() -> Result<()> {
+    // `--print-extractor-version` (plan/codekb.md's live extractor-version
+    // staleness fix): a standalone probe `codekb-extract-rust` runs once per
+    // `codekb update` to detect an upgraded worker, checked directly against
+    // the raw arguments before `cli::Args::parse()` ever runs -- mirroring
+    // `codekb-clang-driver --print-extractor-version`'s own pre-parse check
+    // (see `cli::Args`'s own doc comment for why this is not one of that
+    // struct's fields) -- so it never needs `--workspace-root` or any other
+    // otherwise-required flag.
+    if std::env::args().any(|arg| arg == "--print-extractor-version") {
+        println!("{}", emit::EXTRACTOR_VERSION);
+        return Ok(());
+    }
     let args = cli::Args::parse();
     match (&args.batch, &args.oracle) {
         (Some(batch_path), None) => run_batch(&args, batch_path),
