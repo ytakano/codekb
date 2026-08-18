@@ -1,0 +1,41 @@
+[package]
+name = "codekb-schema-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rmp-serde = "1.3.1"
+
+[dependencies.codekb-schema]
+path = "../crates/codekb-schema"
+
+[dependencies.codekb-extract-cxx]
+path = "../crates/codekb-extract-cxx"
+
+# Prevent this from interfering with workspaces; `gen_corpus` is a separate
+# member (not a `[[bin]]` here) so `cargo fuzz list`/`cargo fuzz run` never
+# see it as a fuzz target.
+[workspace]
+members = [".", "gen_corpus"]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frame_stream"
+path = "fuzz_targets/frame_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message_decode"
+path = "fuzz_targets/message_decode.rs"
+test = false
+doc = false
+bench = false

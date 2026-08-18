@@ -1,0 +1,15 @@
+[package]
+name = "gen-corpus"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[[bin]]
+name = "gen_corpus"
+path = "src/main.rs"
+
+[dependencies]
+rmp-serde = "1.3.1"
+
+[dependencies.codekb-schema]
+path = "../../crates/codekb-schema"

@@ -106,7 +106,7 @@ impl KnownBlocks {
 /// (plan/codekb.md item 43).
 ///
 /// `content_hash` is a `sha256`-derived hash of a *canonicalized*
-/// re-encoding of this group (this crate's private `canonical_group_content_hash`
+/// re-encoding of this group (this crate's `canonical_group_content_hash`
 /// helper) rather than of the group's literal raw wire bytes: a pure
 /// function of the group's own facts (thanks to Stage 2's group-local dense
 /// ids) and its `anchor_path`, independent of which translation unit
@@ -719,7 +719,14 @@ fn hex_sha256(payload: &[u8]) -> String {
 /// since the original group already arrived successfully over the wire at
 /// essentially the same encoded size (zeroing a `BuildContextId` never
 /// widens its `MessagePack` integer encoding).
-fn canonical_group_content_hash(group: &FactsGroup) -> Result<String, ProtocolError> {
+///
+/// `pub` (rather than the crate-private visibility this helper would
+/// otherwise need) solely so `fuzz/fuzz_targets/message_decode.rs`
+/// (plan/codekb.md item 43's DEFECT-D investigation) can drive the
+/// canonicalize-and-re-encode path directly from a decoded, fuzzer-supplied
+/// [`FactsGroup`] -- it is not otherwise part of this crate's intended
+/// public API.
+pub fn canonical_group_content_hash(group: &FactsGroup) -> Result<String, ProtocolError> {
     let canonical = FactsGroup {
         anchor_path: group.anchor_path.clone(),
         batch: canonicalize_batch(&group.batch),

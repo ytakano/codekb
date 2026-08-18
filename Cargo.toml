@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["fixtures"]
+exclude = ["fixtures", "fuzz"]
 members = [
     "crates/codekb-cli",
     "crates/codekb-core",

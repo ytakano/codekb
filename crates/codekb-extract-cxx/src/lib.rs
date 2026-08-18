@@ -19,7 +19,7 @@ mod error;
 
 pub use config::{DRIVER_ENV_VAR, DriverConfig, locate_driver};
 pub use driver::{
-    CxxExtraction, FactsGroupReceived, KnownBlocks, probe_extractor_version, run_driver,
-    run_emit_pch,
+    CxxExtraction, FactsGroupReceived, KnownBlocks, canonical_group_content_hash,
+    probe_extractor_version, run_driver, run_emit_pch,
 };
 pub use error::ExtractCxxError;
