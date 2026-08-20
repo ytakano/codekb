@@ -17,11 +17,31 @@ phase/milestone order.
 
 ## Current state
 
-Pre-implementation. `Cargo.toml` is a single stub package and `src/main.rs` is "Hello, world!".
-The plan (section 6) targets a Cargo workspace of `crates/codekb-*` members plus a separately
-built CMake C++ driver (`codekb-clang-driver`). When the workspace conversion happens,
-extraction-target fixture projects go under `fixtures/` and are excluded from the workspace
-(they contain deliberate compile errors and cfg variations).
+Fully implemented and validated at real scale. The workspace holds all `crates/codekb-*`
+members plus the CMake C++ driver (`crates/codekb-clang-driver`, built via
+`tools/build-clang-driver.sh`); fixture projects live under `fixtures/` (workspace-excluded,
+deliberately broken code); formal models under `specs/` (see "Formal models" below);
+fuzzing under `fuzz/` (workspace-excluded, `fuzz/README.md`).
+
+The numbered list at the end of `plan/codekb.md` is the campaign log — read the latest
+items (40s) for what just happened and the open follow-ups recorded inside them. Landmark
+state as of 2026-08-20 (items 43-45): the Linux kernel defconfig (3,089 TUs) indexes in
+~39min/8.9GB via per-header block dedup (163M synthesized sessions -> 556k identities,
+normalize 94s, validate 109s, 0 violations); C ops-struct function-pointer calls resolve
+to May candidate sets (callers of `ext4_file_read_iter` through `f_op->read_iter` work);
+Autoware C++ ground-truth labels hold at 1.000/1.000/1.000.
+
+External dogfooding targets on this machine (not in the repo):
+- Linux kernel tree: `~/program/c/linux` (defconfig, clang-18, `compile_commands.json`,
+  live `.codekb` index — do not casually wipe; it is the scale-acceptance artifact).
+  Run updates there with `--jobs 8` and
+  `CODEKB_CLANG_DRIVER=$PWD/crates/codekb-clang-driver/build/codekb-clang-driver`.
+- Autoware container `docker-autoware_workspace-1`: repo `/autoware_workspace`, this repo
+  mounted at `/codekb`, driver at
+  `/autoware_workspace/.codekb-target/clang-driver-build/codekb-clang-driver`,
+  `CARGO_TARGET_DIR=/autoware_workspace/.codekb-target/cargo`, cargo at
+  `/home/ytakano/.cargo/bin` (not on PATH); ground-truth labels
+  `eval/labels/autoware-core.toml` must stay 1.000^3 after any extractor change.
 
 ## Commands
 
