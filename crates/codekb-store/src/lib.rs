@@ -80,6 +80,6 @@ pub use facts::{
     ValidationEvidence, ValidationSymbol,
 };
 pub use norm::NormSymbol;
-pub use reuse::{CopyStats, ReuseStats};
+
 pub use stat_cache::StatCacheEntry;
 pub use store::{SnapshotMeta, Store};

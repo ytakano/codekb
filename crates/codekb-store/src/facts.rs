@@ -902,7 +902,7 @@ impl Store {
     /// `codekb-cli`'s `ingest_cxx_extraction`). An incremental update that
     /// REUSES such a shard into N build contexts must report that same
     /// physical-shard-once total, not `N` times it -- which is exactly what
-    /// summing [`crate::ReuseStats`] once per reused registration used to do
+    /// summing the old per-pair reuse stats once per reused registration used to do
     /// (correct for that type's own per-pair contract -- see
     /// [`Store::reuse_sessions_batch`]'s doc comment -- but wrong once summed
     /// across a batch that reuses a shared shard into more than one new

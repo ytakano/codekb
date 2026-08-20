@@ -11,7 +11,7 @@
 //! `hash_input_file`, `is_pseudo_file_path`) as an ordinary parent-module
 //! privacy relationship, not a public API of this crate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use codekb_core::RepoRoot;
 use codekb_schema::{BuildContextId, Language, SnapshotId};
@@ -754,12 +754,12 @@ pub(super) struct ReuseBatchEntry {
 ///
 /// # `UpdateSummary::cxx_facts`/`rust_facts` are computed elsewhere (DEFECT-B)
 ///
-/// This used to return each entry's [`codekb_store::ReuseStats::copy`] fact
+/// This used to return each entry's the old per-pair reuse stats' fact
 /// count (symbols + relations + call sites) for the caller to fold into
 /// [`super::UpdateSummary::cxx_facts`]/[`super::UpdateSummary::rust_facts`]
 /// directly. That summed once PER REUSED REGISTRATION -- correct for
 /// [`codekb_store::Store::reuse_sessions_batch`]'s own per-pair contract
-/// (each pair's `ReuseStats` reports exactly what an independent
+/// (each pair reported exactly what an independent
 /// `reuse_session` call would have), but wrong once accumulated across a
 /// batch that reuses one shared BLOCK shard (plan/codekb.md item 43's
 /// per-header-dedup design) into more than one new build context: the
@@ -829,10 +829,10 @@ pub(super) fn reuse_shards_batch(
         .iter()
         .map(|entry| (entry.prev_context, entry.new_context))
         .collect();
-    // `ReuseStats` (one per pair) is not consulted here for fact counts any
-    // more -- see this function's doc comment (DEFECT-B) -- but the call
-    // itself still does the real work: registering every reused shard into
-    // `sink.snapshot`.
+    // Registers every reused shard into `sink.snapshot`. Since plan item 51
+    // this returns no per-pair stats at all: nothing consumed them (fact
+    // totals moved to post-hoc snapshot queries, DEFECT-B -- this function's
+    // doc comment), and computing them cost two whole-table GROUP BYs.
     sink.store
         .reuse_sessions_batch(prev_snapshot, sink.snapshot, &pairs)?;
 
@@ -840,12 +840,21 @@ pub(super) fn reuse_shards_batch(
     // -- `shard_file_paths` per shard would be `entries.len()` point
     // queries (see this function's doc comment).
     let all_paths = sink.store.all_shard_file_paths(sink.snapshot)?;
+    // Deduplicated by path before recording (plan/codekb.md item 51): the
+    // reused contexts' tracked lists repeat the same shared headers once per
+    // registration (~2M visits naming ~7k unique paths on the kernel), and
+    // cloning + re-recording each repeat both wasted time and inflated the
+    // `files_recorded` counter (the item 48 accounting note).
+    let mut seen_paths: HashSet<&str> = HashSet::new();
     let mut file_entries: Vec<(String, String)> = Vec::new();
     for entry in entries {
         let Some(paths) = all_paths.get(&entry.new_context) else {
             continue;
         };
         for path in paths {
+            if !seen_paths.insert(path.as_str()) {
+                continue;
+            }
             if let Some(hash) = file_hashes.get(path) {
                 file_entries.push((path.clone(), hash.clone()));
             }
