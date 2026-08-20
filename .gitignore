@@ -3,3 +3,8 @@
 /fixtures/**/target/
 /.codekb/
 *.profraw
+tools/tla2tools.jar
+specs/spin/pan*
+specs/spin/*.trail
+specs/spin/_spin_nvr.tmp
+specs/tla/states/
