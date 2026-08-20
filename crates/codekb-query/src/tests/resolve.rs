@@ -295,6 +295,85 @@ fn segment_subsequence_ambiguity_lists_every_candidate() {
     }
 }
 
+/// plan/codekb.md item 47 (dogfooding 2026-08-20): a leaf name must resolve
+/// to the function even though the substring search also matches the
+/// function's own closure (`{closure#0}` -- every closure's qualified name
+/// contains its parent's) and a sibling that merely shares the name as a
+/// prefix (`broadcast_event` vs `broadcast_event_only_...`). Pre-fix, this
+/// errored as ambiguous, making any function with a closure unreachable by
+/// its leaf name.
+#[test]
+fn leaf_name_wins_over_its_own_closure_and_prefix_siblings() {
+    let (store, snapshot, norm_ids) = subsequence_fixture(
+        "leaf-vs-closure",
+        &[
+            "app::Registry::broadcast_event",
+            "app::Registry::broadcast_event::{closure#0}",
+            "app::tests::broadcast_event_only_reaches_clients",
+        ],
+    );
+    let service = QueryService::open(store, snapshot).expect("open service");
+    let resolved = service
+        .resolve_symbol("broadcast_event", &QueryLimits::default())
+        .expect("the leaf name must resolve to the function");
+    assert_eq!(resolved, norm_ids[0]);
+}
+
+/// item 47's second rule: a partial pattern that substring-matches only a
+/// function and that function's own descendants (here `handle_ss`, a strict
+/// prefix of the leaf name, so the leaf-boundary step cannot fire) collapses
+/// to the sole ancestor instead of erroring.
+#[test]
+fn partial_pattern_collapses_to_the_sole_ancestor() {
+    let (store, snapshot, norm_ids) = subsequence_fixture(
+        "ancestor-collapse",
+        &[
+            "app::stream::handle_sse",
+            "app::stream::handle_sse::{closure#0}",
+        ],
+    );
+    let service = QueryService::open(store, snapshot).expect("open service");
+    let resolved = service
+        .resolve_symbol("handle_ss", &QueryLimits::default())
+        .expect("a pattern matching only a function and its closure must collapse");
+    assert_eq!(resolved, norm_ids[0]);
+}
+
+/// item 47 must not weaken genuine collisions: two *different* symbols
+/// sharing a leaf name stay ambiguous -- and the reported candidate list is
+/// the leaf-filtered one (the substring-only `foobar_helper` match is not
+/// in it), the sharpest set to choose from.
+#[test]
+fn genuine_leaf_collision_stays_ambiguous_with_the_leaf_filtered_list() {
+    let (store, snapshot, norm_ids) = subsequence_fixture(
+        "leaf-collision",
+        &["app::alpha::foo", "app::beta::foo", "app::foobar_helper"],
+    );
+    let service = QueryService::open(store, snapshot).expect("open service");
+    let err = service
+        .resolve_symbol("foo", &QueryLimits::default())
+        .expect_err("two distinct leaf-name owners must stay ambiguous");
+    match err {
+        ResolveError::Ambiguous { pattern, matches } => {
+            assert_eq!(pattern, "foo");
+            assert_eq!(
+                matches.len(),
+                2,
+                "the list must be leaf-filtered, not the raw substring set: {matches:?}"
+            );
+            for norm_id in &norm_ids[..2] {
+                assert!(
+                    matches
+                        .iter()
+                        .any(|entry| entry.contains(&format!("(norm {norm_id})"))),
+                    "matches must list norm {norm_id}: {matches:?}"
+                );
+            }
+        }
+        other => panic!("expected Ambiguous, got {other:?}"),
+    }
+}
+
 /// A subsequence match with a different tail, or one that requires a
 /// different crate entirely, must not resolve at all -- the ladder falls
 /// through to `NotFound` exactly like today's substring search does.

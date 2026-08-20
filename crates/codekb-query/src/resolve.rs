@@ -83,14 +83,33 @@ impl QueryService {
     ///    `search_symbols`'s substring results: a re-export path is, by
     ///    construction, usually not a substring of the module-qualified
     ///    name at all.
-    /// 4. **Substring search**: falls back to `search_symbols`'s own
-    ///    results (step 2's superset), succeeding only if exactly one
-    ///    remains.
+    /// 4. **Leaf-boundary suffix match** (plan/codekb.md item 47): `arg`
+    ///    equals some symbol's qualified name or a `::`-aligned suffix of it
+    ///    (`handle_sse` names `codekb_viz::stream::handle_sse`; so does
+    ///    `stream::handle_sse`). This is what makes a function reachable by
+    ///    its leaf name even though the substring step below also matches
+    ///    its own closures (`handle_sse::{closure#0}` -- every closure
+    ///    contains its parent's name) and mere name-prefix siblings
+    ///    (`broadcast_event` vs `broadcast_event_only_...`; dogfooding
+    ///    finding 2026-08-20). Deliberately placed *after* step 3: a
+    ///    hypothetical `x::a::c` boundary-suffix-matches the argument
+    ///    `a::c` and would otherwise steal a resolution step 3 gives
+    ///    uniquely to `a::b::c` -- below step 3, this step only ever fires
+    ///    on inputs that previously errored as ambiguous (its candidates
+    ///    are a subset of step 5's, which needed to hold more than one).
+    /// 5. **Substring search**: falls back to `search_symbols`'s own
+    ///    results (step 2's superset), succeeding if exactly one remains --
+    ///    or, when several remain but every other candidate is a
+    ///    `::`-descendant of a single one (a function plus its own closures
+    ///    or nested items, matched by a partial pattern like `handle_ss`),
+    ///    resolving to that sole ancestor (plan/codekb.md item 47; same
+    ///    only-previously-ambiguous property as step 4).
     ///
     /// Each step only runs if the previous one did not produce a unique
     /// match; a step that matches more than one symbol resolves the whole
     /// call as [`ResolveError::Ambiguous`] rather than falling through to
-    /// the next step.
+    /// the next step (step 5's sole-ancestor collapse being the one
+    /// documented exception).
     ///
     /// # Errors
     ///
@@ -148,19 +167,43 @@ impl QueryService {
             }
         }
 
+        let leaf_matches: Vec<&SymbolRef> = response
+            .results
+            .iter()
+            .filter(|symbol| boundary_suffix_match(arg, &symbol.qualified_name))
+            .collect();
+        match leaf_matches.as_slice() {
+            [] => {}
+            [symbol] => return Ok(symbol.norm_id),
+            symbols => {
+                return Err(ResolveError::Ambiguous {
+                    pattern: arg.to_owned(),
+                    matches: symbols
+                        .iter()
+                        .map(|symbol| render_ambiguity_match(symbol))
+                        .collect(),
+                });
+            }
+        }
+
         match response.results.as_slice() {
             [] => Err(ResolveError::NotFound {
                 pattern: arg.to_owned(),
             }),
             [symbol] => Ok(symbol.norm_id),
-            _ => Err(ResolveError::Ambiguous {
-                pattern: arg.to_owned(),
-                matches: response
-                    .results
-                    .iter()
-                    .map(render_ambiguity_match)
-                    .collect(),
-            }),
+            symbols => {
+                if let Some(ancestor) = sole_ancestor(symbols) {
+                    return Ok(ancestor.norm_id);
+                }
+                Err(ResolveError::Ambiguous {
+                    pattern: arg.to_owned(),
+                    matches: response
+                        .results
+                        .iter()
+                        .map(render_ambiguity_match)
+                        .collect(),
+                })
+            }
         }
     }
 }
@@ -178,6 +221,48 @@ fn render_ambiguity_match(symbol: &SymbolRef) -> String {
         ),
         None => format!("{} (norm {})", symbol.qualified_name, symbol.norm_id),
     }
+}
+
+/// Whether `qualified_name` ends with `arg` at a `::` segment boundary:
+/// either the two are equal, or `qualified_name` ends with `"::" + arg`
+/// (so `handle_sse` and `stream::handle_sse` both match
+/// `codekb_viz::stream::handle_sse`, while `_sse` and `handle_sse`'s own
+/// closure child `handle_sse::{closure#0}` do not) -- step 4 of
+/// [`QueryService::resolve_symbol`]'s ladder.
+fn boundary_suffix_match(arg: &str, qualified_name: &str) -> bool {
+    qualified_name == arg
+        || qualified_name
+            .strip_suffix(arg)
+            .is_some_and(|prefix| prefix.ends_with("::"))
+}
+
+/// The single candidate every *other* candidate is a `::`-descendant of
+/// (its qualified name extended by `::` and more segments), if one exists --
+/// step 5's ancestor collapse in [`QueryService::resolve_symbol`]'s ladder.
+/// Two same-named candidates (C++ overloads) are never each other's
+/// descendants, so a set containing both has no sole ancestor and stays
+/// ambiguous.
+fn sole_ancestor(candidates: &[SymbolRef]) -> Option<&SymbolRef> {
+    let mut ancestor: Option<&SymbolRef> = None;
+    for candidate in candidates {
+        let is_ancestor_of_all = candidates.iter().all(|other| {
+            other.norm_id == candidate.norm_id
+                || other
+                    .qualified_name
+                    .strip_prefix(&candidate.qualified_name)
+                    .is_some_and(|rest| rest.starts_with("::"))
+        });
+        if is_ancestor_of_all {
+            if ancestor.is_some() {
+                // Unreachable with real data (two mutual ancestors would
+                // have to share a qualified name, and equal names are not
+                // descendants of each other), but never silently pick one.
+                return None;
+            }
+            ancestor = Some(candidate);
+        }
+    }
+    ancestor
 }
 
 /// Whether `arg_segments` matches `symbol_segments` under the
@@ -226,10 +311,76 @@ fn interior<'a>(segments: &'a [&'a str]) -> &'a [&'a str] {
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, reason = "test code")]
 mod tests {
-    use super::segment_subsequence_match;
+    use codekb_schema::{Language, SymbolKind};
+
+    use super::{boundary_suffix_match, segment_subsequence_match, sole_ancestor};
+    use crate::symbol::SymbolRef;
 
     fn segs(path: &str) -> Vec<&str> {
         path.split("::").collect()
+    }
+
+    fn sym(norm_id: u32, qualified_name: &str) -> SymbolRef {
+        SymbolRef {
+            norm_id,
+            qualified_name: qualified_name.to_owned(),
+            kind: SymbolKind::Function,
+            language: Language::Rust,
+            definition: None,
+        }
+    }
+
+    #[test]
+    fn boundary_suffix_matches_leaf_and_aligned_suffixes() {
+        let name = "codekb_viz::stream::handle_sse";
+        assert!(boundary_suffix_match("handle_sse", name));
+        assert!(boundary_suffix_match("stream::handle_sse", name));
+        assert!(boundary_suffix_match(name, name));
+    }
+
+    #[test]
+    fn boundary_suffix_rejects_unaligned_and_descendant_names() {
+        assert!(!boundary_suffix_match(
+            "_sse",
+            "codekb_viz::stream::handle_sse"
+        ));
+        assert!(!boundary_suffix_match(
+            "ream::handle_sse",
+            "codekb_viz::stream::handle_sse"
+        ));
+        assert!(!boundary_suffix_match(
+            "handle_sse",
+            "codekb_viz::stream::handle_sse::{closure#0}"
+        ));
+        assert!(!boundary_suffix_match(
+            "broadcast_event",
+            "tests::broadcast_event_only_reaches_clients"
+        ));
+    }
+
+    #[test]
+    fn sole_ancestor_collapses_a_function_and_its_closures() {
+        let candidates = [
+            sym(1, "a::b::f"),
+            sym(2, "a::b::f::{closure#0}"),
+            sym(3, "a::b::f::{closure#1}::{closure#0}"),
+        ];
+        assert_eq!(
+            sole_ancestor(&candidates).map(|symbol| symbol.norm_id),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn sole_ancestor_rejects_unrelated_candidates_and_overload_pairs() {
+        let unrelated = [sym(1, "a::f"), sym(2, "b::f")];
+        assert!(sole_ancestor(&unrelated).is_none());
+        // Two overloads sharing a qualified name are not each other's
+        // descendants, so even with a closure child present the set has no
+        // sole ancestor.
+        let overloads = [sym(1, "a::f"), sym(2, "a::f"), sym(3, "a::f::{closure#0}")];
+        assert!(sole_ancestor(&overloads).is_none());
+        assert!(sole_ancestor(&[]).is_none());
     }
 
     #[test]
