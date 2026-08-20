@@ -308,7 +308,7 @@ enum ReusableShard {
 /// re-parsing the same thousands-of-rows tables from scratch just to answer
 /// one context's "is your previous shard reusable" question -- an
 /// `O(contexts * total_rows)` cost, measured at roughly 16s of `codekb
-/// update`'s decide phase. [`Self::load`] pays for those two whole-table reads exactly once
+/// update`'s decide phase. [`Self::load_timed`] pays for those two whole-table reads exactly once
 /// per update (shared across both `decide_cxx` and `decide_rust`, since both
 /// query the same `prev_snapshot`), and every per-context lookup after that
 /// is an in-memory `HashMap` lookup.
@@ -336,21 +336,67 @@ pub(super) struct PrevSnapshotIndex {
     /// method's doc comment); a key present with an empty `Vec` means a
     /// shard is registered but tracks zero files.
     shard_files: HashMap<BuildContextId, Vec<String>>,
+    /// `path -> content hash` for every file `prev_snapshot` recorded, from
+    /// [`codekb_store::Store::file_hashes`] -- one whole-table read instead
+    /// of [`decide_shard`]'s former per-tracked-file
+    /// `Store::file_hash` point query: on the kernel the decide loop visits
+    /// ~2M tracked-file entries (3,018 contexts x ~660 each), and paying a
+    /// SQLite point lookup for every visit measured at ~33s of an otherwise
+    /// ~4s no-change update (plan/codekb.md item 50); this map is ~7k
+    /// entries.
+    file_hashes: HashMap<String, String>,
+}
+
+/// Wall time of each of [`PrevSnapshotIndex::load_timed`]'s four
+/// whole-snapshot reads, reported as phase-timing lines by `run_update`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PrevIndexLoadTimings {
+    /// `Store::build_contexts`.
+    pub(super) contexts: std::time::Duration,
+    /// `Store::extractor_runs`.
+    pub(super) runs: std::time::Duration,
+    /// `Store::all_shard_file_paths` -- the `snapshot_shards`-sized one.
+    pub(super) shard_files: std::time::Duration,
+    /// `Store::file_hashes` -- the whole `files` table, one row per unique
+    /// recorded file.
+    pub(super) file_hashes: std::time::Duration,
 }
 
 impl PrevSnapshotIndex {
     /// Loads every piece of `prev_snapshot` [`find_reusable_shard`] can ever
-    /// need, in three whole-snapshot queries -- see this type's doc comment.
+    /// need, in four whole-snapshot queries -- see this type's doc comment.
+    /// Test-only convenience over [`Self::load_timed`] (production's one
+    /// call site wants the timings for the phase report).
     ///
     /// # Errors
     ///
     /// Propagates any [`CliError`] the underlying store reads can produce.
+    #[cfg(test)]
     pub(super) fn load(store: &Store, prev_snapshot: SnapshotId) -> Result<Self, CliError> {
+        Ok(Self::load_timed(store, prev_snapshot)?.0)
+    }
+
+    /// The index plus each of its four whole-snapshot reads' own wall time,
+    /// for the update-pipeline phase report (the item 48/50 ingest-CPU
+    /// measurement surface: on the kernel the shard-files read walks ~2M
+    /// `snapshot_shards` registrations and was previously invisible in any
+    /// phase bucket).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`CliError`] the underlying store reads can produce.
+    pub(super) fn load_timed(
+        store: &Store,
+        prev_snapshot: SnapshotId,
+    ) -> Result<(Self, PrevIndexLoadTimings), CliError> {
+        let contexts_started = std::time::Instant::now();
         let mut contexts = HashMap::new();
         for (id, language, identity_hash) in store.build_contexts(prev_snapshot)? {
             contexts.insert((language, identity_hash), id);
         }
+        let contexts_time = contexts_started.elapsed();
 
+        let runs_started = std::time::Instant::now();
         let mut succeeded_runs: HashMap<BuildContextId, (String, Option<u32>)> = HashMap::new();
         for run in store.extractor_runs(prev_snapshot)? {
             if run.status != ExtractorRunStatus::Succeeded {
@@ -363,14 +409,38 @@ impl PrevSnapshotIndex {
                 .entry(build_context)
                 .or_insert((run.extractor_version, run.protocol_version));
         }
+        let runs_time = runs_started.elapsed();
 
+        let shard_files_started = std::time::Instant::now();
         let shard_files = store.all_shard_file_paths(prev_snapshot)?;
+        let shard_files_time = shard_files_started.elapsed();
 
-        Ok(Self {
-            contexts,
-            succeeded_runs,
-            shard_files,
-        })
+        let file_hashes_started = std::time::Instant::now();
+        let file_hashes = store.file_hashes(prev_snapshot)?;
+        let file_hashes_time = file_hashes_started.elapsed();
+
+        Ok((
+            Self {
+                contexts,
+                succeeded_runs,
+                shard_files,
+                file_hashes,
+            },
+            PrevIndexLoadTimings {
+                contexts: contexts_time,
+                runs: runs_time,
+                shard_files: shard_files_time,
+                file_hashes: file_hashes_time,
+            },
+        ))
+    }
+
+    /// The previous snapshot's recorded content hash for `path`, or `None`
+    /// when it recorded none -- [`decide_shard`]'s in-memory replacement for
+    /// a per-file `Store::file_hash` point query (this type's `file_hashes`
+    /// field doc).
+    pub(super) fn file_hash(&self, path: &str) -> Option<&str> {
+        self.file_hashes.get(path).map(String::as_str)
     }
 
     /// True when at least one context in this index recorded a `Succeeded`
@@ -431,7 +501,7 @@ impl PrevSnapshotIndex {
 /// does with `Eligible`'s file list. Purely an in-memory lookup against
 /// `index` (see [`PrevSnapshotIndex`]'s doc comment): this used to read the
 /// store directly and could fail, but every failure mode moved into
-/// [`PrevSnapshotIndex::load`], so this function cannot fail at all.
+/// [`PrevSnapshotIndex::load_timed`], so this function cannot fail at all.
 ///
 /// # Extractor-version invalidation (live-staleness fix)
 ///
@@ -571,18 +641,12 @@ pub(super) fn collect_hashable_paths<'a>(
 /// live-staleness invalidation it performs when this is `Some` and differs
 /// from the previous succeeded run's recorded version.
 ///
-/// # Errors
-///
-/// Propagates any [`CliError`] the underlying store reads can produce.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "threads the incremental-update plumbing (store/repo/prev/language/identity_hash/\
-              full/cache) plus the probed current extractor version through the one per-context \
-              decision function; splitting further would need its own bundling struct for no \
-              real gain over the existing IngestSink pattern"
-)]
+/// Infallible since plan item 50: every input it consults -- the
+/// [`PrevSnapshotIndex`] (including the preloaded `files`-table hashes) and
+/// the [`FileHashCache`] -- is in memory; the per-file `Store::file_hash`
+/// point query that used to make this fallible is gone (it also cost ~33s
+/// per kernel no-change update, ~2M point lookups).
 pub(super) fn decide_shard(
-    store: &Store,
     repo: &RepoRoot,
     prev: Option<(SnapshotId, &PrevSnapshotIndex)>,
     language: Language,
@@ -590,16 +654,16 @@ pub(super) fn decide_shard(
     full: bool,
     cache: &mut FileHashCache,
     current_extractor_version: Option<&str>,
-) -> Result<ShardDecision, CliError> {
+) -> ShardDecision {
     if full {
-        return Ok(ShardDecision::Extract {
+        return ShardDecision::Extract {
             reason: "full update requested".to_owned(),
-        });
+        };
     }
     let Some((prev_snapshot, prev_index)) = prev else {
-        return Ok(ShardDecision::Extract {
+        return ShardDecision::Extract {
             reason: "new context".to_owned(),
-        });
+        };
     };
 
     let (prev_context, extractor_version, protocol_version, prev_files) = match find_reusable_shard(
@@ -609,7 +673,7 @@ pub(super) fn decide_shard(
         current_extractor_version,
     ) {
         ReusableShard::Ineligible { reason } => {
-            return Ok(ShardDecision::Extract { reason });
+            return ShardDecision::Extract { reason };
         }
         ReusableShard::Eligible {
             prev_context,
@@ -626,7 +690,12 @@ pub(super) fn decide_shard(
             // can never invalidate this shard.
             continue;
         }
-        let Some(prev_hash) = store.file_hash(prev_snapshot, relative_path)? else {
+        // In-memory lookup against the index's preloaded `files` table, not
+        // a `Store::file_hash` point query: the kernel decide loop visits
+        // ~2M tracked-file entries and the per-visit SQLite lookup measured
+        // at ~33s of an otherwise ~4s no-change update (plan/codekb.md
+        // item 50).
+        let Some(prev_hash) = prev_index.file_hash(relative_path) else {
             // No hash row for this tracked file in `prev_snapshot`: nothing
             // to compare against, so the shard must re-extract. Reported
             // under its own reason (not "unreadable file"): the 2026-08-20
@@ -636,31 +705,31 @@ pub(super) fn decide_shard(
             // (`ingest_cxx_extraction` only records retained batches' files)
             // -- and the old "unreadable file" wording sent the diagnosis
             // toward filesystem permissions instead of the missing rows.
-            return Ok(ShardDecision::Extract {
+            return ShardDecision::Extract {
                 reason: format!("no recorded hash for file {relative_path}"),
-            });
+            };
         };
         match cache.get_or_hash(repo, relative_path) {
             Some(current_hash) if current_hash == prev_hash => {}
             Some(_) => {
-                return Ok(ShardDecision::Extract {
+                return ShardDecision::Extract {
                     reason: format!("changed file {relative_path}"),
-                });
+                };
             }
             None => {
-                return Ok(ShardDecision::Extract {
+                return ShardDecision::Extract {
                     reason: format!("unreadable file {relative_path}"),
-                });
+                };
             }
         }
     }
 
-    Ok(ShardDecision::Reuse {
+    ShardDecision::Reuse {
         prev_snapshot,
         prev_context,
         extractor_version,
         protocol_version,
-    })
+    }
 }
 
 /// One reused shard's registration input for [`reuse_shards_batch`]: the
@@ -1043,7 +1112,6 @@ mod tests {
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
-            &store,
             &repo,
             Some((prev_snapshot, &prev_index)),
             Language::Cxx,
@@ -1051,8 +1119,7 @@ mod tests {
             false,
             &mut cache,
             None,
-        )
-        .unwrap();
+        );
         match decision {
             ShardDecision::Reuse { .. } => {}
             ShardDecision::Extract { reason } => {
@@ -1091,7 +1158,6 @@ mod tests {
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
-            &store,
             &repo,
             Some((prev_snapshot, &prev_index)),
             Language::Cxx,
@@ -1099,8 +1165,7 @@ mod tests {
             false,
             &mut cache,
             None,
-        )
-        .unwrap();
+        );
         match decision {
             ShardDecision::Extract { reason } => {
                 assert_eq!(reason, format!("changed file {external_path}"));
@@ -1140,7 +1205,6 @@ mod tests {
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
-            &store,
             &repo,
             Some((prev_snapshot, &prev_index)),
             Language::Cxx,
@@ -1148,8 +1212,7 @@ mod tests {
             false,
             &mut cache,
             None,
-        )
-        .unwrap();
+        );
         match decision {
             ShardDecision::Extract { reason } => {
                 assert_eq!(reason, format!("unreadable file {external_path}"));
@@ -1197,7 +1260,6 @@ mod tests {
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
-            &store,
             &repo,
             Some((prev_snapshot, &prev_index)),
             Language::Cxx,
@@ -1205,8 +1267,7 @@ mod tests {
             false,
             &mut cache,
             None,
-        )
-        .unwrap();
+        );
         match decision {
             ShardDecision::Reuse { .. } => {}
             ShardDecision::Extract { reason } => panic!(
@@ -1251,7 +1312,6 @@ mod tests {
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
-            &store,
             &repo,
             Some((prev_snapshot, &prev_index)),
             Language::Cxx,
@@ -1259,8 +1319,7 @@ mod tests {
             false,
             &mut cache,
             None,
-        )
-        .unwrap();
+        );
         assert!(
             matches!(decision, ShardDecision::Reuse { .. }),
             "an empty pseudo-path must not block reuse"
@@ -1297,7 +1356,6 @@ mod tests {
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
-            &store,
             &repo,
             Some((prev_snapshot, &prev_index)),
             Language::Cxx,
@@ -1305,8 +1363,7 @@ mod tests {
             false,
             &mut cache,
             None,
-        )
-        .unwrap();
+        );
         match decision {
             ShardDecision::Extract { reason } => {
                 assert_eq!(reason, "previous run registered no shard");
@@ -1346,7 +1403,6 @@ mod tests {
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
-            &store,
             &repo,
             Some((prev_snapshot, &prev_index)),
             Language::Cxx,
@@ -1354,8 +1410,7 @@ mod tests {
             false,
             &mut cache,
             None,
-        )
-        .unwrap();
+        );
         match decision {
             ShardDecision::Extract { reason } => {
                 assert_eq!(reason, "previous shard failed");
@@ -1388,7 +1443,6 @@ mod tests {
         let prev_index = PrevSnapshotIndex::load(&store, prev_snapshot).unwrap();
         let mut cache = FileHashCache::default();
         let decision = decide_shard(
-            &store,
             &repo,
             Some((prev_snapshot, &prev_index)),
             Language::Cxx,
@@ -1396,8 +1450,7 @@ mod tests {
             false,
             &mut cache,
             None,
-        )
-        .unwrap();
+        );
         match decision {
             ShardDecision::Extract { reason } => {
                 assert_eq!(reason, "new context");
@@ -1507,7 +1560,6 @@ mod tests {
         let mut cache = FileHashCache::default();
 
         let decision_a = decide_shard(
-            &store,
             &repo,
             Some((prev_snapshot, &prev_index)),
             Language::Cxx,
@@ -1515,8 +1567,7 @@ mod tests {
             false,
             &mut cache,
             None,
-        )
-        .unwrap();
+        );
         match decision_a {
             ShardDecision::Extract { reason } => {
                 assert!(reason.starts_with("changed file"), "{reason}");
@@ -1525,7 +1576,6 @@ mod tests {
         }
 
         let decision_b = decide_shard(
-            &store,
             &repo,
             Some((prev_snapshot, &prev_index)),
             Language::Cxx,
@@ -1533,8 +1583,7 @@ mod tests {
             false,
             &mut cache,
             None,
-        )
-        .unwrap();
+        );
         match decision_b {
             ShardDecision::Extract { reason } => {
                 assert!(reason.starts_with("changed file"), "{reason}");

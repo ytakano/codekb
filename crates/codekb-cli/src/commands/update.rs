@@ -1541,10 +1541,7 @@ fn extract_into_snapshot(
     // when neither language's decide pass has anything eligible for reuse
     // either (`full`, or no previous snapshot at all): [`incremental::decide_shard`]
     // already treats both cases identically.
-    let prev_snapshot_index = match prev_snapshot.filter(|_| !full) {
-        Some(prev) => Some((prev, incremental::PrevSnapshotIndex::load(store, prev)?)),
-        None => None,
-    };
+    let prev_snapshot_index = load_prev_snapshot_index(store, prev_snapshot, full, &mut summary)?;
     let prev_ctx = prev_snapshot_index
         .as_ref()
         .map(|(prev, index)| (*prev, index));
@@ -1605,6 +1602,7 @@ fn extract_into_snapshot(
 
     // --- Short-circuit check (see `run_update`'s "No-change short-circuit"
     // doc section for the exact trigger conditions).
+    let unchanged_started = std::time::Instant::now();
     let unchanged_active = compute_unchanged_snapshot(
         store,
         config,
@@ -1615,6 +1613,9 @@ fn extract_into_snapshot(
         current_cxx_version,
         current_rust_version,
     )?;
+    summary
+        .phase_timings
+        .push(("no-change check".into(), unchanged_started.elapsed()));
     if let Some(prev) = unchanged_active {
         if cxx_decision.is_some() {
             summary
@@ -2205,7 +2206,6 @@ fn decide_cxx(
         increment(&mut summary.cxx_contexts)?;
 
         let decision = incremental::decide_shard(
-            store,
             repo,
             prev,
             Language::Cxx,
@@ -2213,7 +2213,7 @@ fn decide_cxx(
             full,
             cache,
             current_extractor_version,
-        )?;
+        );
         match &decision {
             incremental::ShardDecision::Reuse { .. } => plan.reused.push(build_context),
             incremental::ShardDecision::Extract { reason } => {
@@ -3491,6 +3491,40 @@ fn flush_known_blocks(
     Ok(())
 }
 
+/// Loads the previous active snapshot's whole-snapshot reuse index (see
+/// [`incremental::PrevSnapshotIndex`]'s doc comment; `None` on `--full` or
+/// with no previous snapshot), reporting each of its three whole-snapshot
+/// reads as its own phase-timing line -- on the kernel this load walks ~2M
+/// `snapshot_shards` registrations and was previously invisible in every
+/// phase bucket (item 48's measurement surface, extended).
+fn load_prev_snapshot_index(
+    store: &Store,
+    prev_snapshot: Option<SnapshotId>,
+    full: bool,
+    summary: &mut UpdateSummary,
+) -> Result<Option<(SnapshotId, incremental::PrevSnapshotIndex)>, CliError> {
+    let Some(prev) = prev_snapshot.filter(|_| !full) else {
+        return Ok(None);
+    };
+    let (index, load_timings) = incremental::PrevSnapshotIndex::load_timed(store, prev)?;
+    summary.phase_timings.push((
+        "prev snapshot index (contexts)".into(),
+        load_timings.contexts,
+    ));
+    summary
+        .phase_timings
+        .push(("prev snapshot index (runs)".into(), load_timings.runs));
+    summary.phase_timings.push((
+        "prev snapshot index (shard files)".into(),
+        load_timings.shard_files,
+    ));
+    summary.phase_timings.push((
+        "prev snapshot index (file hashes)".into(),
+        load_timings.file_hashes,
+    ));
+    Ok(Some((prev, index)))
+}
+
 /// A received group's input-file list: the batch's own when retained, the
 /// dropped list otherwise ([`codekb_extract_cxx::FactsGroupReceived`]'s
 /// `dropped_files` doc comment).
@@ -3881,7 +3915,6 @@ fn decide_rust(
 
         let decide_started = std::time::Instant::now();
         let decision = incremental::decide_shard(
-            store,
             repo,
             prev,
             Language::Rust,
@@ -3889,7 +3922,7 @@ fn decide_rust(
             full,
             cache,
             current_extractor_version,
-        )?;
+        );
         decide_total = decide_total.saturating_add(decide_started.elapsed());
         match &decision {
             incremental::ShardDecision::Reuse { .. } => plan.reused.push(build_context),
