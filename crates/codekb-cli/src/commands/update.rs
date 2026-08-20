@@ -25,7 +25,7 @@ use codekb_core::{
 use codekb_extract_cxx::{DriverConfig, KnownBlocks, ReaderTimings};
 use codekb_extract_rust::{RaWorkerConfig, RustTarget};
 use codekb_schema::{
-    BuildContextId, DiagnosticSeverity, ExtractorDiagnostic, FactBatch, FileId, Language,
+    BuildContextId, DiagnosticSeverity, ExtractorDiagnostic, FactBatch, FileFact, FileId, Language,
     SnapshotId, SnapshotState,
 };
 use codekb_scip::{FileResolver, ScipImportAbort};
@@ -2416,7 +2416,7 @@ fn materialize_cxx(
     // (grown in place by `ingest_cxx_extraction`, strictly after each new
     // block's commit) plus the ingest-CPU timing accumulators -- see
     // `cxx_run_registries`'s doc comment.
-    let (known_blocks, reader_timings, mut ingest_timings) = cxx_run_registries(cxx_driver, store)?;
+    let (known_blocks, reader_timings, mut ingest_state) = cxx_run_registries(cxx_driver, store)?;
 
     // Every `Extract`-decided entry's index, in ascending (decision) order;
     // `pipeline` below pulls one `window_size`-sized chunk of this list at a
@@ -2531,7 +2531,7 @@ fn materialize_cxx(
                         summary,
                     },
                     &known_blocks,
-                    &mut ingest_timings,
+                    &mut ingest_state,
                 )?;
                 pch_scheduler.note_ingested(index);
             }
@@ -2553,7 +2553,7 @@ fn materialize_cxx(
     // Only reported when this update actually extracted something -- a
     // pure-reuse update has nothing to attribute.
     if cxx_driver.is_some() && any_extract {
-        push_cxx_ingest_timing_buckets(summary, &reader_timings.snapshot(), &ingest_timings);
+        push_cxx_ingest_timing_buckets(summary, &reader_timings.snapshot(), &ingest_state.timings);
     }
 
     // Computed once, from the finished snapshot, deduped by physical shard
@@ -2579,7 +2579,7 @@ fn materialize_cxx(
 fn cxx_run_registries(
     cxx_driver: Option<&DriverConfig>,
     store: &Store,
-) -> Result<(Arc<KnownBlocks>, Arc<ReaderTimings>, CxxIngestTimings), CliError> {
+) -> Result<(Arc<KnownBlocks>, Arc<ReaderTimings>, CxxIngestState), CliError> {
     let known_blocks = Arc::new(match cxx_driver {
         Some(_) => KnownBlocks::new(store.known_block_hashes()?),
         None => KnownBlocks::default(),
@@ -2587,7 +2587,7 @@ fn cxx_run_registries(
     Ok((
         known_blocks,
         Arc::new(ReaderTimings::default()),
-        CxxIngestTimings::default(),
+        CxxIngestState::default(),
     ))
 }
 
@@ -3363,10 +3363,25 @@ struct CxxIngestTimings {
     /// Batched `Store::register_existing_blocks` on known BLOCK groups
     /// ([`flush_known_blocks`]).
     known_registration: std::time::Duration,
-    /// [`record_shard_files`] after each ingested batch.
+    /// [`record_input_files`] after each ingested batch (and for each
+    /// reused block's dropped file list).
     shard_files: std::time::Duration,
     /// `Store::record_extractor_run` per session.
     extractor_runs: std::time::Duration,
+}
+
+/// Per-update mutable state [`materialize_cxx`] threads through every
+/// [`ingest_cxx_extraction`] call: the ingest-CPU timing accumulators
+/// ([`CxxIngestTimings`]) plus the set of file paths already recorded into
+/// the snapshot being built. The latter exists for the block-reuse file-row
+/// fix (plan/codekb.md item 48): every reused block's dropped file list is
+/// recorded via [`record_input_files`], and on the kernel that is ~2M group
+/// receipts naming the same ~tens-of-thousands of headers -- without the
+/// memo each repeat would re-hash the same file from disk.
+#[derive(Debug, Default)]
+struct CxxIngestState {
+    timings: CxxIngestTimings,
+    recorded_paths: HashSet<String>,
 }
 
 /// Ingests every anchor-file group one already-completed `codekb-clang-driver`
@@ -3476,6 +3491,39 @@ fn flush_known_blocks(
     Ok(())
 }
 
+/// A received group's input-file list: the batch's own when retained, the
+/// dropped list otherwise ([`codekb_extract_cxx::FactsGroupReceived`]'s
+/// `dropped_files` doc comment).
+fn group_input_files(group: &codekb_extract_cxx::FactsGroupReceived) -> &[FileFact] {
+    group
+        .batch
+        .as_ref()
+        .map_or(group.dropped_files.as_slice(), |batch| {
+            batch.files.as_slice()
+        })
+}
+
+/// The C++ ingest loop's per-group file recording: [`record_input_files`]
+/// with `state`'s per-update memo, timed into the `shard_files` bucket.
+fn record_group_files(
+    repo: &RepoRoot,
+    files: &[FileFact],
+    sink: &mut IngestSink<'_>,
+    state: &mut CxxIngestState,
+) -> Result<(), CliError> {
+    let started = std::time::Instant::now();
+    record_input_files(
+        repo,
+        files,
+        sink.store,
+        sink.snapshot,
+        sink.summary,
+        &mut state.recorded_paths,
+    )?;
+    state.timings.shard_files = state.timings.shard_files.saturating_add(started.elapsed());
+    Ok(())
+}
+
 fn ingest_cxx_extraction(
     repo: &RepoRoot,
     extraction: &codekb_extract_cxx::CxxExtraction,
@@ -3483,7 +3531,7 @@ fn ingest_cxx_extraction(
     identity_hash: &str,
     sink: &mut IngestSink<'_>,
     known_blocks: &Arc<KnownBlocks>,
-    timings: &mut CxxIngestTimings,
+    state: &mut CxxIngestState,
 ) -> Result<(), CliError> {
     // Consecutive KNOWN blocks are accumulated and registered as one batch
     // (one transaction, one offset read) instead of one store call each:
@@ -3495,7 +3543,7 @@ fn ingest_cxx_extraction(
     let mut pending_known: Vec<String> = Vec::new();
     for group in &extraction.groups {
         if group.anchor_path.is_none() {
-            flush_known_blocks(sink, build_context, &mut pending_known, timings)?;
+            flush_known_blocks(sink, build_context, &mut pending_known, &mut state.timings)?;
             // MAIN group: always ingested fresh, exactly as before Stage 3.
             let batch = group.batch.as_ref().ok_or_else(|| {
                 CliError::Internal(
@@ -3515,14 +3563,23 @@ fn ingest_cxx_extraction(
                 &extraction.header.extractor_version,
                 Some(extraction.header.protocol_version),
             )?;
-            timings.main_groups = timings.main_groups.saturating_add(ingest_started.elapsed());
-            let files_started = std::time::Instant::now();
-            record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
-            timings.shard_files = timings.shard_files.saturating_add(files_started.elapsed());
+            state.timings.main_groups = state
+                .timings
+                .main_groups
+                .saturating_add(ingest_started.elapsed());
+            record_group_files(repo, &batch.files, sink, state)?;
         } else if known_blocks.contains(&group.content_hash) {
+            // Reused block: registered below (batched), but its input
+            // files must STILL land in this snapshot's file table -- the
+            // block-reuse file-row gap (plan/codekb.md item 48) otherwise
+            // mass-invalidates every shard on the next update's decide
+            // pass. A reader-dropped group carries them in `dropped_files`;
+            // an ingest-time-recognized duplicate (same-window sibling)
+            // still carries its full batch.
+            record_group_files(repo, group_input_files(group), sink, state)?;
             pending_known.push(group.content_hash.clone());
         } else {
-            flush_known_blocks(sink, build_context, &mut pending_known, timings)?;
+            flush_known_blocks(sink, build_context, &mut pending_known, &mut state.timings)?;
             let batch = group.batch.as_ref().ok_or_else(|| {
                 CliError::Internal(
                     "cxx extraction: an unknown block group carried no batch".to_owned(),
@@ -3538,15 +3595,16 @@ fn ingest_cxx_extraction(
                 Some(extraction.header.protocol_version),
                 Language::Cxx,
             )?;
-            timings.new_blocks = timings.new_blocks.saturating_add(ingest_started.elapsed());
-            let files_started = std::time::Instant::now();
-            record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
-            timings.shard_files = timings.shard_files.saturating_add(files_started.elapsed());
+            state.timings.new_blocks = state
+                .timings
+                .new_blocks
+                .saturating_add(ingest_started.elapsed());
+            record_group_files(repo, &batch.files, sink, state)?;
             known_blocks.insert(group.content_hash.clone());
             increment(&mut sink.summary.cxx_blocks_interned)?;
         }
     }
-    flush_known_blocks(sink, build_context, &mut pending_known, timings)?;
+    flush_known_blocks(sink, build_context, &mut pending_known, &mut state.timings)?;
 
     let status = if extraction.summary.failed {
         increment(&mut sink.summary.cxx_failed_shards)?;
@@ -3572,7 +3630,10 @@ fn ingest_cxx_extraction(
         status,
         diagnostics.as_deref(),
     )?;
-    timings.extractor_runs = timings.extractor_runs.saturating_add(run_started.elapsed());
+    state.timings.extractor_runs = state
+        .timings
+        .extractor_runs
+        .saturating_add(run_started.elapsed());
 
     if status == ExtractorRunStatus::Succeeded
         && !sink
@@ -4739,9 +4800,39 @@ fn record_shard_files(
     snapshot: SnapshotId,
     summary: &mut UpdateSummary,
 ) -> Result<(), CliError> {
+    record_input_files(
+        repo,
+        &batch.files,
+        store,
+        snapshot,
+        summary,
+        &mut HashSet::new(),
+    )
+}
+
+/// [`record_shard_files`]' core, over a bare file list and with a
+/// caller-owned memo: a path already in `recorded_paths` is skipped without
+/// touching the disk. The memo exists for the block-reuse file-row fix
+/// (plan/codekb.md item 48): the C++ ingest loop records EVERY group's input
+/// files -- including each reused block's `dropped_files` list, ~2M group
+/// receipts naming the same headers on the kernel -- so each unique path
+/// must be hashed once per update, not once per receipt. Paths enter the
+/// memo only after `Store::record_files` committed them, preserving its
+/// all-or-nothing hash-mismatch rollback; a same-path duplicate *within one
+/// call's list* is still handled by `record_files`' own dedup, exactly as
+/// before.
+fn record_input_files(
+    repo: &RepoRoot,
+    files: &[FileFact],
+    store: &Store,
+    snapshot: SnapshotId,
+    summary: &mut UpdateSummary,
+    recorded_paths: &mut HashSet<String>,
+) -> Result<(), CliError> {
     let mut entries = Vec::new();
-    for file in &batch.files {
-        if is_pseudo_file_path(&file.relative_path) {
+    for file in files {
+        if is_pseudo_file_path(&file.relative_path) || recorded_paths.contains(&file.relative_path)
+        {
             continue;
         }
         match hash_input_file(repo, &file.relative_path) {
@@ -4753,6 +4844,9 @@ fn record_shard_files(
     store.record_files(snapshot, &entries)?;
     for _ in 0..recorded {
         increment(&mut summary.files_recorded)?;
+    }
+    for (path, _) in entries {
+        recorded_paths.insert(path);
     }
     Ok(())
 }
@@ -9316,6 +9410,93 @@ mod tests {
             store.distinct_shard_count(summary.snapshot).unwrap(),
             3,
             "2 main shards + 1 shared block shard"
+        );
+    }
+
+    /// plan/codekb.md item 48's block-reuse file-row gap, end to end: a
+    /// snapshot built with REUSED (streaming-dropped) header blocks must
+    /// still record those headers' `(path, hash)` file rows, or the NEXT
+    /// update's decide pass finds no hash to compare against and
+    /// re-extracts everything ("no recorded hash for file ..." -- on the
+    /// kernel index this invalidated all 3,018 shards, every update).
+    /// Three updates over one TU including two headers: (1) fresh index
+    /// interns both blocks; (2) an edit to the TU's main file re-extracts
+    /// it with both blocks REUSED -- the snapshot must still hold the
+    /// headers' file rows; (3) a no-change update must then reuse (the
+    /// unchanged short-circuit), not re-extract.
+    #[test]
+    fn reused_block_headers_keep_their_file_rows_for_the_next_decide() {
+        let driver = real_cxx_driver_config();
+        let repo = temp_repo("cxx-block-file-rows");
+        let config = config_with_shared_header_cxx_sources(&repo, 1, 2);
+        let store = Store::open(&repo.db_path()).unwrap();
+
+        let first = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.cxx_failed_shards, 0);
+        assert_eq!(first.shards_extracted, 1);
+        assert_eq!(first.cxx_blocks_interned, 2, "{first:#?}");
+
+        // (2) a real content change to the TU's main file only: the TU
+        // re-extracts, both header blocks are already known and reused.
+        let main_file = repo.path().join("src/tu_0.cpp");
+        let mut contents = fs::read_to_string(&main_file).unwrap();
+        contents.push_str("// edited for the block-file-row regression test\n");
+        fs::write(&main_file, contents).unwrap();
+
+        let second = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(second.shards_extracted, 1, "{second:#?}");
+        assert_eq!(second.cxx_blocks_interned, 0, "{second:#?}");
+        assert_eq!(second.cxx_blocks_reused, 2, "{second:#?}");
+        // The fix's direct observable: the reused blocks' headers have file
+        // rows in the snapshot that was built while dropping their batches.
+        for header_index in 0..2 {
+            let path = format!("src/header_{header_index}.hpp");
+            assert!(
+                store.file_hash(second.snapshot, &path).unwrap().is_some(),
+                "header {path} must have a file row in a snapshot built with reused blocks"
+            );
+        }
+
+        // (3) nothing changed: decide must find every tracked file's hash
+        // and reuse -- pre-fix this re-extracted the TU with reason
+        // "no recorded hash for file src/header_0.hpp".
+        let third = run_update(
+            &repo,
+            &config,
+            &store,
+            Some(&driver),
+            None,
+            false,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            third.shards_extracted, 0,
+            "a no-change update after a block-reuse snapshot must not re-extract: {third:#?}"
         );
     }
 

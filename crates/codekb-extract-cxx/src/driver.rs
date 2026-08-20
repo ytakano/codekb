@@ -28,7 +28,7 @@ use std::os::unix::process::CommandExt;
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, Evidence, ExtractorDiagnostic, ExtractorMessage,
-    ExtractorOutputHeader, ExtractorSession, ExtractorSummary, FactBatch, FactsGroup,
+    ExtractorOutputHeader, ExtractorSession, ExtractorSummary, FactBatch, FactsGroup, FileFact,
     ProtocolError, RelationFact, SessionEvent, SymbolFact, write_frame,
 };
 use sha2::{Digest, Sha256};
@@ -227,6 +227,16 @@ pub struct FactsGroupReceived {
     /// The decoded batch, or `None` if it was dropped (see this struct's
     /// own doc comment).
     pub batch: Option<FactBatch>,
+    /// The dropped batch's own input-file list, retained even when `batch`
+    /// itself is streaming-dropped -- and ONLY then (`Vec::new()` whenever
+    /// `batch` is `Some`, whose `files` field carries the same list). The
+    /// caller must still record these files' `(path, content-hash)` rows
+    /// into the snapshot it is building: a snapshot whose reused blocks
+    /// leave no file rows behind mass-invalidates every shard on the NEXT
+    /// update's decide pass (`file_hash == None` for the first
+    /// block-tracked header), the block-reuse file-row gap plan/codekb.md
+    /// item 48 discovered on the kernel index.
+    pub dropped_files: Vec<FileFact>,
 }
 
 /// Maximum number of trailing stderr bytes kept for
@@ -775,6 +785,7 @@ fn pump_session<R: Read>(
                     anchor_path: None,
                     content_hash,
                     batch: Some(batch),
+                    dropped_files: Vec::new(),
                 });
             }
             Ok(Some((_, SessionEvent::FactsGroup(group)))) => {
@@ -790,16 +801,22 @@ fn pump_session<R: Read>(
                 // MAIN groups (`anchor_path: None`) are per translation unit
                 // by construction and never streaming-dropped; only a BLOCK
                 // group already known to this run is (`FactsGroupReceived`'s
-                // own doc comment).
-                let batch = if group.anchor_path.is_some() && known_blocks.contains(&content_hash) {
-                    None
-                } else {
-                    Some(group.batch)
-                };
+                // own doc comment). A dropped group's input-file list is
+                // retained on its own (`FactsGroupReceived::dropped_files`):
+                // the caller still records those files' snapshot rows, or
+                // the next update's decide pass mass-invalidates
+                // (plan/codekb.md item 48's block-reuse file-row gap).
+                let (batch, dropped_files) =
+                    if group.anchor_path.is_some() && known_blocks.contains(&content_hash) {
+                        (None, group.batch.files)
+                    } else {
+                        (Some(group.batch), Vec::new())
+                    };
                 groups.push(FactsGroupReceived {
                     anchor_path: group.anchor_path,
                     content_hash,
                     batch,
+                    dropped_files,
                 });
             }
             Ok(Some((_, SessionEvent::Diagnostic(diagnostic)))) => diagnostics.push(diagnostic),

@@ -72,9 +72,9 @@ fn driver_config() -> DriverConfig {
 /// `fixtures/` (mirrors `tests/pch.rs`/`tests/symlink_repo_root.rs`'s own
 /// `scratch_dir`, PID-suffixed since `cargo test` runs this file's tests as
 /// parallel threads in one process).
-fn scratch_dir() -> PathBuf {
+fn scratch_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "codekb-extract-cxx-grouping-test-{}",
+        "codekb-extract-cxx-grouping-test-{tag}-{}",
         std::process::id()
     ));
     if fs::remove_dir_all(&dir).is_err() {
@@ -124,11 +124,14 @@ int use_both() {\n\
 \n\
 }  // namespace app\n";
 
-/// Scaffolds the two-header project under `scratch` and runs the real
-/// driver over it with `--repo-root` scoped to `scratch`, returning the
-/// ordered group list.
-fn extract_two_header_tu() -> Vec<FactsGroupReceived> {
-    let scratch = scratch_dir();
+/// Scaffolds the two-header project under a `tag`-named scratch dir and runs
+/// the real driver over it with `--repo-root` scoped to it, streaming-
+/// dropping against `known_blocks`, returning the ordered group list.
+fn extract_two_header_tu_with(
+    tag: &str,
+    known_blocks: &Arc<KnownBlocks>,
+) -> Vec<FactsGroupReceived> {
+    let scratch = scratch_dir(tag);
     let src_dir = scratch.join("src");
     fs::create_dir_all(&src_dir).expect("create src/");
     fs::write(src_dir.join("a.hpp"), A_HPP).expect("write src/a.hpp");
@@ -143,9 +146,6 @@ fn extract_two_header_tu() -> Vec<FactsGroupReceived> {
     )
     .expect("write compile_commands.json");
 
-    // Fresh and never populated: nothing here should ever be streaming-
-    // dropped, since every assertion below reads each group's own batch.
-    let known_blocks = Arc::new(KnownBlocks::default());
     let extraction = run_driver(
         &driver_config(),
         &compile_commands,
@@ -153,7 +153,7 @@ fn extract_two_header_tu() -> Vec<FactsGroupReceived> {
         BuildContextId(0),
         Some(&scratch),
         None,
-        &known_blocks,
+        known_blocks,
     )
     .expect("run_driver completes a protocol session for the two-header scratch TU");
     assert!(
@@ -162,6 +162,81 @@ fn extract_two_header_tu() -> Vec<FactsGroupReceived> {
         extraction.diagnostics
     );
     extraction.groups
+}
+
+/// [`extract_two_header_tu_with`] with a fresh, never-populated registry:
+/// nothing is ever streaming-dropped, since the structural assertions below
+/// read each group's own batch.
+fn extract_two_header_tu() -> Vec<FactsGroupReceived> {
+    extract_two_header_tu_with("shape", &Arc::new(KnownBlocks::default()))
+}
+
+/// Stage 3's streaming drop plus plan/codekb.md item 48's file-row fix, at
+/// the driver level: a BLOCK group whose content hash is already in
+/// `known_blocks` comes back with `batch: None` but MUST still carry the
+/// dropped batch's own input-file list
+/// (`FactsGroupReceived::dropped_files`) -- `codekb update` records those
+/// files' `(path, hash)` rows into the snapshot it is building, and a
+/// snapshot missing them mass-invalidates every shard on the next update's
+/// decide pass (the kernel defect item 48 discovered).
+#[test]
+fn known_block_is_dropped_but_keeps_its_file_list() {
+    let first = extract_two_header_tu_with("known-drop-first", &Arc::new(KnownBlocks::default()));
+    let expected_files: Vec<(String, Vec<String>)> = first
+        .iter()
+        .filter(|group| group.anchor_path.is_some())
+        .map(|group| {
+            let files = group
+                .batch
+                .as_ref()
+                .expect("a not-yet-known block is never dropped")
+                .files
+                .iter()
+                .map(|file| file.relative_path.clone())
+                .collect();
+            (group.content_hash.clone(), files)
+        })
+        .collect();
+    assert_eq!(expected_files.len(), 2, "two header blocks expected");
+
+    // Second extraction (fresh scratch, same repo-relative content, so the
+    // canonical hashes match) against a registry seeded with the first
+    // run's block hashes: both blocks must now be dropped-with-files.
+    let seeded = Arc::new(KnownBlocks::new(
+        expected_files.iter().map(|(hash, _)| hash.clone()),
+    ));
+    let second = extract_two_header_tu_with("known-drop-second", &seeded);
+    for group in second.iter().filter(|group| group.anchor_path.is_some()) {
+        assert!(
+            group.batch.is_none(),
+            "a known block must be streaming-dropped: {:?}",
+            group.anchor_path
+        );
+        let Some((_, expected)) = expected_files
+            .iter()
+            .find(|(hash, _)| *hash == group.content_hash)
+        else {
+            panic!("unexpected block hash {}", group.content_hash);
+        };
+        let got: Vec<String> = group
+            .dropped_files
+            .iter()
+            .map(|file| file.relative_path.clone())
+            .collect();
+        assert_eq!(
+            &got, expected,
+            "a dropped block must keep its input-file list"
+        );
+    }
+    let main = second
+        .iter()
+        .find(|group| group.anchor_path.is_none())
+        .expect("main group present");
+    assert!(main.batch.is_some(), "the main group is never dropped");
+    assert!(
+        main.dropped_files.is_empty(),
+        "a retained group's files live in its batch, not in dropped_files"
+    );
 }
 
 /// Every family's ids within `batch` are dense: `0..len`, in whatever order
