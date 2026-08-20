@@ -17,9 +17,11 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -98,6 +100,99 @@ impl KnownBlocks {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(content_hash);
+    }
+}
+
+/// Accumulated reader-thread CPU-time counters for the ingest-CPU
+/// investigation (plan/codekb.md item 0's "ingest canonical-re-encode+sha256
+/// CPU" follow-up): how much time [`run_driver`]'s reader threads spend
+/// decoding frames, canonicalizing+re-encoding groups, and computing sha256
+/// content hashes. Shared across every driver invocation of one
+/// `codekb update` run via `Arc`, exactly like [`KnownBlocks`], so the
+/// run-level caller can report one summed figure per bucket.
+///
+/// Because reader threads run in parallel (`--jobs`), these sums are
+/// **threads-summed CPU time**, not wall-clock: they can legitimately exceed
+/// the wall duration of the extraction phase, and the caller's report must
+/// label them as such.
+///
+/// Counters saturate at `u64::MAX` nanoseconds instead of wrapping -- that
+/// saturation is this type's documented overflow contract (a diagnostic
+/// counter must never wrap into a small, plausible-looking lie; ~584 years
+/// of summed nanoseconds is unreachable in practice).
+#[derive(Debug, Default)]
+pub struct ReaderTimings {
+    decode_ns: AtomicU64,
+    decoded_frames: AtomicU64,
+    canonicalize_ns: AtomicU64,
+    sha256_ns: AtomicU64,
+    hashed_groups: AtomicU64,
+}
+
+/// One consistent-enough read of a [`ReaderTimings`] (each field is loaded
+/// independently; the struct is a diagnostic aggregate, not a snapshot with
+/// cross-field atomicity guarantees).
+#[derive(Debug, Clone, Copy)]
+pub struct ReaderTimingsSnapshot {
+    /// Time spent inside `ExtractorSession::next_event_with_payload`
+    /// (frame read + `MessagePack` decode), summed across reader threads.
+    pub decode: Duration,
+    /// Number of frames decoded (all `SessionEvent` kinds).
+    pub decoded_frames: u64,
+    /// Time spent cloning groups with `build_context` zeroed and re-encoding
+    /// them to canonical bytes (`canonicalize_batch` + `write_frame`).
+    pub canonicalize: Duration,
+    /// Time spent computing sha256 over canonical (or legacy raw) bytes.
+    pub sha256: Duration,
+    /// Number of groups content-hashed (BLOCK, MAIN, and legacy `Facts`).
+    pub hashed_groups: u64,
+}
+
+impl ReaderTimings {
+    /// Saturating-adds `amount` into `counter` -- see this type's doc
+    /// comment for why saturation is the documented contract.
+    fn add(counter: &AtomicU64, amount: u64) {
+        if counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.saturating_add(amount))
+            })
+            .is_err()
+        {
+            // Unreachable: the closure above never returns `None`, and
+            // `fetch_update` only errors when it does.
+        }
+    }
+
+    /// `elapsed` as saturating `u64` nanoseconds (> ~584 years saturates,
+    /// per this type's documented overflow contract).
+    fn as_ns(elapsed: Duration) -> u64 {
+        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn record_decode(&self, elapsed: Duration) {
+        Self::add(&self.decode_ns, Self::as_ns(elapsed));
+        Self::add(&self.decoded_frames, 1);
+    }
+
+    fn record_canonicalize(&self, elapsed: Duration) {
+        Self::add(&self.canonicalize_ns, Self::as_ns(elapsed));
+    }
+
+    fn record_sha256(&self, elapsed: Duration) {
+        Self::add(&self.sha256_ns, Self::as_ns(elapsed));
+        Self::add(&self.hashed_groups, 1);
+    }
+
+    /// The current accumulated totals.
+    #[must_use]
+    pub fn snapshot(&self) -> ReaderTimingsSnapshot {
+        ReaderTimingsSnapshot {
+            decode: Duration::from_nanos(self.decode_ns.load(Ordering::Relaxed)),
+            decoded_frames: self.decoded_frames.load(Ordering::Relaxed),
+            canonicalize: Duration::from_nanos(self.canonicalize_ns.load(Ordering::Relaxed)),
+            sha256: Duration::from_nanos(self.sha256_ns.load(Ordering::Relaxed)),
+            hashed_groups: self.hashed_groups.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -276,6 +371,44 @@ pub fn run_driver(
     pch: Option<&Path>,
     known_blocks: &Arc<KnownBlocks>,
 ) -> Result<CxxExtraction, ExtractCxxError> {
+    run_driver_with_timings(
+        config,
+        compile_commands,
+        main_file,
+        build_context,
+        repo_root,
+        pch,
+        known_blocks,
+        &Arc::new(ReaderTimings::default()),
+    )
+}
+
+/// [`run_driver`] with a caller-supplied [`ReaderTimings`] the reader thread
+/// accumulates its decode/canonicalize/sha256 time into (the ingest-CPU
+/// investigation, plan/codekb.md item 0's follow-up). `codekb update`
+/// passes one run-shared registry so its phase report can show the summed
+/// reader-side cost; [`run_driver`] itself is the convenience wrapper that
+/// discards the timings, for callers with no interest in them (tests,
+/// `codekb-bench` accuracy fixtures).
+///
+/// # Errors
+///
+/// Exactly [`run_driver`]'s -- see its doc comment.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run_driver's own argument set plus the timings registry it exists to thread; a \
+              bundling struct would only move the same fields one level out for no clarity gain"
+)]
+pub fn run_driver_with_timings(
+    config: &DriverConfig,
+    compile_commands: &Path,
+    main_file: &Path,
+    build_context: BuildContextId,
+    repo_root: Option<&Path>,
+    pch: Option<&Path>,
+    known_blocks: &Arc<KnownBlocks>,
+    timings: &Arc<ReaderTimings>,
+) -> Result<CxxExtraction, ExtractCxxError> {
     let mut command = Command::new(&config.binary);
     command
         .arg("--compile-commands")
@@ -310,8 +443,13 @@ pub fn run_driver(
 
     let (reader_tx, reader_rx) = mpsc::channel::<ReaderMessage>();
     let known_blocks_for_reader = Arc::clone(known_blocks);
+    let timings_for_reader = Arc::clone(timings);
     thread::spawn(move || {
-        let message = pump_session(BufReader::new(stdout), &known_blocks_for_reader);
+        let message = pump_session(
+            BufReader::new(stdout),
+            &known_blocks_for_reader,
+            &timings_for_reader,
+        );
         if reader_tx.send(message).is_err() {
             // The caller already returned (most likely its timeout fired
             // first); there is no one left to deliver this result to.
@@ -600,7 +738,11 @@ fn set_rlimit(resource: libc::__rlimit_resource_t, value: u64) -> io::Result<()>
 /// each `FactsGroup` frame against `known_blocks` (per-header-dedup plan
 /// Stage 3, plan/codekb.md item 43 -- see [`FactsGroupReceived`]'s doc
 /// comment).
-fn pump_session<R: Read>(reader: R, known_blocks: &KnownBlocks) -> ReaderMessage {
+fn pump_session<R: Read>(
+    reader: R,
+    known_blocks: &KnownBlocks,
+    timings: &ReaderTimings,
+) -> ReaderMessage {
     let mut session = ExtractorSession::new(reader);
     let header = match session.header() {
         Ok(header) => header.clone(),
@@ -610,7 +752,10 @@ fn pump_session<R: Read>(reader: R, known_blocks: &KnownBlocks) -> ReaderMessage
     let mut groups = Vec::new();
     let mut diagnostics = Vec::new();
     loop {
-        match session.next_event_with_payload() {
+        let decode_started = Instant::now();
+        let event = session.next_event_with_payload();
+        timings.record_decode(decode_started.elapsed());
+        match event {
             // A plain `Facts` message is folded in as an anchor-less group
             // (`CxxExtraction::groups`'s own doc comment): no production
             // `codekb-clang-driver` build sends this shape any more, but a
@@ -622,16 +767,26 @@ fn pump_session<R: Read>(reader: R, known_blocks: &KnownBlocks) -> ReaderMessage
             // already unique per session, so canonicalizing it would buy
             // nothing here), purely for `FactsGroupReceived`'s field to be
             // uniformly present.
-            Ok(Some((payload, SessionEvent::Facts(batch)))) => groups.push(FactsGroupReceived {
-                anchor_path: None,
-                content_hash: hex_sha256(&payload),
-                batch: Some(batch),
-            }),
+            Ok(Some((payload, SessionEvent::Facts(batch)))) => {
+                let sha_started = Instant::now();
+                let content_hash = hex_sha256(&payload);
+                timings.record_sha256(sha_started.elapsed());
+                groups.push(FactsGroupReceived {
+                    anchor_path: None,
+                    content_hash,
+                    batch: Some(batch),
+                });
+            }
             Ok(Some((_, SessionEvent::FactsGroup(group)))) => {
-                let content_hash = match canonical_group_content_hash(&group) {
-                    Ok(hash) => hash,
+                let canonicalize_started = Instant::now();
+                let canonical_bytes = match canonical_group_bytes(&group) {
+                    Ok(bytes) => bytes,
                     Err(err) => return ReaderMessage::ProtocolFailure(err),
                 };
+                timings.record_canonicalize(canonicalize_started.elapsed());
+                let sha_started = Instant::now();
+                let content_hash = hex_sha256(&canonical_bytes);
+                timings.record_sha256(sha_started.elapsed());
                 // MAIN groups (`anchor_path: None`) are per translation unit
                 // by construction and never streaming-dropped; only a BLOCK
                 // group already known to this run is (`FactsGroupReceived`'s
@@ -727,13 +882,25 @@ fn hex_sha256(payload: &[u8]) -> String {
 /// [`FactsGroup`] -- it is not otherwise part of this crate's intended
 /// public API.
 pub fn canonical_group_content_hash(group: &FactsGroup) -> Result<String, ProtocolError> {
+    Ok(hex_sha256(&canonical_group_bytes(group)?))
+}
+
+/// The canonical (build-context-zeroed) frame encoding of `group` --
+/// [`canonical_group_content_hash`]'s input bytes, split out so
+/// [`pump_session`] can time the canonicalize+re-encode step separately from
+/// the sha256 step ([`ReaderTimings`], the ingest-CPU investigation).
+///
+/// # Errors
+///
+/// See [`canonical_group_content_hash`].
+fn canonical_group_bytes(group: &FactsGroup) -> Result<Vec<u8>, ProtocolError> {
     let canonical = FactsGroup {
         anchor_path: group.anchor_path.clone(),
         batch: canonicalize_batch(&group.batch),
     };
     let mut buf = Vec::new();
     write_frame(&mut buf, &ExtractorMessage::FactsGroup(canonical))?;
-    Ok(hex_sha256(&buf))
+    Ok(buf)
 }
 
 /// Returns a copy of `batch` with every fact's `build_context` field set to

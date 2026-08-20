@@ -22,7 +22,7 @@ use codekb_build_rust::{RustBuildContext, SystemRunner, TargetKind};
 use codekb_core::{
     Config, PchMode, RepoRoot, UpdateLock, acquire_update_lock, try_acquire_update_lock,
 };
-use codekb_extract_cxx::{DriverConfig, KnownBlocks};
+use codekb_extract_cxx::{DriverConfig, KnownBlocks, ReaderTimings};
 use codekb_extract_rust::{RaWorkerConfig, RustTarget};
 use codekb_schema::{
     BuildContextId, DiagnosticSeverity, ExtractorDiagnostic, FactBatch, FileId, Language,
@@ -2412,23 +2412,11 @@ fn materialize_cxx(
 
     let mut pch_scheduler = pch::PchScheduler::plan(pch_mode, &contexts, &entries);
 
-    // The run-level registry of already-known BLOCK content hashes
-    // (per-header-dedup plan Stage 3, plan/codekb.md item 43): seeded once,
-    // here, from every hash a PREVIOUS `codekb update` already interned
-    // (`Store::known_block_hashes`), then grown in place as THIS run's own
-    // new blocks are ingested and committed (`ingest_cxx_extraction`'s own
-    // `known_blocks.insert` call, strictly after that commit succeeds -- see
-    // `codekb_extract_cxx::KnownBlocks`'s doc comment for why that ordering
-    // matters). Shared, via `Arc`, with the driver-reader threads
-    // `run_cxx_driver_window` spawns, so a BLOCK group already known when a
-    // reader thread reads it is streaming-dropped instead of retained for
-    // the rest of its window. Only queried when extraction can actually
-    // happen at all (`cxx_driver.is_some()`): with no driver there is
-    // nothing to hash or intern.
-    let known_blocks = Arc::new(match cxx_driver {
-        Some(_) => KnownBlocks::new(store.known_block_hashes()?),
-        None => KnownBlocks::default(),
-    });
+    // The run-level shared registries: the already-known block-hash set
+    // (grown in place by `ingest_cxx_extraction`, strictly after each new
+    // block's commit) plus the ingest-CPU timing accumulators -- see
+    // `cxx_run_registries`'s doc comment.
+    let (known_blocks, reader_timings, mut ingest_timings) = cxx_run_registries(cxx_driver, store)?;
 
     // Every `Extract`-decided entry's index, in ascending (decision) order;
     // `pipeline` below pulls one `window_size`-sized chunk of this list at a
@@ -2529,6 +2517,7 @@ fn materialize_cxx(
                     &mut pch_scheduler,
                     index,
                     &known_blocks,
+                    &reader_timings,
                 )?;
                 let extraction = extraction_result?;
                 ingest_cxx_extraction(
@@ -2542,6 +2531,7 @@ fn materialize_cxx(
                         summary,
                     },
                     &known_blocks,
+                    &mut ingest_timings,
                 )?;
                 pch_scheduler.note_ingested(index);
             }
@@ -2560,6 +2550,12 @@ fn materialize_cxx(
         .phase_timings
         .push(("cxx shard reuse (registration)".into(), reuse_total));
 
+    // Only reported when this update actually extracted something -- a
+    // pure-reuse update has nothing to attribute.
+    if cxx_driver.is_some() && any_extract {
+        push_cxx_ingest_timing_buckets(summary, &reader_timings.snapshot(), &ingest_timings);
+    }
+
     // Computed once, from the finished snapshot, deduped by physical shard
     // id -- not accumulated incrementally per registration -- so a header
     // BLOCK shard shared by many contexts (fresh or reused) is counted
@@ -2569,6 +2565,80 @@ fn materialize_cxx(
     summary.cxx_facts = store.language_fact_total(snapshot, Language::Cxx)?;
 
     Ok(())
+}
+
+/// Builds [`materialize_cxx`]'s three run-level shared registries: the
+/// already-known block-hash registry (per-header-dedup plan Stage 3, seeded
+/// from every hash a PREVIOUS `codekb update` interned via
+/// `Store::known_block_hashes`, then grown in place as this run's own new
+/// blocks commit -- see `codekb_extract_cxx::KnownBlocks`'s doc comment for
+/// the commit-ordering contract, and only actually seeded when a driver
+/// exists to extract anything at all), plus the ingest-CPU investigation's
+/// reader-thread and coordinator-side timing registries
+/// ([`push_cxx_ingest_timing_buckets`]'s doc comment).
+fn cxx_run_registries(
+    cxx_driver: Option<&DriverConfig>,
+    store: &Store,
+) -> Result<(Arc<KnownBlocks>, Arc<ReaderTimings>, CxxIngestTimings), CliError> {
+    let known_blocks = Arc::new(match cxx_driver {
+        Some(_) => KnownBlocks::new(store.known_block_hashes()?),
+        None => KnownBlocks::default(),
+    });
+    Ok((
+        known_blocks,
+        Arc::new(ReaderTimings::default()),
+        CxxIngestTimings::default(),
+    ))
+}
+
+/// Reports the ingest-CPU investigation's per-bucket timings (plan/codekb.md
+/// item 0's "ingest canonical-re-encode+sha256 CPU" follow-up) as phase-
+/// timing lines: `reader`'s buckets are CPU time summed across up to
+/// `--jobs` parallel reader threads (labeled "threads-summed" -- they can
+/// legitimately exceed any wall-clock phase); `ingest`'s buckets are the
+/// sequential coordinator loop's wall time, split by store call site.
+/// Together they decompose item 43's "single core pegged" observation.
+fn push_cxx_ingest_timing_buckets(
+    summary: &mut UpdateSummary,
+    reader: &codekb_extract_cxx::ReaderTimingsSnapshot,
+    ingest: &CxxIngestTimings,
+) {
+    summary.phase_timings.push((
+        format!(
+            "cxx reader decode (threads-summed, {} frames)",
+            reader.decoded_frames
+        )
+        .into(),
+        reader.decode,
+    ));
+    summary.phase_timings.push((
+        "cxx reader canonical re-encode (threads-summed)".into(),
+        reader.canonicalize,
+    ));
+    summary.phase_timings.push((
+        format!(
+            "cxx reader sha256 (threads-summed, {} groups)",
+            reader.hashed_groups
+        )
+        .into(),
+        reader.sha256,
+    ));
+    summary
+        .phase_timings
+        .push(("cxx ingest: main groups".into(), ingest.main_groups));
+    summary
+        .phase_timings
+        .push(("cxx ingest: new block shards".into(), ingest.new_blocks));
+    summary.phase_timings.push((
+        "cxx ingest: known-block registration".into(),
+        ingest.known_registration,
+    ));
+    summary
+        .phase_timings
+        .push(("cxx ingest: shard files".into(), ingest.shard_files));
+    summary
+        .phase_timings
+        .push(("cxx ingest: extractor runs".into(), ingest.extractor_runs));
 }
 
 /// Plan/codekb.md item 43's visibility invariant: every `Extract`-decided
@@ -2797,9 +2867,9 @@ impl<'a> CxxExtractionPipeline<'a> {
     #[expect(
         clippy::too_many_arguments,
         reason = "threads the same window-execution inputs run_cxx_driver_window already needs \
-                  (repo/driver/contexts/entries/pch_scheduler) plus the requested index and the \
-                  Stage 3 known_blocks registry; a bundling struct would only move the same \
-                  fields one level out for no clarity gain"
+                  (repo/driver/contexts/entries/pch_scheduler) plus the requested index, the \
+                  Stage 3 known_blocks registry, and the reader-timings registry; a bundling \
+                  struct would only move the same fields one level out for no clarity gain"
     )]
     fn result_for(
         &mut self,
@@ -2810,6 +2880,7 @@ impl<'a> CxxExtractionPipeline<'a> {
         pch_scheduler: &mut pch::PchScheduler,
         index: usize,
         known_blocks: &Arc<KnownBlocks>,
+        reader_timings: &Arc<ReaderTimings>,
     ) -> Result<Result<codekb_extract_cxx::CxxExtraction, CliError>, CliError> {
         if self.pending.is_empty() {
             let window = self.windows.next().ok_or_else(|| {
@@ -2827,6 +2898,7 @@ impl<'a> CxxExtractionPipeline<'a> {
                 self.window_size,
                 pch_scheduler,
                 known_blocks,
+                reader_timings,
             )?;
             self.pending.extend(window_results);
             #[cfg(test)]
@@ -2906,9 +2978,9 @@ impl<'a> CxxExtractionPipeline<'a> {
 #[expect(
     clippy::too_many_arguments,
     reason = "threads the window-execution inputs (repo/driver/contexts/entries/window/\
-              window_size/pch_scheduler) plus the Stage 3 known_blocks registry every \
-              run_one_cxx_driver call needs; a bundling struct would only move the same fields \
-              one level out for no clarity gain"
+              window_size/pch_scheduler) plus the Stage 3 known_blocks registry and the \
+              reader-timings registry every run_one_cxx_driver call needs; a bundling struct \
+              would only move the same fields one level out for no clarity gain"
 )]
 fn run_cxx_driver_window(
     repo: &RepoRoot,
@@ -2919,6 +2991,7 @@ fn run_cxx_driver_window(
     window_size: usize,
     pch_scheduler: &mut pch::PchScheduler,
     known_blocks: &Arc<KnownBlocks>,
+    reader_timings: &Arc<ReaderTimings>,
 ) -> Result<Vec<CxxExtractionSlot>, CliError> {
     let to_build = pch_scheduler.classes_needing_build(window);
     if !to_build.is_empty() {
@@ -2940,6 +3013,7 @@ fn run_cxx_driver_window(
                         index,
                         pch_path.as_deref(),
                         known_blocks,
+                        reader_timings,
                     )
                 });
                 (index, handle)
@@ -2986,6 +3060,11 @@ fn run_cxx_driver_window(
 /// `entries.iter().enumerate()` itself, but modeled as a typed error rather
 /// than an indexing panic per this project's hardening rules. Otherwise
 /// propagates [`codekb_extract_cxx::run_driver`]'s own errors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run_driver_with_timings' own argument set resolved from one decision index; a \
+              bundling struct would only move the same fields one level out for no clarity gain"
+)]
 fn run_one_cxx_driver(
     repo: &RepoRoot,
     driver: &DriverConfig,
@@ -2994,6 +3073,7 @@ fn run_one_cxx_driver(
     index: usize,
     pch: Option<&Path>,
     known_blocks: &Arc<KnownBlocks>,
+    reader_timings: &Arc<ReaderTimings>,
 ) -> Result<codekb_extract_cxx::CxxExtraction, CliError> {
     let context = contexts.get(index).ok_or_else(|| {
         CliError::Internal(format!(
@@ -3005,7 +3085,7 @@ fn run_one_cxx_driver(
             "cxx driver phase: no decision entry at index {index}"
         ))
     })?;
-    Ok(codekb_extract_cxx::run_driver(
+    Ok(codekb_extract_cxx::run_driver_with_timings(
         driver,
         &entry.source,
         &context.main_file,
@@ -3013,6 +3093,7 @@ fn run_one_cxx_driver(
         Some(repo.path()),
         pch,
         known_blocks,
+        reader_timings,
     )?)
 }
 
@@ -3265,6 +3346,29 @@ struct IngestSink<'a> {
     summary: &'a mut UpdateSummary,
 }
 
+/// Accumulated coordinator-side (sequential ingest loop) wall time, split by
+/// store call site, for the ingest-CPU investigation (plan/codekb.md item
+/// 0's "ingest canonical-re-encode+sha256 CPU" follow-up): together with
+/// [`codekb_extract_cxx::ReaderTimings`]'s reader-side buckets, this splits
+/// item 43's "single core pegged" observation into its components.
+/// Accumulated across every [`ingest_cxx_extraction`] call of one update by
+/// [`materialize_cxx`], which reports each bucket as its own phase-timing
+/// line.
+#[derive(Debug, Default)]
+struct CxxIngestTimings {
+    /// `Store::ingest_session` on MAIN groups.
+    main_groups: std::time::Duration,
+    /// `Store::ingest_block_shard` on not-yet-known BLOCK groups.
+    new_blocks: std::time::Duration,
+    /// Batched `Store::register_existing_blocks` on known BLOCK groups
+    /// ([`flush_known_blocks`]).
+    known_registration: std::time::Duration,
+    /// [`record_shard_files`] after each ingested batch.
+    shard_files: std::time::Duration,
+    /// `Store::record_extractor_run` per session.
+    extractor_runs: std::time::Duration,
+}
+
 /// Ingests every anchor-file group one already-completed `codekb-clang-driver`
 /// session (`extraction`, produced by [`run_one_cxx_driver`] as part of
 /// [`run_cxx_driver_window`]'s parallel driver phase) carries, each as its
@@ -3356,12 +3460,15 @@ fn flush_known_blocks(
     sink: &mut IngestSink<'_>,
     build_context: BuildContextId,
     pending: &mut Vec<String>,
+    timings: &mut CxxIngestTimings,
 ) -> Result<(), CliError> {
     if pending.is_empty() {
         return Ok(());
     }
+    let started = std::time::Instant::now();
     sink.store
         .register_existing_blocks(sink.snapshot, build_context, pending)?;
+    timings.known_registration = timings.known_registration.saturating_add(started.elapsed());
     for _ in pending.iter() {
         increment(&mut sink.summary.cxx_blocks_reused)?;
     }
@@ -3376,6 +3483,7 @@ fn ingest_cxx_extraction(
     identity_hash: &str,
     sink: &mut IngestSink<'_>,
     known_blocks: &Arc<KnownBlocks>,
+    timings: &mut CxxIngestTimings,
 ) -> Result<(), CliError> {
     // Consecutive KNOWN blocks are accumulated and registered as one batch
     // (one transaction, one offset read) instead of one store call each:
@@ -3387,7 +3495,7 @@ fn ingest_cxx_extraction(
     let mut pending_known: Vec<String> = Vec::new();
     for group in &extraction.groups {
         if group.anchor_path.is_none() {
-            flush_known_blocks(sink, build_context, &mut pending_known)?;
+            flush_known_blocks(sink, build_context, &mut pending_known, timings)?;
             // MAIN group: always ingested fresh, exactly as before Stage 3.
             let batch = group.batch.as_ref().ok_or_else(|| {
                 CliError::Internal(
@@ -3400,22 +3508,27 @@ fn ingest_cxx_extraction(
             // here any more -- `summary.cxx_facts` is computed once, from
             // the finished snapshot, deduped by physical shard id (DEFECT-B;
             // see `incremental::reuse_shards_batch`'s doc comment).
+            let ingest_started = std::time::Instant::now();
             sink.store.ingest_session(
                 sink.snapshot,
                 batch,
                 &extraction.header.extractor_version,
                 Some(extraction.header.protocol_version),
             )?;
+            timings.main_groups = timings.main_groups.saturating_add(ingest_started.elapsed());
+            let files_started = std::time::Instant::now();
             record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
+            timings.shard_files = timings.shard_files.saturating_add(files_started.elapsed());
         } else if known_blocks.contains(&group.content_hash) {
             pending_known.push(group.content_hash.clone());
         } else {
-            flush_known_blocks(sink, build_context, &mut pending_known)?;
+            flush_known_blocks(sink, build_context, &mut pending_known, timings)?;
             let batch = group.batch.as_ref().ok_or_else(|| {
                 CliError::Internal(
                     "cxx extraction: an unknown block group carried no batch".to_owned(),
                 )
             })?;
+            let ingest_started = std::time::Instant::now();
             sink.store.ingest_block_shard(
                 sink.snapshot,
                 build_context,
@@ -3425,12 +3538,15 @@ fn ingest_cxx_extraction(
                 Some(extraction.header.protocol_version),
                 Language::Cxx,
             )?;
+            timings.new_blocks = timings.new_blocks.saturating_add(ingest_started.elapsed());
+            let files_started = std::time::Instant::now();
             record_shard_files(repo, batch, sink.store, sink.snapshot, sink.summary)?;
+            timings.shard_files = timings.shard_files.saturating_add(files_started.elapsed());
             known_blocks.insert(group.content_hash.clone());
             increment(&mut sink.summary.cxx_blocks_interned)?;
         }
     }
-    flush_known_blocks(sink, build_context, &mut pending_known)?;
+    flush_known_blocks(sink, build_context, &mut pending_known, timings)?;
 
     let status = if extraction.summary.failed {
         increment(&mut sink.summary.cxx_failed_shards)?;
@@ -3446,6 +3562,7 @@ fn ingest_cxx_extraction(
         )
     });
 
+    let run_started = std::time::Instant::now();
     sink.store.record_extractor_run(
         sink.snapshot,
         Some(build_context),
@@ -3455,6 +3572,7 @@ fn ingest_cxx_extraction(
         status,
         diagnostics.as_deref(),
     )?;
+    timings.extractor_runs = timings.extractor_runs.saturating_add(run_started.elapsed());
 
     if status == ExtractorRunStatus::Succeeded
         && !sink

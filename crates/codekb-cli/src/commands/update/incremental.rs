@@ -627,11 +627,17 @@ pub(super) fn decide_shard(
             continue;
         }
         let Some(prev_hash) = store.file_hash(prev_snapshot, relative_path)? else {
-            // Never recorded (or recorded outside `prev_snapshot`, which
-            // cannot happen): treat exactly like an unreadable file, since
-            // there is nothing to compare against.
+            // No hash row for this tracked file in `prev_snapshot`: nothing
+            // to compare against, so the shard must re-extract. Reported
+            // under its own reason (not "unreadable file"): the 2026-08-20
+            // ingest-CPU experiment (plan/codekb.md item 48) hit this branch
+            // for EVERY kernel shard -- a snapshot built with 100% reused
+            // header blocks records no file rows for block-tracked headers
+            // (`ingest_cxx_extraction` only records retained batches' files)
+            // -- and the old "unreadable file" wording sent the diagnosis
+            // toward filesystem permissions instead of the missing rows.
             return Ok(ShardDecision::Extract {
-                reason: format!("unreadable file {relative_path}"),
+                reason: format!("no recorded hash for file {relative_path}"),
             });
         };
         match cache.get_or_hash(repo, relative_path) {

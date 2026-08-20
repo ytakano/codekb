@@ -49,7 +49,7 @@ use codekb_graph::{
 };
 use codekb_logic::{EffectKind, LogicInputs, change_impact, effect_reachability};
 use codekb_query::{QueryLimits, QueryService};
-use codekb_schema::{Language, SnapshotId, SnapshotState};
+use codekb_schema::{BuildContextId, FactsGroup, Language, SnapshotId, SnapshotState};
 use codekb_store::{IngestStats, Store};
 use serde::Serialize;
 
@@ -138,6 +138,7 @@ pub fn run_micro_bench() -> Result<MicroReport, BenchError> {
         name: "store_ingest",
         timing: ingest_timing,
     });
+    operations.push(bench_block_hash()?);
     operations.push(bench_normalize()?);
 
     // One big store-backed snapshot, built once and reused for every
@@ -262,6 +263,41 @@ fn bench_store_ingest() -> Result<(Timing, usize), BenchError> {
         fact_count = total_facts(stats)?;
     }
     Ok((min_and_median(durations)?, fact_count))
+}
+
+/// `block_hash`: times `codekb_extract_cxx::canonical_group_content_hash`
+/// alone -- the per-received-group canonicalize+re-encode+sha256 step every
+/// C++ driver reader thread pays, MAIN and BLOCK groups alike
+/// (plan/codekb.md item 0's "ingest canonical-re-encode+sha256 CPU"
+/// follow-up) -- over one BLOCK-shaped group carrying the same synthetic
+/// batch `store_ingest` ingests, so the two metrics stay comparable per
+/// fact. The regression gate for any optimization of that step.
+fn bench_block_hash() -> Result<TimedOperation, BenchError> {
+    let (batch, _ids) = generate_fact_batch(
+        DEFAULT_SYMBOLS,
+        DEFAULT_CALLS_PER_SYMBOL,
+        DEFAULT_SEED,
+        BuildContextId(7),
+    )?;
+    let group = FactsGroup {
+        anchor_path: Some("include/synthetic/block.hpp".to_owned()),
+        batch,
+    };
+    let timing = timed_read(|| {
+        let hash = codekb_extract_cxx::canonical_group_content_hash(&group)
+            .map_err(|err| BenchError::Internal(format!("block hash failed: {err}")))?;
+        if hash.len() != 64 {
+            return Err(BenchError::Internal(format!(
+                "block hash has unexpected length {}",
+                hash.len()
+            )));
+        }
+        Ok(())
+    })?;
+    Ok(TimedOperation {
+        name: "block_hash",
+        timing,
+    })
 }
 
 /// `normalize`: times `normalize_snapshot` alone, against a fresh temp
