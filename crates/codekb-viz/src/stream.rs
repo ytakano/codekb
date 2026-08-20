@@ -11,8 +11,6 @@
 //! single-user dashboard; concurrent clients are capped at
 //! [`MAX_SSE_CLIENTS`], rejecting anything beyond with `503`.
 
-use std::collections::VecDeque;
-use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -223,44 +221,34 @@ async fn run_until_disconnected(
     }
 }
 
-/// A [`Read`] implementation over one SSE client's channel: pulls the next
-/// chunk (or a `: keepalive` comment after [`KEEPALIVE_INTERVAL`] of
-/// silence), buffering any leftover bytes a short `read` call could not
-/// return all at once. Returns `Ok(0)` (EOF) only once the sender side is
-/// gone -- in practice that only happens once [`StreamRegistry::unregister`]
-/// has already dropped this client's [`ClientSlot`].
-struct SseBody {
-    receiver: mpsc::Receiver<String>,
-    pending: VecDeque<u8>,
-}
-
-impl Read for SseBody {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.pending.is_empty() {
-            match self.receiver.recv_timeout(KEEPALIVE_INTERVAL) {
-                Ok(chunk) => self.pending.extend(chunk.into_bytes()),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    self.pending.extend(KEEPALIVE_CHUNK.as_bytes());
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
-            }
-        }
-        let mut written = 0usize;
-        for slot in buf.iter_mut() {
-            let Some(byte) = self.pending.pop_front() else {
-                break;
-            };
-            *slot = byte;
-            written = written.saturating_add(1);
-        }
-        Ok(written)
-    }
-}
+/// The hand-written response head [`handle_sse`] sends before streaming.
+///
+/// Written raw through [`tiny_http::Request::into_writer`] instead of
+/// [`tiny_http::Request::respond`]: `respond` buffers the whole response
+/// behind the connection's 1KiB `BufWriter` and only flushes once the body
+/// reader reaches EOF -- i.e. once the stream *ends* -- so neither the
+/// headers nor any event would reach the browser until ~1KiB accumulated
+/// (an 18-minute stall at one 14-byte keepalive per 15s). Streaming needs a
+/// flush after every chunk, which only the raw writer allows. The body is
+/// close-delimited (`Connection: close`, no `Content-Length`), which is
+/// valid HTTP/1.1 and exactly how an SSE stream terminates anyway.
+const SSE_RESPONSE_HEAD: &str = "HTTP/1.1 200 OK\r\n\
+    Content-Type: text/event-stream\r\n\
+    Cache-Control: no-cache\r\n\
+    Connection: close\r\n\
+    \r\n";
 
 /// Serves one accepted `GET /api/stream[?cursor=N]` request: registers a new
 /// SSE client (or answers `503` if [`MAX_SSE_CLIENTS`] is already reached),
 /// then blocks this request's own thread streaming chunks until the client
 /// disconnects (this module's doc comment on per-connection threads).
+///
+/// Each chunk (and the response head itself) is flushed as soon as it is
+/// written -- see [`SSE_RESPONSE_HEAD`] for why this bypasses
+/// `tiny_http::Request::respond` entirely. A failed write or flush means the
+/// browser is gone; the loop ends and the client is unregistered, so a dead
+/// tab's slot is reclaimed within one [`KEEPALIVE_INTERVAL`] rather than
+/// lingering against [`MAX_SSE_CLIENTS`].
 pub(crate) fn handle_sse(
     request: tiny_http::Request,
     pairs: &[(String, String)],
@@ -274,25 +262,41 @@ pub(crate) fn handle_sse(
         return;
     };
 
-    let outcome = (|| -> Result<(), std::io::Error> {
-        let header = tiny_http::Header::from_bytes(
-            b"Content-Type".as_slice(),
-            b"text/event-stream".as_slice(),
-        )
-        .map_err(|()| std::io::Error::other("invalid SSE content-type header"))?;
-        let body = SseBody {
-            receiver,
-            pending: VecDeque::new(),
-        };
-        let response = tiny_http::Response::empty(200)
-            .with_header(header)
-            .with_data(body, None);
-        request.respond(response)
-    })();
+    let mut writer = request.into_writer();
+    let outcome = stream_to_client(writer.as_mut(), &receiver);
     if let Err(err) = outcome {
+        // A client that closed its tab mid-stream is a normal condition for
+        // a long-lived SSE endpoint, not a bug; keep it visible on stderr
+        // (never silent) and reclaim the slot below.
         eprintln!("codekb-viz: SSE stream ended with an error: {err}");
     }
     registry.unregister(id);
+}
+
+/// The blocking per-client stream loop: response head first, then every
+/// chunk from `receiver` (or a keepalive comment after
+/// [`KEEPALIVE_INTERVAL`] of silence), each flushed immediately. Returns
+/// `Ok(())` when the sender side is gone (the registry pruned this client),
+/// `Err` when a write or flush fails (the browser disconnected).
+fn stream_to_client(
+    writer: &mut dyn std::io::Write,
+    receiver: &mpsc::Receiver<String>,
+) -> Result<(), std::io::Error> {
+    writer.write_all(SSE_RESPONSE_HEAD.as_bytes())?;
+    writer.flush()?;
+    loop {
+        match receiver.recv_timeout(KEEPALIVE_INTERVAL) {
+            Ok(chunk) => {
+                writer.write_all(chunk.as_bytes())?;
+                writer.flush()?;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                writer.write_all(KEEPALIVE_CHUNK.as_bytes())?;
+                writer.flush()?;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
 }
 
 fn respond_capacity_reached(request: tiny_http::Request) {

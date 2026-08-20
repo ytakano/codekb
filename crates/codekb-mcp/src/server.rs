@@ -319,6 +319,17 @@ impl CodekbServer {
     fn monitor_status(&self) -> CallToolResult {
         CallToolResult::structured(tools::tool_monitor_status(&self.state))
     }
+
+    /// The same snapshot/coverage summary as `knowledge_base_status`, for the
+    /// dashboard's own periodic `/api/status` poll (`codekb-viz`).
+    /// Deliberately NOT routed through [`CodekbServer::record`], for the same
+    /// reason as `monitor_poll`: the dashboard polling its own status every
+    /// few seconds must not flood the very event ring it displays. Agents
+    /// keep calling `knowledge_base_status`, which stays recorded.
+    #[tool]
+    fn monitor_knowledge_base_status(&self) -> CallToolResult {
+        respond(tools::tool_knowledge_base_status(&self.state))
+    }
 }
 
 // `#[tool_handler]` generates `list_tools`/`get_tool` as `async fn`s with no

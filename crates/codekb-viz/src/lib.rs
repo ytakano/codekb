@@ -207,3 +207,98 @@ fn respond(request: tiny_http::Request, status: u16, body: String, content_type:
         eprintln!("codekb-viz: failed to send a response: {err}");
     }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test code"
+)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use codekb_core::{Config, RepoRoot, init_repository};
+
+    use crate::BoundServer;
+
+    fn temp_repo(tag: &str) -> RepoRoot {
+        let root =
+            std::env::temp_dir().join(format!("codekb-viz-lib-{tag}-{}", std::process::id()));
+        if std::fs::remove_dir_all(&root).is_err() {
+            // first run: nothing to clean up
+        }
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        init_repository(&root, &Config::default_for(tag)).expect("init repository");
+        RepoRoot::discover(&root).expect("discover repository")
+    }
+
+    fn connect_when_ready(port: u16) -> TcpStream {
+        for _ in 0..50 {
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
+                return stream;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("server never accepted a connection on port {port}");
+    }
+
+    /// Regression test for the buffered-SSE defect: the `/api/stream`
+    /// response head and every broadcast chunk must reach the client
+    /// promptly (flushed per chunk), not once ~1KiB has accumulated behind
+    /// `tiny_http`'s connection `BufWriter` -- with only 14-byte keepalives
+    /// every 15s, the old `Request::respond`-based implementation kept the
+    /// browser's `EventSource` stuck in "connecting" for ~18 minutes (see
+    /// `crate::stream::SSE_RESPONSE_HEAD`'s doc comment).
+    #[test]
+    fn sse_stream_flushes_head_and_events_immediately() {
+        let repo = temp_repo("sse-flush");
+        let server = Arc::new(BoundServer::bind(repo, 0).expect("bind an ephemeral port"));
+        let port = server.local_port().expect("local_port");
+        let registry = Arc::clone(&server.registry);
+        {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || server.run());
+        }
+
+        let mut stream = connect_when_ready(port);
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("set read timeout");
+        stream
+            .write_all(
+                b"GET /api/stream?cursor=0 HTTP/1.1\r\n\
+                  Host: 127.0.0.1\r\n\
+                  Accept: text/event-stream\r\n\r\n",
+            )
+            .expect("write request");
+
+        // The handler registers the client on its own thread; a broadcast
+        // before that registration lands is a no-op, so keep nudging until
+        // the event shows up (bounded by the deadline).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            registry.broadcast_all("data: ping\n\n");
+            if let Ok(n) = stream.read(&mut buf) {
+                received.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&received);
+            if text.contains("data: ping") {
+                assert!(text.starts_with("HTTP/1.1 200 OK"), "response was: {text}");
+                assert!(text.contains("text/event-stream"), "response was: {text}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no flushed SSE data within the deadline; got: {text}"
+            );
+        }
+        server.shutdown();
+    }
+}

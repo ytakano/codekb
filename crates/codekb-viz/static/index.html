@@ -436,8 +436,12 @@ function connectStream() {
   const source = new EventSource("/api/stream?cursor=" + state.nextCursor);
   source.onopen = function () { setBanner(true, "connected"); };
   source.onerror = function () {
+    // Do NOT rely on EventSource's built-in retry: it re-requests the
+    // original URL, whose cursor is stale by now, replaying duplicate
+    // events. Tear this source down and reconnect with the current cursor.
+    source.close();
     setBanner(false, "reconnecting…");
-    // EventSource auto-reconnects on its own; nothing further to do here.
+    setTimeout(connectStream, 2000);
   };
   source.onmessage = function (message) {
     let event;

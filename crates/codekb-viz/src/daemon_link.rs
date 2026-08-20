@@ -63,8 +63,9 @@ pub(crate) trait MonitorSource: Send + Sync {
     fn monitor_poll(&self, cursor: u64, timeout_ms: u64) -> Result<Value, SourceError>;
     /// Calls the daemon's `monitor_status` tool.
     fn monitor_status(&self) -> Result<Value, SourceError>;
-    /// Calls the daemon's `knowledge_base_status` tool (snapshot/coverage
-    /// summary for `/api/status`).
+    /// Fetches the daemon's snapshot/coverage summary for `/api/status`
+    /// (the unrecorded `monitor_knowledge_base_status` tool -- same payload
+    /// as `knowledge_base_status`, but never recorded in the event ring).
     fn knowledge_base_status(&self) -> Result<Value, SourceError>;
 }
 
@@ -135,6 +136,10 @@ impl MonitorSource for DaemonLink {
     }
 
     fn knowledge_base_status(&self) -> Result<Value, SourceError> {
-        self.call("knowledge_base_status", None)
+        // The unrecorded variant (`codekb-mcp`'s `monitor_knowledge_base_status`):
+        // this call runs on the dashboard's own 15s status poll, and the
+        // recorded `knowledge_base_status` would flood the event ring the
+        // dashboard itself displays.
+        self.call("monitor_knowledge_base_status", None)
     }
 }

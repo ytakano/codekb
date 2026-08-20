@@ -386,9 +386,9 @@ fn tool_args(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
 /// Phase B'-2's live-monitoring dashboard rewrite (`codekb-viz`): a tool
 /// call made through the resident daemon must record exactly one
 /// [`crate::state::QueryEvent`] with the right tool name/outcome/result
-/// count, `monitor_poll` must be able to see it, and -- critically --
-/// neither `monitor_poll` nor `monitor_status` may record themselves (the
-/// dashboard must never observe its own polling).
+/// count, `monitor_poll` must be able to see it, and -- critically -- none
+/// of `monitor_poll`/`monitor_status`/`monitor_knowledge_base_status` may
+/// record themselves (the dashboard must never observe its own polling).
 #[tokio::test]
 async fn tool_call_through_the_daemon_is_recorded_and_monitor_poll_does_not_record_itself() {
     let repo = temp_repo("daemon-monitor");
@@ -461,10 +461,24 @@ async fn tool_call_through_the_daemon_is_recorded_and_monitor_poll_does_not_reco
     assert_eq!(events[0]["result_count"], 1);
     assert_eq!(events[0]["params"]["pattern"], "Foo");
 
-    // Polling again from the now-current cursor -- after two more tool
-    // calls that were themselves `monitor_status`/`monitor_poll` -- must
-    // report zero *new* events: those two calls must not have recorded
-    // themselves into the very ring they just read.
+    // `monitor_knowledge_base_status` (the dashboard's unrecorded variant of
+    // `knowledge_base_status`, polled every 15s by codekb-viz's `/api/status`)
+    // must answer with the same payload shape and must not record itself
+    // either -- asserted by the zero-new-events poll below.
+    let kb_status = client
+        .call_tool("monitor_knowledge_base_status", None)
+        .await
+        .expect("monitor_knowledge_base_status");
+    assert!(
+        kb_status.get("active_snapshot").is_some(),
+        "monitor_knowledge_base_status must carry the knowledge_base_status payload: {kb_status:#?}"
+    );
+
+    // Polling again from the now-current cursor -- after three more tool
+    // calls that were themselves `monitor_status`/`monitor_poll`/
+    // `monitor_knowledge_base_status` -- must report zero *new* events:
+    // those calls must not have recorded themselves into the very ring they
+    // just read.
     let next_cursor = poll_result["next_cursor"].as_u64().expect("next_cursor");
     let poll_args_again = tool_args(vec![
         ("cursor", json!(next_cursor)),
@@ -479,7 +493,7 @@ async fn tool_call_through_the_daemon_is_recorded_and_monitor_poll_does_not_reco
         .expect("events array");
     assert!(
         events_again.is_empty(),
-        "monitor_poll/monitor_status must not record themselves: {events_again:#?}"
+        "monitor_poll/monitor_status/monitor_knowledge_base_status must not record themselves: {events_again:#?}"
     );
 
     client.call_tool("shutdown", None).await.expect("shutdown");

@@ -176,6 +176,9 @@ const EXPECTED_TOOL_NAMES: &[&str] = &[
     // every `DaemonState` (stdio or daemon) already holds.
     "monitor_poll",
     "monitor_status",
+    // The dashboard's unrecorded variant of `knowledge_base_status`, so its
+    // 15s `/api/status` poll never floods the event ring it displays.
+    "monitor_knowledge_base_status",
 ];
 
 #[test]
