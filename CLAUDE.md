@@ -37,6 +37,29 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps   # doc gate: no brok
 Before declaring any Rust change done: build, test, and clippy must all pass, and the code
 must be rustfmt-formatted.
 
+## Formal models (specs/)
+
+Two machine-checked models guard the invariant-dense areas; both have caught (or would
+have caught) real shipped bugs. **They are a completion gate for changes to what they
+model**: if you change the modeled behavior, update the model to match and re-run its
+check; if a model check fails against the current implementation, treat it as a potential
+real defect first (verify against the code) — never weaken an invariant to make it pass.
+
+- `specs/spin/registration_offsets.pml` (SPIN) — the registration-offset writer rule
+  (`next_registration_offsets` in codekb-store/src/reuse.rs, incl. the batch running-sum),
+  the virtual-id resolvers (`SymbolNormResolver`, `CallSiteResolver`, `PlacementIndex`),
+  interval disjointness, and delete/subset safety. Exhaustive in seconds; run per
+  `specs/spin/README.md`. The `-DRESOLVER_NO_TIEBREAK` / `-DWRITER_NO_TIEBREAK` variants
+  MUST keep failing (they encode historical bugs 3a3e0cd / pre-86f2fcc).
+- `specs/tla/SnapshotLifecycle.tla` (TLA+/TLC) — snapshot lifecycle states/transitions,
+  crash recovery, GC shard refcounting, atomic activation, and the (id, created_at)
+  reader fingerprint. Run per `specs/tla/README.md` (needs tools/tla2tools.jar, download
+  documented there). The Bugs cfg MUST keep failing (item 41's id-only fingerprint).
+
+Modeling lesson recorded in the READMEs: keep SPIN scratch state `hidden`/zeroed and
+bounds bug-shape-derived, or the state space explodes (an unreduced attempt hit 1.4e8
+states; TLC never finished the offsets model at all).
+
 ## Benchmarks
 
 Benchmarks are a completion gate alongside build/test/clippy for any change touching a

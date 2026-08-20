@@ -1226,6 +1226,9 @@ fn completeness_rank(completeness: CandidateCompleteness) -> u8 {
 /// unconditionally: the zero-count rows (there can be several) always sort
 /// before the at-most-one nonzero-count row, regardless of flattening
 /// order.
+///
+/// The tie-break here is machine-checked in `specs/spin/registration_offsets.pml`
+/// (see specs/spin/README.md); update and re-run that model when changing it.
 struct CallSiteResolver {
     /// `(call_site_offset, shard_id)`, ascending by `call_site_offset`,
     /// ties broken during [`build`](Self::build) so the row that actually

@@ -683,6 +683,9 @@ struct PhysicalPlacement {
 /// `Vec<SessionPlacement>` returned for every virtual id -- proven by
 /// `crate::tests::shared_shard`'s equivalence test against the old
 /// [`Store::session_placements`] oracle.
+///
+/// The tie-break here is machine-checked in `specs/spin/registration_offsets.pml`
+/// (see specs/spin/README.md); update and re-run that model when changing it.
 struct PlacementIndex {
     /// (registration, shard slot), globally sorted ascending by
     /// `symbol_offset`. Ties on `symbol_offset` are broken, during

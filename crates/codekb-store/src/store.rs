@@ -209,6 +209,9 @@ impl Store {
     /// exist, or [`StoreError::NotReady`] if it is not `Ready`. In either
     /// case nothing is committed, so the previously active snapshot (if
     /// any) is left unchanged.
+    ///
+    /// This behavior is machine-checked in `specs/tla/SnapshotLifecycle.tla`
+    /// (see specs/tla/README.md); update and re-run that model when changing it.
     pub fn activate_snapshot(&self, snapshot: SnapshotId) -> Result<(), StoreError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction()?;
@@ -321,6 +324,9 @@ impl Store {
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on database failure.
+    ///
+    /// This behavior is machine-checked in `specs/tla/SnapshotLifecycle.tla`
+    /// (see specs/tla/README.md); update and re-run that model when changing it.
     pub fn collect_garbage(&self) -> Result<Vec<SnapshotId>, StoreError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction()?;

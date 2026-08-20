@@ -1230,6 +1230,10 @@ pub(crate) struct RegistrationOffsets {
 /// translation unit, ~16s/TU of pure re-sorting. The two-step form
 /// measured ~70 microseconds on the same live database.
 ///
+///
+/// This rule is machine-checked in `specs/spin/registration_offsets.pml`
+/// (see specs/spin/README.md); update and re-run that model when changing it.
+///
 /// # Errors
 ///
 /// Returns [`StoreError::Sqlite`] on database failure.

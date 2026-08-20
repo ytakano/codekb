@@ -2541,6 +2541,9 @@ pub struct ShardGroup {
 /// then probed once per session symbol or relation endpoint whose norm id is
 /// needed, in place of a `symbol_to_norm[symbol.0 as usize]` dense lookup.
 #[derive(Debug, Clone, Default)]
+///
+/// The tie-break here is machine-checked in `specs/spin/registration_offsets.pml`
+/// (see specs/spin/README.md); update and re-run that model when changing it.
 pub struct SymbolNormResolver {
     /// Every registration's `(symbol_offset, shard_slot)`, sorted ascending
     /// by `symbol_offset` across every shard group -- binary searched
