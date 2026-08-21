@@ -980,6 +980,111 @@ const MIGRATION_13: &str = r"
 CREATE INDEX idx_shards_identity_hash ON shards(identity_hash);
 ";
 
+/// Migration 14 (plan/codekb.md item 52, registration compression):
+/// replaces the per-registration `snapshot_shards` TABLE with interned
+/// registration lists plus per-context segments, and a compatibility VIEW
+/// of the old name/shape.
+///
+/// Why: at kernel scale one snapshot holds ~2M `snapshot_shards` rows
+/// (3,018 contexts x ~520 header-block registrations), and re-writing them
+/// on every update cost ~30s of b-tree + foreign-key maintenance (item 51's
+/// measurement) -- the row VOLUME was the floor no insert batching could
+/// move. The compressed model stores each unique ORDERED shard sequence
+/// once (`registration_lists` + `registration_list_entries`, content-
+/// addressed by the sha256 of the ordered shard ids -- sound because
+/// `shards.id` is AUTOINCREMENT and shard rows are immutable, so equal id
+/// sequences imply equal count sequences), and each snapshot references it
+/// with one `snapshot_registrations` SEGMENT row carrying the five
+/// base-offset columns. Per-shard offsets are derived as
+/// `segment base + entry prefix`; the prefix sums are computed once at
+/// intern time from the shards' immutable counts. A context's registrations
+/// may span several segments (`seq` 0..N -- main group, then block runs,
+/// each appended by the same store call/transaction that used to insert
+/// per-shard rows); the reuse path writes ONE consolidated segment per
+/// context at `seq = 0`.
+///
+/// Each segment ALSO stores its five END offsets (`base + list total`,
+/// written in the same statement as the bases) with an index on
+/// `(snapshot_id, end_symbol_offset)`. That is not denormalization for its
+/// own sake: it is what keeps `next_registration_offsets` an index-backed
+/// two-step read (`MAX(end_symbol_offset)`, then the tiny tie set) instead
+/// of a full scan of the snapshot's segments per registration. A FULL index
+/// registers one segment per newly-interned block shard, not just one per
+/// context -- measured 165,311 segments mid-run on the Linux kernel -- so
+/// the scan form is quadratic in exactly the way item 43 Stage 7 already
+/// fixed once for the pre-52 schema.
+///
+/// The `snapshot_shards` VIEW reproduces the old table's exact row shape so
+/// tests (and any cold reader) keep working textually; production hot paths
+/// read the underlying tables directly (`crate::facts::snapshot_shard_entries`
+/// and friends). Destructive, per migrations 7/10/11/12's precedent: the
+/// next `codekb update` re-extracts everything once.
+const MIGRATION_14: &str = r"
+DELETE FROM snapshots;
+
+DELETE FROM shards;
+
+DROP TABLE snapshot_shards;
+
+CREATE TABLE registration_lists (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content_hash TEXT NOT NULL UNIQUE,
+    entry_count INTEGER NOT NULL,
+    symbol_total INTEGER NOT NULL,
+    evidence_total INTEGER NOT NULL,
+    call_site_total INTEGER NOT NULL,
+    fact_file_total INTEGER NOT NULL,
+    fact_type_total INTEGER NOT NULL
+);
+
+CREATE TABLE registration_list_entries (
+    list_id INTEGER NOT NULL REFERENCES registration_lists(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    shard_id INTEGER NOT NULL REFERENCES shards(id),
+    symbol_prefix INTEGER NOT NULL,
+    evidence_prefix INTEGER NOT NULL,
+    call_site_prefix INTEGER NOT NULL,
+    fact_file_prefix INTEGER NOT NULL,
+    fact_type_prefix INTEGER NOT NULL,
+    PRIMARY KEY (list_id, position)
+) WITHOUT ROWID;
+CREATE INDEX idx_rle_shard ON registration_list_entries(shard_id);
+
+CREATE TABLE snapshot_registrations (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    build_context_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    list_id INTEGER NOT NULL REFERENCES registration_lists(id),
+    symbol_offset INTEGER NOT NULL,
+    evidence_offset INTEGER NOT NULL,
+    call_site_offset INTEGER NOT NULL,
+    fact_file_offset INTEGER NOT NULL,
+    fact_type_offset INTEGER NOT NULL,
+    end_symbol_offset INTEGER NOT NULL,
+    end_evidence_offset INTEGER NOT NULL,
+    end_call_site_offset INTEGER NOT NULL,
+    end_fact_file_offset INTEGER NOT NULL,
+    end_fact_type_offset INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, build_context_id, seq),
+    FOREIGN KEY (snapshot_id, build_context_id) REFERENCES build_contexts(snapshot_id, id)
+);
+CREATE INDEX idx_snapreg_list ON snapshot_registrations(list_id);
+CREATE INDEX idx_snapreg_symbol_offset ON snapshot_registrations(snapshot_id, symbol_offset);
+CREATE INDEX idx_snapreg_end_symbol_offset ON snapshot_registrations(snapshot_id, end_symbol_offset);
+
+CREATE VIEW snapshot_shards AS
+SELECT sr.snapshot_id                            AS snapshot_id,
+       e.shard_id                                AS shard_id,
+       sr.build_context_id                       AS build_context_id,
+       sr.symbol_offset    + e.symbol_prefix     AS symbol_offset,
+       sr.evidence_offset  + e.evidence_prefix   AS evidence_offset,
+       sr.call_site_offset + e.call_site_prefix  AS call_site_offset,
+       sr.fact_file_offset + e.fact_file_prefix  AS fact_file_offset,
+       sr.fact_type_offset + e.fact_type_prefix  AS fact_type_offset
+FROM snapshot_registrations sr
+JOIN registration_list_entries e ON e.list_id = sr.list_id;
+";
+
 /// SQL executed by each migration step, in order.
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -995,6 +1100,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_11,
     MIGRATION_12,
     MIGRATION_13,
+    MIGRATION_14,
 ];
 
 /// Every migration's SQL for schema versions 1 through 9, in order --
@@ -1076,15 +1182,37 @@ pub(crate) const MIGRATIONS_THROUGH_12: [&str; 12] = [
     MIGRATION_12,
 ];
 
+/// Every migration's SQL for schema versions 1 through 13, in order --
+/// test-only, mirroring [`MIGRATIONS_THROUGH_12`] one migration further so
+/// `tests.rs` can build a schema-13 database (pre-dating migration 14's
+/// destructive registration-compression rewrite) and exercise that specific
+/// upgrade step in isolation.
+#[cfg(test)]
+pub(crate) const MIGRATIONS_THROUGH_13: [&str; 13] = [
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+    MIGRATION_6,
+    MIGRATION_7,
+    MIGRATION_8,
+    MIGRATION_9,
+    MIGRATION_10,
+    MIGRATION_11,
+    MIGRATION_12,
+    MIGRATION_13,
+];
+
 /// 1-based migration indices (matching [`MIGRATIONS`]'s numbering) after
 /// which [`run_migrations`] must run a standalone `VACUUM`: migrations 7,
-/// 10, 11, and 12 each drop and recreate a substantial fraction of the
+/// 10, 11, 12, and 14 each drop and recreate a substantial fraction of the
 /// database's fact tables, so the database file is left with a large
 /// amount of free space `VACUUM` reclaims. `VACUUM` cannot run inside
 /// [`apply_migration`]'s own transaction (SQLite rejects it there), so it
 /// runs once, in autocommit mode, immediately after that migration's own
 /// transaction commits.
-const VACUUM_AFTER_MIGRATIONS: [u32; 4] = [7, 10, 11, 12];
+const VACUUM_AFTER_MIGRATIONS: [u32; 5] = [7, 10, 11, 12, 14];
 
 /// The one migration after which [`run_migrations`] additionally switches
 /// the database to incremental auto-vacuum mode before the mandatory

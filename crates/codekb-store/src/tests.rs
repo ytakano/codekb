@@ -29,7 +29,7 @@ use crate::{
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 13;
+const CURRENT_SCHEMA_VERSION: u32 = 14;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -3441,21 +3441,19 @@ fn database_created_at_version_11_upgrades_to_12_and_discards_snapshots() {
         .expect("read user_version");
     assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
 
-    let snapshot_shards_sql: String = raw
+    // The chain now continues through migration 14 (plan item 52), which
+    // replaces the migration-12 table with the compressed registration
+    // model: the name survives as the compatibility VIEW.
+    let snapshot_shards_type: String = raw
         .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'snapshot_shards'",
+            "SELECT type FROM sqlite_master WHERE name = 'snapshot_shards'",
             [],
             |row| row.get(0),
         )
-        .expect("read snapshot_shards schema");
-    assert!(
-        snapshot_shards_sql.contains("PRIMARY KEY (snapshot_id, build_context_id, shard_id)"),
-        "migration 12 must widen snapshot_shards' primary key, got: {snapshot_shards_sql}"
-    );
-    assert!(
-        !snapshot_shards_sql.to_uppercase().contains("UNIQUE"),
-        "migration 12 must not leave a redundant UNIQUE constraint alongside the widened \
-         primary key, got: {snapshot_shards_sql}"
+        .expect("read snapshot_shards schema kind");
+    assert_eq!(
+        snapshot_shards_type, "view",
+        "after the full chain, snapshot_shards must be migration 14's compatibility view"
     );
 }
 
@@ -3502,6 +3500,79 @@ fn database_created_at_version_12_upgrades_to_13_without_discarding_snapshots() 
         index_sql.contains("shards") && index_sql.contains("identity_hash"),
         "expected an index on shards(identity_hash), got: {index_sql}"
     );
+}
+
+/// A schema-13 database (pre-dating migration 14's destructive
+/// registration-compression rewrite, plan/codekb.md item 52) must migrate
+/// cleanly to the current schema: the per-registration `snapshot_shards`
+/// TABLE is replaced by `registration_lists`/`registration_list_entries`/
+/// `snapshot_registrations` plus a compatibility `snapshot_shards` VIEW,
+/// and -- per migrations 7/10/11/12's destructive precedent -- every
+/// existing snapshot is discarded for the next update to re-extract.
+#[test]
+fn database_created_at_version_13_upgrades_to_14_with_the_compressed_registrations() {
+    let path = temp_db_path("upgrade-13-to-14");
+    {
+        let raw = rusqlite::Connection::open(&path).expect("open raw connection");
+        for sql in crate::migrations::MIGRATIONS_THROUGH_13 {
+            raw.execute_batch(sql).expect("apply migration through 13");
+        }
+        raw.pragma_update(None, "user_version", 13_i64)
+            .expect("set user_version to 13");
+        // A pre-existing snapshot the destructive migration must discard.
+        raw.execute_batch(
+            "INSERT INTO snapshots (id, state, schema_version, tool_version, created_at) \
+             VALUES (1, 'active', 13, 't', '2026-01-01T00:00:00Z')",
+        )
+        .expect("seed a snapshot");
+    }
+
+    let store = Store::open(&path).expect("open must upgrade from version 13 cleanly");
+    // The migration is destructive: nothing survives.
+    assert!(
+        store.active_snapshot().expect("active_snapshot").is_none(),
+        "migration 14 must discard every pre-existing snapshot"
+    );
+    // The new model works end to end: ingest + read back through the
+    // registration-derived readers.
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    ingest(&store, snapshot, &full_fact_batch(build_context)).expect("ingest batch");
+    assert_eq!(store.all_symbols(snapshot).expect("all symbols").len(), 2);
+    drop(store);
+
+    let raw = rusqlite::Connection::open(&path).expect("reopen raw connection");
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+    let view_type: String = raw
+        .query_row(
+            "SELECT type FROM sqlite_master WHERE name = 'snapshot_shards'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("snapshot_shards must still exist by name");
+    assert_eq!(
+        view_type, "view",
+        "snapshot_shards must be the compatibility VIEW after migration 14"
+    );
+    for table in [
+        "registration_lists",
+        "registration_list_entries",
+        "snapshot_registrations",
+    ] {
+        let kind: String = raw
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .expect("compressed-registration table must exist");
+        assert_eq!(kind, "table", "{table} must be a real table");
+    }
 }
 
 /// [`Store::collect_garbage`]'s best-effort `PRAGMA incremental_vacuum` step

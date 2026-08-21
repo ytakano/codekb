@@ -826,13 +826,13 @@ impl Store {
         let (files, types, symbols, call_sites, evidence): (i64, i64, i64, i64, i64) = guard
             .query_row(
                 "SELECT
-                    COALESCE(SUM(sh.fact_file_count), 0),
-                    COALESCE(SUM(sh.fact_type_count), 0),
-                    COALESCE(SUM(sh.symbol_count), 0),
-                    COALESCE(SUM(sh.call_site_count), 0),
-                    COALESCE(SUM(sh.evidence_count), 0)
-                 FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
-                 WHERE ss.snapshot_id = ?1",
+                    COALESCE(SUM(rl.fact_file_total), 0),
+                    COALESCE(SUM(rl.fact_type_total), 0),
+                    COALESCE(SUM(rl.symbol_total), 0),
+                    COALESCE(SUM(rl.call_site_total), 0),
+                    COALESCE(SUM(rl.evidence_total), 0)
+                 FROM snapshot_registrations sr JOIN registration_lists rl ON rl.id = sr.list_id
+                 WHERE sr.snapshot_id = ?1",
                 params![snapshot_sql],
                 |row| {
                     Ok((
@@ -879,7 +879,9 @@ impl Store {
         snapshot_state_conn(&guard, snapshot)?;
         let snapshot_sql = snapshot_id_to_sql(snapshot)?;
         let count: i64 = guard.query_row(
-            "SELECT COUNT(DISTINCT shard_id) FROM snapshot_shards WHERE snapshot_id = ?1",
+            "SELECT COUNT(DISTINCT e.shard_id) FROM snapshot_registrations sr \
+             JOIN registration_list_entries e ON e.list_id = sr.list_id \
+             WHERE sr.snapshot_id = ?1",
             params![snapshot_sql],
             |row| row.get(0),
         )?;
@@ -934,18 +936,20 @@ impl Store {
 
         let (symbols, call_sites): (i64, i64) = guard.query_row(
             "SELECT COALESCE(SUM(sh.symbol_count), 0), COALESCE(SUM(sh.call_site_count), 0)
-             FROM (SELECT DISTINCT ss.shard_id FROM snapshot_shards ss
-                   JOIN shards s ON s.id = ss.shard_id
-                   WHERE ss.snapshot_id = ?1 AND s.language = ?2) dshard
+             FROM (SELECT DISTINCT e.shard_id FROM snapshot_registrations sr
+                   JOIN registration_list_entries e ON e.list_id = sr.list_id
+                   JOIN shards s ON s.id = e.shard_id
+                   WHERE sr.snapshot_id = ?1 AND s.language = ?2) dshard
              JOIN shards sh ON sh.id = dshard.shard_id",
             params![snapshot_sql, language_sql],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let relations: i64 = guard.query_row(
             "SELECT COUNT(*) FROM relations f
-             JOIN (SELECT DISTINCT ss.shard_id FROM snapshot_shards ss
-                   JOIN shards s ON s.id = ss.shard_id
-                   WHERE ss.snapshot_id = ?1 AND s.language = ?2) dshard
+             JOIN (SELECT DISTINCT e.shard_id FROM snapshot_registrations sr
+                   JOIN registration_list_entries e ON e.list_id = sr.list_id
+                   JOIN shards s ON s.id = e.shard_id
+                   WHERE sr.snapshot_id = ?1 AND s.language = ?2) dshard
              ON dshard.shard_id = f.shard_id",
             params![snapshot_sql, language_sql],
             |row| row.get(0),
@@ -2398,9 +2402,15 @@ pub(crate) fn snapshot_shard_entries(
 ) -> Result<Vec<ShardEntry>, StoreError> {
     let snapshot_sql = snapshot_id_to_sql(snapshot)?;
     let mut stmt = conn.prepare_cached(
-        "SELECT shard_id, build_context_id, symbol_offset, evidence_offset, \
-                call_site_offset, fact_file_offset, fact_type_offset
-         FROM snapshot_shards WHERE snapshot_id = ?1 ORDER BY symbol_offset",
+        "SELECT e.shard_id, sr.build_context_id, \
+                sr.symbol_offset    + e.symbol_prefix, \
+                sr.evidence_offset  + e.evidence_prefix, \
+                sr.call_site_offset + e.call_site_prefix, \
+                sr.fact_file_offset + e.fact_file_prefix, \
+                sr.fact_type_offset + e.fact_type_prefix
+         FROM snapshot_registrations sr \
+         JOIN registration_list_entries e ON e.list_id = sr.list_id \
+         WHERE sr.snapshot_id = ?1 ORDER BY sr.symbol_offset, sr.seq, e.position",
     )?;
     let rows = stmt.query_map(params![snapshot_sql], read_shard_entry)?;
     let mut out = Vec::new();
@@ -2410,43 +2420,241 @@ pub(crate) fn snapshot_shard_entries(
     Ok(out)
 }
 
-/// Finds the shard-local locus of virtual symbol id `symbol` within
-/// `snapshot`, by scanning `snapshot`'s (small -- bounded by its own
-/// build-context count) `snapshot_shards` rows for the one whose
-/// `[symbol_offset, symbol_offset + symbol_count)` range contains it.
-/// Returns that shard's full [`ShardEntry`] (every narrow reader below needs
-/// more than just its id to translate its own query's other columns) plus
-/// `symbol`'s shard-local id.
+/// Which fact family's virtual-id space [`locate_in_family`] resolves in:
+/// the `snapshot_registrations` base-offset column, the matching
+/// `registration_list_entries` prefix column, the `registration_lists`
+/// total column, and the `shards` count column -- four names that always
+/// move together (plan/codekb.md item 52).
 ///
-/// Returns `Ok(None)` if no shard's range contains `symbol` (an unknown or
-/// out-of-range id): every narrow reader that calls this treats that the
-/// same way it would treat "no rows found" for a plain filter, rather than
-/// as an error.
+/// Every value is a compile-time constant assembled here, never
+/// caller-supplied text: these interpolate into SQL, so they must never
+/// become dynamic.
+struct FamilyColumns {
+    base: &'static str,
+    prefix: &'static str,
+    total: &'static str,
+    count: &'static str,
+    /// Which of the five values a base/prefix row yields belongs to this
+    /// family -- so [`locate_in_family`] picks the right one without
+    /// re-parsing its own column names.
+    slot: FamilySlot,
+}
+
+/// The two families [`locate_in_family`] resolves ids in.
+#[derive(Clone, Copy)]
+enum FamilySlot {
+    Symbol,
+    CallSite,
+}
+
+impl FamilySlot {
+    /// This family's value out of the five `(symbol, evidence, call_site,
+    /// fact_file, fact_type)` values read as one row.
+    fn pick(self, values: &FamilyValues) -> i64 {
+        match self {
+            Self::Symbol => values.symbol,
+            Self::CallSite => values.call_site,
+        }
+    }
+}
+
+/// One `(symbol, evidence, call_site, fact_file, fact_type)` tuple of
+/// per-family values: a segment's base offsets, or an entry's prefixes.
+struct FamilyValues {
+    symbol: i64,
+    evidence: i64,
+    call_site: i64,
+    fact_file: i64,
+    fact_type: i64,
+}
+
+const SYMBOL_FAMILY: FamilyColumns = FamilyColumns {
+    base: "symbol_offset",
+    prefix: "symbol_prefix",
+    total: "symbol_total",
+    count: "symbol_count",
+    slot: FamilySlot::Symbol,
+};
+
+const CALL_SITE_FAMILY: FamilyColumns = FamilyColumns {
+    base: "call_site_offset",
+    prefix: "call_site_prefix",
+    total: "call_site_total",
+    count: "call_site_count",
+    slot: FamilySlot::CallSite,
+};
+
+/// Finds the shard-local locus of the virtual id `virtual_id` in `family`'s
+/// id space within `snapshot`: the registration whose
+/// `[offset, offset + count)` range contains it, as a full [`ShardEntry`]
+/// (every narrow reader needs more than the shard id to translate its own
+/// query's other columns) plus the shard-local id.
+///
+/// Since migration 14 (plan/codekb.md item 52) this is a two-step probe over
+/// the compressed registration model rather than one range scan over
+/// per-shard rows:
+///
+/// 1. The covering SEGMENT: `base <= virtual_id < base + list total`, over
+///    the snapshot's `snapshot_registrations` rows (~10^3, indexed by
+///    `(snapshot_id, symbol_offset)` for the symbol family) -- strictly
+///    fewer rows than the pre-52 scan over every per-shard registration.
+/// 2. The covering ENTRY inside that segment's interned list: among entries
+///    whose prefix is at or below the segment-local id, the LAST by
+///    `(prefix, position)`. That is exactly the resolver tie-break rule
+///    `SymbolNormResolver`/`PlacementIndex` apply to derived rows and
+///    `specs/spin/registration_offsets.pml` machine-checks: entries can tie
+///    on a prefix only when all but the last of the tied run have zero
+///    count (a nonzero count advances the next prefix, ending the run), so
+///    the last tied entry is the only one that can cover anything.
+///
+/// Returns `Ok(None)` if no registration's range contains `virtual_id` (an
+/// unknown or out-of-range id): every narrow reader that calls this treats
+/// that the same way it would treat "no rows found" for a plain filter,
+/// rather than as an error.
+fn locate_in_family(
+    conn: &Connection,
+    snapshot: SnapshotId,
+    virtual_id: i64,
+    family: &FamilyColumns,
+) -> Result<Option<(ShardEntry, i64)>, StoreError> {
+    let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+    let FamilyColumns {
+        base,
+        prefix,
+        total,
+        count,
+        slot,
+    } = *family;
+
+    // Column indices are literal per call site (this crate bans bare
+    // integer arithmetic, and index arithmetic here would buy nothing).
+    let read_family_row =
+        |row: &rusqlite::Row<'_>, at: [usize; 5]| -> rusqlite::Result<FamilyValues> {
+            let [c_symbol, c_evidence, c_call_site, c_fact_file, c_fact_type] = at;
+            Ok(FamilyValues {
+                symbol: row.get(c_symbol)?,
+                evidence: row.get(c_evidence)?,
+                call_site: row.get(c_call_site)?,
+                fact_file: row.get(c_fact_file)?,
+                fact_type: row.get(c_fact_type)?,
+            })
+        };
+
+    let segment: Option<(i64, i64, FamilyValues)> = conn
+        .query_row(
+            &format!(
+                "SELECT sr.list_id, sr.build_context_id, sr.symbol_offset, \
+                        sr.evidence_offset, sr.call_site_offset, sr.fact_file_offset, \
+                        sr.fact_type_offset \
+                 FROM snapshot_registrations sr \
+                 JOIN registration_lists rl ON rl.id = sr.list_id \
+                 WHERE sr.snapshot_id = ?1 \
+                   AND ?2 >= sr.{base} AND ?2 < sr.{base} + rl.{total}"
+            ),
+            params![snapshot_sql, virtual_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    read_family_row(row, [2, 3, 4, 5, 6])?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)?;
+    let Some((list_id, build_context_id, bases)) = segment else {
+        return Ok(None);
+    };
+    let segment_local = virtual_id
+        .checked_sub(slot.pick(&bases))
+        .ok_or(StoreError::IdOverflow)?;
+
+    let entry: Option<(i64, FamilyValues, i64)> = conn
+        .query_row(
+            &format!(
+                "SELECT e.shard_id, e.symbol_prefix, e.evidence_prefix, \
+                        e.call_site_prefix, e.fact_file_prefix, e.fact_type_prefix, sh.{count} \
+                 FROM registration_list_entries e JOIN shards sh ON sh.id = e.shard_id \
+                 WHERE e.list_id = ?1 AND e.{prefix} <= ?2 \
+                 ORDER BY e.{prefix} DESC, e.position DESC LIMIT 1"
+            ),
+            params![list_id, segment_local],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    read_family_row(row, [1, 2, 3, 4, 5])?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)?;
+    let Some((shard_id, prefixes, shard_count)) = entry else {
+        return Ok(None);
+    };
+    let local = segment_local
+        .checked_sub(slot.pick(&prefixes))
+        .ok_or(StoreError::IdOverflow)?;
+    if local >= shard_count {
+        // The segment covers this id but its last at-or-below entry does
+        // not: only reachable for a zero-count tail, i.e. an id inside the
+        // segment's span that no shard actually owns -- treated exactly like
+        // "no shard's range contains it", as before migration 14.
+        return Ok(None);
+    }
+
+    Ok(Some((
+        derived_entry(shard_id, build_context_id, &bases, &prefixes)?,
+        local,
+    )))
+}
+
+/// One DERIVED registration row: the segment's base offsets plus the
+/// entry's prefixes, per family ([`locate_in_family`], plan item 52).
+///
+/// # Errors
+///
+/// Returns [`StoreError::IdOverflow`] if any family's sum does not fit.
+fn derived_entry(
+    shard_id: i64,
+    build_context_id: i64,
+    bases: &FamilyValues,
+    prefixes: &FamilyValues,
+) -> Result<ShardEntry, StoreError> {
+    Ok(ShardEntry {
+        shard_id,
+        build_context_id,
+        symbol_offset: bases
+            .symbol
+            .checked_add(prefixes.symbol)
+            .ok_or(StoreError::IdOverflow)?,
+        evidence_offset: bases
+            .evidence
+            .checked_add(prefixes.evidence)
+            .ok_or(StoreError::IdOverflow)?,
+        call_site_offset: bases
+            .call_site
+            .checked_add(prefixes.call_site)
+            .ok_or(StoreError::IdOverflow)?,
+        fact_file_offset: bases
+            .fact_file
+            .checked_add(prefixes.fact_file)
+            .ok_or(StoreError::IdOverflow)?,
+        fact_type_offset: bases
+            .fact_type
+            .checked_add(prefixes.fact_type)
+            .ok_or(StoreError::IdOverflow)?,
+    })
+}
+
+/// Finds the shard-local locus of virtual symbol id `symbol` within
+/// `snapshot` -- see [`locate_in_family`].
 pub(crate) fn locate_symbol(
     conn: &Connection,
     snapshot: SnapshotId,
     symbol: SymbolId,
 ) -> Result<Option<(ShardEntry, i64)>, StoreError> {
-    let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-    let virtual_id = i64::from(symbol.0);
-    conn.query_row(
-        "SELECT ss.shard_id, ss.build_context_id, ss.symbol_offset, ss.evidence_offset,
-                ss.call_site_offset, ss.fact_file_offset, ss.fact_type_offset
-         FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
-         WHERE ss.snapshot_id = ?1
-           AND ?2 >= ss.symbol_offset AND ?2 < ss.symbol_offset + sh.symbol_count",
-        params![snapshot_sql, virtual_id],
-        read_shard_entry,
-    )
-    .optional()
-    .map_err(StoreError::from)?
-    .map(|entry| {
-        let local = virtual_id
-            .checked_sub(entry.symbol_offset)
-            .ok_or(StoreError::IdOverflow)?;
-        Ok((entry, local))
-    })
-    .transpose()
+    locate_in_family(conn, snapshot, i64::from(symbol.0), &SYMBOL_FAMILY)
 }
 
 /// Like [`locate_symbol`], for a virtual call-site id.
@@ -2455,26 +2663,7 @@ fn locate_call_site(
     snapshot: SnapshotId,
     call_site: CallSiteId,
 ) -> Result<Option<(ShardEntry, i64)>, StoreError> {
-    let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-    let virtual_id = i64::from(call_site.0);
-    conn.query_row(
-        "SELECT ss.shard_id, ss.build_context_id, ss.symbol_offset, ss.evidence_offset,
-                ss.call_site_offset, ss.fact_file_offset, ss.fact_type_offset
-         FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
-         WHERE ss.snapshot_id = ?1
-           AND ?2 >= ss.call_site_offset AND ?2 < ss.call_site_offset + sh.call_site_count",
-        params![snapshot_sql, virtual_id],
-        read_shard_entry,
-    )
-    .optional()
-    .map_err(StoreError::from)?
-    .map(|entry| {
-        let local = virtual_id
-            .checked_sub(entry.call_site_offset)
-            .ok_or(StoreError::IdOverflow)?;
-        Ok((entry, local))
-    })
-    .transpose()
+    locate_in_family(conn, snapshot, i64::from(call_site.0), &CALL_SITE_FAMILY)
 }
 
 // ---------------------------------------------------------------------
@@ -3099,8 +3288,10 @@ fn count_shard_scoped(
     // carries no injection risk; `rusqlite` has no bind-parameter syntax for
     // table identifiers.
     let sql = format!(
-        "SELECT COUNT(*) FROM {table} f JOIN snapshot_shards ss ON f.shard_id = ss.shard_id \
-         WHERE ss.snapshot_id = ?1"
+        "SELECT COUNT(*) FROM {table} f \
+         JOIN registration_list_entries e ON e.shard_id = f.shard_id \
+         JOIN snapshot_registrations sr ON sr.list_id = e.list_id \
+         WHERE sr.snapshot_id = ?1"
     );
     let count: i64 = conn.query_row(&sql, params![snapshot_sql], |row| row.get(0))?;
     usize_from_i64(count)
@@ -3645,6 +3836,7 @@ fn validate_shard(snapshot: SnapshotId, shard: &PreparedShard<'_>) -> Result<(),
 /// [`insert_shard_row`] -- shared by [`write_shard`]'s freshly-ingested
 /// counts and [`crate::reuse::register_empty_shard`]'s all-zero counts --
 /// takes one argument for them instead of five positional ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ShardCounts {
     pub(crate) symbols: i64,
     pub(crate) evidence: i64,

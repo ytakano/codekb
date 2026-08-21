@@ -616,8 +616,10 @@ impl Store {
     ) -> Result<Vec<BuildContextId>, StoreError> {
         let guard = self.lock()?;
         let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt =
-            guard.prepare("SELECT build_context_id FROM snapshot_shards WHERE snapshot_id = ?1")?;
+        let mut stmt = guard.prepare(
+            "SELECT DISTINCT build_context_id FROM snapshot_registrations \
+                 WHERE snapshot_id = ?1",
+        )?;
         let rows = stmt.query_map(params![snapshot_sql], |row| row.get::<_, i64>(0))?;
         let mut out = Vec::new();
         for row in rows {

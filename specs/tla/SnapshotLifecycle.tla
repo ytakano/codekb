@@ -35,6 +35,7 @@ CONSTANTS
                    \* False, so every sentinel here is deliberately given the SAME
                    \* shape as the real values it stands in for)
     Shards,        \* the universe of physical shard ids
+    Lists,         \* the universe of interned registration-list ids (item 52)
     MaxCreations,  \* bound on how many snapshots a run creates (state-space bound)
     MaxCrashes     \* bound on how many times the updater process is killed
 
@@ -77,7 +78,8 @@ LegalTransitions == {
 VARIABLES
     snapshots,      \* [Ids -> NoSnap \cup SnapshotRecord]; SnapshotRecord == [state, createdAt]
     shards,         \* SUBSET Shards currently physically present
-    registrations,  \* set of [snapId, snapCreatedAt, shard] -- keyed by snapshot INSTANCE, not bare id
+    registrations,  \* set of [snapId, snapCreatedAt, list] -- SEGMENTS, keyed by snapshot INSTANCE, not bare id
+    listEntries,    \* set of [list, shard] -- the interned registration lists' entries
     readerFp,       \* NoFp \cup [id, createdAt] -- the one reader's cached fingerprint
     pc,             \* the single updater's program counter
     curSnap,        \* NoneId \cup Ids -- the in-flight snapshot's id, while pc # "DemoteOrphans"
@@ -85,7 +87,7 @@ VARIABLES
     creationsDone,  \* how many CreateAction steps have fired so far
     crashesLeft     \* how many more times Crash may fire
 
-vars == <<snapshots, shards, registrations, readerFp, pc, curSnap,
+vars == <<snapshots, shards, registrations, listEntries, readerFp, pc, curSnap,
           createdCounter, creationsDone, crashesLeft>>
 
 PcValues == {"DemoteOrphans", "Create", "InFlight", "PromoteStale", "CollectGarbage"}
@@ -93,7 +95,8 @@ PcValues == {"DemoteOrphans", "Create", "InFlight", "PromoteStale", "CollectGarb
 TypeOK ==
     /\ \A id \in Ids : snapshots[id] = NoSnap \/ snapshots[id] \in [state: States, createdAt: Nat]
     /\ shards \subseteq Shards
-    /\ registrations \subseteq [snapId: Ids, snapCreatedAt: Nat, shard: Shards]
+    /\ registrations \subseteq [snapId: Ids, snapCreatedAt: Nat, list: Lists]
+    /\ listEntries \subseteq [list: Lists, shard: Shards]
     /\ readerFp = NoFp \/ readerFp \in [id: Ids, createdAt: Nat]
     /\ pc \in PcValues
     /\ curSnap = NoneId \/ curSnap \in Ids
@@ -105,6 +108,7 @@ Init ==
     /\ snapshots = [id \in Ids |-> NoSnap]
     /\ shards = {}
     /\ registrations = {}
+    /\ listEntries = {}
     /\ readerFp = NoFp
     /\ pc = "DemoteOrphans"
     /\ curSnap = NoneId
@@ -124,7 +128,7 @@ DemoteOrphansStep ==
             THEN [snapshots[id] EXCEPT !.state = "Failed"]
             ELSE snapshots[id]]
     /\ pc' = "Create"
-    /\ UNCHANGED <<shards, registrations, readerFp, curSnap, createdCounter,
+    /\ UNCHANGED <<shards, registrations, listEntries, readerFp, curSnap, createdCounter,
                    creationsDone, crashesLeft>>
 
 \* Store::create_snapshot (store.rs:142-158): a fresh row in state Creating.
@@ -140,7 +144,7 @@ CreateAction(id) ==
     /\ creationsDone' = creationsDone + 1
     /\ curSnap' = id
     /\ pc' = "InFlight"
-    /\ UNCHANGED <<shards, registrations, readerFp, crashesLeft>>
+    /\ UNCHANGED <<shards, registrations, listEntries, readerFp, crashesLeft>>
 
 \* Store::advance_snapshot (store.rs:184-198) along the mutable spine,
 \* excluding ->Failed (see `Fail` below, which also ends the update cycle
@@ -151,23 +155,41 @@ AdvanceCur(to) ==
     /\ to # "Failed"
     /\ <<snapshots[curSnap].state, to>> \in LegalTransitions
     /\ snapshots' = [snapshots EXCEPT ![curSnap].state = to]
-    /\ UNCHANGED <<shards, registrations, readerFp, pc, curSnap, createdCounter,
+    /\ UNCHANGED <<shards, registrations, listEntries, readerFp, pc, curSnap, createdCounter,
                    creationsDone, crashesLeft>>
 
-\* register_shard (reuse.rs:1236+ family): materialize_cxx/materialize_rust
-\* attach either an EXISTING shard (block sharing) or a brand-new one while
-\* Extracting. `registrations` is keyed by the snapshot INSTANCE
-\* (id, createdAt), never bare id, so a later reuse of `curSnap`'s id can
-\* never be conflated with this registration.
-RegisterShard(s) ==
+\* register_shard / register_existing_blocks / reuse_sessions_batch
+\* (reuse.rs): since migration 14 (plan/codekb.md item 52) each of those
+\* store calls interns a LIST of shards (content-addressed, written once)
+\* and registers ONE SEGMENT referencing it -- so a registration names a
+\* list, and a shard is reachable through that list's entries. Both halves
+\* happen inside the caller's single transaction, hence one atomic action.
+\* `registrations` is keyed by the snapshot INSTANCE (id, createdAt), never
+\* bare id, so a later reuse of `curSnap`'s id can never be conflated with
+\* this registration.
+RegisterSegment(l, s) ==
     /\ pc = "InFlight"
     /\ curSnap # NoneId
     /\ snapshots[curSnap].state = "Extracting"
     /\ shards' = shards \cup {s}
+    /\ listEntries' = listEntries \cup {[list |-> l, shard |-> s]}
     /\ registrations' = registrations \cup
-           {[snapId |-> curSnap, snapCreatedAt |-> snapshots[curSnap].createdAt, shard |-> s]}
+           {[snapId |-> curSnap, snapCreatedAt |-> snapshots[curSnap].createdAt, list |-> l]}
     /\ UNCHANGED <<snapshots, readerFp, pc, curSnap, createdCounter,
                    creationsDone, crashesLeft>>
+
+\* A segment referencing an ALREADY-interned list: the compression's whole
+\* point (a reused context, or a sibling translation unit whose known-block
+\* run is byte-identical, shares one list). Adds no shard and no entry.
+ReuseSegment(l) ==
+    /\ pc = "InFlight"
+    /\ curSnap # NoneId
+    /\ snapshots[curSnap].state = "Extracting"
+    /\ \E e \in listEntries : e.list = l
+    /\ registrations' = registrations \cup
+           {[snapId |-> curSnap, snapCreatedAt |-> snapshots[curSnap].createdAt, list |-> l]}
+    /\ UNCHANGED <<snapshots, shards, listEntries, readerFp, pc, curSnap,
+                   createdCounter, creationsDone, crashesLeft>>
 
 \* demote_failed_snapshot's mutable-state arm (update.rs:1286-1301), taken
 \* when extraction/normalization/validation fails outright (not a crash).
@@ -181,7 +203,7 @@ Fail ==
     /\ snapshots' = [snapshots EXCEPT ![curSnap].state = "Failed"]
     /\ pc' = "DemoteOrphans"
     /\ curSnap' = NoneId
-    /\ UNCHANGED <<shards, registrations, readerFp, createdCounter,
+    /\ UNCHANGED <<shards, registrations, listEntries, readerFp, createdCounter,
                    creationsDone, crashesLeft>>
 
 \* Store::activate_snapshot (store.rs:212-225): ONE atomic transaction that
@@ -199,7 +221,7 @@ Activate ==
               ELSE IF id = prevActive THEN [snapshots[id] EXCEPT !.state = "GarbageCollectable"]
               ELSE snapshots[id]]
     /\ pc' = "PromoteStale"
-    /\ UNCHANGED <<shards, registrations, readerFp, curSnap, createdCounter,
+    /\ UNCHANGED <<shards, registrations, listEntries, readerFp, curSnap, createdCounter,
                    creationsDone, crashesLeft>>
 
 \* promote_stale_snapshots_to_gc (update.rs:1242-1249), one row at a time
@@ -209,28 +231,35 @@ PromoteOneStale(id) ==
     /\ snapshots[id] # NoSnap
     /\ snapshots[id].state \in {"Failed", "Ready"}
     /\ snapshots' = [snapshots EXCEPT ![id].state = "GarbageCollectable"]
-    /\ UNCHANGED <<shards, registrations, readerFp, pc, curSnap, createdCounter,
+    /\ UNCHANGED <<shards, registrations, listEntries, readerFp, pc, curSnap, createdCounter,
                    creationsDone, crashesLeft>>
 
 AdvanceToCollectGarbage ==
     /\ pc = "PromoteStale"
     /\ \A id \in Ids : snapshots[id] = NoSnap \/ snapshots[id].state \notin {"Failed", "Ready"}
     /\ pc' = "CollectGarbage"
-    /\ UNCHANGED <<snapshots, shards, registrations, readerFp, curSnap,
+    /\ UNCHANGED <<snapshots, shards, registrations, listEntries, readerFp, curSnap,
                    createdCounter, creationsDone, crashesLeft>>
 
-\* Store::collect_garbage (store.rs:324-354): delete every GarbageCollectable
-\* row, cascade its registrations (ON DELETE CASCADE), then delete every
-\* shard no longer referenced by any surviving registration. One
-\* transaction, hence one atomic TLA+ action.
+\* Store::collect_garbage (store.rs): delete every GarbageCollectable row,
+\* cascade its registrations (ON DELETE CASCADE), then -- since migration 14
+\* (plan/codekb.md item 52) -- collect at TWO levels, in this order: an
+\* interned LIST no surviving segment references (its entries cascade with
+\* it), then a SHARD no surviving list's entries contain. One transaction,
+\* hence one atomic TLA+ action. The ORDER matters and is modeled: computing
+\* shard liveness from the ALREADY-filtered entries is what keeps a shard
+\* from surviving on a dead list's reference.
 CollectGarbageStep ==
     /\ pc = "CollectGarbage"
     /\ LET toDelete == {id \in Ids : snapshots[id] # NoSnap /\ snapshots[id].state = "GarbageCollectable"}
            deletedKeys == {<<id, snapshots[id].createdAt>> : id \in toDelete}
            registrations2 == {r \in registrations : <<r.snapId, r.snapCreatedAt>> \notin deletedKeys}
+           liveLists == {r.list : r \in registrations2}
+           entries2 == {e \in listEntries : e.list \in liveLists}
        IN /\ snapshots' = [id \in Ids |-> IF id \in toDelete THEN NoSnap ELSE snapshots[id]]
           /\ registrations' = registrations2
-          /\ shards' = {s \in shards : \E r \in registrations2 : r.shard = s}
+          /\ listEntries' = entries2
+          /\ shards' = {s \in shards : \E e \in entries2 : e.shard = s}
     /\ pc' = "DemoteOrphans"
     /\ curSnap' = NoneId
     /\ UNCHANGED <<readerFp, createdCounter, creationsDone, crashesLeft>>
@@ -243,7 +272,7 @@ ReaderCapture ==
           /\ snapshots[j] # NoSnap
           /\ snapshots[j].state = "Active"
           /\ readerFp' = [id |-> j, createdAt |-> snapshots[j].createdAt]
-    /\ UNCHANGED <<snapshots, shards, registrations, pc, curSnap, createdCounter,
+    /\ UNCHANGED <<snapshots, shards, registrations, listEntries, pc, curSnap, createdCounter,
                    creationsDone, crashesLeft>>
 
 \* The updater process is killed (SIGKILL/OOM/power loss): whatever was
@@ -256,7 +285,7 @@ Crash ==
     /\ pc' = "DemoteOrphans"
     /\ curSnap' = NoneId
     /\ crashesLeft' = crashesLeft - 1
-    /\ UNCHANGED <<snapshots, shards, registrations, readerFp, createdCounter,
+    /\ UNCHANGED <<snapshots, shards, registrations, listEntries, readerFp, createdCounter,
                    creationsDone>>
 
 -----------------------------------------------------------------------------
@@ -266,7 +295,8 @@ UpdaterNext ==
     \/ \E to \in {"Extracting", "Normalizing", "Validating", "Ready"} : AdvanceCur(to)
     \/ Fail
     \/ Activate
-    \/ \E s \in Shards : RegisterShard(s)
+    \/ \E l \in Lists, s \in Shards : RegisterSegment(l, s)
+    \/ \E l \in Lists : ReuseSegment(l)
     \/ \E id \in Ids : PromoteOneStale(id)
     \/ AdvanceToCollectGarbage
     \/ CollectGarbageStep
@@ -286,10 +316,19 @@ LiveSpec == Init /\ [][Next]_vars /\ WF_vars(UpdaterNext)
 I1_AtMostOneActive ==
     Cardinality({id \in Ids : snapshots[id] # NoSnap /\ snapshots[id].state = "Active"}) <= 1
 
-\* I3: GcRefcount -- a shard exists iff some registration references it.
+\* I3: GcRefcount, two-level since migration 14 (plan/codekb.md item 52):
+\* an interned LIST's entries exist iff some segment references that list,
+\* and a SHARD exists iff some live list's entries contain it. Together
+\* these say exactly what the pre-52 single-level invariant said -- storage
+\* is reachable from a live snapshot, and nothing reachable is missing --
+\* through the extra indirection the compressed model introduces.
 I3_GcRefcount ==
-    /\ \A s \in shards : \E r \in registrations : r.shard = s
-    /\ \A r \in registrations : r.shard \in shards
+    \* I3a: list-level refcount (both directions).
+    /\ \A e \in listEntries : \E r \in registrations : r.list = e.list
+    /\ \A r \in registrations : \E e \in listEntries : e.list = r.list
+    \* I3b: shard-level refcount through the live lists (both directions).
+    /\ \A s \in shards : \E e \in listEntries : e.shard = s
+    /\ \A e \in listEntries : e.shard \in shards
 
 \* I5: ReaderSoundness -- a captured fingerprint that matches the CURRENT
 \* active instance's (id, created_at) really does identify it, never a

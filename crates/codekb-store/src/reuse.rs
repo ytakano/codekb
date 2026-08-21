@@ -52,7 +52,8 @@ use codekb_schema::{
     BuildContextId, CallSiteId, CallTargetFact, EvidenceId, FactBatch, FileId, Language,
     SnapshotId, SymbolId, TypeFact, TypeId,
 };
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 use crate::contexts::{ensure_mutable, language_to_text};
 use crate::error::StoreError;
@@ -326,9 +327,12 @@ impl Store {
         // [`Store::shard_file_paths`]'s per-shard loop -- `ff.id` alone only
         // orders each *shard's own* rows, since it restarts at 0 per shard.
         let mut stmt = guard.prepare(
-            "SELECT ss.build_context_id, ff.relative_path \
-             FROM snapshot_shards ss LEFT JOIN fact_files ff ON ff.shard_id = ss.shard_id \
-             WHERE ss.snapshot_id = ?1 ORDER BY ss.build_context_id, ss.symbol_offset, ff.id",
+            "SELECT sr.build_context_id, ff.relative_path \
+             FROM snapshot_registrations sr \
+             JOIN registration_list_entries e ON e.list_id = sr.list_id \
+             LEFT JOIN fact_files ff ON ff.shard_id = e.shard_id \
+             WHERE sr.snapshot_id = ?1 \
+             ORDER BY sr.build_context_id, sr.seq, e.position, ff.id",
         )?;
         let rows = stmt.query_map(params![snapshot_sql], |row| {
             let build_context_id: i64 = row.get(0)?;
@@ -454,65 +458,64 @@ impl Store {
 
         let prev_snapshot_sql = snapshot_id_to_sql(prev_snapshot)?;
 
-        // (a) + (d): every build context `prev_snapshot` has a registered
-        // shard for, alongside that shard's own stored counts, in one query.
-        let prev_shards = load_prev_shard_counts(&tx, prev_snapshot_sql)?;
+        // Every build context `prev_snapshot` has registrations for, as its
+        // ordered SEGMENT list (plan/codekb.md item 52) -- one ~3k-row query
+        // instead of the pre-52 ~2M-row per-shard read.
+        let prev_segments = load_prev_registrations(&tx, prev_snapshot_sql)?;
 
         // The running per-family offsets `snapshot` already holds, queried
         // once up front -- the same aggregate [`register_shard`] computes
         // per call, just read here before this batch's own inserts begin.
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut offsets = RunningOffsets::load(&tx, snapshot_sql)?;
+        let mut offsets = RunningOffsets::load(&tx, snapshot)?;
 
-        // The rows to insert, computed by the exact per-pair/per-shard
-        // running-sum loop the per-row INSERT version executed, then written
-        // as multi-row chunks in one pass ([`bulk_insert_registrations`],
-        // plan/codekb.md item 51: the per-row INSERT was part of a 54s
-        // registration bucket in a kernel single-file update at ~1.86M
-        // registrations).
-        let mut rows: Vec<RegistrationRow> = Vec::new();
         for (prev_context, new_context) in pairs {
-            // `prev_context`'s WHOLE ordered shard list (this stage's
-            // production callers always see a list of length 0 or 1 --
-            // see [`resolve_shard_opt`]'s doc comment for why the list
-            // can be longer once header-block sharing lands): every
-            // shard registers, in order, so a later pair's shards land
-            // immediately past this whole list, exactly reproducing
-            // [`Store::reuse_session`] called once per pair.
-            let shard_list = prev_shards
+            // A reused context registers as exactly ONE consolidated
+            // segment: if the previous snapshot holds a single segment for
+            // it (the steady state -- itself written by an earlier reuse),
+            // its interned list is shared as-is; a context freshly
+            // extracted last update holds one segment per store call
+            // (main group, block runs) and is consolidated into one
+            // interned list here, the first time it is reused.
+            let segments = prev_segments
                 .get(prev_context)
                 .ok_or(StoreError::ShardNotFound {
                     snapshot: prev_snapshot,
                     build_context: *prev_context,
                 })?;
-            // `load_prev_shard_counts` never inserts an empty `Vec` (see
-            // its own doc comment: a context absent from `prev_shards`
-            // is exactly the `ShardNotFound` case above) -- an internal-
-            // invariant guard, not a real "no shard" outcome.
-            if shard_list.is_empty() {
-                return Err(StoreError::Corruption(format!(
-                    "build context {prev_context:?} was present in prev_shards with an \
-                     empty shard list"
-                )));
-            }
-            let bc_sql = build_context_id_to_sql(*new_context);
-
-            for (shard_id, counts) in shard_list {
-                rows.push(RegistrationRow {
-                    shard_id: *shard_id,
-                    build_context: bc_sql,
-                    offsets: RegistrationOffsets {
-                        symbol: offsets.symbol,
-                        evidence: offsets.evidence,
-                        call_site: offsets.call_site,
-                        fact_file: offsets.fact_file,
-                        fact_type: offsets.fact_type,
-                    },
-                });
-                offsets.advance(counts)?;
-            }
+            let (list_id, totals) = match segments.as_slice() {
+                [] => {
+                    // `load_prev_registrations` never inserts an empty Vec
+                    // (a context absent from it is exactly the
+                    // ShardNotFound case above) -- an internal-invariant
+                    // guard, not a real outcome.
+                    return Err(StoreError::Corruption(format!(
+                        "build context {prev_context:?} was present in prev_segments with an \
+                         empty segment list"
+                    )));
+                }
+                [only] => (only.list_id, only.totals),
+                _ => {
+                    let entries = consolidated_prev_entries(&tx, prev_snapshot_sql, *prev_context)?;
+                    intern_registration_list(&tx, &entries)?
+                }
+            };
+            append_registration_segment(
+                &tx,
+                snapshot,
+                *new_context,
+                list_id,
+                RegistrationOffsets {
+                    symbol: offsets.symbol,
+                    evidence: offsets.evidence,
+                    call_site: offsets.call_site,
+                    fact_file: offsets.fact_file,
+                    fact_type: offsets.fact_type,
+                },
+                &totals,
+                &SegmentSeq::ReuseZero,
+            )?;
+            offsets.advance(&totals)?;
         }
-        bulk_insert_registrations(&tx, snapshot, &rows)?;
 
         tx.commit()?;
         Ok(())
@@ -694,8 +697,8 @@ impl Store {
         let tx = guard.transaction()?;
         ensure_mutable(&tx, snapshot)?;
 
-        let mut next = next_registration_offsets(&tx, snapshot)?;
-        let mut rows: Vec<RegistrationRow> = Vec::with_capacity(content_hashes.len());
+        let next = next_registration_offsets(&tx, snapshot)?;
+        let mut entries: Vec<(i64, ShardCounts)> = Vec::with_capacity(content_hashes.len());
         {
             let mut lookup = tx.prepare_cached(
                 "SELECT id, symbol_count, evidence_count, call_site_count, \
@@ -704,7 +707,7 @@ impl Store {
             )?;
             for content_hash in content_hashes {
                 let marker = block_identity_hash(content_hash);
-                let (shard_id, counts): (i64, ShardCounts) = lookup
+                let entry: (i64, ShardCounts) = lookup
                     .query_row(params![marker], |row| {
                         Ok((
                             row.get(0)?,
@@ -721,15 +724,24 @@ impl Store {
                     .ok_or_else(|| StoreError::BlockHashNotFound {
                         content_hash: content_hash.to_owned(),
                     })?;
-                rows.push(RegistrationRow {
-                    shard_id,
-                    build_context: build_context_id_to_sql(build_context),
-                    offsets: next,
-                });
-                next = advance_offsets(next, &counts)?;
+                entries.push(entry);
             }
         }
-        bulk_insert_registrations(&tx, snapshot, &rows)?;
+        // The whole run is ONE interned list registered as ONE segment
+        // (plan/codekb.md item 52): a kernel translation unit's ~520-block
+        // run costs one list lookup (shared across every sibling TU with the
+        // identical run) plus one segment row, instead of ~520 per-shard
+        // registration rows.
+        let (list_id, totals) = intern_registration_list(&tx, &entries)?;
+        append_registration_segment(
+            &tx,
+            snapshot,
+            build_context,
+            list_id,
+            next,
+            &totals,
+            &SegmentSeq::Append,
+        )?;
 
         tx.commit()?;
         Ok(())
@@ -800,8 +812,9 @@ fn resolve_shard_opt(
     let snapshot_sql = snapshot_id_to_sql(snapshot)?;
     let bc_sql = build_context_id_to_sql(build_context);
     let mut stmt = conn.prepare(
-        "SELECT shard_id FROM snapshot_shards \
-         WHERE snapshot_id = ?1 AND build_context_id = ?2 ORDER BY symbol_offset",
+        "SELECT e.shard_id FROM snapshot_registrations sr \
+         JOIN registration_list_entries e ON e.list_id = sr.list_id \
+         WHERE sr.snapshot_id = ?1 AND sr.build_context_id = ?2 ORDER BY sr.seq, e.position",
     )?;
     let rows = stmt.query_map(params![snapshot_sql, bc_sql], |row| row.get(0))?;
     let mut shard_ids = Vec::new();
@@ -837,49 +850,101 @@ pub(crate) fn resolve_shard(
         })
 }
 
-/// Every build context `prev_snapshot` has a registered shard for, alongside
-/// that shard's own stored counts (`shards.symbol_count`/etc.), as an
-/// ordered `Vec` per context (`ORDER BY ss.symbol_offset`, equivalently
-/// registration order -- see [`resolve_shard_opt`]'s doc comment for why a
-/// context's shard list can hold more than one entry) -- one query, used by
-/// [`Store::reuse_sessions_batch`] in place of the per-pair `resolve_shard`
-/// lookup plus per-shard counts query [`Store::reuse_session`] used to run.
+/// One previous-snapshot registration SEGMENT as [`Store::reuse_sessions_batch`]
+/// consumes it: the interned list it references plus that list's stored
+/// totals (all a reuse needs to re-register and advance offsets -- the
+/// per-shard entries are only ever read for the rare multi-segment
+/// consolidation, [`consolidated_prev_entries`]).
+#[derive(Debug, Clone, Copy)]
+struct SegmentRef {
+    list_id: i64,
+    totals: ShardCounts,
+}
+
+/// Every build context `prev_snapshot` has registrations for, as its
+/// ordered segment list (`ORDER BY sr.seq`) -- one ~3k-row query, used by
+/// [`Store::reuse_sessions_batch`] (plan/codekb.md item 52).
 ///
 /// # Errors
 ///
 /// Returns [`StoreError::Sqlite`]/[`StoreError::IdOverflow`] on database
 /// failure.
-fn load_prev_shard_counts(
+fn load_prev_registrations(
     tx: &Connection,
     prev_snapshot_sql: i64,
-) -> Result<HashMap<BuildContextId, Vec<(i64, ShardCounts)>>, StoreError> {
-    let mut prev_shards: HashMap<BuildContextId, Vec<(i64, ShardCounts)>> = HashMap::new();
+) -> Result<HashMap<BuildContextId, Vec<SegmentRef>>, StoreError> {
+    let mut prev_segments: HashMap<BuildContextId, Vec<SegmentRef>> = HashMap::new();
     let mut stmt = tx.prepare(
-        "SELECT ss.build_context_id, sh.id, sh.symbol_count, sh.evidence_count, \
-         sh.call_site_count, sh.fact_file_count, sh.fact_type_count \
-         FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id \
-         WHERE ss.snapshot_id = ?1 ORDER BY ss.build_context_id, ss.symbol_offset",
+        "SELECT sr.build_context_id, sr.list_id, rl.symbol_total, rl.evidence_total, \
+         rl.call_site_total, rl.fact_file_total, rl.fact_type_total \
+         FROM snapshot_registrations sr JOIN registration_lists rl ON rl.id = sr.list_id \
+         WHERE sr.snapshot_id = ?1 ORDER BY sr.build_context_id, sr.seq",
     )?;
     let rows = stmt.query_map(params![prev_snapshot_sql], |row| {
         let build_context_id: i64 = row.get(0)?;
-        let shard_id: i64 = row.get(1)?;
-        let counts = ShardCounts {
+        let list_id: i64 = row.get(1)?;
+        let totals = ShardCounts {
             symbols: row.get(2)?,
             evidence: row.get(3)?,
             call_sites: row.get(4)?,
             fact_files: row.get(5)?,
             fact_types: row.get(6)?,
         };
-        Ok((build_context_id, shard_id, counts))
+        Ok((build_context_id, SegmentRef { list_id, totals }))
     })?;
     for row in rows {
-        let (build_context_id, shard_id, counts) = row?;
-        prev_shards
+        let (build_context_id, segment) = row?;
+        prev_segments
             .entry(sql_to_build_context_id(build_context_id)?)
             .or_default()
-            .push((shard_id, counts));
+            .push(segment);
     }
-    Ok(prev_shards)
+    Ok(prev_segments)
+}
+
+/// The concatenated `(shard_id, counts)` entry sequence of every segment
+/// `prev_context` registered in `prev_snapshot`, in `(seq, position)` order
+/// -- the input [`Store::reuse_sessions_batch`] interns as one consolidated
+/// list the first time a multi-segment (freshly-extracted-last-update)
+/// context is reused.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on database failure.
+fn consolidated_prev_entries(
+    tx: &Connection,
+    prev_snapshot_sql: i64,
+    prev_context: BuildContextId,
+) -> Result<Vec<(i64, ShardCounts)>, StoreError> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT e.shard_id, sh.symbol_count, sh.evidence_count, sh.call_site_count, \
+         sh.fact_file_count, sh.fact_type_count \
+         FROM snapshot_registrations sr \
+         JOIN registration_list_entries e ON e.list_id = sr.list_id \
+         JOIN shards sh ON sh.id = e.shard_id \
+         WHERE sr.snapshot_id = ?1 AND sr.build_context_id = ?2 \
+         ORDER BY sr.seq, e.position",
+    )?;
+    let rows = stmt.query_map(
+        params![prev_snapshot_sql, build_context_id_to_sql(prev_context)],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                ShardCounts {
+                    symbols: row.get(1)?,
+                    evidence: row.get(2)?,
+                    call_sites: row.get(3)?,
+                    fact_files: row.get(4)?,
+                    fact_types: row.get(5)?,
+                },
+            ))
+        },
+    )?;
+    let mut entries = Vec::new();
+    for row in rows {
+        entries.push(row?);
+    }
+    Ok(entries)
 }
 
 /// The running per-family virtual-id offsets a snapshot already holds,
@@ -901,34 +966,14 @@ impl RunningOffsets {
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on database failure.
-    fn load(tx: &Connection, snapshot_sql: i64) -> Result<Self, StoreError> {
-        let (symbol, evidence, call_site, fact_file, fact_type): (i64, i64, i64, i64, i64) = tx
-            .query_row(
-                "SELECT
-                    COALESCE(MAX(ss.symbol_offset + sh.symbol_count), 0),
-                    COALESCE(MAX(ss.evidence_offset + sh.evidence_count), 0),
-                    COALESCE(MAX(ss.call_site_offset + sh.call_site_count), 0),
-                    COALESCE(MAX(ss.fact_file_offset + sh.fact_file_count), 0),
-                    COALESCE(MAX(ss.fact_type_offset + sh.fact_type_count), 0)
-                 FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
-                 WHERE ss.snapshot_id = ?1",
-                params![snapshot_sql],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )?;
+    fn load(tx: &Connection, snapshot: SnapshotId) -> Result<Self, StoreError> {
+        let offsets = next_registration_offsets(tx, snapshot)?;
         Ok(Self {
-            symbol,
-            evidence,
-            call_site,
-            fact_file,
-            fact_type,
+            symbol: offsets.symbol,
+            evidence: offsets.evidence,
+            call_site: offsets.call_site,
+            fact_file: offsets.fact_file,
+            fact_type: offsets.fact_type,
         })
     }
 
@@ -981,35 +1026,32 @@ pub(crate) struct RegistrationOffsets {
 /// Computes the offsets the NEXT registration into `snapshot` must receive:
 /// the snapshot's current per-family virtual-id high-water marks.
 ///
-/// Semantically this equals the original formula `COALESCE(MAX(offset +
-/// count), 0)` per family over every registered shard. The equivalence
-/// rests on the lockstep-offset invariant ([`crate::ShardGroup`]'s docs):
-/// registrations advance every family's offset monotonically in
-/// registration order, so each row's `offset + count` vector is exactly
-/// the snapshot state AFTER that registration, states form a
-/// non-decreasing chain, and the maximum (the current state) is the
-/// chain's last element. The last registration always sits among the rows
-/// with the maximal `symbol_offset` (that column is non-decreasing), and
-/// within that tie set it is the row that is lexicographically greatest by
-/// `(offsets..., counts...)`: rows can tie on every OFFSET only when all
-/// but at most one of them registered an all-zero-count shard (a nonzero
-/// count advances the next offset, ending the tie run), and the trailing
-/// `count` keys pick that at-most-one nonzero row, whose `offset + count`
-/// is the true high water. This also holds for any SUBSET of
-/// registrations (a subset of a chain is a chain), so callers that delete
-/// registrations mid-snapshot keep the old formula's behavior bit for bit.
+/// Semantically this equals `COALESCE(MAX(offset + count), 0)` per family
+/// over every DERIVED per-shard row -- the pre-52 formula. Since migration
+/// 14 (plan/codekb.md item 52) each SEGMENT stores its own END vector
+/// (`base + interned list total`), so the derived maximum is the maximum
+/// over segment end vectors, and the lockstep chain argument carries over
+/// unchanged: registrations advance every family monotonically in
+/// registration order, so a segment's end vector is exactly the snapshot
+/// state AFTER it, states form a non-decreasing chain, and the maximum is
+/// the chain's last element. The last segment always sits among the rows
+/// with the maximal `end_symbol_offset` (that column is non-decreasing),
+/// and within that tie set it is the row that is lexicographically greatest
+/// by its whole end vector: rows can tie on `end_symbol_offset` only when
+/// all but at most one registered a zero-symbol-total list, and the
+/// remaining keys pick the true high water. This holds for any SUBSET of
+/// segments (a subset of a chain is a chain), so deleting segments
+/// mid-snapshot keeps the formula's behavior bit for bit.
 ///
-/// Implemented as two index-backed steps -- `MAX(symbol_offset)` off
-/// `idx_snapshot_shards_snapshot_symbol_offset`, then the (tiny) tie set
-/// at exactly that offset, resolved in Rust. Both the original
-/// `MAX(offset + count)` aggregate and this function's first, single-query
-/// `ORDER BY offsets..., counts... LIMIT 1` form were measured on the
-/// Stage 7 kernel run (plan/codekb.md item 43) building a temp B-tree
-/// over ALL of the snapshot's registrations per call: ~0.4s at 430k
-/// registration rows, ~20 new-block ingests plus flush boundaries per
-/// translation unit, ~16s/TU of pure re-sorting. The two-step form
-/// measured ~70 microseconds on the same live database.
-///
+/// Implemented as two index-backed steps -- `MAX(end_symbol_offset)` off
+/// `idx_snapreg_end_symbol_offset`, then the (tiny) tie set at exactly that
+/// value, resolved in Rust. The aggregate form (`MAX(base + total)` over a
+/// join) is NOT usable here: it scans the snapshot's whole segment list per
+/// call, and a full index registers one segment per newly-interned block
+/// shard -- 165,311 segments measured mid-run on the Linux kernel -- which
+/// made a full re-index quadratic (observed: >2.5h before being killed).
+/// That is the same O(R^2) trap item 43 Stage 7 fixed for the pre-52 schema,
+/// and the reason the end columns exist.
 ///
 /// This rule is machine-checked in `specs/spin/registration_offsets.pml`
 /// (see specs/spin/README.md); update and re-run that model when changing it.
@@ -1022,87 +1064,55 @@ pub(crate) fn next_registration_offsets(
     snapshot: SnapshotId,
 ) -> Result<RegistrationOffsets, StoreError> {
     let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-    let max_symbol_offset: Option<i64> = tx.query_row(
-        "SELECT MAX(symbol_offset) FROM snapshot_shards WHERE snapshot_id = ?1",
+    let max_end: Option<i64> = tx.query_row(
+        "SELECT MAX(end_symbol_offset) FROM snapshot_registrations WHERE snapshot_id = ?1",
         params![snapshot_sql],
         |row| row.get(0),
     )?;
-    let Some(max_symbol_offset) = max_symbol_offset else {
+    let Some(max_end) = max_end else {
         return Ok(RegistrationOffsets::default());
     };
 
     let mut stmt = tx.prepare_cached(
-        "SELECT ss.symbol_offset, ss.evidence_offset, ss.call_site_offset,
-                ss.fact_file_offset, ss.fact_type_offset,
-                sh.symbol_count, sh.evidence_count, sh.call_site_count,
-                sh.fact_file_count, sh.fact_type_count
-         FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id
-         WHERE ss.snapshot_id = ?1 AND ss.symbol_offset = ?2",
+        "SELECT end_symbol_offset, end_evidence_offset, end_call_site_offset, \
+                end_fact_file_offset, end_fact_type_offset \
+         FROM snapshot_registrations \
+         WHERE snapshot_id = ?1 AND end_symbol_offset = ?2",
     )?;
-    let rows = stmt.query_map(params![snapshot_sql, max_symbol_offset], |row| {
+    let rows = stmt.query_map(params![snapshot_sql, max_end], |row| {
         Ok([
             row.get::<_, i64>(0)?,
             row.get::<_, i64>(1)?,
             row.get::<_, i64>(2)?,
             row.get::<_, i64>(3)?,
             row.get::<_, i64>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, i64>(6)?,
-            row.get::<_, i64>(7)?,
-            row.get::<_, i64>(8)?,
-            row.get::<_, i64>(9)?,
         ])
     })?;
-
-    // Lexicographic max over the (offsets..., counts...) 10-vector -- the
-    // array's element order IS the comparison order the doc comment's
-    // argument requires.
-    let mut best: Option<[i64; 10]> = None;
+    // Lexicographic max over the end vector -- the array's element order IS
+    // the comparison order the doc comment's argument requires.
+    let mut best: Option<[i64; 5]> = None;
     for row in rows {
         let candidate = row?;
         if best.as_ref().is_none_or(|current| candidate > *current) {
             best = Some(candidate);
         }
     }
-    let Some(
-        [
-            symbol,
-            evidence,
-            call_site,
-            fact_file,
-            fact_type,
-            symbols,
-            evidence_count,
-            call_sites,
-            fact_files,
-            fact_types,
-        ],
-    ) = best
-    else {
+    let Some([symbol, evidence, call_site, fact_file, fact_type]) = best else {
         // MAX returned a value but the tie query matched nothing: only
         // possible if the table changed between the two statements, which
         // cannot happen inside one transaction.
         return Err(StoreError::Corruption(format!(
-            "snapshot {snapshot_sql}: no snapshot_shards row at its own MAX(symbol_offset) \
-             {max_symbol_offset}"
+            "snapshot {snapshot_sql}: no snapshot_registrations row at its own \
+             MAX(end_symbol_offset) {max_end}"
         )));
     };
-    advance_offsets(
-        RegistrationOffsets {
-            symbol,
-            evidence,
-            call_site,
-            fact_file,
-            fact_type,
-        },
-        &ShardCounts {
-            symbols,
-            evidence: evidence_count,
-            call_sites,
-            fact_files,
-            fact_types,
-        },
-    )
+    Ok(RegistrationOffsets {
+        symbol,
+        evidence,
+        call_site,
+        fact_file,
+        fact_type,
+    })
 }
 
 /// Registers already-written shard `shard_id` into `snapshot` under
@@ -1141,7 +1151,17 @@ pub(crate) fn register_shard(
     build_context: BuildContextId,
 ) -> Result<(), StoreError> {
     let offsets = next_registration_offsets(tx, snapshot)?;
-    insert_registration_row(tx, snapshot, shard_id, build_context, offsets)
+    let counts = shard_counts_by_id(tx, shard_id)?;
+    let (list_id, totals) = intern_registration_list(tx, &[(shard_id, counts)])?;
+    append_registration_segment(
+        tx,
+        snapshot,
+        build_context,
+        list_id,
+        offsets,
+        &totals,
+        &SegmentSeq::Append,
+    )
 }
 
 /// Advances a [`RegistrationOffsets`] high-water copy past one registered
@@ -1180,122 +1200,268 @@ fn advance_offsets(
     })
 }
 
-/// Inserts one `snapshot_shards` row with caller-supplied offsets. Shared
-/// by [`register_shard`] (which reads the offsets fresh) and
-/// [`Store::register_existing_blocks`] (which reads them once and advances
-/// a running copy in Rust across its whole batch).
+/// `hex(sha256(le64(shard_id_0) || le64(shard_id_1) || ...))` -- the interned
+/// identity of one ORDERED registration list (plan/codekb.md item 52).
+/// Sound because `shards.id` is `AUTOINCREMENT` (never reused) and shard
+/// rows are immutable, so equal id sequences imply equal count sequences --
+/// counts are deliberately NOT part of the hash.
+fn registration_list_hash(entries: &[(i64, ShardCounts)]) -> String {
+    let mut hasher = Sha256::new();
+    for (shard_id, _) in entries {
+        hasher.update(shard_id.to_le_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Field-wise checked sum of every entry's counts -- an interned list's
+/// stored totals.
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::Sqlite`] on the primary-key collision described
-/// on [`register_shard`] or any other database failure.
-/// One computed `snapshot_shards` row awaiting bulk insertion
-/// ([`bulk_insert_registrations`]): its caller has already run the
-/// registration-offset writer rule (the SPIN-modeled running sum,
-/// `specs/spin/registration_offsets.pml`), so this carries final values
-/// only -- batching here changes INSERT mechanics, never offset semantics.
-struct RegistrationRow {
-    shard_id: i64,
-    build_context: i64,
-    offsets: RegistrationOffsets,
-}
-
-/// Rows per multi-row INSERT statement in [`bulk_insert_registrations`]:
-/// 8 parameters per row keeps a full chunk at 4,096 bound variables, well
-/// under SQLite's variable limit, while amortizing the per-statement VDBE
-/// re-entry cost that made one-row INSERTs ~29us each -- 1.86M reused-block
-/// registrations cost 54s of a kernel single-file update before this
-/// (plan/codekb.md item 51).
-const REGISTRATION_INSERT_CHUNK: usize = 512;
-
-/// The multi-row form of [`insert_registration_row`]'s statement, with
-/// `rows` `(?,?,?,?,?,?,?,?)` groups.
-fn registration_insert_sql(rows: usize) -> String {
-    let mut sql = String::from(
-        "INSERT INTO snapshot_shards (
-            snapshot_id, shard_id, build_context_id,
-            symbol_offset, evidence_offset, call_site_offset, fact_file_offset, fact_type_offset
-         ) VALUES ",
-    );
-    let mut first = true;
-    for _ in 0..rows {
-        if first {
-            first = false;
-        } else {
-            sql.push(',');
-        }
-        sql.push_str("(?,?,?,?,?,?,?,?)");
+/// Returns [`StoreError::IdOverflow`] if any family's total would overflow.
+fn sum_entry_counts(entries: &[(i64, ShardCounts)]) -> Result<ShardCounts, StoreError> {
+    let mut totals = ShardCounts::ZERO;
+    for (_, counts) in entries {
+        totals = ShardCounts {
+            symbols: totals
+                .symbols
+                .checked_add(counts.symbols)
+                .ok_or(StoreError::IdOverflow)?,
+            evidence: totals
+                .evidence
+                .checked_add(counts.evidence)
+                .ok_or(StoreError::IdOverflow)?,
+            call_sites: totals
+                .call_sites
+                .checked_add(counts.call_sites)
+                .ok_or(StoreError::IdOverflow)?,
+            fact_files: totals
+                .fact_files
+                .checked_add(counts.fact_files)
+                .ok_or(StoreError::IdOverflow)?,
+            fact_types: totals
+                .fact_types
+                .checked_add(counts.fact_types)
+                .ok_or(StoreError::IdOverflow)?,
+        };
     }
-    sql
+    Ok(totals)
 }
 
-/// Inserts `rows` into `snapshot_shards` for `snapshot`, in order, as
-/// multi-row VALUES chunks of [`REGISTRATION_INSERT_CHUNK`] -- byte-identical
-/// table contents to executing [`insert_registration_row`] once per row in
-/// the same order (the offsets were computed by the caller with the exact
-/// same writer rule either way). Full chunks share one cached statement;
-/// the at-most-one remainder chunk prepares its own size once.
+/// Interns the ORDERED registration list `entries` (shard ids with their
+/// immutable counts), returning its `registration_lists.id` and totals:
+/// content-addressed by [`registration_list_hash`], written at most once --
+/// a hit returns the existing id after verifying the stored entry count and
+/// totals against the caller-supplied counts (an "impossible" sha256
+/// collision, or a corrupt row, surfaces as [`StoreError::Corruption`]
+/// instead of silent misregistration). On a miss, the list row plus one
+/// `registration_list_entries` row per entry (with per-family PREFIX sums --
+/// the amounts every earlier entry in the list advances this one's derived
+/// offsets by) are inserted.
+///
+/// A duplicate shard id within one list is rejected as
+/// [`StoreError::Corruption`]: it would make two derived rows for one
+/// (context, shard) pair, which the pre-52 schema's PRIMARY KEY rejected at
+/// the database level.
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::Sqlite`] on the primary-key collision described on
-/// [`register_shard`] or any other database failure -- surfaced from within
-/// the caller's transaction, so the whole batch rolls back together.
-fn bulk_insert_registrations(
+/// [`StoreError::Corruption`] as above, [`StoreError::IdOverflow`] on
+/// overflowing totals/prefixes, [`StoreError::Sqlite`] on database failure.
+fn intern_registration_list(
     tx: &Connection,
-    snapshot: SnapshotId,
-    rows: &[RegistrationRow],
-) -> Result<(), StoreError> {
-    let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-    for chunk in rows.chunks(REGISTRATION_INSERT_CHUNK) {
-        let mut values: Vec<i64> = Vec::with_capacity(chunk.len().saturating_mul(8));
-        for row in chunk {
-            values.push(snapshot_sql);
-            values.push(row.shard_id);
-            values.push(row.build_context);
-            values.push(row.offsets.symbol);
-            values.push(row.offsets.evidence);
-            values.push(row.offsets.call_site);
-            values.push(row.offsets.fact_file);
-            values.push(row.offsets.fact_type);
-        }
-        if chunk.len() == REGISTRATION_INSERT_CHUNK {
-            let mut stmt = tx.prepare_cached(&registration_insert_sql(chunk.len()))?;
-            stmt.execute(params_from_iter(values))?;
-        } else {
-            let mut stmt = tx.prepare(&registration_insert_sql(chunk.len()))?;
-            stmt.execute(params_from_iter(values))?;
+    entries: &[(i64, ShardCounts)],
+) -> Result<(i64, ShardCounts), StoreError> {
+    let mut seen: HashSet<i64> = HashSet::new();
+    for (shard_id, _) in entries {
+        if !seen.insert(*shard_id) {
+            return Err(StoreError::Corruption(format!(
+                "registration list contains shard {shard_id} twice; a shard registers at most \
+                 once per build context"
+            )));
         }
     }
-    Ok(())
+    let totals = sum_entry_counts(entries)?;
+    let entry_count = i64::try_from(entries.len()).map_err(|_| StoreError::IdOverflow)?;
+    let content_hash = registration_list_hash(entries);
+
+    let existing: Option<(i64, i64, i64, i64, i64, i64, i64)> = tx
+        .query_row(
+            "SELECT id, entry_count, symbol_total, evidence_total, call_site_total, \
+                    fact_file_total, fact_type_total \
+             FROM registration_lists WHERE content_hash = ?1",
+            params![content_hash],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((id, stored_count, symbols, evidence, call_sites, fact_files, fact_types)) =
+        existing
+    {
+        let stored_totals = ShardCounts {
+            symbols,
+            evidence,
+            call_sites,
+            fact_files,
+            fact_types,
+        };
+        if stored_count != entry_count || stored_totals != totals {
+            return Err(StoreError::Corruption(format!(
+                "registration list {content_hash} exists with entry_count {stored_count} and \
+                 different totals than the {entry_count} entries being interned"
+            )));
+        }
+        return Ok((id, totals));
+    }
+
+    tx.execute(
+        "INSERT INTO registration_lists (content_hash, entry_count, symbol_total, \
+         evidence_total, call_site_total, fact_file_total, fact_type_total) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            content_hash,
+            entry_count,
+            totals.symbols,
+            totals.evidence,
+            totals.call_sites,
+            totals.fact_files,
+            totals.fact_types,
+        ],
+    )?;
+    let list_id = tx.last_insert_rowid();
+
+    let mut insert_entry = tx.prepare_cached(
+        "INSERT INTO registration_list_entries (list_id, position, shard_id, symbol_prefix, \
+         evidence_prefix, call_site_prefix, fact_file_prefix, fact_type_prefix) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    let mut prefix = RegistrationOffsets::default();
+    for (position, (shard_id, counts)) in entries.iter().enumerate() {
+        let position = i64::try_from(position).map_err(|_| StoreError::IdOverflow)?;
+        insert_entry.execute(params![
+            list_id,
+            position,
+            shard_id,
+            prefix.symbol,
+            prefix.evidence,
+            prefix.call_site,
+            prefix.fact_file,
+            prefix.fact_type,
+        ])?;
+        prefix = advance_offsets(prefix, counts)?;
+    }
+    Ok((list_id, totals))
 }
 
-fn insert_registration_row(
+/// How [`append_registration_segment`] picks the new segment's `seq`.
+enum SegmentSeq {
+    /// `MAX(seq) + 1` for this `(snapshot, context)` (or `0` when none):
+    /// the incremental-arrival path -- a context's main group, then each
+    /// block run, appends its own segment in registration order.
+    Append,
+    /// Literal `0`: the reuse path writes exactly one consolidated segment
+    /// per context, so a second reuse of the same pair collides on the
+    /// `(snapshot_id, build_context_id, seq)` PRIMARY KEY -- preserving the
+    /// pre-52 double-reuse error surface.
+    ReuseZero,
+}
+
+/// Appends one `snapshot_registrations` SEGMENT: `build_context` registers
+/// interned list `list_id` at base offsets `base` (plan/codekb.md item 52).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] on a `(snapshot, context, seq)`
+/// primary-key collision (see [`SegmentSeq::ReuseZero`]) or any other
+/// database failure.
+fn append_registration_segment(
     tx: &Connection,
     snapshot: SnapshotId,
-    shard_id: i64,
     build_context: BuildContextId,
-    offsets: RegistrationOffsets,
+    list_id: i64,
+    base: RegistrationOffsets,
+    totals: &ShardCounts,
+    seq: &SegmentSeq,
 ) -> Result<(), StoreError> {
     let snapshot_sql = snapshot_id_to_sql(snapshot)?;
     let bc_sql = build_context_id_to_sql(build_context);
+    let seq_value: i64 = match seq {
+        SegmentSeq::Append => {
+            let max_seq: Option<i64> = tx.query_row(
+                "SELECT MAX(seq) FROM snapshot_registrations \
+                 WHERE snapshot_id = ?1 AND build_context_id = ?2",
+                params![snapshot_sql, bc_sql],
+                |row| row.get(0),
+            )?;
+            match max_seq {
+                Some(max_seq) => max_seq.checked_add(1).ok_or(StoreError::IdOverflow)?,
+                None => 0,
+            }
+        }
+        SegmentSeq::ReuseZero => 0,
+    };
+    // The END vector (`base + list total`) is stored alongside the bases so
+    // `next_registration_offsets` stays an index-backed probe -- see its own
+    // doc comment for why the aggregate form is quadratic at full-index
+    // segment counts.
+    let end = advance_offsets(base, totals)?;
     tx.execute(
-        "INSERT INTO snapshot_shards (
-            snapshot_id, shard_id, build_context_id,
-            symbol_offset, evidence_offset, call_site_offset, fact_file_offset, fact_type_offset
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO snapshot_registrations (snapshot_id, build_context_id, seq, list_id, \
+         symbol_offset, evidence_offset, call_site_offset, fact_file_offset, fact_type_offset, \
+         end_symbol_offset, end_evidence_offset, end_call_site_offset, end_fact_file_offset, \
+         end_fact_type_offset) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             snapshot_sql,
-            shard_id,
             bc_sql,
-            offsets.symbol,
-            offsets.evidence,
-            offsets.call_site,
-            offsets.fact_file,
-            offsets.fact_type,
+            seq_value,
+            list_id,
+            base.symbol,
+            base.evidence,
+            base.call_site,
+            base.fact_file,
+            base.fact_type,
+            end.symbol,
+            end.evidence,
+            end.call_site,
+            end.fact_file,
+            end.fact_type,
         ],
     )?;
     Ok(())
+}
+
+/// One shard's stored counts, by id.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Corruption`] if `shard_id` has no `shards` row.
+fn shard_counts_by_id(tx: &Connection, shard_id: i64) -> Result<ShardCounts, StoreError> {
+    tx.query_row(
+        "SELECT symbol_count, evidence_count, call_site_count, fact_file_count, fact_type_count \
+         FROM shards WHERE id = ?1",
+        params![shard_id],
+        |row| {
+            Ok(ShardCounts {
+                symbols: row.get(0)?,
+                evidence: row.get(1)?,
+                call_sites: row.get(2)?,
+                fact_files: row.get(3)?,
+                fact_types: row.get(4)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| StoreError::Corruption(format!("no shards row with id {shard_id}")))
 }
 
 #[cfg(test)]
@@ -1312,8 +1478,6 @@ mod tests {
         RelationFact, RelationKind, Resolution, SemanticAuthority, SnapshotState, SourceSpan,
         StableSymbolKey, SymbolFact, SymbolId, SymbolKind, TypeFact, TypeId, Visibility,
     };
-
-    use rusqlite::params;
 
     use crate::facts::FactCounts;
     use crate::{Store, StoreError};
@@ -1991,159 +2155,377 @@ mod tests {
         assert_eq!(batch_rows[1].0, seq_rows[1].0, "same second shard");
     }
 
-    /// [`bulk_insert_registrations`] (plan/codekb.md item 51) must leave
-    /// byte-identical `snapshot_shards` contents -- every column, every row,
-    /// in insertion order -- to executing [`insert_registration_row`] once
-    /// per row, including across chunk boundaries: 1,200 rows = two full
-    /// [`REGISTRATION_INSERT_CHUNK`]s plus a remainder.
+    /// Every derived registration row of `snapshot`, in registration order
+    /// (`ORDER BY sr.symbol_offset, sr.seq, e.position` -- exactly what
+    /// `crate::facts::snapshot_shard_entries` feeds every bulk reader),
+    /// as `(build_context_id, shard_id, [5 offsets], [5 counts])`.
+    fn derived_registrations(
+        store: &Store,
+        snapshot: codekb_schema::SnapshotId,
+    ) -> Vec<(i64, i64, [i64; 5], [i64; 5])> {
+        let guard = store.lock().expect("lock");
+        let snapshot_sql = crate::store::snapshot_id_to_sql(snapshot).expect("snapshot sql");
+        let mut stmt = guard
+            .prepare(
+                "SELECT sr.build_context_id, e.shard_id, \
+                        sr.symbol_offset    + e.symbol_prefix, \
+                        sr.evidence_offset  + e.evidence_prefix, \
+                        sr.call_site_offset + e.call_site_prefix, \
+                        sr.fact_file_offset + e.fact_file_prefix, \
+                        sr.fact_type_offset + e.fact_type_prefix, \
+                        sh.symbol_count, sh.evidence_count, sh.call_site_count, \
+                        sh.fact_file_count, sh.fact_type_count \
+                 FROM snapshot_registrations sr \
+                 JOIN registration_list_entries e ON e.list_id = sr.list_id \
+                 JOIN shards sh ON sh.id = e.shard_id \
+                 WHERE sr.snapshot_id = ?1 \
+                 ORDER BY sr.symbol_offset, sr.seq, e.position",
+            )
+            .expect("prepare");
+        stmt.query_map(rusqlite::params![snapshot_sql], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                [
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ],
+                [
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ],
+            ))
+        })
+        .expect("query")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("rows")
+    }
+
+    /// plan/codekb.md item 52's central equivalence claim, checked against a
+    /// mixed operation script on real data: the rows DERIVED from the
+    /// compressed registration model are exactly the rows the pre-52
+    /// per-shard writer produced -- a DENSE RUNNING CHAIN in registration
+    /// order, starting at all-zero for a fresh snapshot, each row's offsets
+    /// being the previous row's offsets plus that row's own shard counts
+    /// (the O1/O2 invariants `specs/spin/registration_offsets.pml`
+    /// machine-checks, here on a live database) -- and the writer's own
+    /// high-water read agrees with the chain's end.
+    ///
+    /// The script deliberately mixes every registration path: fresh
+    /// per-context ingest, a new BLOCK shard, a known-block RUN, an empty
+    /// (all-zero-count) shard, and reuse of both a single-segment and a
+    /// multi-segment context into a second snapshot.
     #[test]
     #[allow(clippy::too_many_lines, reason = "test code")]
-    fn bulk_insert_matches_per_row_inserts_across_chunk_boundaries() {
-        use crate::reuse::{
-            RegistrationOffsets, RegistrationRow, bulk_insert_registrations,
-            insert_registration_row,
-        };
+    fn derived_registrations_are_the_pre_52_dense_chain_for_every_writer_path() {
+        let store = open("item52-oracle-chain");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
 
-        const TOTAL: usize = 1_200;
+        // (1) Two contexts, each with its own main shard; the first also
+        // gets a second main shard (so it holds MULTIPLE segments).
+        let context_a = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern a");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context_a, "a_main"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest a main");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context_a, "a_extra"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest a extra");
+        let context_b = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-b", "{}")
+            .expect("intern b");
+        store
+            .ingest_batch(
+                snapshot,
+                &one_shard_batch(context_b, "b_main"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest b main");
 
-        let store = open("bulk-insert-chunk-eq");
-        let snapshot_bulk = store.create_snapshot(1, "t").expect("create snapshot 1");
-        let snapshot_seq = store.create_snapshot(2, "t").expect("create snapshot 2");
-
-        // One real shards row (FK target), registered under many distinct
-        // contexts -- the PRIMARY KEY is (snapshot, build_context, shard),
-        // so one shard under 1,200 contexts is valid.
-        let seed_context = store
-            .intern_build_context(snapshot_bulk, Language::Cxx, "hash-seed", "{}")
-            .expect("intern seed");
-        let batch = one_shard_batch(seed_context, "header_seed");
+        // (2) A new BLOCK shard under `context_b`, then the same block
+        // registered as a KNOWN run under `context_a` -- the block-sharing
+        // path.
         store
             .ingest_block_shard(
-                snapshot_bulk,
-                seed_context,
-                &batch,
-                "hash-chunk-seed",
+                snapshot,
+                context_b,
+                &one_shard_batch(context_b, "hdr"),
+                "hash-hdr",
                 "1.0.0",
                 Some(1),
                 Language::Cxx,
             )
-            .expect("ingest seed block");
-        let shard_id: i64 = store
+            .expect("ingest block");
+        store
+            .register_existing_blocks(snapshot, context_a, &["hash-hdr".to_owned()])
+            .expect("register known run");
+
+        // (3) An empty (all-zero-count) shard for a third context: it must
+        // occupy a zero-width slot and leave the chain's high water alone.
+        let context_c = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-c", "{}")
+            .expect("intern c");
+        store
+            .register_empty_shard(
+                snapshot,
+                context_c,
+                Language::Cxx,
+                "hash-c",
+                "1.0.0",
+                Some(1),
+            )
+            .expect("register empty shard");
+
+        let check_chain = |snapshot: codekb_schema::SnapshotId, label: &str| {
+            let rows = derived_registrations(&store, snapshot);
+            assert!(!rows.is_empty(), "{label}: expected registrations");
+            let mut running = [0i64; 5];
+            for (index, (_, shard_id, offsets, counts)) in rows.iter().enumerate() {
+                assert_eq!(
+                    *offsets, running,
+                    "{label}: registration {index} (shard {shard_id}) must sit at the running \
+                     chain position the pre-52 per-shard writer would have given it"
+                );
+                for family in 0..5 {
+                    running[family] += counts[family];
+                }
+            }
+            // O1 on real data: the writer's own high-water read equals the
+            // chain's end, which is what the next registration receives.
+            let guard = store.lock().expect("lock");
+            let next = super::next_registration_offsets(&guard, snapshot).expect("high water");
+            assert_eq!(
+                [
+                    next.symbol,
+                    next.evidence,
+                    next.call_site,
+                    next.fact_file,
+                    next.fact_type
+                ],
+                running,
+                "{label}: next_registration_offsets must equal the derived chain's end"
+            );
+            rows
+        };
+
+        let first_rows = check_chain(snapshot, "fresh snapshot");
+        // The scripted shape: a(2 mains) + b(1 main) + b(1 block) +
+        // a(1 known block) + c(1 empty) = 6 derived registrations.
+        assert_eq!(first_rows.len(), 6, "{first_rows:#?}");
+        // The block shard is registered twice (once per context), by the
+        // same physical shard id.
+        let block_registrations: Vec<i64> = first_rows
+            .iter()
+            .filter(|(_, _, _, counts)| counts[0] == 1)
+            .map(|(_, shard_id, _, _)| *shard_id)
+            .collect();
+        assert!(
+            block_registrations.len() >= 2,
+            "expected the shared block to appear under two contexts: {first_rows:#?}"
+        );
+
+        // (4) Reuse every context into a fresh snapshot -- `context_a` is
+        // the multi-segment case (consolidated on reuse), the others are
+        // single-segment.
+        let dest = store.create_snapshot(1, "t").expect("create dest");
+        let dest_a = store
+            .intern_build_context(dest, Language::Cxx, "hash-a", "{}")
+            .expect("intern dest a");
+        let dest_b = store
+            .intern_build_context(dest, Language::Cxx, "hash-b", "{}")
+            .expect("intern dest b");
+        let dest_c = store
+            .intern_build_context(dest, Language::Cxx, "hash-c", "{}")
+            .expect("intern dest c");
+        store
+            .reuse_sessions_batch(
+                snapshot,
+                dest,
+                &[
+                    (context_a, dest_a),
+                    (context_b, dest_b),
+                    (context_c, dest_c),
+                ],
+            )
+            .expect("reuse batch");
+
+        let reused_rows = check_chain(dest, "reused snapshot");
+        assert_eq!(
+            reused_rows.len(),
+            first_rows.len(),
+            "reuse must reproduce every source registration"
+        );
+        // Same physical shards, in the same per-context order.
+        for (source_context, dest_context) in [
+            (context_a, dest_a),
+            (context_b, dest_b),
+            (context_c, dest_c),
+        ] {
+            let guard = store.lock().expect("lock");
+            let source_shards =
+                super::resolve_shard_opt(&guard, snapshot, source_context).expect("source shards");
+            let dest_shards =
+                super::resolve_shard_opt(&guard, dest, dest_context).expect("dest shards");
+            assert_eq!(
+                source_shards, dest_shards,
+                "a reused context must register the same shards in the same order"
+            );
+        }
+        // A reused context registers ONE consolidated segment, whatever its
+        // source segment count was (plan item 52's steady state).
+        let segment_count: i64 = store
             .lock()
             .expect("lock")
             .query_row(
-                "SELECT id FROM shards WHERE identity_hash = 'block:hash-chunk-seed'",
-                [],
+                "SELECT COUNT(*) FROM snapshot_registrations WHERE snapshot_id = ?1 \
+                 AND build_context_id = ?2",
+                rusqlite::params![
+                    crate::store::snapshot_id_to_sql(dest).expect("dest sql"),
+                    crate::store::build_context_id_to_sql(dest_a)
+                ],
                 |row| row.get(0),
             )
-            .expect("seed shard id");
-
-        let mut contexts_bulk = Vec::with_capacity(TOTAL);
-        let mut contexts_seq = Vec::with_capacity(TOTAL);
-        for index in 0..TOTAL {
-            contexts_bulk.push(
-                store
-                    .intern_build_context(
-                        snapshot_bulk,
-                        Language::Cxx,
-                        &format!("hash-bulk-{index}"),
-                        "{}",
-                    )
-                    .expect("intern bulk context"),
-            );
-            contexts_seq.push(
-                store
-                    .intern_build_context(
-                        snapshot_seq,
-                        Language::Cxx,
-                        &format!("hash-seq-{index}"),
-                        "{}",
-                    )
-                    .expect("intern seq context"),
-            );
-        }
-
-        // Fabricated but identical offset chains for both snapshots.
-        let offsets_for = |index: usize| -> RegistrationOffsets {
-            let base = i64::try_from(index).expect("index fits i64");
-            RegistrationOffsets {
-                symbol: base,
-                evidence: base * 2,
-                call_site: base * 3,
-                fact_file: base * 5,
-                fact_type: base * 7,
-            }
-        };
-
-        {
-            let guard = store.lock().expect("lock");
-            let rows: Vec<RegistrationRow> = contexts_bulk
-                .iter()
-                .enumerate()
-                .map(|(index, context)| RegistrationRow {
-                    shard_id,
-                    build_context: i64::from(context.0),
-                    offsets: offsets_for(index),
-                })
-                .collect();
-            bulk_insert_registrations(&guard, snapshot_bulk, &rows).expect("bulk insert");
-            for (index, context) in contexts_seq.iter().enumerate() {
-                insert_registration_row(
-                    &guard,
-                    snapshot_seq,
-                    shard_id,
-                    *context,
-                    offsets_for(index),
-                )
-                .expect("per-row insert");
-            }
-        }
-
-        let rows_of =
-            |snapshot_sql: i64, context_prefix: &str| -> Vec<(i64, i64, i64, i64, i64, i64)> {
-                // ORDER BY rowid = insertion order, the strongest ordering claim
-                // the equivalence can make.
-                let guard = store.lock().expect("lock");
-                let mut stmt = guard
-                    .prepare(
-                        "SELECT ss.shard_id, ss.symbol_offset, ss.evidence_offset, \
-                            ss.call_site_offset, ss.fact_file_offset, ss.fact_type_offset \
-                     FROM snapshot_shards ss \
-                     JOIN build_contexts bc \
-                       ON bc.snapshot_id = ss.snapshot_id AND bc.id = ss.build_context_id \
-                     WHERE ss.snapshot_id = ?1 AND bc.identity_hash LIKE ?2 \
-                     ORDER BY ss.rowid",
-                    )
-                    .expect("prepare");
-                stmt.query_map(params![snapshot_sql, format!("{context_prefix}%")], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                })
-                .expect("query")
-                .collect::<Result<Vec<_>, _>>()
-                .expect("rows")
-            };
-
-        let bulk_rows = rows_of(1, "hash-bulk-");
-        let seq_rows = rows_of(2, "hash-seq-");
-        assert_eq!(bulk_rows.len(), TOTAL);
+            .expect("count dest_a segments");
         assert_eq!(
-            bulk_rows, seq_rows,
-            "bulk chunks and per-row inserts must write identical rows in identical order"
+            segment_count, 1,
+            "a reused multi-segment context must consolidate into one segment"
         );
     }
 
-    /// The public batch path crossing a chunk boundary: 530 known-block
-    /// registrations (just past one [`REGISTRATION_INSERT_CHUNK`], the
-    /// kernel's ~520-blocks-per-TU shape) advance offsets exactly like the
-    /// documented running-sum contract -- each row's symbol offset is the
-    /// previous row's offset plus its shard's symbol count.
+    /// The compression itself (plan/codekb.md item 52): three contexts
+    /// registering the IDENTICAL known-block run must share ONE interned
+    /// `registration_lists` row -- the property that turns ~520 rows per
+    /// translation unit into one segment row plus a shared list.
+    #[test]
+    fn identical_block_runs_share_one_interned_list() {
+        let store = open("item52-list-sharing");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let seed = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-seed", "{}")
+            .expect("intern seed");
+        let hashes: Vec<String> = (0..3)
+            .map(|index| {
+                let hash = format!("hash-blk-{index}");
+                store
+                    .ingest_block_shard(
+                        snapshot,
+                        seed,
+                        &one_shard_batch(seed, &format!("blk{index}")),
+                        &hash,
+                        "1.0.0",
+                        Some(1),
+                        Language::Cxx,
+                    )
+                    .expect("ingest block");
+                hash
+            })
+            .collect();
+
+        let lists_before: i64 = store
+            .lock()
+            .expect("lock")
+            .query_row("SELECT COUNT(*) FROM registration_lists", [], |row| {
+                row.get(0)
+            })
+            .expect("count lists");
+
+        for index in 0..3 {
+            let context = store
+                .intern_build_context(snapshot, Language::Cxx, &format!("hash-tu-{index}"), "{}")
+                .expect("intern tu");
+            store
+                .register_existing_blocks(snapshot, context, &hashes)
+                .expect("register the identical run");
+        }
+
+        let lists_after: i64 = store
+            .lock()
+            .expect("lock")
+            .query_row("SELECT COUNT(*) FROM registration_lists", [], |row| {
+                row.get(0)
+            })
+            .expect("count lists");
+        assert_eq!(
+            lists_after,
+            lists_before + 1,
+            "three contexts registering the identical run must intern exactly ONE new list"
+        );
+        let segments: i64 = store
+            .lock()
+            .expect("lock")
+            .query_row(
+                "SELECT COUNT(*) FROM snapshot_registrations WHERE snapshot_id = ?1",
+                rusqlite::params![crate::store::snapshot_id_to_sql(snapshot).expect("sql")],
+                |row| row.get(0),
+            )
+            .expect("count segments");
+        assert_eq!(
+            segments, 6,
+            "3 seed block ingests + 3 known-run registrations = 6 segments, not 3 x 3 shard rows"
+        );
+    }
+
+    /// A registration list may never contain the same shard twice: the
+    /// pre-52 schema rejected that at the database level (`PRIMARY KEY
+    /// (snapshot_id, build_context_id, shard_id)`), and since item 52 the
+    /// interning step rejects it as [`StoreError::Corruption`].
+    #[test]
+    fn interning_a_list_with_a_duplicate_shard_is_rejected() {
+        let store = open("item52-dup-shard");
+        let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+        let context = store
+            .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+            .expect("intern");
+        store
+            .ingest_block_shard(
+                snapshot,
+                context,
+                &one_shard_batch(context, "hdr"),
+                "hash-hdr",
+                "1.0.0",
+                Some(1),
+                Language::Cxx,
+            )
+            .expect("ingest block");
+
+        // The same hash twice in one run resolves to the same shard id.
+        let err = store
+            .register_existing_blocks(
+                snapshot,
+                context,
+                &["hash-hdr".to_owned(), "hash-hdr".to_owned()],
+            )
+            .expect_err("a duplicate shard in one list must be rejected");
+        assert!(
+            matches!(err, StoreError::Corruption(message) if message.contains("twice")),
+            "expected a Corruption naming the duplicate"
+        );
+    }
+
+    /// 530 known-block registrations (the kernel's ~520-blocks-per-TU
+    /// shape, since item 52 a single interned list registered as one
+    /// segment) must DERIVE per-shard offsets exactly like the documented
+    /// running-sum contract -- each derived row's symbol offset is the
+    /// previous row's offset plus its shard's symbol count, observed through
+    /// the compatibility `snapshot_shards` view.
     #[test]
     fn register_existing_blocks_crosses_the_chunk_boundary_with_a_dense_chain() {
         const BLOCKS: usize = 530;
@@ -2185,7 +2567,7 @@ mod tests {
                     "SELECT ss.symbol_offset, sh.symbol_count \
                      FROM snapshot_shards ss JOIN shards sh ON sh.id = ss.shard_id \
                      WHERE ss.snapshot_id = 1 AND ss.build_context_id = ?1 \
-                     ORDER BY ss.rowid",
+                     ORDER BY ss.symbol_offset",
                 )
                 .expect("prepare");
             stmt.query_map([i64::from(context_reg.0)], |row| {
@@ -2807,12 +3189,13 @@ mod tests {
         );
     }
 
-    /// [`resolve_shard_opt`] and [`load_prev_shard_counts`] must both return
+    /// [`resolve_shard_opt`], [`consolidated_prev_entries`], and
+    /// [`load_prev_registrations`] must agree on
     /// a two-shard context's shards in the SAME (registration) order, and
-    /// [`load_prev_shard_counts`]' own per-shard counts must match what
+    /// a two-shard context, and the per-shard counts must match what
     /// `one_shard_batch` actually ingested.
     #[test]
-    fn resolve_shard_opt_and_load_prev_shard_counts_agree_on_a_two_shard_context() {
+    fn resolve_shard_opt_and_prev_registration_loaders_agree_on_a_two_shard_context() {
         let store = open("two-shards-ordered-lists");
         let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
         let context = store
@@ -2841,24 +3224,31 @@ mod tests {
         assert_eq!(shard_ids.len(), 2, "both shards must be returned, in order");
 
         let snapshot_sql = crate::store::snapshot_id_to_sql(snapshot).expect("snapshot sql");
-        let prev_shards =
-            super::load_prev_shard_counts(&guard, snapshot_sql).expect("load_prev_shard_counts");
-        let context_shards = prev_shards
-            .get(&context)
-            .expect("the context must be present in load_prev_shard_counts' map");
-        assert_eq!(context_shards.len(), 2);
+        let entries = super::consolidated_prev_entries(&guard, snapshot_sql, context)
+            .expect("consolidated_prev_entries");
+        assert_eq!(entries.len(), 2);
         assert_eq!(
-            context_shards.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            entries.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             shard_ids,
-            "load_prev_shard_counts must agree with resolve_shard_opt on shard order"
+            "consolidated_prev_entries must agree with resolve_shard_opt on shard order"
         );
-        for (_, counts) in context_shards {
+        for (_, counts) in &entries {
             assert_eq!(counts.symbols, 1);
             assert_eq!(counts.evidence, 2);
             assert_eq!(counts.call_sites, 1);
             assert_eq!(counts.fact_files, 1);
             assert_eq!(counts.fact_types, 1);
         }
+        let segments =
+            super::load_prev_registrations(&guard, snapshot_sql).expect("load_prev_registrations");
+        let context_segments = segments
+            .get(&context)
+            .expect("the context must be present in load_prev_registrations' map");
+        assert_eq!(
+            context_segments.len(),
+            2,
+            "each ingest_batch call appends its own segment"
+        );
     }
 
     /// [`Store::shard_file_paths`] and [`Store::all_shard_file_paths`] must
@@ -3214,6 +3604,96 @@ mod tests {
             .reuse_session(source, source_context, survivor, survivor_context)
             .expect_err("the shard must be gone once every reference is gc'd");
         assert!(matches!(err, StoreError::ShardNotFound { .. }));
+    }
+
+    /// Garbage collection's TWO-LEVEL liveness since plan/codekb.md item 52
+    /// (the TLA+ model's I3a/I3b): a registration LIST lives exactly while
+    /// some snapshot still references it, and a SHARD lives exactly while
+    /// some live list's entries contain it -- so collecting a snapshot that
+    /// shared its list with a surviving snapshot must delete NEITHER, while
+    /// collecting the last referencing snapshot must delete BOTH (and the
+    /// list's entries with it, via their own cascade).
+    #[test]
+    fn garbage_collection_collects_lists_and_shards_at_two_levels() {
+        let store = open("item52-two-level-gc");
+        let source = store.create_snapshot(1, "t").expect("create source");
+        let source_context = store
+            .intern_build_context(source, Language::Cxx, "hash-a", "{}")
+            .expect("intern source ctx");
+        store
+            .ingest_batch(
+                source,
+                &one_shard_batch(source_context, "shared"),
+                "1.0.0",
+                Some(1),
+            )
+            .expect("ingest shared shard");
+
+        // Two snapshots reusing the SAME context share one interned list.
+        let keeper = store.create_snapshot(1, "t").expect("create keeper");
+        let keeper_context = store
+            .intern_build_context(keeper, Language::Cxx, "hash-a", "{}")
+            .expect("intern keeper ctx");
+        store
+            .reuse_session(source, source_context, keeper, keeper_context)
+            .expect("reuse into keeper");
+        let doomed = store.create_snapshot(1, "t").expect("create doomed");
+        let doomed_context = store
+            .intern_build_context(doomed, Language::Cxx, "hash-a", "{}")
+            .expect("intern doomed ctx");
+        store
+            .reuse_session(source, source_context, doomed, doomed_context)
+            .expect("reuse into doomed");
+
+        let counts = || -> (i64, i64, i64) {
+            let guard = store.lock().expect("lock");
+            let lists: i64 = guard
+                .query_row("SELECT COUNT(*) FROM registration_lists", [], |row| {
+                    row.get(0)
+                })
+                .expect("count lists");
+            let entries: i64 = guard
+                .query_row(
+                    "SELECT COUNT(*) FROM registration_list_entries",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count entries");
+            let shards: i64 = guard
+                .query_row("SELECT COUNT(*) FROM shards", [], |row| row.get(0))
+                .expect("count shards");
+            (lists, entries, shards)
+        };
+        let before = counts();
+        assert!(
+            before.0 >= 1 && before.2 >= 1,
+            "expected a list and a shard"
+        );
+
+        // Collect `doomed`: the list is still referenced by `source` and
+        // `keeper`, so nothing is collected at either level.
+        store
+            .force_state_for_test(doomed, SnapshotState::GarbageCollectable)
+            .expect("force gc state doomed");
+        store.collect_garbage().expect("collect doomed");
+        assert_eq!(
+            counts(),
+            before,
+            "a list (and its shard) shared with surviving snapshots must not be collected"
+        );
+
+        // Collect everything: both levels go, entries cascade with the list.
+        for snapshot in [source, keeper] {
+            store
+                .force_state_for_test(snapshot, SnapshotState::GarbageCollectable)
+                .expect("force gc state");
+        }
+        store.collect_garbage().expect("collect the rest");
+        assert_eq!(
+            counts(),
+            (0, 0, 0),
+            "with no snapshot left, lists, their entries, and their shards must all be collected"
+        );
     }
 
     /// Plan/codekb.md item 43 Stage 5's remaining GC gap:

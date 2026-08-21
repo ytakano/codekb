@@ -65,7 +65,7 @@ _(filled in after each run -- see the state counts, diameters, and wall times be
 |---|---|---|
 | I1 `AtMostOneActive` | At most one snapshot is `Active` at a time | `crates/codekb-store/src/store.rs:212-225` (`activate_snapshot` is the only path to `Active`, one atomic transaction) |
 | I2 `ActiveImmutable` | An `Active` instance's registrations never change while it stays that instance | `crates/codekb-store/src/store.rs:31-42` (`LEGAL_TRANSITIONS` has no edge INTO a mutable state from `Active`); registration only happens in `Extracting` (`crates/codekb-store/src/reuse.rs:1236+`) |
-| I3 `GcRefcount` | A shard exists iff some registration references it | `crates/codekb-store/src/store.rs:324-354` (`collect_garbage`'s second `DELETE` statement) |
+| I3 `GcRefcount` | Two-level since migration 14 (plan item 52): an interned registration LIST's entries exist iff some segment references that list, and a SHARD exists iff some live list's entries contain it | `crates/codekb-store/src/store.rs` (`collect_garbage`'s two ordered anti-join `DELETE`s: lists first, then shards computed from the already-filtered entries) |
 | I4 `GcOnlyCollectable` | Only a `GarbageCollectable` row is ever removed | `crates/codekb-store/src/store.rs:324-354` (`collect_garbage`'s `WHERE state = ?1` on the delete) |
 | I5 `ReaderSoundness` | A successful fingerprint check identifies the current Active instance, never a reused-id impostor | `crates/codekb-graph/src/cache.rs:24-130` (the `(id, created_at)` cache-fingerprint fix, plan/codekb.md item 41) |
 | L1 | No snapshot instance stays mid-mutable-work forever | `crates/codekb-cli/src/commands/update.rs:1170-1221` (`demote_orphaned_snapshots`'s reason for existing) |
@@ -105,7 +105,7 @@ _(filled in after each run -- see the state counts, diameters, and wall times be
   no `AUTOINCREMENT`), so SQLite reissues a deleted row's id -- this is exactly why reuse is
   modeled at all, and is not a hypothetical: plan/codekb.md item 41 records it happening live.
 - **Registration keyed by (id, `created_at`)**, not bare id, in both specs -- so a
-  `RegisterShard`/`RegisterFresh` action's bookkeeping is never silently reattributed to a LATER
+  `RegisterSegment`/`ReuseSegment` action's bookkeeping is never silently reattributed to a LATER
   snapshot instance that reuses the same numeric id after garbage collection.
 - **Five virtual-id families collapsed to two** (`f1`, `f2`) in `RegistrationOffsets.tla`. The
   lockstep-offset invariant (`crates/codekb-store/src/facts.rs:2490-2501`: every family advances

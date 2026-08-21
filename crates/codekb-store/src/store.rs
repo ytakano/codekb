@@ -341,9 +341,22 @@ impl Store {
         for id in &ids {
             tx.execute("DELETE FROM snapshots WHERE id = ?1", params![id])?;
         }
+        // Two-level liveness (plan/codekb.md item 52; TLA+ I3a/I3b): the
+        // snapshot deletes above cascaded away dead `snapshot_registrations`
+        // rows; a registration LIST now lives iff some snapshot still
+        // references it, and a SHARD lives iff some (necessarily live, since
+        // the list anti-join runs first) list's entries contain it. Both
+        // anti-joins are index probes (`idx_snapreg_list`, `idx_rle_shard`);
+        // a deleted list's entries cascade via its own foreign key.
+        tx.execute(
+            "DELETE FROM registration_lists WHERE NOT EXISTS \
+             (SELECT 1 FROM snapshot_registrations sr \
+              WHERE sr.list_id = registration_lists.id)",
+            [],
+        )?;
         tx.execute(
             "DELETE FROM shards WHERE NOT EXISTS \
-             (SELECT 1 FROM snapshot_shards ss WHERE ss.shard_id = shards.id)",
+             (SELECT 1 FROM registration_list_entries e WHERE e.shard_id = shards.id)",
             [],
         )?;
         tx.commit()?;
