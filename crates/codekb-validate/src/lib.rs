@@ -26,6 +26,6 @@ mod tests;
 
 pub use error::ValidateError;
 pub use validate::{
-    ContextCoverage, LanguageCounts, Metrics, NormCoverage, ResolutionCounts, ValidationReport,
-    Violation, validate_snapshot,
+    ContextCoverage, LanguageCounts, Metrics, NormCoverage, ResolutionCounts, ValidateTimings,
+    ValidationReport, Violation, validate_snapshot,
 };

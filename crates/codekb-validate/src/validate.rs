@@ -111,6 +111,7 @@
 //!   as it was before this stage.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use codekb_schema::{
     BuildContextId, CallSiteFact, CallSiteId, CallTargetFact, CandidateCompleteness, EdgeModality,
@@ -241,6 +242,52 @@ pub struct ValidationReport {
     pub violations: Vec<Violation>,
     /// Quality metrics for the snapshot.
     pub metrics: Metrics,
+    /// Where this validation's own wall time went (plan/codekb.md item 53).
+    pub timings: ValidateTimings,
+}
+
+/// Wall time of each stage of one [`validate_snapshot`] call, so `codekb
+/// update`'s phase report can show WHERE validation's cost sits instead of
+/// one opaque bucket (plan/codekb.md item 53; the same measurement-first
+/// discipline item 48 established for ingest).
+///
+/// Every field is pure diagnostics: nothing here feeds a decision, and the
+/// timers themselves are a handful of [`Instant::now`] pairs per rule plus
+/// six per distinct shard, negligible against the work they bracket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ValidateTimings {
+    /// The whole-snapshot metadata loads before Pass 1 (`fact_files`,
+    /// `fact_types`, `build_contexts`, `extractor_runs`, `norm_symbols`,
+    /// the widening overlays).
+    pub bulk_reads: Duration,
+    /// Pass 1's per-distinct-shard store reads, by family.
+    pub read_symbols: Duration,
+    pub read_evidence: Duration,
+    pub read_relations: Duration,
+    pub read_call_sites: Duration,
+    pub read_call_targets: Duration,
+    pub read_stable_keys: Duration,
+    /// Pass 1's in-memory accumulation over the rows just read.
+    pub pass1_scan: Duration,
+    /// Building and sorting Pass 2's flattened registration list.
+    pub registration_flatten: Duration,
+    /// Pass 2, one field per rule (module docs' rule ids).
+    pub rule_evidence_exists: Duration,
+    pub rule_relation_endpoints_exist: Duration,
+    pub rule_call_site_caller_exists: Duration,
+    pub rule_call_target_refs_exist: Duration,
+    pub rule_resolution_target_shapes: Duration,
+    pub rule_span_files_declared: Duration,
+    pub rule_fact_context_exists: Duration,
+    pub rule_norm_map_complete: Duration,
+    pub rule_effective_completeness: Duration,
+    pub rule_widened_targets: Duration,
+    /// Resolver construction (`build_symbol_norm_resolver`,
+    /// the private `CallSiteResolver::build`), which the last three rules
+    /// depend on.
+    pub norm_resolver_build: Duration,
+    pub call_site_resolver_build: Duration,
 }
 
 /// One physical shard's cached fact rows, with shard-LOCAL ids (as if this
@@ -293,14 +340,19 @@ pub fn validate_snapshot(
     // old per-family bulk reads (`all_symbols`/`all_relations`/`all_call_sites`/
     // `all_call_targets`/`validation_symbols`/`validation_evidence`/
     // `all_norm_symbol_map`), each of which used to run once PER REGISTRATION.
+    let mut timings = ValidateTimings::default();
+    let bulk_started = Instant::now();
     let groups = store.distinct_shard_groups(snapshot)?;
-    // `fact_files`/`fact_types` stay bulk-loaded: unlike the five families
-    // above, nothing in this crate reads their CONTENT (only their `.len()`,
-    // to cross-check `Store::fact_counts`), and their own size is bounded by
-    // the number of distinct files/types rather than the synthesized session
-    // count, so converting them is not this stage's concern.
-    let fact_files = store.fact_files(snapshot)?;
-    let fact_types = store.fact_types(snapshot)?;
+    // `fact_files`/`fact_types` are COUNTED, never loaded: nothing in this
+    // crate reads their content -- only their row count, to cross-check
+    // `Store::fact_counts`' stored-count aggregate against the actual rows.
+    // The old bulk loads' assumption that "their size is bounded by the
+    // number of distinct files/types" was wrong at kernel scale: both
+    // readers expand per REGISTRATION, so `Store::fact_files` was building
+    // 4,784,595 `FileFact`s (each with an owned path) for one `.len()`
+    // call, ~20s of validation's own time (plan/codekb.md item 53).
+    let fact_file_rows = store.fact_file_row_count(snapshot)?;
+    let fact_type_rows = store.fact_type_row_count(snapshot)?;
     let build_contexts = store.build_contexts(snapshot)?;
     let extractor_runs = store.extractor_runs(snapshot)?;
     let norm_symbols = store.norm_symbols(snapshot)?;
@@ -313,8 +365,8 @@ pub fn validate_snapshot(
     // see this module's doc comment and `verify_family_total`'s for why a
     // range check against this total is sound.
     let fact_counts = store.fact_counts(snapshot)?;
-    verify_family_total("fact_files", fact_files.len(), fact_counts.files)?;
-    verify_family_total("fact_types", fact_types.len(), fact_counts.types)?;
+    verify_family_total("fact_files", fact_file_rows, fact_counts.files)?;
+    verify_family_total("fact_types", fact_type_rows, fact_counts.types)?;
 
     // Every rule below trusts these as `u64` (widening `usize` once, here,
     // rather than at every `id < total` comparison a rule makes).
@@ -357,6 +409,7 @@ pub fn validate_snapshot(
     // a registration-invariant per-physical-row property (language,
     // resolution state, source-span presence) by multiplying that shard's
     // own count by its registration count.
+    timings.bulk_reads = bulk_started.elapsed();
     let mut shard_cache: HashMap<i64, ShardPhysical> = HashMap::with_capacity(groups.len());
     let mut symbols_loaded = 0usize;
     let mut evidence_loaded = 0usize;
@@ -370,16 +423,37 @@ pub fn validate_snapshot(
         let first = first_registration(group)?;
         let multiplicity = group.registrations.len();
 
+        let read_started = Instant::now();
         let symbols = store.shard_validation_symbols(group.shard_id, first.build_context_id)?;
+        timings.read_symbols = timings.read_symbols.saturating_add(read_started.elapsed());
+        let read_started = Instant::now();
         let evidence = store.shard_validation_evidence(group.shard_id, first.build_context_id)?;
+        timings.read_evidence = timings.read_evidence.saturating_add(read_started.elapsed());
+        let read_started = Instant::now();
         let relations = store.shard_relations(group.shard_id, first.build_context_id)?;
+        timings.read_relations = timings
+            .read_relations
+            .saturating_add(read_started.elapsed());
+        let read_started = Instant::now();
         let call_sites = store.shard_call_sites(group.shard_id, first.build_context_id)?;
+        timings.read_call_sites = timings
+            .read_call_sites
+            .saturating_add(read_started.elapsed());
+        let read_started = Instant::now();
         let call_targets = store.shard_call_targets(group.shard_id)?;
+        timings.read_call_targets = timings
+            .read_call_targets
+            .saturating_add(read_started.elapsed());
+        let read_started = Instant::now();
         let stable_keys = if normalizing {
             store.shard_symbol_stable_keys(group.shard_id)?
         } else {
             Vec::new()
         };
+        timings.read_stable_keys = timings
+            .read_stable_keys
+            .saturating_add(read_started.elapsed());
+        let scan_started = Instant::now();
 
         symbols_loaded = checked_add_mul(symbols_loaded, symbols.len(), multiplicity)?;
         evidence_loaded = checked_add_mul(evidence_loaded, evidence.len(), multiplicity)?;
@@ -456,6 +530,7 @@ pub fn validate_snapshot(
                 stable_keys,
             },
         );
+        timings.pass1_scan = timings.pass1_scan.saturating_add(scan_started.elapsed());
     }
 
     verify_family_total("symbols", symbols_loaded, fact_counts.symbols)?;
@@ -467,6 +542,7 @@ pub fn validate_snapshot(
     // `snapshot_shard_entries` (and therefore every pre-Stage-6e bulk
     // reader) produced, since a shard's five family offsets advance in
     // lock-step per registration (`ShardRegistration`'s own doc comment).
+    let flatten_started = Instant::now();
     let mut registrations: Vec<(i64, ShardRegistration)> = Vec::new();
     for group in &groups {
         for registration in &group.registrations {
@@ -474,15 +550,25 @@ pub fn validate_snapshot(
         }
     }
     registrations.sort_by_key(|(_, registration)| registration.symbol_offset);
+    timings.registration_flatten = flatten_started.elapsed();
 
     let mut violations = Vec::new();
+    let rule_started = Instant::now();
     check_evidence_exists(
         &registrations,
         &shard_cache,
         evidence_total,
         &mut violations,
     )?;
+    timings.rule_evidence_exists = timings
+        .rule_evidence_exists
+        .saturating_add(rule_started.elapsed());
+    let rule_started = Instant::now();
     check_relation_endpoints_exist(&registrations, &shard_cache, symbol_total, &mut violations)?;
+    timings.rule_relation_endpoints_exist = timings
+        .rule_relation_endpoints_exist
+        .saturating_add(rule_started.elapsed());
+    let rule_started = Instant::now();
     check_call_site_caller_exists(
         &registrations,
         &shard_cache,
@@ -490,6 +576,10 @@ pub fn validate_snapshot(
         fact_type_total,
         &mut violations,
     )?;
+    timings.rule_call_site_caller_exists = timings
+        .rule_call_site_caller_exists
+        .saturating_add(rule_started.elapsed());
+    let rule_started = Instant::now();
     check_call_target_refs_exist(
         &registrations,
         &shard_cache,
@@ -497,25 +587,39 @@ pub fn validate_snapshot(
         symbol_total,
         &mut violations,
     )?;
+    timings.rule_call_target_refs_exist = timings
+        .rule_call_target_refs_exist
+        .saturating_add(rule_started.elapsed());
+    let rule_started = Instant::now();
     check_resolution_target_shapes(&registrations, &shard_cache, &mut violations)?;
+    timings.rule_resolution_target_shapes = timings
+        .rule_resolution_target_shapes
+        .saturating_add(rule_started.elapsed());
+    let rule_started = Instant::now();
     check_span_files_declared(
         &registrations,
         &shard_cache,
         known_file_total,
         &mut violations,
     )?;
+    timings.rule_span_files_declared = timings
+        .rule_span_files_declared
+        .saturating_add(rule_started.elapsed());
 
     // Rule 8 (`fact_context_exists`): already a per-shard check -- see
     // `check_fact_context_exists`'s own doc comment for why a per-fact loop
     // can never find anything this cannot.
+    let rule_started = Instant::now();
     let registered_shard_contexts = store.registered_shard_build_contexts(snapshot)?;
     check_fact_context_exists(
         &registered_shard_contexts,
         &build_context_ids,
         &mut violations,
     );
+    timings.rule_fact_context_exists = rule_started.elapsed();
 
     if normalizing {
+        let rule_started = Instant::now();
         check_norm_map_complete_forward(
             &registrations,
             &shard_cache,
@@ -523,23 +627,36 @@ pub fn validate_snapshot(
             &norm_ids,
             &mut violations,
         )?;
+        timings.rule_norm_map_complete = rule_started.elapsed();
+        let build_started = Instant::now();
         let resolver = store.build_symbol_norm_resolver(&groups, &stable_key_to_norm)?;
+        timings.norm_resolver_build = build_started.elapsed();
+        let rule_started = Instant::now();
         check_norm_map_complete_backward(&norm_symbols, &resolver, symbol_total, &mut violations);
+        timings.rule_norm_map_complete = timings
+            .rule_norm_map_complete
+            .saturating_add(rule_started.elapsed());
     }
 
+    let build_started = Instant::now();
     let call_site_resolver = CallSiteResolver::build(&groups, &shard_cache)?;
+    timings.call_site_resolver_build = build_started.elapsed();
+    let rule_started = Instant::now();
     check_effective_completeness_never_stronger(
         &call_site_resolver,
         &shard_cache,
         &effective_completeness,
         &mut violations,
     )?;
+    timings.rule_effective_completeness = rule_started.elapsed();
+    let rule_started = Instant::now();
     check_widened_targets_reference_valid_norm_symbols(
         call_site_total,
         &norm_ids,
         &widened_call_targets,
         &mut violations,
     );
+    timings.rule_widened_targets = rule_started.elapsed();
 
     let metrics = compute_metrics(
         symbols_loaded,
@@ -557,6 +674,7 @@ pub fn validate_snapshot(
     Ok(ValidationReport {
         violations,
         metrics,
+        timings,
     })
 }
 

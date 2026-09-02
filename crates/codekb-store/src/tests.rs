@@ -29,7 +29,7 @@ use crate::{
 /// so a test asserting against it actually checks the implementation against
 /// the number of migrations shipped, instead of against itself. Bump this
 /// alongside `migrations.rs`'s `MIGRATIONS` whenever a new migration lands.
-const CURRENT_SCHEMA_VERSION: u32 = 14;
+const CURRENT_SCHEMA_VERSION: u32 = 15;
 
 const ALL_STATES: [SnapshotState; 8] = [
     SnapshotState::Creating,
@@ -2552,7 +2552,7 @@ fn write_normalization_requires_normalizing_state() {
         .expect("creating -> extracting");
 
     let err = store
-        .write_normalization(snapshot, &[], &[])
+        .write_normalization(snapshot, &[])
         .expect_err("write_normalization must reject a non-Normalizing snapshot");
     match err {
         StoreError::NotNormalizing {
@@ -2601,7 +2601,7 @@ fn norm_tables_round_trip_through_store_read_back_apis() {
         ],
     };
     ingest(&store, snapshot, &batch).expect("ingest batch");
-    let matched_file = store
+    let _matched_file = store
         .record_file(snapshot, "src/app.cpp", "hash1")
         .expect("record file");
     store
@@ -2620,11 +2620,7 @@ fn norm_tables_round_trip_through_store_read_back_apis() {
         corroborated_by_lower_authority: false,
     };
     store
-        .write_normalization(
-            snapshot,
-            std::slice::from_ref(&norm_row),
-            &[(FileId(0), Some(matched_file)), (FileId(1), None)],
-        )
+        .write_normalization(snapshot, std::slice::from_ref(&norm_row))
         .expect("write normalization");
 
     assert_eq!(
@@ -2656,16 +2652,15 @@ fn norm_tables_round_trip_through_store_read_back_apis() {
             .expect("session_symbols_of"),
         vec![canonical.id, other.id]
     );
-    assert_eq!(
-        store.norm_files(snapshot).expect("norm_files"),
-        vec![(FileId(0), Some(matched_file)), (FileId(1), None)]
-    );
+    // `norm_files` was dropped by migration 15 (plan/codekb.md item 53):
+    // nothing in production read it, and it cost 4.78M row inserts per
+    // kernel update. `write_normalization` now writes `norm_symbols` only.
 
     // Re-running the write into the same snapshot conflicts with the
     // existing primary key: `write_normalization` never silently overwrites
     // a prior run's output.
     let err = store
-        .write_normalization(snapshot, std::slice::from_ref(&norm_row), &[])
+        .write_normalization(snapshot, std::slice::from_ref(&norm_row))
         .expect_err("a repeat write_normalization call must be rejected");
     assert!(matches!(err, StoreError::DuplicateFact { .. }));
 }
@@ -2728,7 +2723,7 @@ fn all_norm_symbol_map_reads_the_whole_map_in_one_call() {
         corroborated_by_lower_authority: false,
     };
     store
-        .write_normalization(snapshot, std::slice::from_ref(&norm_row), &[])
+        .write_normalization(snapshot, std::slice::from_ref(&norm_row))
         .expect("write normalization");
 
     assert_eq!(
@@ -3232,7 +3227,7 @@ fn norm_id_of_derived_join_uses_index_search() {
         corroborated_by_lower_authority: false,
     };
     store
-        .write_normalization(snapshot, std::slice::from_ref(&norm_row), &[])
+        .write_normalization(snapshot, std::slice::from_ref(&norm_row))
         .expect("write normalization");
 
     let guard = store.lock().expect("lock connection");
@@ -3573,6 +3568,50 @@ fn database_created_at_version_13_upgrades_to_14_with_the_compressed_registratio
             .expect("compressed-registration table must exist");
         assert_eq!(kind, "table", "{table} must be a real table");
     }
+}
+
+/// A schema-14 database must migrate cleanly to 15 (plan/codekb.md item
+/// 53): unlike migrations 7/10/11/12/14, dropping the unreferenced
+/// `norm_files` table cannot invalidate any snapshot, so an existing
+/// snapshot must SURVIVE the upgrade -- an existing kernel/Autoware index
+/// keeps working without a re-extract.
+#[test]
+fn database_created_at_version_14_upgrades_to_15_without_discarding_snapshots() {
+    let path = temp_db_path("upgrade-14-to-15");
+    {
+        let raw = rusqlite::Connection::open(&path).expect("open raw connection");
+        for sql in crate::migrations::MIGRATIONS_THROUGH_14 {
+            raw.execute_batch(sql).expect("apply migration through 14");
+        }
+        raw.pragma_update(None, "user_version", 14_i64)
+            .expect("set user_version to 14");
+    }
+
+    let store = Store::open(&path).expect("open must upgrade from version 14 cleanly");
+    let snapshot = store.create_snapshot(1, "t").expect("create snapshot");
+    let build_context = store
+        .intern_build_context(snapshot, Language::Cxx, "hash-a", "{}")
+        .expect("intern build context");
+    ingest(&store, snapshot, &full_fact_batch(build_context)).expect("ingest batch");
+    assert_eq!(store.all_symbols(snapshot).expect("all symbols").len(), 2);
+    drop(store);
+
+    let raw = rusqlite::Connection::open(&path).expect("reopen raw connection");
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+    let norm_files_rows: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'norm_files'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query sqlite_master");
+    assert_eq!(
+        norm_files_rows, 0,
+        "migration 15 must drop the norm_files table"
+    );
 }
 
 /// [`Store::collect_garbage`]'s best-effort `PRAGMA incremental_vacuum` step
@@ -4091,7 +4130,7 @@ fn build_symbol_norm_resolver_matches_all_norm_symbol_map_across_shared_and_unsh
         },
     ];
     store
-        .write_normalization(dest, &norm_rows, &[])
+        .write_normalization(dest, &norm_rows)
         .expect("write normalization");
 
     let expected = store
@@ -4328,7 +4367,7 @@ fn build_symbol_norm_resolver_resolves_every_id_across_a_reused_shards_offset_ti
         },
     ];
     store
-        .write_normalization(dest, &norm_rows, &[])
+        .write_normalization(dest, &norm_rows)
         .expect("write normalization");
 
     let expected = store
@@ -4446,7 +4485,7 @@ fn symbols_by_id_and_locate_symbol_are_not_affected_by_the_offset_tie() {
         corroborated_by_lower_authority: false,
     }];
     store
-        .write_normalization(dest, &norm_rows, &[])
+        .write_normalization(dest, &norm_rows)
         .expect("write normalization");
 
     let norm_id = store

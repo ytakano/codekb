@@ -24,12 +24,26 @@ deliberately broken code); formal models under `specs/` (see "Formal models" bel
 fuzzing under `fuzz/` (workspace-excluded, `fuzz/README.md`).
 
 The numbered list at the end of `plan/codekb.md` is the campaign log — read the latest
-items (40s) for what just happened and the open follow-ups recorded inside them. Landmark
-state as of 2026-08-20 (items 43-45): the Linux kernel defconfig (3,089 TUs) indexes in
-~39min/8.9GB via per-header block dedup (163M synthesized sessions -> 556k identities,
-normalize 94s, validate 109s, 0 violations); C ops-struct function-pointer calls resolve
-to May candidate sets (callers of `ext4_file_read_iter` through `f_op->read_iter` work);
-Autoware C++ ground-truth labels hold at 1.000/1.000/1.000.
+items (40s-50s) for what just happened and the open follow-ups recorded inside them;
+item 0 is the consolidated index of what is still open. Landmark state as of 2026-09-02
+(items 43-53): the Linux kernel defconfig (3,089 TUs) indexes fully in ~33min/6.5GB via
+per-header block dedup (163M synthesized sessions -> 555k identities, 0 violations), and
+a single-file INCREMENTAL update is ~3min end to end — registration 3.9s (item 52's
+interned segment lists cut ~2M rows/update to ~3k), normalization 71.5s and validation
+85.0s (item 53), decide ~2s (item 50), with a no-change update short-circuiting in ~5s.
+C ops-struct function-pointer calls resolve to May candidate sets (callers of
+`ext4_file_read_iter` through `f_op->read_iter` work); Autoware C++ ground-truth labels
+hold at 1.000/1.000/1.000.
+
+Recurring defect class worth knowing before touching the store: several of those wins
+were the SAME mistake in different places — data expanded once per REGISTRATION when
+only a per-PHYSICAL-SHARD value (or just a count) was needed. It has appeared as
+inflated fact totals (DEFECT-B), whole-table `GROUP BY`s nobody consumed (item 51), a
+4.8M-row table with no production reader (item 53), and bulk loads used only for
+`.len()` (item 53). Registration multiplicity is ~22x on the kernel, so the pattern is
+never a rounding error there. Its mirror image is just as costly: a per-registration
+READ must be index-backed against the FULL-INDEX row count, not the incremental one
+(item 52's O(n^2) regression, caught only by a kernel run).
 
 External dogfooding targets on this machine (not in the repo):
 - Linux kernel tree: `~/program/c/linux` (defconfig, clang-18, `compile_commands.json`,

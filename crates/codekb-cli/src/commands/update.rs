@@ -1962,6 +1962,104 @@ fn context_identity_multiset(
 /// # Errors
 ///
 /// Propagates store, normalization, and validation failures, and returns
+/// Reports one [`codekb_normalize::NormalizeTimings`] as its own
+/// phase-timing lines (plan/codekb.md item 53): normalization was one
+/// opaque ~117s bucket on the kernel, and picking a target without knowing
+/// which stage owns it is exactly the mistake item 48's instrumentation
+/// exists to prevent.
+fn push_normalize_timing_buckets(
+    summary: &mut UpdateSummary,
+    timings: &codekb_normalize::NormalizeTimings,
+) {
+    for (label, duration) in [
+        ("normalize: shard symbol reads", timings.read_shard_symbols),
+        ("normalize: aggregate", timings.aggregate),
+        ("normalize: resolve norm rows", timings.resolve),
+        ("normalize: reconcile files", timings.reconcile_files),
+        ("normalize: write norm tables", timings.write_normalization),
+        (
+            "normalize: norm resolver build",
+            timings.norm_resolver_build,
+        ),
+        ("normalize: widen candidate sets", timings.widen),
+        ("normalize: write overlays", timings.write_overlays),
+    ] {
+        summary.phase_timings.push((label.into(), duration));
+    }
+}
+
+/// Reports one [`codekb_validate::ValidateTimings`] as its own phase-timing
+/// lines -- the validation half of [`push_normalize_timing_buckets`]'s
+/// rationale. The per-shard read buckets are summed across every distinct
+/// shard; the per-rule buckets each cover one whole pass over the
+/// snapshot's registrations.
+fn push_validate_timing_buckets(
+    summary: &mut UpdateSummary,
+    timings: &codekb_validate::ValidateTimings,
+) {
+    for (label, duration) in [
+        ("validate: bulk reads", timings.bulk_reads),
+        ("validate: read symbols", timings.read_symbols),
+        ("validate: read evidence", timings.read_evidence),
+        ("validate: read relations", timings.read_relations),
+        ("validate: read call sites", timings.read_call_sites),
+        ("validate: read call targets", timings.read_call_targets),
+        ("validate: read stable keys", timings.read_stable_keys),
+        ("validate: pass 1 scan", timings.pass1_scan),
+        (
+            "validate: registration flatten",
+            timings.registration_flatten,
+        ),
+        (
+            "validate: rule evidence_exists",
+            timings.rule_evidence_exists,
+        ),
+        (
+            "validate: rule relation_endpoints_exist",
+            timings.rule_relation_endpoints_exist,
+        ),
+        (
+            "validate: rule call_site_caller_exists",
+            timings.rule_call_site_caller_exists,
+        ),
+        (
+            "validate: rule call_target_refs_exist",
+            timings.rule_call_target_refs_exist,
+        ),
+        (
+            "validate: rule resolution_target_shapes",
+            timings.rule_resolution_target_shapes,
+        ),
+        (
+            "validate: rule span_files_declared",
+            timings.rule_span_files_declared,
+        ),
+        (
+            "validate: rule fact_context_exists",
+            timings.rule_fact_context_exists,
+        ),
+        (
+            "validate: rule norm_map_complete",
+            timings.rule_norm_map_complete,
+        ),
+        ("validate: norm resolver build", timings.norm_resolver_build),
+        (
+            "validate: call site resolver build",
+            timings.call_site_resolver_build,
+        ),
+        (
+            "validate: rule effective_completeness",
+            timings.rule_effective_completeness,
+        ),
+        (
+            "validate: rule widened_targets",
+            timings.rule_widened_targets,
+        ),
+    ] {
+        summary.phase_timings.push((label.into(), duration));
+    }
+}
+
 /// [`CliError::ValidationFailed`] if validation completes with violations.
 fn normalize_and_validate(
     store: &Store,
@@ -1970,10 +2068,11 @@ fn normalize_and_validate(
 ) -> Result<(), CliError> {
     store.advance_snapshot(snapshot, SnapshotState::Normalizing)?;
     let norm_started = std::time::Instant::now();
-    let norm_stats = codekb_normalize::normalize_snapshot(store, snapshot)?;
+    let (norm_stats, norm_timings) = codekb_normalize::normalize_snapshot(store, snapshot)?;
     summary
         .phase_timings
         .push(("normalization".into(), norm_started.elapsed()));
+    push_normalize_timing_buckets(summary, &norm_timings);
     apply_norm_stats(summary, &norm_stats);
 
     store.advance_snapshot(snapshot, SnapshotState::Validating)?;
@@ -1982,6 +2081,7 @@ fn normalize_and_validate(
     summary
         .phase_timings
         .push(("validation".into(), validate_started.elapsed()));
+    push_validate_timing_buckets(summary, &validation.timings);
     summary.validation_violations = validation.violations.len();
     summary.validation_exact = validation.metrics.call_sites.exact;
     summary.validation_candidate_set = validation.metrics.call_sites.candidate_set;

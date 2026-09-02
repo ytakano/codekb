@@ -31,7 +31,7 @@
 //! * the Phase 5 normalization identity overlay
 //!   ([`Store::write_normalization`], [`Store::norm_symbols`],
 //!   [`Store::norm_id_of`], [`Store::session_symbols_of`],
-//!   [`Store::all_norm_symbol_map`], [`Store::norm_files`]; see the `norm`
+//!   [`Store::all_norm_symbol_map`]; see the `norm`
 //!   module docs) -- the SQL side of `codekb-normalize`'s
 //!   `normalize_snapshot`. As of migration 11, every symbol-to-norm-id
 //!   answer above is derived at read time from `symbols.stable_key_id`

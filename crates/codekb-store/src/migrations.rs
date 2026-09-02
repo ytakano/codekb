@@ -1085,6 +1085,31 @@ FROM snapshot_registrations sr
 JOIN registration_list_entries e ON e.list_id = sr.list_id;
 ";
 
+/// Migration 15 (plan/codekb.md item 53): drops `norm_files`.
+///
+/// The table recorded one `(fact_file_id -> file_id)` reconciliation row per
+/// VIRTUAL fact-file id, i.e. one per REGISTRATION of every physical shard's
+/// files -- 4,784,595 rows on the Linux kernel against 1,205,610 physical
+/// `fact_files` rows, rewritten row by row on every update (measured: ~45s
+/// of normalization's 50.6s "write norm tables" bucket). Nothing in
+/// production ever read it: `Store::norm_files`' only callers were this
+/// workspace's own tests, and the table appears nowhere in
+/// `plan/codekb.md` or `docs/semantic-model.md`. The reconciliation itself
+/// stays -- its matched/unmatched COUNTS are what `codekb update` reports --
+/// only the per-row table is gone, exactly like migration 11 dropped
+/// `norm_symbol_map` once every consumer turned out to be logical (item 37).
+/// The mapping remains derivable at any time from `fact_files` and `files`
+/// by the same path equality `reconcile_files` applies, so a future reader
+/// can recompute it without this table.
+///
+/// Unlike migrations 7/10/11/12/14 this is NOT destructive: dropping one
+/// unreferenced table cannot invalidate any surviving snapshot, so existing
+/// indexes keep working without a re-extract. It does free a large amount of
+/// space, hence the `VACUUM`.
+const MIGRATION_15: &str = r"
+DROP TABLE norm_files;
+";
+
 /// SQL executed by each migration step, in order.
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -1101,6 +1126,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_12,
     MIGRATION_13,
     MIGRATION_14,
+    MIGRATION_15,
 ];
 
 /// Every migration's SQL for schema versions 1 through 9, in order --
@@ -1204,15 +1230,38 @@ pub(crate) const MIGRATIONS_THROUGH_13: [&str; 13] = [
     MIGRATION_13,
 ];
 
+/// Every migration's SQL for schema versions 1 through 14, in order --
+/// test-only, mirroring [`MIGRATIONS_THROUGH_13`] one migration further so
+/// `tests.rs` can build a schema-14 database (pre-dating migration 15's
+/// `norm_files` drop) and exercise that specific upgrade step in isolation.
+#[cfg(test)]
+pub(crate) const MIGRATIONS_THROUGH_14: [&str; 14] = [
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+    MIGRATION_6,
+    MIGRATION_7,
+    MIGRATION_8,
+    MIGRATION_9,
+    MIGRATION_10,
+    MIGRATION_11,
+    MIGRATION_12,
+    MIGRATION_13,
+    MIGRATION_14,
+];
+
 /// 1-based migration indices (matching [`MIGRATIONS`]'s numbering) after
 /// which [`run_migrations`] must run a standalone `VACUUM`: migrations 7,
 /// 10, 11, 12, and 14 each drop and recreate a substantial fraction of the
-/// database's fact tables, so the database file is left with a large
-/// amount of free space `VACUUM` reclaims. `VACUUM` cannot run inside
+/// database's fact tables, and migration 15 drops a multi-million-row table
+/// outright, so the database file is left with a large amount of free space
+/// `VACUUM` reclaims. `VACUUM` cannot run inside
 /// [`apply_migration`]'s own transaction (SQLite rejects it there), so it
 /// runs once, in autocommit mode, immediately after that migration's own
 /// transaction commits.
-const VACUUM_AFTER_MIGRATIONS: [u32; 5] = [7, 10, 11, 12, 14];
+const VACUUM_AFTER_MIGRATIONS: [u32; 6] = [7, 10, 11, 12, 14, 15];
 
 /// The one migration after which [`run_migrations`] additionally switches
 /// the database to incremental auto-vacuum mode before the mandatory

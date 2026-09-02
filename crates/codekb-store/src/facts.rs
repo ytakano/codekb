@@ -3278,6 +3278,83 @@ fn read_shard_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShardEntry> {
     })
 }
 
+impl Store {
+    /// Number of `fact_files` rows `snapshot`'s registrations reference,
+    /// counted per REGISTRATION (a shard shared by N contexts contributes
+    /// its rows N times) -- the same multiplicity [`Store::fact_counts`]
+    /// reports, computed by actually counting the rows instead of summing
+    /// the stored per-shard counts.
+    ///
+    /// Exists so `codekb-validate` can cross-check the two against each
+    /// other (a shard whose stored `fact_file_count` disagrees with its
+    /// actual rows is a corruption it must catch) WITHOUT materializing
+    /// every row: [`Store::fact_files`] builds one `FileFact` with an owned
+    /// path per registered row -- 4,784,595 of them on the Linux kernel --
+    /// and validation only ever took its `.len()` (plan/codekb.md item 53).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::SnapshotNotFound`] if `snapshot` does not
+    /// exist, or [`StoreError::Sqlite`] on database failure.
+    pub fn fact_file_row_count(&self, snapshot: SnapshotId) -> Result<usize, StoreError> {
+        let guard = self.lock()?;
+        snapshot_state_conn(&guard, snapshot)?;
+        count_shard_scoped(&guard, "fact_files", snapshot_id_to_sql(snapshot)?)
+    }
+
+    /// Every PHYSICAL `fact_files` row `snapshot` references, as
+    /// `(relative_path, registration multiplicity)` -- each distinct
+    /// shard's rows once, paired with how many of the snapshot's
+    /// registrations include that shard.
+    ///
+    /// The registration-expanded form ([`Store::fact_files`]) materializes
+    /// one owned `FileFact` per registered row; a caller that only needs
+    /// per-path COUNTS (`codekb-normalize`'s file reconciliation) gets the
+    /// same totals from this at physical-row cost -- 1,205,610 rows instead
+    /// of 4,784,595 on the Linux kernel (plan/codekb.md item 53).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::SnapshotNotFound`] if `snapshot` does not
+    /// exist, or [`StoreError::Sqlite`] on database failure.
+    pub fn all_shard_fact_files(
+        &self,
+        snapshot: SnapshotId,
+    ) -> Result<Vec<(String, usize)>, StoreError> {
+        let guard = self.lock()?;
+        snapshot_state_conn(&guard, snapshot)?;
+        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
+        let mut stmt = guard.prepare(
+            "SELECT f.relative_path, COUNT(*) \
+             FROM fact_files f \
+             JOIN registration_list_entries e ON e.shard_id = f.shard_id \
+             JOIN snapshot_registrations sr ON sr.list_id = e.list_id \
+             WHERE sr.snapshot_id = ?1 \
+             GROUP BY f.shard_id, f.id, f.relative_path",
+        )?;
+        let rows = stmt.query_map(params![snapshot_sql], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (path, count) = row?;
+            out.push((path, usize_from_i64(count)?));
+        }
+        Ok(out)
+    }
+
+    /// [`Store::fact_file_row_count`]'s `fact_types` twin.
+    ///
+    /// # Errors
+    ///
+    /// See [`Store::fact_file_row_count`].
+    pub fn fact_type_row_count(&self, snapshot: SnapshotId) -> Result<usize, StoreError> {
+        let guard = self.lock()?;
+        snapshot_state_conn(&guard, snapshot)?;
+        count_shard_scoped(&guard, "fact_types", snapshot_id_to_sql(snapshot)?)
+    }
+}
+
 fn count_shard_scoped(
     conn: &Connection,
     table: &'static str,

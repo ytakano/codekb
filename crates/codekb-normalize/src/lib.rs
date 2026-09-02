@@ -41,4 +41,4 @@ mod normalize;
 mod tests;
 
 pub use error::NormalizeError;
-pub use normalize::{NormalizeStats, normalize_snapshot};
+pub use normalize::{NormalizeStats, NormalizeTimings, normalize_snapshot};

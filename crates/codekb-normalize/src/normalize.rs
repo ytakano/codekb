@@ -19,6 +19,7 @@
 //! query layer proves it needs that (YAGNI).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use codekb_schema::{
     CallSiteId, CandidateCompleteness, EdgeProvenance, FileId, Language, RelationKind, Resolution,
@@ -30,6 +31,39 @@ use codekb_store::{
 };
 
 use crate::error::NormalizeError;
+
+/// Wall time of each stage of one [`normalize_snapshot`] call, so `codekb
+/// update`'s phase report can show WHERE normalization's cost sits instead
+/// of one opaque bucket (plan/codekb.md item 53; the same
+/// measurement-first discipline item 48 established for ingest).
+///
+/// Deliberately returned ALONGSIDE [`NormalizeStats`] rather than inside
+/// it: `NormalizeStats`' own equality is the determinism contract this
+/// crate's tests assert across two identically-built snapshots
+/// (`normalization_is_deterministic_across_identically_built_snapshots`),
+/// and wall times are the one thing in this crate that is legitimately
+/// different between two identical runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NormalizeTimings {
+    /// Step 1's per-distinct-shard `shard_normalization_symbols` reads.
+    pub read_shard_symbols: Duration,
+    /// Step 1's in-memory `stable_key_id` aggregation over those rows.
+    pub aggregate: Duration,
+    /// Steps 2-3 (`resolve_norm_rows`): stable-key batch read, group sort,
+    /// dense norm-id assignment, canonical-symbol fetch, row build.
+    pub resolve: Duration,
+    /// `reconcile_files`.
+    pub reconcile_files: Duration,
+    /// `Store::write_normalization` (the `norm_symbols`/`norm_files` write).
+    pub write_normalization: Duration,
+    /// `Store::build_symbol_norm_resolver`.
+    pub norm_resolver_build: Duration,
+    /// `widen_candidate_sets` (Part 3's merge-time widening overlay).
+    pub widen: Duration,
+    /// Writing the two widening overlay tables.
+    pub write_overlays: Duration,
+}
 
 /// Counts produced by one [`normalize_snapshot`] run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -328,7 +362,6 @@ fn to_virtual_call_site(
 /// against its discovery-time `files` table (step 5 of
 /// [`normalize_snapshot`]).
 struct FileReconciliation {
-    file_map: Vec<(FileId, Option<FileId>)>,
     files_matched: usize,
     files_unmatched: usize,
 }
@@ -339,7 +372,13 @@ fn reconcile_files(
     store: &Store,
     snapshot: SnapshotId,
 ) -> Result<FileReconciliation, NormalizeError> {
-    let fact_files = store.fact_files(snapshot)?;
+    // Physical rows, then multiplied by each shard's registration count --
+    // never `Store::fact_files`, which expands to one owned `FileFact` per
+    // REGISTRATION (4,784,595 of them on the Linux kernel against 1,205,610
+    // physical rows) when all this needs is two counters (plan/codekb.md
+    // item 53; the same physical-vs-registration correction DEFECT-B made
+    // for fact counting).
+    let fact_files = store.all_shard_fact_files(snapshot)?;
     let snapshot_files = store.files(snapshot)?;
 
     let mut by_path: HashMap<&str, FileId> = HashMap::with_capacity(snapshot_files.len());
@@ -347,28 +386,26 @@ fn reconcile_files(
         by_path.insert(path.as_str(), *file_id);
     }
 
-    let mut file_map = Vec::with_capacity(fact_files.len());
+    // Counts only: the per-row `(fact_file_id -> file_id)` table this used
+    // to materialize (`norm_files`) had no production reader and was dropped
+    // by migration 15 (plan/codekb.md item 53) -- it cost 4.78M row inserts
+    // per kernel update. The matched/unmatched counters ARE consumed (the
+    // `codekb update` summary reports them), so the path matching itself
+    // stays exactly as it was.
     let mut files_matched = 0usize;
     let mut files_unmatched = 0usize;
-    for file in &fact_files {
-        let resolved = by_path.get(file.relative_path.as_str()).copied();
-        match resolved {
-            Some(_) => {
-                files_matched = files_matched
-                    .checked_add(1)
-                    .ok_or(NormalizeError::CountOverflow)?;
-            }
-            None => {
-                files_unmatched = files_unmatched
-                    .checked_add(1)
-                    .ok_or(NormalizeError::CountOverflow)?;
-            }
-        }
-        file_map.push((file.id, resolved));
+    for (relative_path, multiplicity) in &fact_files {
+        let target = if by_path.contains_key(relative_path.as_str()) {
+            &mut files_matched
+        } else {
+            &mut files_unmatched
+        };
+        *target = target
+            .checked_add(*multiplicity)
+            .ok_or(NormalizeError::CountOverflow)?;
     }
 
     Ok(FileReconciliation {
-        file_map,
         files_matched,
         files_unmatched,
     })
@@ -411,7 +448,7 @@ fn reconcile_files(
 pub fn normalize_snapshot(
     store: &Store,
     snapshot: SnapshotId,
-) -> Result<NormalizeStats, NormalizeError> {
+) -> Result<(NormalizeStats, NormalizeTimings), NormalizeError> {
     // Step 1: one `distinct_shard_groups` call, then exactly one physical
     // scan per DISTINCT shard (never once per registration): aggregate per
     // `stable_key_id` (`argmin (rank, no_def, virtual_id)`, `min_rank`,
@@ -420,6 +457,7 @@ pub fn normalize_snapshot(
     // `GroupAggregate::observe_n` rather than by re-reading the same
     // physical row once per registration -- O(physical symbols) time and
     // memory (plus O(groups)), not O(synthesized sessions).
+    let mut timings = NormalizeTimings::default();
     let groups = store.distinct_shard_groups(snapshot)?;
     let authorities = store.authority_lookup_map()?;
 
@@ -432,7 +470,12 @@ pub fn normalize_snapshot(
         let multiplicity_usize =
             usize::try_from(multiplicity).map_err(|_| NormalizeError::CountOverflow)?;
 
+        let read_started = Instant::now();
         let physical_rows = store.shard_normalization_symbols(group.shard_id, &authorities)?;
+        timings.read_shard_symbols = timings
+            .read_shard_symbols
+            .saturating_add(read_started.elapsed());
+        let aggregate_started = Instant::now();
         let contribution = physical_rows
             .len()
             .checked_mul(multiplicity_usize)
@@ -450,43 +493,61 @@ pub fn normalize_snapshot(
                 .or_insert_with(|| GroupAggregate::starting_at(rank, no_def, virtual_id))
                 .observe_n(rank, no_def, virtual_id, multiplicity)?;
         }
+        timings.aggregate = timings
+            .aggregate
+            .saturating_add(aggregate_started.elapsed());
     }
 
     // Steps 2-3: resolve the used stable keys, sort into group order, assign
     // dense norm ids, batch-fetch each group's canonical symbol, and build
     // every `NormSymbol` row -- see `resolve_norm_rows`'s own doc comment.
+    let stage_started = Instant::now();
     let resolved = resolve_norm_rows(store, snapshot, aggregates)?;
+    timings.resolve = stage_started.elapsed();
 
+    let stage_started = Instant::now();
     let reconciliation = reconcile_files(store, snapshot)?;
+    timings.reconcile_files = stage_started.elapsed();
     let norm_symbols = resolved.norm_rows.len();
 
-    store.write_normalization(snapshot, &resolved.norm_rows, &reconciliation.file_map)?;
+    let stage_started = Instant::now();
+    store.write_normalization(snapshot, &resolved.norm_rows)?;
+    timings.write_normalization = stage_started.elapsed();
 
     // Builds the `SymbolNormResolver` this run's widening pass needs, over
     // the `stable_key_id -> norm_id` map `resolve_norm_rows` just assigned --
     // see `Store::build_symbol_norm_resolver`'s own doc comment.
+    let stage_started = Instant::now();
     let norm_resolver = store.build_symbol_norm_resolver(&groups, &resolved.id_to_norm)?;
+    timings.norm_resolver_build = stage_started.elapsed();
 
     // Part 3 of the merge-time candidate widening effort: the merge-time
     // candidate-set widening overlay, computed over the norm-id space this
     // run just wrote, via `norm_resolver` rather than a dense
     // virtual-id-indexed vector or `store.all_norm_symbol_map`.
+    let stage_started = Instant::now();
     let widening = widen_candidate_sets(store, snapshot, &groups, &norm_resolver)?;
+    timings.widen = stage_started.elapsed();
+    let stage_started = Instant::now();
     store.write_widened_call_targets(snapshot, &widening.widened_rows)?;
     store.write_effective_completeness(snapshot, &widening.effective_rows)?;
+    timings.write_overlays = stage_started.elapsed();
 
-    Ok(NormalizeStats {
-        session_symbols,
-        norm_symbols,
-        cross_context_groups: resolved.cross_context_groups,
-        corroborated: resolved.corroborated,
-        files_matched: reconciliation.files_matched,
-        files_unmatched: reconciliation.files_unmatched,
-        widened_call_sites: widening.widened_call_sites,
-        widened_targets: widening.widened_targets,
-        degraded_call_sites: widening.degraded_call_sites,
-        widening_corrupt_declared_targets: widening.corrupt_declared_targets,
-    })
+    Ok((
+        NormalizeStats {
+            session_symbols,
+            norm_symbols,
+            cross_context_groups: resolved.cross_context_groups,
+            corroborated: resolved.corroborated,
+            files_matched: reconciliation.files_matched,
+            files_unmatched: reconciliation.files_unmatched,
+            widened_call_sites: widening.widened_call_sites,
+            widened_targets: widening.widened_targets,
+            degraded_call_sites: widening.degraded_call_sites,
+            widening_corrupt_declared_targets: widening.corrupt_declared_targets,
+        },
+        timings,
+    ))
 }
 
 /// Output of [`resolve_norm_rows`]: every [`NormSymbol`] row it built (in

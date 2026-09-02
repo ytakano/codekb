@@ -305,7 +305,7 @@ fn fully_valid_snapshot_has_zero_violations_and_expected_metrics() {
         })
         .collect();
     store
-        .write_normalization(snapshot, &norm_rows, &[(file0, None)])
+        .write_normalization(snapshot, &norm_rows)
         .expect("write normalization");
     store
         .advance_snapshot(snapshot, SnapshotState::Validating)
@@ -853,7 +853,7 @@ fn rule_norm_map_complete_flags_a_symbol_left_out_of_the_norm_map() {
     // of any more, so "unmapped" is now constructed by omitting the whole
     // group's identity row instead.
     store
-        .write_normalization(snapshot, &norm_rows, &[])
+        .write_normalization(snapshot, &norm_rows)
         .expect("write normalization");
 
     let report = validate_snapshot(&store, snapshot).expect("validate");
@@ -1094,7 +1094,7 @@ fn snapshot_with_one_candidate_set_call_site(
         corroborated_by_lower_authority: false,
     }];
     store
-        .write_normalization(snapshot, &norm_rows, &[])
+        .write_normalization(snapshot, &norm_rows)
         .expect("write normalization");
     snapshot
 }
@@ -1242,7 +1242,7 @@ fn snapshot_with_one_unresolved_call_site(store: &Store, failure: ResolutionFail
         corroborated_by_lower_authority: false,
     }];
     store
-        .write_normalization(snapshot, &norm_rows, &[])
+        .write_normalization(snapshot, &norm_rows)
         .expect("write normalization");
     snapshot
 }
@@ -1588,7 +1588,7 @@ fn rule_norm_map_complete_flags_a_canonical_symbol_that_does_not_map_back() {
     // finds nothing): symbol 0 derives to norm id 0 via `key0`, symbol 1
     // derives to norm id 1 via `key1`.
     store
-        .write_normalization(snapshot, &norm_rows, &[])
+        .write_normalization(snapshot, &norm_rows)
         .expect("write normalization");
 
     let report = validate_snapshot(&store, snapshot).expect("validate");

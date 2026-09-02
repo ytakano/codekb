@@ -41,18 +41,18 @@
 use std::collections::HashMap;
 
 use codekb_schema::{
-    FileId, SemanticAuthority, SnapshotId, SnapshotState, StableSymbolKey, SymbolId, SymbolKind,
+    SemanticAuthority, SnapshotId, SnapshotState, StableSymbolKey, SymbolId, SymbolKind,
 };
 use rusqlite::{Connection, OptionalExtension, named_params, params};
 
 use crate::contexts::language_from_text;
 use crate::error::StoreError;
 use crate::facts::{
-    enum_from_text, enum_to_text, file_id_to_sql, locate_symbol, lookup_stable_key_id,
-    map_duplicate, offset_i64, shard_symbol_stable_keys_conn, snapshot_shard_entries,
-    sql_to_symbol_id, stable_key_tuple, symbol_id_to_sql,
+    enum_from_text, enum_to_text, locate_symbol, lookup_stable_key_id, map_duplicate, offset_i64,
+    shard_symbol_stable_keys_conn, snapshot_shard_entries, sql_to_symbol_id, stable_key_tuple,
+    symbol_id_to_sql,
 };
-use crate::store::{Store, i64_to_u32, snapshot_id_to_sql, snapshot_state_conn, sql_to_file_id};
+use crate::store::{Store, i64_to_u32, snapshot_id_to_sql, snapshot_state_conn};
 
 /// Rejects `snapshot` unless it is exactly `Normalizing` (see this module's
 /// doc comment for why that is stricter than [`crate::contexts::ensure_mutable`]).
@@ -120,10 +120,16 @@ impl Store {
     /// identity row is the only write normalization needs -- the mapping
     /// from any session symbol to its norm id is derived at read time by
     /// [`Store::norm_id_of`]/[`Store::session_symbols_of`]/
-    /// [`Store::all_norm_symbol_map`] instead. `file_map` pairs a
-    /// (post-offset) extractor-local file ID (`FactBatch::files`' `FileId`
-    /// space) with the reconciled snapshot `files`-table [`FileId`], or
-    /// `None` when no snapshot file matched.
+    /// [`Store::all_norm_symbol_map`] instead.
+    ///
+    /// The companion `norm_files` table -- one reconciled
+    /// `(fact_file_id -> file_id)` row per VIRTUAL fact-file id -- was
+    /// dropped by migration 15 (plan/codekb.md item 53): nothing in
+    /// production read it, while writing it cost 4,784,595 row inserts per
+    /// Linux-kernel update. `codekb-normalize` still performs the
+    /// reconciliation and reports its matched/unmatched counts; only the
+    /// per-row table is gone, and the mapping stays derivable from
+    /// `fact_files` and `files` by the same path equality.
     ///
     /// # Errors
     ///
@@ -142,7 +148,6 @@ impl Store {
         &self,
         snapshot: SnapshotId,
         symbols: &[NormSymbol],
-        file_map: &[(FileId, Option<FileId>)],
     ) -> Result<(), StoreError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction()?;
@@ -151,9 +156,6 @@ impl Store {
 
         for symbol in symbols {
             insert_norm_symbol(&tx, snapshot_sql, snapshot, symbol)?;
-        }
-        for (fact_file_id, file_id) in file_map {
-            insert_norm_file(&tx, snapshot_sql, snapshot, *fact_file_id, *file_id)?;
         }
 
         tx.commit()?;
@@ -404,39 +406,6 @@ impl Store {
         }
         Ok(out)
     }
-
-    /// Every extractor-local-file-to-snapshot-file reconciliation recorded
-    /// in `snapshot`, as `(fact_file_id, file_id)` pairs ordered by
-    /// `fact_file_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] on database failure, or
-    /// [`StoreError::Corruption`] if a stored file ID does not fit its
-    /// storage width.
-    pub fn norm_files(
-        &self,
-        snapshot: SnapshotId,
-    ) -> Result<Vec<(FileId, Option<FileId>)>, StoreError> {
-        let guard = self.lock()?;
-        let snapshot_sql = snapshot_id_to_sql(snapshot)?;
-        let mut stmt = guard.prepare(
-            "SELECT fact_file_id, file_id FROM norm_files \
-             WHERE snapshot_id = ?1 ORDER BY fact_file_id",
-        )?;
-        let rows = stmt.query_map(params![snapshot_sql], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (fact_file_id, file_id) = row?;
-            out.push((
-                sql_to_file_id(fact_file_id)?,
-                file_id.map(sql_to_file_id).transpose()?,
-            ));
-        }
-        Ok(out)
-    }
 }
 
 /// Writes one `norm_symbols` row, resolving `row.stable_key` to its
@@ -492,24 +461,6 @@ fn insert_norm_symbol(
             ],
         ),
         "norm_symbols",
-        snapshot,
-    )
-}
-
-fn insert_norm_file(
-    tx: &Connection,
-    snapshot_sql: i64,
-    snapshot: SnapshotId,
-    fact_file_id: FileId,
-    file_id: Option<FileId>,
-) -> Result<(), StoreError> {
-    let file_id_sql = file_id.map(file_id_to_sql);
-    map_duplicate(
-        tx.execute(
-            "INSERT INTO norm_files (snapshot_id, fact_file_id, file_id) VALUES (?1, ?2, ?3)",
-            params![snapshot_sql, file_id_to_sql(fact_file_id), file_id_sql],
-        ),
-        "norm_files",
         snapshot,
     )
 }

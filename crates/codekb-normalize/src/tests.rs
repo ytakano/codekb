@@ -225,7 +225,7 @@ fn cross_tu_header_symbol_converges_with_lowest_id_canonical() {
     let (store, _path) = temp_store("cross-tu");
     let (snapshot, _matched_file) = build_scenario_snapshot(&store);
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.session_symbols, 6);
     assert_eq!(stats.norm_symbols, 4);
     assert_eq!(stats.cross_context_groups, 2);
@@ -322,7 +322,7 @@ fn file_reconciliation_matches_exact_path_and_leaves_others_unmatched() {
     let (store, _path) = temp_store("file-reconciliation");
     let (snapshot, matched_file) = build_scenario_snapshot(&store);
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     // `bc0` and `bc1` each carry their own `fact_files` copy of
     // `"src/widget.h"` (a shard's file table is no longer snapshot-wide, so
     // a file referenced by two shards is stored -- and reconciled -- twice);
@@ -330,15 +330,14 @@ fn file_reconciliation_matches_exact_path_and_leaves_others_unmatched() {
     assert_eq!(stats.files_matched, 2);
     assert_eq!(stats.files_unmatched, 1);
 
-    let files = store.norm_files(snapshot).expect("norm_files");
-    assert_eq!(files.len(), 3);
-    // `bc0` registers first (offset 0): its two files are virtual ids 0
-    // (`"src/widget.h"`) and 1 (`"src/missing.h"`). `bc1` registers second,
-    // at offset 2 (`bc0`'s own `fact_file_count`): its one file is virtual
-    // id 2 (`"src/widget.h"` again).
-    assert!(files.contains(&(FileId(0), Some(matched_file))));
-    assert!(files.contains(&(FileId(1), None)));
-    assert!(files.contains(&(FileId(2), Some(matched_file))));
+    // The per-row `norm_files` table these counts used to be written
+    // alongside was dropped by migration 15 (plan/codekb.md item 53): it had
+    // no production reader and cost 4.78M row inserts per kernel update.
+    // The counters above ARE the surviving contract -- `codekb update`
+    // reports them -- and they still distinguish the three reconciled
+    // entries: `bc0`'s `"src/widget.h"` and `"src/missing.h"`, plus `bc1`'s
+    // own second copy of `"src/widget.h"`.
+    let _ = matched_file;
 }
 
 /// A SCIP-shaped batch (`plan/codekb.md` item 22): before the fix,
@@ -407,12 +406,11 @@ fn scip_shaped_batch_with_declared_files_reconciles_by_exact_path() {
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.files_matched, 1);
     assert_eq!(stats.files_unmatched, 0);
 
-    let files = store.norm_files(snapshot).expect("norm_files");
-    assert_eq!(files, vec![(FileId(0), Some(matched_file))]);
+    let _ = matched_file;
 }
 
 /// Equivalence test for the migration-11 rewrite (deriving symbol -> norm
@@ -507,7 +505,7 @@ fn equivalence_hand_computed_expectation_across_tiebreaks_and_corroboration() {
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.session_symbols, 7);
     assert_eq!(stats.norm_symbols, 4);
     assert_eq!(
@@ -600,8 +598,8 @@ fn normalization_is_deterministic_across_identically_built_snapshots() {
     let (snapshot_a, _) = build_scenario_snapshot(&store);
     let (snapshot_b, _) = build_scenario_snapshot(&store);
 
-    let stats_a = normalize_snapshot(&store, snapshot_a).expect("normalize a");
-    let stats_b = normalize_snapshot(&store, snapshot_b).expect("normalize b");
+    let (stats_a, _) = normalize_snapshot(&store, snapshot_a).expect("normalize a");
+    let (stats_b, _) = normalize_snapshot(&store, snapshot_b).expect("normalize b");
     assert_eq!(stats_a, stats_b);
 
     let norm_a = store.norm_symbols(snapshot_a).expect("norm_symbols a");
@@ -618,9 +616,9 @@ fn normalization_is_deterministic_across_identically_built_snapshots() {
         assert_eq!(members_a, members_b);
     }
 
-    let files_a = store.norm_files(snapshot_a).expect("norm_files a");
-    let files_b = store.norm_files(snapshot_b).expect("norm_files b");
-    assert_eq!(files_a, files_b);
+    // File reconciliation's determinism now shows up in `NormalizeStats`'
+    // counters (asserted by `stats_a == stats_b` above) rather than in a
+    // `norm_files` table -- see migration 15 (plan/codekb.md item 53).
 }
 
 #[test]
@@ -804,7 +802,7 @@ fn widening_adds_a_cross_context_override_the_call_sites_own_targets_missed() {
         None,
     );
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.widened_call_sites, 1);
     assert_eq!(stats.widened_targets, 1);
     assert_eq!(stats.widening_corrupt_declared_targets, 0);
@@ -843,7 +841,7 @@ fn widening_is_a_no_op_when_every_known_override_is_already_a_base_target() {
         None,
     );
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.widened_call_sites, 0);
     assert_eq!(stats.widened_targets, 0);
     assert!(
@@ -864,7 +862,7 @@ fn degradation_only_fires_when_an_extractor_run_failed() {
         Some(ExtractorRunStatus::Succeeded),
     );
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.degraded_call_sites, 0);
     assert!(
         store
@@ -884,7 +882,7 @@ fn degradation_demotes_a_non_partial_candidate_set_to_partial_when_a_run_failed(
         Some(ExtractorRunStatus::Failed),
     );
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.degraded_call_sites, 1);
     assert_eq!(
         store
@@ -904,7 +902,7 @@ fn degradation_leaves_an_already_partial_candidate_set_unrecorded() {
         Some(ExtractorRunStatus::TimedOut),
     );
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     // Already `partial`: no change, so nothing is written (absence means
     // "inherit the base value", which already is `partial`).
     assert_eq!(stats.degraded_call_sites, 0);
@@ -932,7 +930,7 @@ fn degradation_never_promotes_an_unknown_candidate_set_to_partial() {
         Some(ExtractorRunStatus::Failed),
     );
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.degraded_call_sites, 0);
     assert!(
         store
@@ -995,7 +993,7 @@ fn widening_skips_and_counts_a_declared_target_with_no_norm_mapping() {
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.widening_corrupt_declared_targets, 1);
     assert_eq!(stats.widened_call_sites, 0);
     assert!(
@@ -1022,8 +1020,8 @@ fn widening_and_degradation_are_deterministic_across_identically_built_snapshots
         Some(ExtractorRunStatus::Failed),
     );
 
-    let stats_a = normalize_snapshot(&store, snapshot_a).expect("normalize a");
-    let stats_b = normalize_snapshot(&store, snapshot_b).expect("normalize b");
+    let (stats_a, _) = normalize_snapshot(&store, snapshot_a).expect("normalize a");
+    let (stats_b, _) = normalize_snapshot(&store, snapshot_b).expect("normalize b");
     assert_eq!(stats_a, stats_b);
 
     let widened_a = store
@@ -1159,7 +1157,7 @@ fn fp_widening_adds_every_bound_function_as_a_may_candidate() {
     let (store, _path) = temp_store("fp-widen-both");
     let snapshot = build_fp_widening_snapshot(&store, true);
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.widened_call_sites, 1);
     assert_eq!(stats.widened_targets, 2);
     assert_eq!(stats.widening_corrupt_declared_targets, 0);
@@ -1263,7 +1261,7 @@ fn fp_widening_is_a_no_op_for_a_field_with_no_bindings_anywhere() {
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.widened_call_sites, 0);
     assert_eq!(stats.widened_targets, 0);
     assert!(
@@ -1325,7 +1323,7 @@ fn fp_widening_skips_and_counts_a_declared_target_with_no_norm_mapping() {
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(stats.widening_corrupt_declared_targets, 1);
     assert_eq!(stats.widened_call_sites, 0);
     assert!(
@@ -1342,8 +1340,8 @@ fn fp_widening_is_deterministic_across_identically_built_snapshots() {
     let snapshot_a = build_fp_widening_snapshot(&store, true);
     let snapshot_b = build_fp_widening_snapshot(&store, true);
 
-    let stats_a = normalize_snapshot(&store, snapshot_a).expect("normalize a");
-    let stats_b = normalize_snapshot(&store, snapshot_b).expect("normalize b");
+    let (stats_a, _) = normalize_snapshot(&store, snapshot_a).expect("normalize a");
+    let (stats_b, _) = normalize_snapshot(&store, snapshot_b).expect("normalize b");
     assert_eq!(stats_a, stats_b);
 
     let widened_a = store
@@ -1469,7 +1467,7 @@ fn widening_excludes_a_target_test_gated_in_its_only_originating_session() {
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(
         stats.widened_call_sites, 0,
         "Square::area is test_gated in its only session and must not widen in"
@@ -1595,7 +1593,7 @@ fn widening_still_includes_a_target_test_gated_in_only_one_of_two_unified_sessio
         .advance_snapshot(snapshot, SnapshotState::Normalizing)
         .expect("extracting -> normalizing");
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     assert_eq!(
         stats.widened_call_sites, 1,
         "Square::area's norm id unifies a non-test-gated bc0 session with a \
@@ -1689,7 +1687,7 @@ fn shared_shard_aggregation_multiplies_counts_without_rereading_the_shard_per_re
     let (store, _path) = temp_store("shared-shard-aggregation");
     let snapshot = build_shared_shard_widening_snapshot(&store);
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     // 4 physical symbols, read ONCE, each folded in with multiplicity 2 (two
     // registrations sharing the one physical shard) -- exactly the total a
     // once-per-registration scan of 4 symbols x 2 registrations would have
@@ -1764,7 +1762,7 @@ fn shared_shard_widening_expands_one_physical_decision_into_one_row_per_registra
     let (store, _path) = temp_store("shared-shard-widening");
     let snapshot = build_shared_shard_widening_snapshot(&store);
 
-    let stats = normalize_snapshot(&store, snapshot).expect("normalize");
+    let (stats, _) = normalize_snapshot(&store, snapshot).expect("normalize");
     // One physical call site widens (Square::area reachable through the
     // overrides chain but absent from the call site's own base targets);
     // folded in with multiplicity 2, matching what a once-per-registration
